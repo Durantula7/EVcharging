@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "evcharging-backend"
 version = "0.1.0"
-description = "Shanghai EV Charging Service Monitoring Dashboard Backend (P1-P4)"
+description = "Shanghai EV Charging Monitoring Platform Backend (Shared Base + Role B Forecast + Role C Agents)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",

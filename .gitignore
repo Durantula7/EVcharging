@@ -5,6 +5,16 @@
 *.pem
 *.key
 
+# Linked raw course dataset (3.54 GB mounted via mklink /J -> D:\GP\电力系统数据分析综合实践\01-数据)
+01-数据/
+
+# Model checkpoints & large training artifacts
+training/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
 # Python
 __pycache__/
 *.py[cod]
@@ -29,7 +39,7 @@ frontend/.vite/
 .DS_Store
 Thumbs.db
 
-# Runtime logs & local big-data staging (keep *.csv and *.json tracked for config/geojson)
+# Runtime logs & local big-data staging (keep realtime/*.csv and assets/*.json tracked)
 logs/
 *.log
 tmp/
