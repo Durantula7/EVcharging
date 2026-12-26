@@ -1,0 +1,16 @@
+# Core FastAPI & ASGI runtime
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
+
+# MySQL driver
+pymysql>=1.1.0,<2.0.0
+
+# NL2SQL AST guard & OpenAI-compatible client
+sqlglot>=25.0.0,<27.0.0
+openai>=1.50.0,<2.0.0
+
+# Configuration & HTTP client
+python-dotenv>=1.0.0,<2.0.0
+httpx>=0.27.0,<1.0.0
