@@ -47,6 +47,12 @@ def main() -> None:
     ap.add_argument("--heartbeat-topic", default="cpw-heartbeat")
     ap.add_argument("--flush-idle", type=float, default=1.5, help="聚合主题空闲多少秒后落库已完成窗口")
     ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
+    ap.add_argument(
+        "--idle-exit",
+        type=float,
+        default=0.0,
+        help="测试用：连续 N 秒没有任何消息（且无待落库窗口）后自动退出；0 表示常驻运行（默认）",
+    )
     args = ap.parse_args()
 
     try:
@@ -72,6 +78,8 @@ def main() -> None:
     buffer: dict[tuple[datetime, datetime], list[dict]] = {}
     last_agg_msg = 0.0
     last_status = 0.0
+    last_activity = time.time()
+    processed_windows = 0
     try:
         while True:
             msg = consumer.poll(0.5)
@@ -81,6 +89,7 @@ def main() -> None:
                     if msg.error().code() != KafkaError._PARTITION_EOF:
                         print(f"[consumer] error: {msg.error()}", flush=True)
                 else:
+                    last_activity = now
                     topic = msg.topic()
                     try:
                         payload = json.loads(msg.value().decode("utf-8"))
@@ -107,6 +116,7 @@ def main() -> None:
                     try:
                         stats = service.process_window_rows(ws, we, rows)
                         print(f"[consumer] window {ws} -> {we} rows={len(rows)} {stats} elapsed={time.time()-t0:.1f}s", flush=True)
+                        processed_windows += 1
                     except Exception as exc:  # noqa: BLE001
                         print(f"[consumer] process window {ws} failed: {type(exc).__name__}: {exc}", flush=True)
                 try:
@@ -114,6 +124,7 @@ def main() -> None:
                 except Exception as exc:  # noqa: BLE001
                     print(f"[consumer] commit failed: {exc}", flush=True)
                 buffer.clear()
+                last_activity = time.time()
             else:
                 if now - last_status >= 5.0:
                     # periodically commit heartbeat offsets only when no agg buffer is pending
@@ -123,6 +134,14 @@ def main() -> None:
                         except Exception:
                             pass
                     last_status = now
+                # Test/one-shot mode: exit after N seconds without any message and no pending buffer.
+                if args.idle_exit > 0 and not buffer and (now - last_activity) >= args.idle_exit:
+                    print(
+                        f"[consumer] idle for {args.idle_exit:.1f}s (no messages, pending=0); "
+                        f"processed_windows={processed_windows}, exiting.",
+                        flush=True,
+                    )
+                    break
     except KeyboardInterrupt:
         print("[consumer] stopping...", flush=True)
     finally:

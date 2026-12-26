@@ -127,8 +127,11 @@ Invoke-RestMethod http://localhost:8081/jobs/overview | ConvertTo-Json -Depth 5
 docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
   --create --if-not-exists --topic cpw-heartbeat --partitions 1 --replication-factor 1
 
-# 启动消费者（Windows 本机建议用 127.0.0.1 避开 localhost IPv6 重试）
+# 启动消费者（常驻守护进程，Ctrl+C 停止；Windows 本机建议用 127.0.0.1 避开 localhost IPv6 重试）
 .\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092
+
+# 测试 / 一次性回放：消费到无新消息后自动退出（避免 shell 一直挂着）
+.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-window-agg-test --idle-exit 5
 
 # 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳）
 .\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092
