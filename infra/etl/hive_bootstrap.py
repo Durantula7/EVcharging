@@ -58,16 +58,21 @@ def connect(settings):
 
 
 def run_statements(conn, statements: list[str], label: str = "") -> None:
-    cur = conn.cursor()
+    """Execute statements sequentially. Only query-like statements fetch rows; INSERT/DDL
+    complete inside execute() and must not call fetchall() (Tez INSERT results can hang)."""
     for i, stmt in enumerate(statements, 1):
         head = " ".join(stmt.split())[:110]
         t0 = time.time()
+        first = stmt.lstrip().split(None, 1)[0].upper() if stmt.strip() else ""
+        cur = conn.cursor()
         try:
             cur.execute(stmt)
-            try:
-                rows = cur.fetchall()
-            except Exception:  # noqa: BLE001
-                rows = None
+            rows = None
+            if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "SET", "USE", "WITH"):
+                try:
+                    rows = cur.fetchall()
+                except Exception:  # noqa: BLE001
+                    rows = None
             print(f"[hive {label} {i}/{len(statements)}] ok ({time.time()-t0:.1f}s) {head}", flush=True)
             if rows:
                 print(f"    rows={rows[:5]}", flush=True)
@@ -75,7 +80,11 @@ def run_statements(conn, statements: list[str], label: str = "") -> None:
             print(f"[hive {label} {i}/{len(statements)}] FAILED: {type(exc).__name__}: {str(exc)[:300]}", flush=True)
             print(f"    SQL: {head}", flush=True)
             raise
-    cur.close()
+        finally:
+            try:
+                cur.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def main() -> None:

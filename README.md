@@ -18,7 +18,7 @@ d:\EVcharging/
 ├── 01-数据/                               # 共享只读目录联接 -> D:\GP\电力系统数据分析综合实践\01-数据（.gitignore 隔离）
 ├── 开发与协作指南.md                       # v1.2 最终指南（唯一 API 契约 §10 + 内部接口 §7 + 口径 §11）
 ├── README.md                              # 仓库总览与快速自检/启动说明
-├── docker-compose.yml                     # [B] mysql + broker(Kafka 双 listener) + jobmanager/taskmanager(挂载 infra/flink) + hbase
+├── docker-compose.yml                     # [B] mysql + broker(Kafka 双 listener) + jobmanager/taskmanager(挂 infra/flink) + hbase 2.6.6 + Hadoop 3.4.1(HDFS/YARN) + Hive 4.1/Tez + spark profile
 ├── .env.example / .gitignore / pytest.ini
 ├── docs/
 │   └── decisions.md                       # 团队关键技术决策记录
@@ -53,6 +53,11 @@ d:\EVcharging/
 ├── scripts/forecast/                                               # [C]
 ├── infra/
 │   ├── etl/ / scripts/ / flink/window.sql                          # [B]
+│   ├── hadoop/ (Dockerfile + conf/{core,hdfs,yarn,mapred}-site.xml, hadoop-env.sh, yarn-env.sh)  # [B] Hadoop 3.4.1 on Java 17
+│   ├── hive/ (conf-cluster/{hive-site,tez-site}.xml + lib/)         # [B] Hive 4.1 + MySQL cpw_meta + Tez 0.10.5 on YARN
+│   ├── hive/ (conf/, 01_ods.sql / 02_ads.sql 旧单节点验证)          # [B]
+│   ├── hbase/ (Dockerfile 2.6.6 + conf/ + entrypoint.sh)            # [B] 自建 Apache HBase 2.6.6 standalone + Thrift 9090
+│   └── spark/ (sync_hive_to_mysql.py + jars/)                      # [B] Spark 3.5.0 JDBC 回写 MySQL cpw_app.ads_*
 ├── realtime/                                                       # [B] gen_10s_stream.py(双层兼容), flink_10s_aggregation.sql, rt_rule_config.csv, simulator.py
 └── tests/                                                          # 全仓冒烟测试 (test_framework_smoke.py) 与 e2e/
 ```
@@ -96,3 +101,11 @@ cd frontend; npm install; npm run dev                          # http://127.0.0.
 
 ### 2.4 B 的完整运行手册（Docker / ETL / Kafka+Flink 消费者 / 测试）
 详见 **[`docs/runbook.md`](docs/runbook.md)**：包含 MySQL 端口冲突处理、Connector JAR 下载、建 topic、提交 Flink SQL、离线 ETL、实时消费者与停止/重置命令。
+
+### 2.5 B 的大数据离线数仓与 HBase 2.6.6（Hadoop 3.4.1 + Hive 4.1 on Tez/YARN + Spark 3.5.0 + HBase 2.6.6）
+详见 **[`docs/runbook.md`](docs/runbook.md)** §3.3 / §3.4 与 **[`docs/decisions.md`](docs/decisions.md)** ADR-12 / ADR-13：
+- **HBase 2.6.6**：`infra/hbase` 从 Apache 官方 tarball 自建镜像 `evcharging-hbase:2.6.6`（需把 `hbase-2.6.6-bin.tar.gz` 放到 `infra/hbase/`，已 gitignore）；`docker compose --profile hbase up -d --build hbase` 后运行 `infra/etl/load_hbase.py`。
+- **HDFS/YARN**：`docker compose --profile hadoop up -d --build`；`infra/scripts/hdfs_upload.sh` 上传 DIM/ODS/Tez 0.10.5 到 HDFS（`/cpw` 约 3.9GB）。
+- **Hive on Tez**：`docker compose --profile hive up -d`；依次运行 `infra/etl/hive_bootstrap.py --files 03_ods_hdfs.sql,04_dwd.sql,05_dws.sql,06_ads.sql,07_cpw_app_views.sql`（DWD/DWS/ADS 全部 ORC+ZSTD、`dt` 分区；DWD/DWS `grid_id` 16 桶；`dws_panel` = 3,360,000 行）。
+- **Spark JDBC 回写**：`docker compose --profile spark run --rm spark /opt/spark/bin/spark-submit --master local[2] --driver-memory 1g --jars /spark-sync/jars/mysql-connector-j-8.4.0.jar /spark-sync/sync_hive_to_mysql.py`，覆盖写 MySQL `cpw_app.ads_*`（7 张表约 22 秒）。
+- **实测参考（2026-12-26）**：09-07 KPI = 2,465,487.45 kWh / 204,550.6 kW @ slot72 / load_ratio 0.0143153 / capacity 7,176,144 / pile 56,708；缺测率 3.12% / 17.53% / 16.86%；与本地 Python ETL 逐表对比见 `docs/runbook.md` §3.4.3。

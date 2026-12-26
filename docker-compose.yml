@@ -84,55 +84,279 @@ services:
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
 
-  # Note: Docker Hub has no official apache/hbase:2.6.6 image.
-  # Local debugging uses this standalone HBase + Thrift (9090) container,
-  # while course clusters target HBase 2.6.6.
+  # Local standalone HBase 2.6.6 + Thrift (9090), built from the Apache 2.6.6 tarball
+  # (community image; Docker Hub has no official apache/hbase image).
   hbase:
     profiles: ["hbase", "all"]
-    image: harisekhon/hbase:2.1
+    image: evcharging-hbase:2.6.6
+    build:
+      context: ./infra/hbase
+      dockerfile: Dockerfile
     container_name: evcharging-hbase
+    hostname: hbase
     ports:
       - "9090:9090"
       - "16010:16010"
+    volumes:
+      - hbase_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
 
-  # Local single-node Hive 4.1.0: embedded Derby metastore + local filesystem warehouse
-  # (no HDFS/YARN). Used for local offline verification; course clusters may differ.
-  # Start: docker compose --profile hive up -d hive  (first boot initializes Derby schema ~1-2 min)
+  # ---------------------------------------------------------------------------
+  # Full pseudo-distributed Hadoop cluster (3.4.1 HDFS + YARN) for Hive on Tez
+  # profile: hadoop (also started by the `hive` profile alias)
+  # ---------------------------------------------------------------------------
+  namenode:
+    profiles: ["hadoop", "hive", "all"]
+    image: evcharging-hadoop:3.4.1-java17
+    build:
+      context: ./infra/hadoop
+      dockerfile: Dockerfile
+    container_name: evcharging-namenode
+    hostname: namenode
+    user: "0:0"
+    ports:
+      - "9870:9870"
+      - "8020:8020"
+    environment:
+      HDFS_NAMENODE_USER: root
+      HDFS_DATANODE_USER: root
+      HDFS_SECONDARYNAMENODE_USER: root
+      YARN_RESOURCEMANAGER_USER: root
+      YARN_NODEMANAGER_USER: root
+    volumes:
+      - ./infra/hadoop/conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./infra/hadoop/conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./infra/hadoop/conf/yarn-site.xml:/opt/hadoop/etc/hadoop/yarn-site.xml:ro
+      - ./infra/hadoop/conf/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+      - ./infra/hadoop/conf/hadoop-env.sh:/opt/hadoop/etc/hadoop/hadoop-env.sh:ro
+      - ./infra/hadoop/conf/yarn-env.sh:/opt/hadoop/etc/hadoop/yarn-env.sh:ro
+      - hadoop_namenode:/opt/hadoop/data
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/hadoop/data/name /opt/hadoop/data/tmp
+        if [ ! -f /opt/hadoop/data/name/current/VERSION ]; then
+          hdfs namenode -format -force -nonInteractive
+        fi
+        exec hdfs namenode
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/namenode/8020' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  datanode:
+    profiles: ["hadoop", "hive", "all"]
+    image: evcharging-hadoop:3.4.1-java17
+    build:
+      context: ./infra/hadoop
+      dockerfile: Dockerfile
+    container_name: evcharging-datanode
+    hostname: datanode
+    user: "0:0"
+    depends_on:
+      namenode:
+        condition: service_healthy
+    ports:
+      - "9864:9864"
+    environment:
+      HDFS_NAMENODE_USER: root
+      HDFS_DATANODE_USER: root
+      HDFS_SECONDARYNAMENODE_USER: root
+      YARN_RESOURCEMANAGER_USER: root
+      YARN_NODEMANAGER_USER: root
+    volumes:
+      - ./infra/hadoop/conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./infra/hadoop/conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./infra/hadoop/conf/yarn-site.xml:/opt/hadoop/etc/hadoop/yarn-site.xml:ro
+      - ./infra/hadoop/conf/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+      - ./infra/hadoop/conf/hadoop-env.sh:/opt/hadoop/etc/hadoop/hadoop-env.sh:ro
+      - ./infra/hadoop/conf/yarn-env.sh:/opt/hadoop/etc/hadoop/yarn-env.sh:ro
+      - hadoop_datanode:/opt/hadoop/data
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/hadoop/data/data /opt/hadoop/data/tmp
+        exec hdfs datanode
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/datanode/9864' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  resourcemanager:
+    profiles: ["hadoop", "hive", "all"]
+    image: evcharging-hadoop:3.4.1-java17
+    build:
+      context: ./infra/hadoop
+      dockerfile: Dockerfile
+    container_name: evcharging-resourcemanager
+    hostname: resourcemanager
+    user: "0:0"
+    depends_on:
+      namenode:
+        condition: service_healthy
+    ports:
+      - "8088:8088"
+    environment:
+      HDFS_NAMENODE_USER: root
+      HDFS_DATANODE_USER: root
+      HDFS_SECONDARYNAMENODE_USER: root
+      YARN_RESOURCEMANAGER_USER: root
+      YARN_NODEMANAGER_USER: root
+    volumes:
+      - ./infra/hadoop/conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./infra/hadoop/conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./infra/hadoop/conf/yarn-site.xml:/opt/hadoop/etc/hadoop/yarn-site.xml:ro
+      - ./infra/hadoop/conf/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+      - ./infra/hadoop/conf/hadoop-env.sh:/opt/hadoop/etc/hadoop/hadoop-env.sh:ro
+      - ./infra/hadoop/conf/yarn-env.sh:/opt/hadoop/etc/hadoop/yarn-env.sh:ro
+    command: ["yarn", "resourcemanager"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/resourcemanager/8088' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  nodemanager:
+    profiles: ["hadoop", "hive", "all"]
+    image: evcharging-hadoop:3.4.1-java17
+    build:
+      context: ./infra/hadoop
+      dockerfile: Dockerfile
+    container_name: evcharging-nodemanager
+    hostname: nodemanager
+    user: "0:0"
+    depends_on:
+      resourcemanager:
+        condition: service_healthy
+    environment:
+      HDFS_NAMENODE_USER: root
+      HDFS_DATANODE_USER: root
+      HDFS_SECONDARYNAMENODE_USER: root
+      YARN_RESOURCEMANAGER_USER: root
+      YARN_NODEMANAGER_USER: root
+    volumes:
+      - ./infra/hadoop/conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./infra/hadoop/conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./infra/hadoop/conf/yarn-site.xml:/opt/hadoop/etc/hadoop/yarn-site.xml:ro
+      - ./infra/hadoop/conf/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+      - ./infra/hadoop/conf/hadoop-env.sh:/opt/hadoop/etc/hadoop/hadoop-env.sh:ro
+      - ./infra/hadoop/conf/yarn-env.sh:/opt/hadoop/etc/hadoop/yarn-env.sh:ro
+      - hadoop_nodemanager:/opt/hadoop/data
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/hadoop/data/nm-local /opt/hadoop/data/nm-logs /opt/hadoop/data/tmp
+        exec yarn nodemanager
+
+  # Hive 4.1.0 Metastore (MySQL cpw_meta backend) + HiveServer2 on Tez/YARN
+  hive-metastore:
+    profiles: ["hadoop", "hive", "all"]
+    image: apache/hive:4.1.0
+    container_name: evcharging-hive-metastore
+    hostname: hive-metastore
+    depends_on:
+      mysql:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+    ports:
+      - "9083:9083"
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: mysql
+      IS_RESUME: "false"
+      SERVICE_OPTS: "-Xmx384m"
+    volumes:
+      - ./infra/hive/conf-cluster/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./infra/hive/conf-cluster/tez-site.xml:/opt/hive/conf/tez-site.xml:ro
+      - ./infra/hadoop/conf/core-site.xml:/opt/hive/conf/core-site.xml:ro
+      - ./infra/hadoop/conf/hdfs-site.xml:/opt/hive/conf/hdfs-site.xml:ro
+      - ./infra/hadoop/conf/yarn-site.xml:/opt/hive/conf/yarn-site.xml:ro
+      - ./infra/hive/lib/mysql-connector-j-8.4.0.jar:/opt/hive/lib/mysql-connector-j-8.4.0.jar:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9083' 2>/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+
   hive:
-    profiles: ["hive", "all"]
+    profiles: ["hadoop", "hive", "all"]
     image: apache/hive:4.1.0
     container_name: evcharging-hive
     hostname: hive
-    # Named volume is root-owned; run as root so embedded Derby can create /opt/hive/data/metastore_db
-    user: "0:0"
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      resourcemanager:
+        condition: service_healthy
+      nodemanager:
+        condition: service_started
+      namenode:
+        condition: service_healthy
     ports:
       - "${HIVE_HOST_PORT:-10000}:10000"
       - "10002:10002"
     environment:
       SERVICE_NAME: hiveserver2
-      DB_DRIVER: derby
-      IS_RESUME: "false"
-      SERVICE_OPTS: "-Xmx900m"
-      HADOOP_HEAPSIZE: "512"
+      DB_DRIVER: mysql
+      IS_RESUME: "true"
+      SERVICE_OPTS: "-Xmx1200m"
+      TEZ_CONF_DIR: /opt/hive/conf
     volumes:
-      # Single-file mount: image entrypoint lacks `find`, so HIVE_CUSTOM_CONF_DIR symlink fails;
-      # overwrite hive-site.xml directly instead.
-      - ./infra/hive/conf/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./infra/hive/conf-cluster/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./infra/hive/conf-cluster/tez-site.xml:/opt/hive/conf/tez-site.xml:ro
+      - ./infra/hadoop/conf/core-site.xml:/opt/hive/conf/core-site.xml:ro
+      - ./infra/hadoop/conf/hdfs-site.xml:/opt/hive/conf/hdfs-site.xml:ro
+      - ./infra/hadoop/conf/yarn-site.xml:/opt/hive/conf/yarn-site.xml:ro
+      - ./infra/hive/lib/mysql-connector-j-8.4.0.jar:/opt/hive/lib/mysql-connector-j-8.4.0.jar:ro
       - ./sql/warehouse:/sql:ro
-      - ./01-数据:/data:ro
-      # DIM CSV single-file mounts (Hive LOCATION expects a directory per external table)
-      - ./01-数据/dim/sh_grid_500m.csv:/dim_tables/sh_grid_500m/sh_grid_500m.csv:ro
-      - ./01-数据/dim/pile_info.csv:/dim_tables/pile_info/pile_info.csv:ro
-      - ./01-数据/dim/station_info.csv:/dim_tables/station_info/station_info.csv:ro
-      - ./01-数据/dim/grid_pile_profile.csv:/dim_tables/grid_pile_profile/grid_pile_profile.csv:ro
-      - hive_data:/opt/hive/data
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10000' 2>/dev/null || exit 1"]
       interval: 15s
       timeout: 5s
-      retries: 20
+      retries: 30
       start_period: 60s
+
+  # One-shot Spark 3.5.0 driver container (profile `spark`): joins the Compose network so
+  # HDFS hostnames (namenode/datanode) resolve; used by infra/spark/sync_hive_to_mysql.py
+  spark:
+    profiles: ["spark", "all"]
+    image: apache/spark:3.5.0
+    container_name: evcharging-spark
+    hostname: spark
+    user: "0:0"
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop-conf
+      SPARK_LOCAL_IP: spark
+      HDFS_URI: hdfs://namenode:8020
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-cpw_app}
+      MYSQL_USER: ${MYSQL_USER:-cpw_rw}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change_me_dev}
+    volumes:
+      - ./infra/hadoop/conf:/opt/hadoop-conf:ro
+      - ./infra/spark:/spark-sync:ro
+    command: ["sleep", "infinity"]
 
 volumes:
   mysql_data:
   hive_data:
+  hbase_data:
+  hadoop_namenode:
+  hadoop_datanode:
+  hadoop_nodemanager:
