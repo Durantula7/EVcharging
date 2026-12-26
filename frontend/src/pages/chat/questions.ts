@@ -4,3 +4,15 @@ export const questions = [
   { icon: 'plug', label: '设施规模', text: '上海市有多少根充电桩？' },
   { icon: 'pin', label: '网格点查', text: '网格 125_120 在 18 点的充电负荷是多少？' },
 ];
+
+export const playbooks = [
+  { key: 'fault_window', icon: 'alert', label: '故障窗口诊断', text: '9月7日傍晚负荷为何异常？' },
+  { key: 'data_quality', icon: 'database', label: '缺测质量诊断', text: '数据缺测情况如何？' },
+  { key: 'supply_gap', icon: 'layers', label: '供需缺口选址', text: '哪里最该扩容？' },
+  {
+    key: 'realtime_risk',
+    icon: 'forecast',
+    label: '实时偏差与风险',
+    text: '最新窗口与历史差多少？下一时段哪些网格可能过载？',
+  },
+];

@@ -9,10 +9,85 @@ Registered exclusively on the backend per 开发与协作指南.md §10.6:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import socket
 from abc import ABC, abstractmethod
-from typing import Any, Literal
+from collections.abc import Coroutine, Mapping, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
+
+import sqlglot
+from sqlglot import exp
+
+from app.agents.chart import sanitize_rows, sanitize_value
+from app.agents.guard import validate_sql_ast
+from app.agents.lexicon import hour_to_slot
+from app.agents.settings import get_agent_settings
+from app.services.forecast import WarningThreshold, evaluate_grid_warning
+
+if TYPE_CHECKING:
+    from app.data_sources.ports import DataSourcePorts
 
 ToolSourceStatus = Literal["ready", "unavailable", "placeholder", "mock"]
+_T = TypeVar("_T")
+
+
+def _run_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Execute an async coroutine cleanly whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _probe_mysql_tcp(ports: DataSourcePorts | None) -> bool:
+    """Best-effort non-throwing check for MySQL configuration & TCP reachability."""
+    try:
+        from app.agents.hive.mysql_ro import AgentPorts
+
+        settings = ports.settings if isinstance(ports, AgentPorts) else get_agent_settings()
+        pw = (settings.mysql_ro_password or "").strip()
+        if not pw or pw.upper() == "CHANGE_ME":
+            return False
+        timeout = min(0.25, float(settings.mysql_connect_timeout_sec or 1))
+        with socket.create_connection((settings.mysql_host, int(settings.mysql_port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _extract_tables_from_sql(sql: str) -> list[str]:
+    try:
+        tree = sqlglot.parse_one(sql, read="mysql")
+    except Exception:
+        return []
+    cte_names = {
+        (cte.alias_or_name or "").lower()
+        for cte in tree.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+    tables: list[str] = []
+    for tbl in tree.find_all(exp.Table):
+        name = (tbl.name or "").lower()
+        if not name or (not tbl.db and name in cte_names):
+            continue
+        if name not in tables:
+            tables.append(name)
+    return tables
+
+
+def _derive_date_slot_from_window(window_start: Any) -> tuple[str | None, int | None]:
+    if not window_start:
+        return None, None
+    try:
+        raw = str(window_start).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(raw)
+        return dt.date().isoformat(), hour_to_slot(dt.hour, dt.minute)
+    except Exception:
+        return None, None
 
 
 class BaseAgentTool(ABC):
@@ -21,13 +96,32 @@ class BaseAgentTool(ABC):
     tool_name: str
     input_schema: dict[str, Any]
 
+    def __init__(self, ports: DataSourcePorts | None = None) -> None:
+        self._ports = ports
+
+    def _get_ports(self) -> DataSourcePorts:
+        if self._ports is None:
+            from app.agents.hive.mysql_ro import AgentPorts
+
+            self._ports = AgentPorts()
+        return self._ports
+
+    def _has_custom_ports(self) -> bool:
+        from app.agents.hive.mysql_ro import AgentPorts
+
+        return self._ports is not None and not isinstance(self._ports, AgentPorts)
+
     @abstractmethod
     def source_status(self) -> ToolSourceStatus:
         """Report honest connectivity/mode status of this tool's backing data source."""
 
     @abstractmethod
+    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Run the restricted tool query asynchronously and return structured result + provenance."""
+
     def execute(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Run the restricted tool query and return structured result + provenance."""
+        """Run the restricted tool query synchronously (works both inside and outside an event loop)."""
+        return _run_sync(self.aexecute(params))
 
 
 class HiveQueryTool(BaseAgentTool):
@@ -36,16 +130,143 @@ class HiveQueryTool(BaseAgentTool):
         "type": "object",
         "properties": {
             "sql": {"type": "string"},
-            "params": {"type": "array"},
+            "params": {"type": ["array", "object"]},
+            "engine": {"type": "string", "enum": ["mysql", "hive"]},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 30},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
         "required": ["sql"],
     }
 
     def source_status(self) -> ToolSourceStatus:
-        return "unavailable"
+        if self._has_custom_ports():
+            return "ready"
+        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
 
-    def execute(self, params: dict[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError(f"HiveQueryTool.execute is owned by Role C (params={params}).")
+    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_sql = str(params.get("sql") or "").strip()
+        engine = str(params.get("engine") or "mysql").strip().lower()
+        timeout_s = max(1, min(30, int(params.get("timeout_s") or 10)))
+        limit = max(1, min(500, int(params.get("limit") or 500)))
+        raw_params = params.get("params")
+
+        if engine not in ("mysql", "hive"):
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": "hive_query",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": raw_sql,
+                "tables": [],
+                "status": "invalid_params",
+                "error": f"不支持的查询引擎: {engine!r}",
+            }
+
+        if raw_params is None:
+            bound_params: Mapping[str, Any] | Sequence[Any] = ()
+        elif isinstance(raw_params, (Mapping, list, tuple)):
+            bound_params = raw_params
+        else:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": "hive_query",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": raw_sql,
+                "tables": [],
+                "status": "invalid_params",
+                "error": "params 必须为数组或对象",
+            }
+
+        # Mandatory AST guardrail validation BEFORE calling DataSourcePorts
+        guard = validate_sql_ast(raw_sql, max_limit=limit)
+        if not guard.allowed or not guard.rewritten_sql:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": "guard",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": raw_sql,
+                "tables": [],
+                "status": "rejected",
+                "error": guard.reason or "SQL 未通过 AST 只读安全护栏校验",
+            }
+
+        rewritten_sql = guard.rewritten_sql
+        tables = _extract_tables_from_sql(rewritten_sql)
+        default_source = ", ".join(f"cpw_app.{t}" for t in tables) if tables else "cpw_app"
+        ports = self._get_ports()
+        from app.agents.hive.mysql_ro import (
+            DataSourceTimeoutError,
+            DataSourceUnavailableError,
+        )
+
+        try:
+            res = await ports.select(
+                engine,  # type: ignore[arg-type]
+                rewritten_sql,
+                bound_params,  # type: ignore[arg-type]
+                timeout_s=timeout_s,
+                limit=limit,
+            )
+        except DataSourceTimeoutError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": default_source,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": rewritten_sql,
+                "tables": tables,
+                "status": "timeout",
+                "error": str(exc),
+            }
+        except DataSourceUnavailableError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": default_source,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": rewritten_sql,
+                "tables": tables,
+                "status": "unavailable",
+                "error": str(exc),
+            }
+        except PermissionError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": "guard",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": rewritten_sql,
+                "tables": tables,
+                "status": "rejected",
+                "error": str(exc),
+            }
+
+        rows = sanitize_rows(list(res.get("rows") or []))
+        return {
+            "rows": rows,
+            "row_count": len(rows),
+            "source": str(res.get("source") or default_source),
+            "mode": str(res.get("mode") or "real"),
+            "data_time": res.get("data_time"),
+            "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
+            "sql": rewritten_sql,
+            "tables": tables,
+            "status": "ok" if rows else "empty",
+        }
 
 
 class HBaseLookupTool(BaseAgentTool):
@@ -53,7 +274,10 @@ class HBaseLookupTool(BaseAgentTool):
     input_schema = {
         "type": "object",
         "properties": {
-            "lookup_type": {"type": "string", "enum": ["street_15min", "street_daily", "grid_latest"]},
+            "lookup_type": {
+                "type": "string",
+                "enum": ["street_15min", "street_daily", "grid_latest"],
+            },
             "district": {"type": "string"},
             "street": {"type": "string"},
             "grid_id": {"type": "string"},
@@ -63,10 +287,135 @@ class HBaseLookupTool(BaseAgentTool):
     }
 
     def source_status(self) -> ToolSourceStatus:
-        return "unavailable"
+        if self._has_custom_ports():
+            return "ready"
+        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
 
-    def execute(self, params: dict[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError(f"HBaseLookupTool.execute is owned by Role C (params={params}).")
+    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+        lookup_type = str(params.get("lookup_type") or "").strip()
+        district = str(params.get("district") or "").strip() or None
+        street = str(params.get("street") or "").strip() or None
+        grid_id = str(params.get("grid_id") or "").strip() or None
+        date = str(params.get("date") or "").strip() or None
+
+        if lookup_type not in ("street_15min", "street_daily", "grid_latest"):
+            return {
+                "rows": [],
+                "row_count": 0,
+                "lookup_type": lookup_type,
+                "district": district,
+                "street": street,
+                "grid_id": grid_id,
+                "date": date,
+                "source": "hbase_lookup",
+                "fallback_used": False,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "invalid_params",
+                "error": f"不支持的 lookup_type: {lookup_type!r}",
+            }
+
+        missing_fields: list[str] = []
+        if lookup_type == "grid_latest":
+            if not grid_id:
+                missing_fields.append("grid_id")
+        else:
+            if not district:
+                missing_fields.append("district")
+            if not street:
+                missing_fields.append("street")
+            if not date:
+                missing_fields.append("date")
+
+        if missing_fields:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "lookup_type": lookup_type,
+                "district": district,
+                "street": street,
+                "grid_id": grid_id,
+                "date": date,
+                "source": "hbase_lookup",
+                "fallback_used": False,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "missing_scope",
+                "missing_fields": missing_fields,
+                "error": f"点查缺少必要范围参数：{', '.join(missing_fields)}",
+            }
+
+        ports = self._get_ports()
+        from app.agents.hive.mysql_ro import (
+            DataSourceTimeoutError,
+            DataSourceUnavailableError,
+        )
+
+        try:
+            if lookup_type == "grid_latest":
+                res = await ports.grid_get(grid_id or "")
+            else:
+                res = await ports.street_scan(
+                    district or "",
+                    street or "",
+                    date or "",
+                    daily=(lookup_type == "street_daily"),
+                )
+        except DataSourceTimeoutError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "lookup_type": lookup_type,
+                "district": district,
+                "street": street,
+                "grid_id": grid_id,
+                "date": date,
+                "source": "hbase_lookup",
+                "fallback_used": False,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "timeout",
+                "error": str(exc),
+            }
+        except DataSourceUnavailableError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "lookup_type": lookup_type,
+                "district": district,
+                "street": street,
+                "grid_id": grid_id,
+                "date": date,
+                "source": "hbase_lookup",
+                "fallback_used": False,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "unavailable",
+                "error": str(exc),
+            }
+
+        rows = sanitize_rows(list(res.get("rows") or []))
+        source = str(res.get("source") or "hbase_lookup")
+        fallback_used = ("回退" in source) or ("mysql" in source.lower()) or ("fallback" in source.lower())
+        return {
+            "rows": rows,
+            "row_count": len(rows),
+            "lookup_type": lookup_type,
+            "district": district,
+            "street": street,
+            "grid_id": grid_id,
+            "date": date,
+            "source": source,
+            "fallback_used": fallback_used,
+            "mode": str(res.get("mode") or "real"),
+            "data_time": res.get("data_time") or date,
+            "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
+            "status": "ok" if rows else "empty",
+        }
 
 
 class RealtimeStatsTool(BaseAgentTool):
@@ -74,16 +423,142 @@ class RealtimeStatsTool(BaseAgentTool):
     input_schema = {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "enum": ["overview", "alerts", "rules"]},
+            "query": {
+                "type": "string",
+                "enum": ["overview", "timeseries", "alerts", "rules"],
+            },
+            "district": {"type": "string"},
+            "street": {"type": "string"},
+            "grid_id": {"type": "string"},
+            "date": {"type": "string"},
+            "slot": {"type": "integer", "minimum": 1, "maximum": 96},
+            "state": {"type": "string", "enum": ["open", "acknowledged", "all"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
         "required": ["query"],
     }
 
     def source_status(self) -> ToolSourceStatus:
-        return "unavailable"
+        if self._has_custom_ports():
+            return "ready"
+        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
 
-    def execute(self, params: dict[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError(f"RealtimeStatsTool.execute is owned by Role C (params={params}).")
+    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+        query = str(params.get("query") or "overview").strip()
+        if query not in ("overview", "timeseries", "alerts", "rules"):
+            return {
+                "rows": [],
+                "row_count": 0,
+                "window_start": None,
+                "window_end": None,
+                "date": None,
+                "slot": None,
+                "updated_at": None,
+                "stale": True,
+                "connected": False,
+                "source": "cpw_app.rt_grid_15min",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "invalid_params",
+                "error": f"不支持的实时查询类型: {query!r}",
+            }
+
+        filters: dict[str, Any] = {}
+        for key in ("district", "street", "grid_id", "date", "slot", "state", "limit"):
+            val = params.get(key)
+            if val is not None and val != "":
+                filters[key] = val
+
+        ports = self._get_ports()
+        from app.agents.hive.mysql_ro import (
+            DataSourceTimeoutError,
+            DataSourceUnavailableError,
+        )
+
+        try:
+            res = await ports.realtime_read(query, filters)  # type: ignore[arg-type]
+        except DataSourceTimeoutError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "window_start": None,
+                "window_end": None,
+                "date": None,
+                "slot": None,
+                "updated_at": None,
+                "stale": True,
+                "connected": False,
+                "source": "cpw_app.rt_grid_15min",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "timeout",
+                "error": str(exc),
+            }
+        except DataSourceUnavailableError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "window_start": None,
+                "window_end": None,
+                "date": None,
+                "slot": None,
+                "updated_at": None,
+                "stale": True,
+                "connected": False,
+                "source": "cpw_app.rt_grid_15min",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "unavailable",
+                "error": str(exc),
+            }
+
+        rows = sanitize_rows(list(res.get("rows") or []))
+        window_start = None
+        window_end = None
+        updated_at = None
+        date_val = None
+        slot_val = None
+        stale = False
+        connected = True
+
+        if rows:
+            ref = rows[-1] if query == "timeseries" else rows[0]
+            window_start = ref.get("window_start")
+            window_end = ref.get("window_end")
+            updated_at = ref.get("updated_at") or ref.get("created_at")
+            stale = bool(ref.get("stale", False))
+            date_val = ref.get("date")
+            slot_raw = ref.get("slot")
+            slot_val = int(slot_raw) if slot_raw is not None else None
+            if (date_val is None or slot_val is None) and window_start:
+                derived_date, derived_slot = _derive_date_slot_from_window(window_start)
+                if date_val is None:
+                    date_val = derived_date
+                if slot_val is None:
+                    slot_val = derived_slot
+            connected = bool(res.get("connected", not stale))
+        elif "connected" in res:
+            connected = bool(res.get("connected"))
+
+        return {
+            "rows": rows,
+            "row_count": len(rows),
+            "window_start": window_start,
+            "window_end": window_end,
+            "date": date_val,
+            "slot": slot_val,
+            "updated_at": updated_at,
+            "stale": stale,
+            "connected": connected,
+            "source": str(res.get("source") or "cpw_app.rt_grid_15min"),
+            "mode": str(res.get("mode") or "real"),
+            "data_time": res.get("data_time") or window_start,
+            "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
+            "status": "ok" if rows else "empty",
+        }
 
 
 class ForecastLookupTool(BaseAgentTool):
@@ -91,27 +566,231 @@ class ForecastLookupTool(BaseAgentTool):
     input_schema = {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "enum": ["overview", "series", "alerts"]},
+            "query": {
+                "type": "string",
+                "enum": ["overview", "series", "heatmap", "grid", "alerts", "rules"],
+            },
             "date": {"type": "string"},
-            "scope": {"type": "string"},
+            "slot": {"type": "integer", "minimum": 1, "maximum": 96},
+            "from_slot": {"type": "integer", "minimum": 1, "maximum": 96},
+            "horizon": {"type": "integer", "minimum": 1, "maximum": 4},
+            "scope": {"type": "string", "enum": ["city", "district", "street", "grid"]},
             "id": {"type": "string"},
+            "district": {"type": "string"},
+            "street": {"type": "string"},
+            "grid_id": {"type": "string"},
         },
         "required": ["query"],
     }
 
     def source_status(self) -> ToolSourceStatus:
-        return "placeholder"
+        if self._has_custom_ports():
+            return "ready"
+        return "ready" if _probe_mysql_tcp(self._ports) else "placeholder"
 
-    def execute(self, params: dict[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError(f"ForecastLookupTool.execute is owned by Role C (params={params}).")
+    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+        query = str(params.get("query") or "overview").strip()
+        if query not in ("overview", "series", "heatmap", "grid", "alerts", "rules"):
+            return {
+                "rows": [],
+                "row_count": 0,
+                "target_date": None,
+                "target_slots": [],
+                "model_name": "unknown",
+                "placeholder": False,
+                "baseline_note": "",
+                "warnings": [],
+                "source": "forecast_lookup",
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "status": "invalid_params",
+                "error": f"不支持的预测查询类型: {query!r}",
+            }
+
+        filters: dict[str, Any] = {}
+        for key in ("date", "slot", "from_slot", "horizon", "scope", "id", "district", "street", "grid_id"):
+            val = params.get(key)
+            if val is not None and val != "":
+                filters[key] = val
+
+        scope = filters.get("scope")
+        scope_id = filters.get("id")
+        if scope == "district" and scope_id and not filters.get("district"):
+            filters["district"] = scope_id
+        elif scope == "street" and scope_id and not filters.get("street"):
+            filters["street"] = scope_id
+        elif scope == "grid" and scope_id and not filters.get("grid_id"):
+            filters["grid_id"] = scope_id
+
+        settings = get_agent_settings()
+        overload_ratio = float(params.get("overload_ratio") or settings.forecast_overload_ratio)
+        queue_ratio = float(params.get("queue_ratio") or settings.forecast_queue_ratio)
+        thresholds = WarningThreshold(overload_ratio=overload_ratio, queue_ratio=queue_ratio)
+
+        target_date = str(filters.get("date") or "2026-09-07")
+        if filters.get("slot") is not None:
+            target_slots = [int(filters["slot"])]
+        elif filters.get("from_slot") is not None:
+            start = int(filters["from_slot"])
+            horizon = max(1, min(4, int(filters.get("horizon") or 4)))
+            target_slots = [s for s in range(start, start + horizon) if 1 <= s <= 96]
+        else:
+            target_slots = []
+
+        ports = self._get_ports()
+        from app.agents.hive.mysql_ro import (
+            DataSourceTimeoutError,
+            DataSourceUnavailableError,
+        )
+
+        try:
+            res = await ports.forecast_read(query, filters)  # type: ignore[arg-type]
+        except DataSourceTimeoutError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "target_date": target_date,
+                "target_slots": target_slots,
+                "model_name": "unknown",
+                "placeholder": False,
+                "baseline_note": "",
+                "warnings": [],
+                "overload_threshold": overload_ratio,
+                "queue_threshold": queue_ratio,
+                "source": "cpw_app.ads_forecast",
+                "mode": "real",
+                "data_time": target_date,
+                "elapsed_ms": 0.0,
+                "status": "timeout",
+                "error": str(exc),
+            }
+        except DataSourceUnavailableError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "target_date": target_date,
+                "target_slots": target_slots,
+                "model_name": "unknown",
+                "placeholder": False,
+                "baseline_note": "",
+                "warnings": [],
+                "overload_threshold": overload_ratio,
+                "queue_threshold": queue_ratio,
+                "source": "cpw_app.ads_forecast",
+                "mode": "real",
+                "data_time": target_date,
+                "elapsed_ms": 0.0,
+                "status": "unavailable",
+                "error": str(exc),
+            }
+
+        rows = sanitize_rows(list(res.get("rows") or []))
+        source = str(res.get("source") or "cpw_app.ads_forecast")
+
+        # Evaluate F-OVERLOAD (0.9) and F-QUEUE (0.8) on grid-level forecast rows
+        warnings: list[dict[str, Any]] = []
+        for row in rows:
+            if "grid_id" not in row:
+                continue
+            pred_load_raw = row.get("predicted_charge_load_kw")
+            if pred_load_raw is None:
+                pred_load_raw = row.get("charge_load")
+            pred_load = float(pred_load_raw) if pred_load_raw is not None else None
+            cap_raw = row.get("capacity_kw")
+            cap = float(cap_raw) if cap_raw is not None else 0.0
+            pred_veh_raw = row.get("predicted_charging_veh_count")
+            pred_veh = float(pred_veh_raw) if pred_veh_raw is not None else None
+            pile_raw = row.get("pile_count")
+            pile_cnt = int(pile_raw) if pile_raw is not None else 0
+
+            risk = evaluate_grid_warning(pred_load, cap, pred_veh, pile_cnt, thresholds)
+            row["risk"] = risk
+            row["overload_threshold"] = overload_ratio
+            row["queue_threshold"] = queue_ratio
+
+            if risk in ("overload", "queue"):
+                rule_id = "F-OVERLOAD" if risk == "overload" else "F-QUEUE"
+                warnings.append(
+                    {
+                        "grid_id": row.get("grid_id"),
+                        "district": row.get("district"),
+                        "street": row.get("street"),
+                        "target_date": row.get("target_date") or row.get("date") or target_date,
+                        "target_slot": row.get("target_slot") or row.get("slot"),
+                        "risk": risk,
+                        "rule_id": rule_id,
+                        "level": "p0" if risk == "overload" else "p1",
+                        "predicted_charge_load_kw": pred_load,
+                        "capacity_kw": cap,
+                        "predicted_charging_veh_count": pred_veh,
+                        "pile_count": pile_cnt,
+                        "overload_threshold": overload_ratio,
+                        "queue_threshold": queue_ratio,
+                    }
+                )
+
+        if not target_slots and rows:
+            derived = []
+            for r in rows:
+                s = r.get("target_slot") or r.get("slot")
+                if s is not None and int(s) not in derived:
+                    derived.append(int(s))
+            target_slots = derived
+
+        model_name = "unknown"
+        for r in rows:
+            if r.get("model_name"):
+                model_name = str(r["model_name"])
+                break
+        if model_name == "unknown" and "grid_slot_mean" in source:
+            model_name = "grid_slot_mean"
+
+        placeholder = any(bool(r.get("placeholder", False)) for r in rows)
+        baseline_note = ""
+        for r in rows:
+            if r.get("source_note"):
+                baseline_note = str(r["source_note"])
+                break
+        if not baseline_note and (model_name == "grid_slot_mean" or "历史同段均值基线" in source):
+            baseline_note = "历史同段均值基线"
+
+        return {
+            "rows": rows,
+            "row_count": len(rows),
+            "target_date": target_date,
+            "target_slots": target_slots,
+            "model_name": model_name,
+            "placeholder": placeholder,
+            "baseline_note": baseline_note,
+            "warnings": warnings,
+            "overload_threshold": overload_ratio,
+            "queue_threshold": queue_ratio,
+            "source": source,
+            "mode": str(res.get("mode") or "real"),
+            "data_time": res.get("data_time") or target_date,
+            "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
+            "status": "ok" if rows else "empty",
+        }
 
 
-def build_default_tool_registry() -> dict[str, BaseAgentTool]:
+def build_default_tool_registry(ports: DataSourcePorts | None = None) -> dict[str, BaseAgentTool]:
     """Instantiate the 4 standard backend-registered Agent tools."""
     tools: tuple[BaseAgentTool, ...] = (
-        HiveQueryTool(),
-        HBaseLookupTool(),
-        RealtimeStatsTool(),
-        ForecastLookupTool(),
+        HiveQueryTool(ports=ports),
+        HBaseLookupTool(ports=ports),
+        RealtimeStatsTool(ports=ports),
+        ForecastLookupTool(ports=ports),
     )
     return {t.tool_name: t for t in tools}
+
+
+__all__ = [
+    "BaseAgentTool",
+    "ForecastLookupTool",
+    "HBaseLookupTool",
+    "HiveQueryTool",
+    "RealtimeStatsTool",
+    "ToolSourceStatus",
+    "build_default_tool_registry",
+]

@@ -217,14 +217,19 @@ it.skipIf(!ready)(
       expect(root.querySelector('.chat-stage>.evidence .analysis details')).not.toBeNull();
       expect(root.querySelector('.chat-stage>.evidence .result-actions a')).not.toBeNull();
       expect(root.querySelector('.mast .chat-link.router-link-active')?.textContent).toBe('智能问数');
-      root.querySelector<HTMLButtonElement>('.evidence button')!.click();
+      root.querySelector<HTMLButtonElement>('.result-actions button.favorite')!.click();
       await nextTick();
-      expect(root.querySelector('.evidence .saved')?.textContent).toContain('已收藏');
+      expect(root.querySelector('.result-actions button.favorite.saved')?.textContent).toContain('已收藏');
       root.querySelector<HTMLButtonElement>('.new')!.click();
       await nextTick();
       expect(root.querySelectorAll('.questions button')).toHaveLength(4);
       root.querySelector<HTMLButtonElement>('.questions button:nth-child(2)')!.click();
-      await vi.waitFor(() => expect(root.querySelectorAll('.bars > div')).toHaveLength(5));
+      await vi.waitFor(() =>
+        expect(root.querySelectorAll('.result-chart .sr-table tbody tr')).toHaveLength(5),
+      );
+      expect(
+        root.querySelector('.result-chart .variant-strip button[aria-pressed="true"]')?.textContent?.trim(),
+      ).toBe('条形图');
       root.querySelector<HTMLButtonElement>('[aria-label="收藏夹"]')!.click();
       await nextTick();
       root.querySelector<HTMLButtonElement>('.record')!.click();

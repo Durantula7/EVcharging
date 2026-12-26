@@ -11,28 +11,58 @@ Time slot formula (v1.2 §11.1):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
+from datetime import date as dt_date
+
+from app.agents.semantic.dimensions import (
+    SHANGHAI_DISTRICTS,
+    StreetCache,
+    extract_districts_in_order,
+    get_default_street_cache,
+)
+from app.agents.semantic.synonyms import (
+    AMBIGUOUS_LOAD_CUES,
+    FILTER_OP_SYNONYMS,
+    LOAD_DISAMBIGUATING_QUALIFIERS,
+    METRIC_SYNONYMS,
+    TIME_EXPLICIT_QUALIFIERS,
+    TIME_WINDOW_KEYWORDS,
+    parse_chinese_or_arabic_int,
+)
 
 MAX_TOP_N = 20
+VALID_DATE_MIN = "2026-09-01"
+VALID_DATE_MAX = "2026-09-07"
 
-SHANGHAI_DISTRICTS: tuple[str, ...] = (
-    "浦东新区",
-    "黄浦区",
-    "徐汇区",
-    "长宁区",
-    "静安区",
-    "普陀区",
-    "虹口区",
-    "杨浦区",
-    "闵行区",
-    "宝山区",
-    "嘉定区",
-    "金山区",
-    "松江区",
-    "青浦区",
-    "奉贤区",
-    "崇明区",
+_GRID_ID_RE = re.compile(r"\b(\d+_\d+)\b")
+_FULL_DATE_RE = re.compile(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})[日号]?")
+_MONTH_DAY_ZH_RE = re.compile(r"(\d{1,2})月(\d{1,2})[日号]?")
+_MONTH_DAY_DASH_RE = re.compile(r"(?<!\d)(0?\d|1[0-2])-(0?[1-9]|[12]\d|3[01])(?!\d)")
+
+_SLOT_RANGE_RE = re.compile(
+    r"slot\s*(\d{1,2})\s*[-~至到]\s*(\d{1,2})",
+    re.IGNORECASE,
 )
+_HHMM_RANGE_RE = re.compile(
+    r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[-~至到]\s*(\d{1,2})\s*[:：]\s*(\d{2})"
+)
+_HOUR_RANGE_RE = re.compile(
+    r"(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?\s*[-~至到]\s*(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?"
+)
+_SLOT_SINGLE_RE = re.compile(r"slot\s*(\d{1,2})\b", re.IGNORECASE)
+_HHMM_SINGLE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
+_HOUR_SINGLE_RE = re.compile(r"(\d{1,2})\s*点\s*(?:(半)|(\d{1,2})\s*分?)?")
+
+_TOP_N_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"top\s*([0-9]+)", re.IGNORECASE),
+    re.compile(r"前\s*([一二两三四五六七八九十0-9]+)"),
+    re.compile(r"(?:最多|最高|最大|最低|最少)的\s*([一二两三四五六七八九十0-9]+)\s*(?:个|条|名|家|位)?"),
+)
+
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_SINGLE_TOP_RE = re.compile(r"(?:哪一天|哪天|哪个区|哪个街道|哪一网格|哪个网格).*(?:最高|最多|最大|最低|最少)")
+_COUNT_QUESTION_RE = re.compile(r"(?:有多少|多少个|多少根|几个|几根|数量|总数|共有多少)")
 
 
 @dataclass
@@ -46,6 +76,17 @@ class ExtractedSlots:
     data_date: str | None = None
     threshold: float | None = None
     top_n: int | None = None
+
+    # Extended BE-M2 slots (all defaulted for full backward compatibility)
+    grid_id: str | None = None
+    compare_districts: list[str] = field(default_factory=list)
+    date_out_of_range: str | None = None
+    slot_window: tuple[int, int] | None = None
+    time_explicit: bool = False
+    metric_ambiguous: bool = False
+    street_candidates: list[str] = field(default_factory=list)
+    count_of: str | None = None
+    op: str | None = None
 
 
 def hour_to_slot(hour: int, minute: int = 0) -> int:
@@ -62,11 +103,256 @@ def percent_to_ratio(pct: float) -> float:
     return round(pct / 100.0, 6)
 
 
-def extract_slots(question: str) -> ExtractedSlots:
-    """Deterministic lexicon extraction skeleton (Role C expands with 226 streets & synonyms)."""
-    slots = ExtractedSlots()
-    for d in SHANGHAI_DISTRICTS:
-        if d in question:
-            slots.district = d
+def _extract_date(question: str) -> tuple[str | None, str | None]:
+    """Return `(valid_data_date, out_of_range_date)`."""
+    year, month, day = None, None, None
+    m_full = _FULL_DATE_RE.search(question)
+    if m_full:
+        year, month, day = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+    else:
+        m_zh = _MONTH_DAY_ZH_RE.search(question)
+        if m_zh:
+            year, month, day = 2026, int(m_zh.group(1)), int(m_zh.group(2))
+        else:
+            m_dash = _MONTH_DAY_DASH_RE.search(question)
+            if m_dash:
+                year, month, day = 2026, int(m_dash.group(1)), int(m_dash.group(2))
+
+    if year is None or month is None or day is None:
+        return None, None
+    try:
+        parsed = dt_date(year, month, day).isoformat()
+    except ValueError:
+        return None, None
+    if VALID_DATE_MIN <= parsed <= VALID_DATE_MAX:
+        return parsed, None
+    return None, parsed
+
+
+def _extract_time_slots(question: str) -> tuple[int | None, tuple[int, int] | None, bool]:
+    """Return `(slot, slot_window, time_explicit)`."""
+    # 1. Explicit slot range: slot 69-80
+    m_sr = _SLOT_RANGE_RE.search(question)
+    if m_sr:
+        s1, s2 = int(m_sr.group(1)), int(m_sr.group(2))
+        if 1 <= s1 <= 96 and 1 <= s2 <= 96:
+            return None, (min(s1, s2), max(s1, s2)), True
+
+    # 2. Explicit HH:MM-HH:MM range: 17:00-20:00
+    m_hr = _HHMM_RANGE_RE.search(question)
+    if m_hr:
+        h1, m1 = int(m_hr.group(1)), int(m_hr.group(2))
+        h2, m2 = int(m_hr.group(3)), int(m_hr.group(4))
+        if 0 <= h1 <= 23 and 0 <= m1 < 60 and 0 <= h2 <= 23 and 0 <= m2 < 60:
+            s1 = hour_to_slot(h1, m1)
+            # End boundary like 20:00 is exclusive end of slot 80
+            if m2 == 0 and h2 > h1:
+                s2 = hour_to_slot(h2 - 1, 45)
+            else:
+                s2 = hour_to_slot(h2, m2)
+            return None, (min(s1, s2), max(s1, s2)), True
+
+    # 3. Explicit X点到Y点 range
+    m_zh_r = _HOUR_RANGE_RE.search(question)
+    if m_zh_r:
+        h1 = int(m_zh_r.group(1))
+        m1 = int(m_zh_r.group(2)) if m_zh_r.group(2) else (30 if "半" in m_zh_r.group(0).split("点")[1] else 0)
+        h2 = int(m_zh_r.group(3))
+        m2 = int(m_zh_r.group(4)) if m_zh_r.group(4) else 0
+        if 0 <= h1 <= 23 and 0 <= m1 < 60 and 0 <= h2 <= 24 and 0 <= m2 < 60:
+            s1 = hour_to_slot(h1, m1)
+            if h2 == 24 and m2 == 0:
+                s2 = 96
+            elif m2 == 0 and h2 > h1:
+                s2 = hour_to_slot(h2 - 1, 45)
+            else:
+                s2 = hour_to_slot(min(h2, 23), m2)
+            return None, (min(s1, s2), max(s1, s2)), True
+
+    # 4. Single slot N
+    m_s = _SLOT_SINGLE_RE.search(question)
+    if m_s:
+        s = int(m_s.group(1))
+        if 1 <= s <= 96:
+            return s, None, True
+
+    # 5. Single HH:MM
+    m_hm = _HHMM_SINGLE_RE.search(question)
+    if m_hm:
+        h, m = int(m_hm.group(1)), int(m_hm.group(2))
+        if 0 <= h <= 23 and 0 <= m < 60:
+            return hour_to_slot(h, m), None, True
+
+    # 6. Single N点 / N点半 / N点M分
+    m_h = _HOUR_SINGLE_RE.search(question)
+    if m_h:
+        h = int(m_h.group(1))
+        if 0 <= h <= 23:
+            if m_h.group(2):
+                m = 30
+            elif m_h.group(3):
+                m = int(m_h.group(3))
+            else:
+                m = 0
+            if 0 <= m < 60:
+                return hour_to_slot(h, m), None, True
+
+    # 7. Named period window ("傍晚", "晚高峰", etc.)
+    for kw, window in TIME_WINDOW_KEYWORDS:
+        if kw in question:
+            return None, window, True
+
+    # 8. Time-series / explicit time inquiry ("几点", "曲线", "分时")
+    if any(q in question for q in TIME_EXPLICIT_QUALIFIERS):
+        return None, None, True
+
+    return None, None, False
+
+
+def _extract_top_n(question: str) -> int | None:
+    for pat in _TOP_N_PATTERNS:
+        m = pat.search(question)
+        if m:
+            parsed = parse_chinese_or_arabic_int(m.group(1))
+            if parsed is not None and parsed > 0:
+                return min(MAX_TOP_N, parsed)
+    if _SINGLE_TOP_RE.search(question):
+        return 1
+    return None
+
+
+def _extract_op_and_threshold(question: str) -> tuple[str | None, float | None]:
+    detected_op: str | None = None
+    op_end_idx = -1
+    for phrase, op_symbol in FILTER_OP_SYNONYMS:
+        idx = question.find(phrase)
+        if idx >= 0:
+            detected_op = op_symbol
+            op_end_idx = idx + len(phrase)
             break
+
+    m_pct = _PERCENT_RE.search(question)
+    if m_pct:
+        pct_val = float(m_pct.group(1))
+        return detected_op or ">", percent_to_ratio(pct_val)
+
+    if detected_op is not None and op_end_idx >= 0:
+        tail = question[op_end_idx : op_end_idx + 24]
+        # Avoid consuming dates ("9月", "09-07") or clock times ("18点", "18:00")
+        m_num = re.match(r"\s*(\d+(?:\.\d+)?)(?!\s*(?:月|日|号|点|:|：|-))", tail)
+        if m_num:
+            return detected_op, float(m_num.group(1))
+
+    return detected_op, None
+
+
+def extract_slots(
+    question: str,
+    *,
+    street_cache: StreetCache | None = None,
+) -> ExtractedSlots:
+    """Deterministic lexicon extraction for districts, 226 streets, dates, slots, metrics, TopN, and thresholds."""
+    slots = ExtractedSlots()
+    if not question:
+        return slots
+
+    # 1. Grid ID
+    m_grid = _GRID_ID_RE.search(question)
+    if m_grid:
+        slots.grid_id = m_grid.group(1)
+
+    # 2. Districts (full + aliases, preserving order)
+    districts = extract_districts_in_order(question)
+    if districts:
+        slots.district = districts[0]
+        if len(districts) >= 2:
+            slots.compare_districts = districts
+
+    # 3. 226 Shanghai streets (with duplicate-street disambiguation)
+    cache = street_cache or get_default_street_cache()
+    matched_street, candidate_districts = cache.match_in_text(
+        question, district_hint=slots.district
+    )
+    if matched_street:
+        slots.street = matched_street
+        if len(candidate_districts) == 1:
+            if slots.district is None:
+                slots.district = candidate_districts[0]
+        elif len(candidate_districts) > 1:
+            if slots.district and slots.district in candidate_districts:
+                slots.street_candidates = [slots.district]
+            else:
+                slots.street_candidates = candidate_districts
+    elif candidate_districts:
+        slots.street_candidates = candidate_districts
+
+    # 4. Date + out-of-range detection
+    valid_date, oor_date = _extract_date(question)
+    slots.data_date = valid_date
+    slots.date_out_of_range = oor_date
+
+    # 5. Time slot / slot window
+    slot, slot_window, time_explicit = _extract_time_slots(question)
+    slots.slot = slot
+    slots.slot_window = slot_window
+    slots.time_explicit = time_explicit
+
+    # 6. TopN
+    slots.top_n = _extract_top_n(question)
+
+    # 7. Threshold & operator
+    op, threshold = _extract_op_and_threshold(question)
+    slots.op = op
+    slots.threshold = threshold
+
+    # 8. Metric & count_of resolution
+    matched_metric: str | None = None
+    for phrase, mkey in METRIC_SYNONYMS:
+        if phrase in question:
+            matched_metric = mkey
+            break
+    slots.metric = matched_metric
+
+    is_count_q = bool(_COUNT_QUESTION_RE.search(question))
+    if "有桩网格" in question or "有桩格" in question:
+        slots.count_of = "grid_id"
+        if slots.metric is None:
+            slots.metric = "piled_grid_count"
+    elif is_count_q and ("网格" in question or "格数" in question):
+        slots.count_of = "grid_id"
+        if slots.metric is None:
+            slots.metric = "grid_count"
+    elif is_count_q and ("充电桩" in question or "桩" in question):
+        slots.count_of = "pile_id"
+        if slots.metric is None:
+            slots.metric = "pile_count"
+
+    # 9. Ambiguous load detection (e.g. "杨浦区的负荷是多少？" without daily/peak/slot context)
+    has_load_cue = any(cue in question for cue in AMBIGUOUS_LOAD_CUES)
+    has_qualifier = any(q in question for q in LOAD_DISAMBIGUATING_QUALIFIERS)
+    if (
+        has_load_cue
+        and slots.metric in ("charge_load_kw", None)
+        and not slots.time_explicit
+        and slots.slot is None
+        and slots.slot_window is None
+        and not has_qualifier
+        and "实时" not in question
+        and "最新" not in question
+        and "预测" not in question
+    ):
+        slots.metric_ambiguous = True
+
     return slots
+
+
+__all__ = [
+    "ExtractedSlots",
+    "MAX_TOP_N",
+    "SHANGHAI_DISTRICTS",
+    "VALID_DATE_MAX",
+    "VALID_DATE_MIN",
+    "extract_slots",
+    "hour_to_slot",
+    "percent_to_ratio",
+]
