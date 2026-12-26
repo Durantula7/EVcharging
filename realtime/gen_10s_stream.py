@@ -43,6 +43,19 @@ def fmt(x, nd=6):
     return str(int(v)) if v == int(v) else str(v)
 
 
+def resolve_ods_csv(data_dir, domain, dt, filename):
+    """兼容单层 dt=YYYYMMDD/ 与双层嵌套 dt=YYYYMMDD/dt=YYYYMMDD/ 目录结构。"""
+    part = "dt=" + dt
+    candidates = (
+        os.path.join(data_dir, "ods", domain, part, filename),
+        os.path.join(data_dir, "ods", domain, part, part, filename),
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError("未找到 %s/%s 数据文件，已探测：%s" % (domain, dt, " ; ".join(candidates)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.path.normpath(os.path.join(HERE, "..", "01-数据")))
@@ -123,7 +136,7 @@ def main():
         vehicle = {} # grid -> suffix
         pile = {}    # grid -> list of suffixes
         if "power" in only:
-            p = os.path.join(a.data, "ods", "power", "dt=" + dt, "power_15min.csv")
+            p = resolve_ods_csv(a.data, "power", dt, "power_15min.csv")
             with open(p, encoding="utf-8-sig") as f:
                 for r in csv.DictReader(f):
                     if int(r["slot"]) not in slot_set: continue
@@ -132,7 +145,7 @@ def main():
                     power.setdefault(int(r["slot"]), []).append((g, '"grid_id":"%s","charge_load":%s,"station_load":%s,"pv_gen":%s}' % (
                         g, fmt(r["charge_load"], 3), fmt(r["station_load"], 3), fmt(r["pv_gen"], 3))))
         if "vehicle" in only:
-            p = os.path.join(a.data, "ods", "vehicle", "dt=" + dt, "vehicle_15min.csv")
+            p = resolve_ods_csv(a.data, "vehicle", dt, "vehicle_15min.csv")
             agg = {}
             with open(p, encoding="utf-8-sig") as f:
                 for r in csv.DictReader(f):
@@ -148,7 +161,7 @@ def main():
                 vehicle.setdefault(slot, []).append((g, '"grid_id":"%s","vehicle_type":"全部车型","num_vehicle":%s,"num_vehicle_c":%s,"avg_soc":%s}' % (
                     g, fmt(nv / ticks), fmt(nc / ticks), soc)))
         if "pile" in only:
-            p = os.path.join(a.data, "ods", "pile", "dt=" + dt, "charge_15min.csv")
+            p = resolve_ods_csv(a.data, "pile", dt, "charge_15min.csv")
             with open(p, encoding="utf-8-sig") as f:
                 for r in csv.DictReader(f):
                     slot = int(r["slot"])

@@ -1,27 +1,47 @@
-"""FastAPI application factory, lifecycle hooks, and unified error/timing middleware.
+"""FastAPI application factory, lifespan hooks, and v1.2 §10.2 error/timing middleware.
 
-Owned by: Shared Base (A / B / C co-maintained).
+Owned by: Role B.
 """
 
 from __future__ import annotations
 
 import time
-import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.router import api_router
 from app.config import get_settings
 from app.db import DatabaseManager
-from app.schemas.common import ErrorResponse
+from app.schemas.common import ErrorDetail, ErrorEnvelope, new_request_id
+
+
+def _get_request_id(request: Request) -> str:
+    existing = getattr(request.state, "request_id", None)
+    if existing:
+        return existing
+    rid = request.headers.get("X-Request-Id") or new_request_id()
+    request.state.request_id = rid
+    return rid
+
+
+_STATUS_CODE_MAP: dict[int, str] = {
+    400: "BAD_REQUEST",
+    403: "READ_ONLY_REJECTED",
+    404: "NOT_FOUND",
+    422: "VALIDATION_ERROR",
+    501: "NOT_IMPLEMENTED",
+    503: "DATA_SOURCE_UNAVAILABLE",
+    504: "QUERY_TIMEOUT",
+}
 
 
 def create_app() -> FastAPI:
-    """Create and configure the unified FastAPI application."""
+    """Create and configure the unified `/api/v1` FastAPI application (27 operations)."""
     settings = get_settings()
     db_manager = DatabaseManager(settings=settings)
 
@@ -35,8 +55,8 @@ def create_app() -> FastAPI:
             db_manager.close_pools()
 
     app = FastAPI(
-        title="Shanghai EV Charging Monitoring API (P1-P4)",
-        version="0.1.0",
+        title="Shanghai EV Charging Monitoring Platform API",
+        version="1.2.0",
         lifespan=lifespan,
     )
 
@@ -50,7 +70,7 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def attach_request_headers(request: Request, call_next):
-        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex[:12]
+        request_id = _get_request_id(request)
         start = time.perf_counter()
         response = await call_next(request)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
@@ -58,30 +78,44 @@ def create_app() -> FastAPI:
         response.headers["X-Elapsed-Ms"] = f"{elapsed_ms:.2f}"
         return response
 
-    @app.exception_handler(HTTPException)
-    async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
-        body = ErrorResponse(
-            code=f"HTTP_{exc.status_code}",
-            message=str(exc.detail),
-            detail=exc.detail,
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        rid = _get_request_id(request)
+        retryable = exc.status_code in (503, 504)
+        code = _STATUS_CODE_MAP.get(exc.status_code, f"HTTP_{exc.status_code}")
+        body = ErrorEnvelope(
+            error=ErrorDetail(
+                code=code,
+                message=str(exc.detail),
+                request_id=rid,
+                retryable=retryable,
+            )
         )
         return JSONResponse(status_code=exc.status_code, content=body.model_dump())
 
     @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        body = ErrorResponse(
-            code="VALIDATION_ERROR",
-            message="Request parameter validation failed",
-            detail=exc.errors(),
+    async def validation_exception_handler(request: Request, _exc: RequestValidationError) -> JSONResponse:
+        rid = _get_request_id(request)
+        body = ErrorEnvelope(
+            error=ErrorDetail(
+                code="VALIDATION_ERROR",
+                message="请求参数校验失败，请检查日期、时段或过滤参数",
+                request_id=rid,
+                retryable=False,
+            )
         )
         return JSONResponse(status_code=422, content=body.model_dump())
 
     @app.exception_handler(Exception)
-    async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
-        body = ErrorResponse(
-            code="INTERNAL_ERROR",
-            message="Internal server error",
-            detail=None,
+    async def unhandled_exception_handler(request: Request, _exc: Exception) -> JSONResponse:
+        rid = _get_request_id(request)
+        body = ErrorEnvelope(
+            error=ErrorDetail(
+                code="INTERNAL_ERROR",
+                message="服务内部错误，请稍后重试",
+                request_id=rid,
+                retryable=True,
+            )
         )
         return JSONResponse(status_code=500, content=body.model_dump())
 

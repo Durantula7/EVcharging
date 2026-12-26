@@ -1,17 +1,33 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
-import DashboardView from '@/views/DashboardView.vue';
-import ChatView from '@/views/ChatView.vue';
+import HistoryPage from '@/pages/history/HistoryPage.vue';
+import RealtimePage from '@/pages/realtime/RealtimePage.vue';
+import ForecastPage from '@/pages/forecast/ForecastPage.vue';
+import ChatPage from '@/pages/chat/ChatPage.vue';
 
 const routes: RouteRecordRaw[] = [
   {
     path: '/',
-    name: 'dashboard',
-    component: DashboardView,
+    redirect: (to) => ({ path: '/history', query: to.query }),
+  },
+  {
+    path: '/history',
+    name: 'history',
+    component: HistoryPage,
+  },
+  {
+    path: '/realtime',
+    name: 'realtime',
+    component: RealtimePage,
+  },
+  {
+    path: '/forecast',
+    name: 'forecast',
+    component: ForecastPage,
   },
   {
     path: '/chat',
     name: 'chat',
-    component: ChatView,
+    component: ChatPage,
   },
 ];
 

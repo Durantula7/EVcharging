@@ -5,11 +5,12 @@
 *.pem
 *.key
 
-# Linked raw course dataset (3.54 GB mounted via mklink /J -> D:\GP\电力系统数据分析综合实践\01-数据)
+# Linked raw course dataset (3.54 GB mounted via mklink /J or POSIX symlink)
+01-数据
 01-数据/
 
-# Model checkpoints & large training artifacts
-training/checkpoints/
+# Connector JARs & large model weights (per 指南 §7)
+*.jar
 *.pt
 *.pth
 *.ckpt

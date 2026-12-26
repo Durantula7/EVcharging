@@ -1,27 +1,29 @@
 <template>
   <div class="chat-page">
-    <header class="chat-header">
-      <h1>P2 智能问数页（Agent / NL2SQL）</h1>
-      <RouterLink class="back-btn" :to="{ path: '/', query: store.toQueryParams() }">
-        返回监测大屏 (P1)
-      </RouterLink>
-    </header>
+    <NavBar />
 
     <main class="chat-layout">
       <section class="chat-pane">
-        <h2>对话区（快捷问题芯片 + 历史消息流）</h2>
-        <p class="hint">Role A 对接 POST /api/chat（由 Role C Agent 编排引擎提供）</p>
+        <h2>多轮规划智能问数（POST /api/v1/chat/turn）</h2>
+        <p class="hint">
+          主 Agent + 四类子 Agent（hive_query · hbase_lookup · realtime_stats · forecast_lookup）
+        </p>
         <input
-          v-model="question"
+          v-model="message"
           class="question-input"
           type="text"
-          placeholder="例如：17:45 负荷最高的网格是哪个？"
+          placeholder="例如：网格 125_120 在 18 点的充电负荷是多少？"
         />
       </section>
 
       <section class="result-pane">
-        <h2>结果区（自动选图 + 一句结论 + 可展开 SQL + 定位到大屏）</h2>
-        <p class="hint">点击「定位到大屏」将携带 ?focus=&amp;street=&amp;slot=&amp;grid= 跳回 P1。</p>
+        <h2>回答、执行步骤（plan / trace）与结果图表</h2>
+        <p class="hint">
+          消费 data.answer · data.chart · data.sources · data.plan · data.trace · data.sql · data.link（link.grid_id → URL grid）
+        </p>
+        <RouterLink class="locate-btn" :to="{ path: '/history', query: store.toQueryParams() }">
+          返回历史大屏（保留当前筛选状态）
+        </RouterLink>
       </section>
     </main>
   </div>
@@ -30,16 +32,17 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
+import NavBar from '@/components/layout/NavBar.vue';
 import { useDashboardStore } from '@/stores/dashboard';
 
 const route = useRoute();
 const store = useDashboardStore();
-const question = ref('');
+const message = ref('');
 
 onMounted(() => {
-  store.restore();
+  store.restoreOnce();
   if (typeof route.query.q === 'string') {
-    question.value = route.query.q;
+    message.value = route.query.q;
   }
 });
 </script>
@@ -47,27 +50,10 @@ onMounted(() => {
 <style scoped>
 .chat-page {
   min-height: 100vh;
-  padding: 20px 28px;
+  padding: 12px 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-}
-
-.chat-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-bottom: 12px;
-  border-bottom: 1px solid #243656;
-}
-
-.back-btn {
-  background: #1e293b;
-  color: #e2e8f0;
-  border: 1px solid #334155;
-  text-decoration: none;
-  padding: 6px 14px;
-  border-radius: 4px;
+  gap: 14px;
 }
 
 .chat-layout {
@@ -95,6 +81,16 @@ onMounted(() => {
   border: 1px solid #334155;
   background: #0b1220;
   color: #e2e8f0;
+}
+
+.locate-btn {
+  align-self: flex-start;
+  background: #2563eb;
+  color: #ffffff;
+  text-decoration: none;
+  padding: 6px 14px;
+  border-radius: 4px;
+  font-size: 13px;
 }
 
 .hint {

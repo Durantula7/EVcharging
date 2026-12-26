@@ -1,11 +1,20 @@
 /**
- * Unified REST & SSE API client for P1~P4 (Owned by Role A).
- * Contract reference: docs/api-contract.md
+ * Unified REST API client aligned with 开发与协作指南.md v1.2 §3 & §10.2 (Owned by Role A).
+ * Configures `/api/v1` base path once; v1 realtime refresh uses polling (no SSE required).
  */
 
+export type MetaStatus = 'ok' | 'partial' | 'unavailable' | 'stale';
+export type MetaMode = 'real' | 'replay' | 'mock' | 'placeholder';
+export type QualityFlag = 'ok' | 'partial' | 'missing' | 'undefined';
+
 export interface ApiMeta {
-  data_time: string;
+  request_id: string;
+  status: MetaStatus;
   source: string;
+  mode: MetaMode;
+  data_time: string | null;
+  generated_at: string;
+  stale: boolean;
   placeholder: boolean;
 }
 
@@ -14,19 +23,40 @@ export interface ApiEnvelope<T> {
   data: T;
 }
 
-export interface ApiErrorBody {
+export interface ApiErrorDetail {
   code: string;
   message: string;
-  detail?: unknown;
+  request_id: string;
+  retryable: boolean;
 }
 
-const API_BASE = '';
+export interface ApiErrorEnvelope {
+  error: ApiErrorDetail;
+}
+
+export const API_V1_BASE = '/api/v1';
+
+function buildApiPath(path: string): string {
+  if (path.startsWith(API_V1_BASE)) {
+    return path;
+  }
+  return `${API_V1_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+async function parseErrorMessage(resp: Response, fullPath: string): Promise<string> {
+  const err = (await resp.json().catch(() => null)) as ApiErrorEnvelope | null;
+  if (err?.error?.message) {
+    return `[${err.error.code}] ${err.error.message}`;
+  }
+  return `HTTP ${resp.status} for ${fullPath}`;
+}
 
 export async function apiGet<T>(
   path: string,
   params?: Record<string, string | number | undefined | null>,
 ): Promise<ApiEnvelope<T>> {
-  const url = new URL(`${API_BASE}${path}`, window.location.origin);
+  const fullPath = buildApiPath(path);
+  const url = new URL(fullPath, window.location.origin);
   if (params) {
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== null && value !== '') {
@@ -36,25 +66,45 @@ export async function apiGet<T>(
   }
   const resp = await fetch(url.toString(), { method: 'GET' });
   if (!resp.ok) {
-    const err = (await resp.json().catch(() => null)) as ApiErrorBody | null;
-    throw new Error(err?.message ?? `HTTP ${resp.status} for ${path}`);
+    throw new Error(await parseErrorMessage(resp, fullPath));
   }
   return (await resp.json()) as ApiEnvelope<T>;
 }
 
 export async function apiPost<T>(path: string, body: unknown): Promise<ApiEnvelope<T>> {
-  const resp = await fetch(`${API_BASE}${path}`, {
+  const fullPath = buildApiPath(path);
+  const resp = await fetch(fullPath, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!resp.ok) {
-    const err = (await resp.json().catch(() => null)) as ApiErrorBody | null;
-    throw new Error(err?.message ?? `HTTP ${resp.status} for ${path}`);
+    throw new Error(await parseErrorMessage(resp, fullPath));
   }
   return (await resp.json()) as ApiEnvelope<T>;
 }
 
-export function createRealtimeEventSource(): EventSource {
-  return new EventSource(`${API_BASE}/api/realtime/stream`);
+export async function apiPut<T>(
+  path: string,
+  body: unknown,
+  params?: Record<string, string | number | undefined | null>,
+): Promise<ApiEnvelope<T>> {
+  const fullPath = buildApiPath(path);
+  const url = new URL(fullPath, window.location.origin);
+  if (params) {
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && value !== '') {
+        url.searchParams.set(key, String(value));
+      }
+    }
+  }
+  const resp = await fetch(url.toString(), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, fullPath));
+  }
+  return (await resp.json()) as ApiEnvelope<T>;
 }

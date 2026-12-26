@@ -1,7 +1,12 @@
-"""Domain lexicon and deterministic slot extraction (Owned by Role C).
+"""Domain lexicon and deterministic slot extraction (Owned by Role C, aligned with v1.2 §11.1).
 
-Covers: 16 Shanghai districts, 226 streets, metric synonyms, hour/HH:MM -> slot (1..96),
-percentage -> ratio (1% -> 0.01), and TopN clamping (<= 20).
+Time slot formula (v1.2 §11.1):
+  slot = 1 + floor((hour * 60 + minute) / 15)
+  - 00:00 -> 1
+  - 17:00 -> 69
+  - 17:45 -> 72
+  - 18:00 -> 73  (unified start-time rule replacing original taskbook 18点=72 conflict)
+  - 23:45 -> 96
 """
 
 from __future__ import annotations
@@ -43,17 +48,13 @@ class ExtractedSlots:
     top_n: int | None = None
 
 
-def hour_to_slot(hour: int, minute: int | None = None) -> int:
-    """Convert natural-language hour ('18点' -> 72) or slot start HH:MM ('17:45' -> 72) to 1..96."""
-    if not (0 <= hour <= 24):
-        raise ValueError(f"Hour out of range: {hour}")
-    if minute is None:
-        raw = hour * 4
-    else:
-        if not (0 <= minute < 60):
-            raise ValueError(f"Minute out of range: {minute}")
-        raw = (hour * 60 + minute) // 15 + 1
-    return max(1, min(96, raw))
+def hour_to_slot(hour: int, minute: int = 0) -> int:
+    """Convert Asia/Shanghai HH:MM to 1-based slot (1..96) using v1.2 §11.1 start-time rule."""
+    if not (0 <= hour <= 23):
+        raise ValueError(f"Hour out of range (expected 0..23): {hour}")
+    if not (0 <= minute < 60):
+        raise ValueError(f"Minute out of range (expected 0..59): {minute}")
+    return 1 + (hour * 60 + minute) // 15
 
 
 def percent_to_ratio(pct: float) -> float:
