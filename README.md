@@ -18,10 +18,14 @@ d:\EVcharging/
 ├── 01-数据/                               # 共享只读目录联接 -> D:\GP\电力系统数据分析综合实践\01-数据（.gitignore 隔离）
 ├── 开发与协作指南.md                       # v1.2 最终指南（唯一 API 契约 §10 + 内部接口 §7 + 口径 §11）
 ├── README.md                              # 仓库总览与快速自检/启动说明
+├── start.ps1 / start.bat                  # Windows 一键启停脚本（Docker MySQL + 后端 + 前端，支持双击）
 ├── docker-compose.yml                     # [B] mysql + broker(Kafka 双 listener) + jobmanager/taskmanager(挂 infra/flink) + hbase 2.6.6 + Hadoop 3.4.1(HDFS/YARN) + Hive 4.1/Tez + spark profile
 ├── .env.example / .gitignore / pytest.ini
 ├── docs/
-│   └── decisions.md                       # 团队关键技术决策记录
+│   ├── decisions.md                       # 团队关键技术决策记录
+│   ├── runbook.md                         # [B] Docker / ETL / Kafka+Flink / Hive / HBase 运行手册
+│   ├── handover.md                        # [B] B 侧交付清单与交接文档
+│   └── chat-implementation-plan.md        # [C] 智能问数模块（LangGraph + 语义层 + ECharts）实施方案
 ├── frontend/                              # [A]
 │   ├── index.html / package.json / tsconfig.json / vite.config.ts
 │   ├── public/assets/                     # 离线上海 16 区 shanghai.json 落盘位
@@ -43,7 +47,7 @@ d:\EVcharging/
 │   │   ├── data_sources/{path_resolver,ports,mysql_repo,hbase_repo}.py  # [B]
 │   │   ├── services/{history,realtime}/                            # [B]
 │   │   ├── services/forecast/                                      # [C]
-│   │   └── agents/{master,hive,hbase,realtime,forecast}/ + guard/lexicon/tools/orchestrator  # [C]
+│   │   └── agents/{graph,semantic,playbooks,hive,master,hbase,realtime,forecast}/ + guard/lexicon/llm/tools/orchestrator/settings  # [C]
 │   └── tests/
 │       ├── {common,history,realtime}/                              # [B]
 │       └── {agents,forecast}/                                      # [C]
@@ -79,25 +83,93 @@ python -m unittest discover -s tests -v
 # 2) 验证 §12.2 指定的原始数据路径定位测试
 python -m unittest tests.test_framework_smoke.SharedBaseFrameworkTests.test_resolve_all_ods_and_dim_files -v
 
-# 3) 运行 C 的 Agent 与预测契约单测
-python -m unittest discover -s backend/tests -v
+# 3) 运行后端全量测试（含 C 的智能问数 / 语义层 / 剧本 / 护栏与 B 的历史实时契约）
+.\.venv\Scripts\python.exe -m pytest tests backend/tests -q
 
-# 4) 验证 10 秒流生成器（兼容 20260907 车侧双层目录）
+# 4) 运行前端测试、类型检查与构建
+cd frontend; npm test; npm run typecheck; npm run build; cd ..
+
+# 5) 验证 10 秒流生成器（兼容 20260907 车侧双层目录）
 python realtime/gen_10s_stream.py --dry-run --dt 20260907 --slots 69 --only vehicle,power
 
-# 5) 验证 Docker Compose 服务名 (broker / jobmanager / taskmanager) 与配置
+# 6) 验证 Docker Compose 服务名 (broker / jobmanager / taskmanager) 与配置
 docker compose --profile realtime config --services
 docker compose --profile all config -q
 ```
 
-### 2.3 本地启动开发服务
+### 2.3 本地启动与停止（推荐一键脚本）
+
+#### 首次准备（新环境执行一次）
 ```powershell
+# 1) 创建并编辑 .env（严禁提交 .env）
 Copy-Item .env.example .env
-# 编辑 .env 填入自定义 MySQL 密码（严禁提交 .env）
+# - 填入自定义数据库密码与模型配置（LLM_ENABLED / DEEPSEEK_API_KEY 等）
+# - 若本机 Windows MySQL 已占用 3306 端口，在 .env 同时设置：
+#     MYSQL_HOST_PORT=3307
+#     MYSQL_PORT=3307
+
+# 2) 安装前端依赖并生成本地演示缓存
+cd frontend; npm ci; npm run demo:data; cd ..
+
+# 3) 首次启动 Docker MySQL、建表/建 cpw_ro 只读账号，并灌入业务数据
+Remove-Item Env:MYSQL_PASSWORD -ErrorAction SilentlyContinue
 docker compose up -d mysql
-uvicorn app.main:app --app-dir backend --reload --port 8000    # http://127.0.0.1:8000/docs & /api/v1/health
-cd frontend; npm install; npm run dev                          # http://127.0.0.1:5173/history
+.\.venv\Scripts\python.exe infra\etl\bootstrap_db.py
+# 先灌核心演示日 2026-09-07（约 45~60 秒）；7 天全量可改为 --dates all（约 5~6 分钟）
+.\.venv\Scripts\python.exe infra\etl\build_all_tables.py --dates 20260907
 ```
+
+#### 日常一键启动 / 停止（`start.ps1` / `start.bat`）
+项目根目录提供 Windows 一键启停脚本（自动清理易冲突的系统环境变量 `MYSQL_PASSWORD`、检查 Docker MySQL 端口映射与健康状态、在新窗口分别拉起前后端，就绪后自动打开浏览器）：
+
+```powershell
+# 默认一键启动（Docker MySQL + FastAPI :8000 + Vue :5173，就绪后打开 /chat；也可直接双击 start.bat）
+.\start.ps1
+
+# 启动并运行智能问数只读探针（校验 18 表与 cpw_ro 只读权限）
+.\start.ps1 -CheckDb
+
+# 启动并打开指定页面（支持 chat / history / realtime / forecast）
+.\start.ps1 -Page history
+
+# 同时拉起 Kafka + Flink 实时栈（--profile realtime）
+.\start.ps1 -WithRealtime
+
+# 跳过 Docker，仅拉起前后端（适合前端「本地演示」Mock 模式）
+.\start.ps1 -SkipDocker
+
+# 不自动打开浏览器
+.\start.ps1 -NoBrowser
+```
+
+**停止服务**：
+```powershell
+# 仅停止前后端进程（保留 Docker 容器后台运行）
+.\start.ps1 -Stop
+
+# 停止前后端 + 停止 Docker 容器（保留数据卷，下次启动秒起）
+.\start.ps1 -Stop -StopDocker
+```
+
+#### 手动分步启动（备选）
+```powershell
+# 终端 1：启动后端（先清掉可能覆盖 .env 的系统变量 MYSQL_PASSWORD）
+Remove-Item Env:MYSQL_PASSWORD -ErrorAction SilentlyContinue
+docker compose up -d mysql
+.\.venv\Scripts\uvicorn.exe app.main:app --app-dir backend --reload --port 8000   # http://127.0.0.1:8000/docs & /api/v1/health
+
+# 终端 2：启动前端
+cd frontend; npm run dev -- --host 127.0.0.1                                       # http://127.0.0.1:5173/chat
+
+# 可选：单独运行智能问数只读数据库探针
+cd backend; ..\.venv\Scripts\python.exe -m app.agents.hive.probe --json ..\tmp\probe.json; cd ..
+```
+
+#### 常见启动提示
+- **切换真实后端模式**：前端开发模式下顶栏默认可能处于「本地演示（Mock）」，点击顶栏开关切到「后端」即可直连 `127.0.0.1:8000` 与 Docker MySQL 查真数据。
+- **端口冲突（3306）**：若本机已安装 Windows `MySQL80`，在 `.env` 同时配置 `MYSQL_HOST_PORT=3307` 与 `MYSQL_PORT=3307`；如容器已按旧端口创建，运行 `docker compose up -d --force-recreate mysql` 重建即可（`start.ps1` 会自动检测并处理）。
+- **密码报错（1045）**：Docker Compose 与 Pydantic 均优先读取 Windows 系统环境变量而非 `.env`。若系统存在同名 `MYSQL_PASSWORD`，请在当前终端执行 `Remove-Item Env:MYSQL_PASSWORD -ErrorAction SilentlyContinue` 后再启动（`start.ps1` 已内置此处理）。
+- **彻底重置 MySQL 数据卷（慎用）**：若首次初始化写入了错误密码且尚未保留有效数据，可执行 `docker compose down -v` 清空卷后重新跑「首次准备」第 3 步。
 
 ### 2.4 B 的完整运行手册（Docker / ETL / Kafka+Flink 消费者 / 测试）
 详见 **[`docs/runbook.md`](docs/runbook.md)**：包含 MySQL 端口冲突处理、Connector JAR 下载、建 topic、提交 Flink SQL、离线 ETL、实时消费者与停止/重置命令。 B 侧整体实现与交接说明见 **[`docs/handover.md`](docs/handover.md)**（交付清单、架构、数据链路、实测证据、踩坑与后续建议）。
