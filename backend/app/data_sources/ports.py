@@ -70,3 +70,191 @@ class DataSourcePorts(Protocol):
     ) -> PortQueryResult:
         """Read-only access to forecast service (implemented by Role C)."""
         ...
+
+
+class LocalDataSourcePorts:
+    """Role B concrete implementation of DataSourcePorts (MySQL serving layer).
+
+    - `select(engine='mysql')` uses the read-only `cpw_ro` account with 10s timeout / 500-row cap.
+    - `select(engine='hive')` raises 503 when Hive is not configured; it never silently
+      swaps in MySQL (v1.2 §8.2).
+    - `grid_get` / `street_scan` query MySQL serving tables (HBase fallback path);
+      when HBase is wired later the same signatures remain.
+    - `realtime_read` delegates to RealtimeService read-only methods.
+    """
+
+    def __init__(self, settings: Any = None) -> None:
+        from app.config import get_settings
+        from app.data_sources.mysql_repo import MySQLRepository
+
+        self.settings = settings or get_settings()
+        self.ro_repo = MySQLRepository(settings=self.settings, readonly=True)
+
+    @staticmethod
+    def _now() -> str:
+        from app.schemas.common import shanghai_now_iso
+
+        return shanghai_now_iso()
+
+    async def select(
+        self,
+        engine: SqlEngine,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        timeout_s: int = 10,
+        limit: int = 500,
+    ) -> PortQueryResult:
+        import time
+
+        import pymysql
+        from fastapi import HTTPException
+
+        started = time.perf_counter()
+        if engine == "hive":
+            raise HTTPException(
+                status_code=503,
+                detail="Hive 数据源未连接（HIVE_ENABLED=false / 集群不可用），不可静默改用 MySQL",
+            )
+        if engine != "mysql":
+            raise HTTPException(status_code=422, detail=f"不支持的查询引擎：{engine}")
+        cleaned = sql.strip()
+        if not cleaned.lower().startswith("select"):
+            raise HTTPException(status_code=403, detail="只读校验拒绝：仅允许 SELECT")
+        try:
+            with self.ro_repo._connect() as conn, conn.cursor() as cur:
+                try:
+                    cur.execute(f"SET SESSION MAX_EXECUTION_TIME={max(1, int(timeout_s * 1000))}")
+                except Exception:  # noqa: BLE001
+                    pass
+                cur.execute(cleaned, tuple(params))
+                rows = list(cur.fetchall())
+        except pymysql.err.OperationalError as exc:
+            code = exc.args[0] if exc.args else 0
+            if code in (3024, 1317):
+                raise HTTPException(status_code=504, detail="查询超时，请缩小范围") from exc
+            raise HTTPException(status_code=503, detail="MySQL 数据源不可用") from exc
+        if len(rows) > int(limit):
+            rows = rows[: int(limit)]
+        return {
+            "rows": rows,
+            "source": "mysql.cpw_app",
+            "data_time": self._now(),
+            "mode": "real",
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+
+    async def grid_get(self, grid_id: str) -> PortQueryResult:
+        import time
+
+        started = time.perf_counter()
+        row = self.ro_repo.fetch_one("SELECT MAX(date) AS d FROM ads_grid_heatmap")
+        latest = str(row["d"]) if row and row.get("d") else None
+        rows: list[dict[str, Any]] = []
+        if latest:
+            rows = self.ro_repo.fetch_all(
+                "SELECT h.*, g.district, g.street, g.lng, g.lat FROM ads_grid_heatmap h"
+                " JOIN dim_grid g ON g.grid_id=h.grid_id WHERE h.date=%s AND h.grid_id=%s",
+                (latest, grid_id),
+            )
+        return {
+            "rows": rows,
+            "source": "mysql.ads_grid_heatmap",
+            "data_time": f"{latest}T23:45:00+08:00" if latest else self._now(),
+            "mode": "real",
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+
+    async def street_scan(
+        self,
+        district: str,
+        street: str,
+        date: str,
+        *,
+        daily: bool = False,
+    ) -> PortQueryResult:
+        import time
+
+        started = time.perf_counter()
+        if daily:
+            rows = self.ro_repo.fetch_all(
+                "SELECT * FROM ads_street_daily WHERE date=%s AND district=%s AND street=%s",
+                (date, district, street),
+            )
+            source = "mysql.ads_street_daily"
+        else:
+            # street-level 96-slot curve (same grain as HBase cpw:street_15min: street x date x slot)
+            rows = self.ro_repo.fetch_all(
+                "SELECT p.slot, SUM(p.charge_load_kw) AS charge_load_kw, SUM(p.station_load_kw) AS station_load_kw,"
+                " SUM(p.pv_gen_kw) AS pv_gen_kw, SUM(p.veh_count) AS veh_count,"
+                " SUM(p.charging_veh_count) AS charging_veh_count, SUM(p.pile_occupied) AS pile_occupied,"
+                " SUM(p.capacity_kw) AS capacity_kw, SUM(p.missing_power) AS missing_power,"
+                " SUM(p.missing_vehicle) AS missing_vehicle, SUM(p.missing_pile) AS missing_pile,"
+                " COUNT(*) AS grid_count"
+                " FROM dws_panel p JOIN dim_grid g ON g.grid_id=p.grid_id"
+                " WHERE p.date=%s AND g.district=%s AND g.street=%s GROUP BY p.slot ORDER BY p.slot LIMIT 96",
+                (date, district, street),
+            )
+            source = "mysql.dws_panel"
+        return {
+            "rows": rows,
+            "source": source,
+            "data_time": f"{date}T23:45:00+08:00",
+            "mode": "real",
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+
+    async def realtime_read(
+        self,
+        kind: RealtimeReadKind,
+        filters: dict[str, Any] | None = None,
+    ) -> PortQueryResult:
+        import time
+
+        from app.services.realtime import RealtimeService
+
+        started = time.perf_counter()
+        f = filters or {}
+        svc = RealtimeService(repo=self.ro_repo)
+        if kind == "overview":
+            rows = [svc.get_overview(f.get("date"), f.get("slot"), f.get("scope", "city"), f.get("id"))]
+            source = "kafka-flink.rt_grid_15min"
+            data = rows[0]
+            data_time = (data.get("connection") or {}).get("last_update") or self._now()
+        elif kind == "timeseries":
+            data = svc.get_timeseries(
+                f.get("metric", "charge_load_kw"), int(f.get("limit", 12)),
+                f.get("scope", "city"), f.get("id"),
+            )
+            rows = data["points"]
+            source = "kafka-flink.rt_grid_15min"
+            data_time = self._now()
+        elif kind == "alerts":
+            data = svc.get_alerts(
+                f.get("date"), f.get("slot"), f.get("scope", "city"), f.get("id"),
+                f.get("state", "all"), int(f.get("limit", 50)),
+            )
+            rows = data["items"]
+            source = "mysql.rt_alert"
+            data_time = self._now()
+        else:
+            raise ValueError(f"Unsupported realtime_read kind: {kind}")
+        return {
+            "rows": rows,
+            "source": source,
+            "data_time": data_time,
+            "mode": "real",
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+
+    async def forecast_read(
+        self,
+        kind: ForecastReadKind,
+        filters: dict[str, Any] | None = None,
+    ) -> PortQueryResult:
+        raise NotImplementedError("forecast_read is implemented by Role C")
+
+
+def get_default_ports() -> LocalDataSourcePorts:
+    """Factory used by the FastAPI app / Role C tools to obtain B's concrete ports."""
+    return LocalDataSourcePorts()

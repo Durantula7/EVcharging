@@ -70,6 +70,9 @@ def main():
     ap.add_argument("--topic-vehicle", default="cpw-vehicle")
     ap.add_argument("--topic-power", default="cpw-power")
     ap.add_argument("--topic-pile", default="cpw-pile")
+    ap.add_argument("--heartbeat-topic", default="cpw-heartbeat", help="每心跳间隔发送活动信号的主题（空字符串或 --no-heartbeat 关闭）")
+    ap.add_argument("--heartbeat-interval", type=float, default=2.0, help="心跳间隔秒数（默认 2s）")
+    ap.add_argument("--no-heartbeat", action="store_true", help="不发送活动心跳信号")
     ap.add_argument("--pile-include-zero", action="store_true", help="桩侧全零桩型也发送（默认跳过）")
     ap.add_argument("--dry-run", action="store_true", help="不写 Kafka，只打印样例与计数")
     ap.add_argument("--max-ticks", type=int, default=1, help="dry-run 时每个时段最多展开的节拍数")
@@ -114,7 +117,8 @@ def main():
             except Exception:
                 raise SystemExit("写 Kafka 需安装 confluent-kafka 或 kafka-python；离线自检请加 --dry-run")
         if kind == "confluent":
-            prod = Producer({"bootstrap.servers": a.bootstrap, "linger.ms": 20, "compression.type": "lz4"})
+            prod = Producer({"bootstrap.servers": a.bootstrap, "linger.ms": 20, "compression.type": "lz4",
+                             "broker.address.family": "v4"})
             def send(topic, key, val): prod.produce(topic, key=key.encode(), value=val); prod.poll(0)
             def flush(): prod.flush(30)
         else:
@@ -128,6 +132,8 @@ def main():
     sent = 0
     tick_g = 0
     t0 = time.time()
+    hb_last = [0.0]
+    hb_enabled = (not a.no_heartbeat) and bool(a.heartbeat_topic) and a.heartbeat_interval > 0
 
     for dt in dts:
         day = datetime.strptime(dt, "%Y%m%d").replace(tzinfo=TZ)
@@ -147,15 +153,25 @@ def main():
         if "vehicle" in only:
             p = resolve_ods_csv(a.data, "vehicle", dt, "vehicle_15min.csv")
             agg = {}
+            seen = set()  # v1.2: dedupe by (start_time_15min, grid_id, vehicle_type), keep first row
+            dup_skipped = 0
             with open(p, encoding="utf-8-sig") as f:
                 for r in csv.DictReader(f):
-                    ts = datetime.strptime(r["start_time_15min"], "%Y-%m-%d %H:%M")
+                    raw_ts = r["start_time_15min"]
+                    dedup_key = (raw_ts, r["grid_id"], r["vehicle_type"])
+                    if dedup_key in seen:
+                        dup_skipped += 1
+                        continue
+                    seen.add(dedup_key)
+                    ts = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M")
                     slot = ts.hour * 4 + ts.minute // 15 + 1
                     if slot not in slot_set: continue
                     g = r["grid_id"]
                     if pile_grids is not None and g not in pile_grids: continue
                     nv = float(r["num_vehicle"] or 0); nc = float(r["num_vehicle_c"] or 0); soc = float(r["avg_soc"] or 0)
                     x = agg.setdefault((slot, g), [0.0, 0.0, 0.0]); x[0] += nv; x[1] += nc; x[2] += soc * nv
+            if dup_skipped:
+                print("dt=%s vehicle duplicate rows skipped=%d" % (dt, dup_skipped), flush=True)
             for (slot, g), (nv, nc, socw) in agg.items():
                 soc = fmt(socw / nv, 4) if nv > 0 else "0.0"
                 vehicle.setdefault(slot, []).append((g, '"grid_id":"%s","vehicle_type":"全部车型","num_vehicle":%s,"num_vehicle_c":%s,"avg_soc":%s}' % (
@@ -201,6 +217,12 @@ def main():
                         else:
                             send(topic, g, line.encode("utf-8"))
                             sent += 1
+                            if hb_enabled:
+                                now_hb = time.time()
+                                if now_hb - hb_last[0] >= a.heartbeat_interval:
+                                    hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(now_hb * 1000)).encode("utf-8")
+                                    send(a.heartbeat_topic, "heartbeat", hb_payload)
+                                    hb_last[0] = now_hb
                             if a.rate > 0:
                                 wait = t0 + sent / a.rate - time.time()
                                 if wait > 0: time.sleep(wait)
@@ -217,6 +239,12 @@ def main():
             print("== %s total(selected scope)=%d msgs ==" % (s, total[s]))
             for x in sample[s]: print("   ", x)
     else:
+        if hb_enabled:
+            try:
+                hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(time.time() * 1000)).encode("utf-8")
+                send(a.heartbeat_topic, "heartbeat", hb_payload)
+            except Exception:
+                pass
         flush()
         print("DONE sent=%d elapsed=%.1fs" % (sent, time.time() - t0))
 

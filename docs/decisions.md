@@ -18,3 +18,19 @@
 
 ## ADR-05：3.54 GB 原始数据目录联接与双层路径兼容
 - **决策**：`01-数据/` 经目录联接挂载至仓库根并在 `.gitignore` 同时屏蔽 `01-数据` 与 `01-数据/`；`path_resolver.py` 与 `realtime/gen_10s_stream.py` 均兼容 `ods/vehicle/dt=20260903~20260907` 双层目录。
+
+## ADR-06：Docker 基础服务补全与 Connector/JAR 挂载（B）
+- **决策**：`docker-compose.yml` 增加 `infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar` 单文件挂载到 `/opt/flink/lib/`、`infra/flink/window.sql` 单文件挂载到 `/opt/flink/sql/window.sql`、`jobmanager depends_on broker healthy`；MySQL 宿主机端口改为 `${MYSQL_HOST_PORT:-3306}:3306`（本机 3306 被本地 mysqld 占用时在 `.env` 设 `MYSQL_HOST_PORT=3307`）；JAR 被 `*.jar` 忽略不入库。
+- **Flink SQL**：`infra/flink/window.sql` 的语句集改为 Flink SQL Client 合法语法 `BEGIN STATEMENT SET; ... END;`；作业已实测 `RUNNING`。
+- **Docker Hub 网络**：本机直连 Docker Hub 超时，通过镜像源拉取后 `docker tag` 为 compose 镜像名；`docs/runbook.md` 记录完整启动/验证/停止命令。
+
+## ADR-07：本地离线 ETL 与 01–15 表落地（B）
+- **决策**：`infra/etl/bootstrap_db.py` 执行 `sql/serving/01_schema_cpw_app.sql`（01–15 表 + `rt_stream_state` 内部表）与 `02_seed_rt_rules.sql`，并创建只读 `cpw_ro` 账号；`infra/etl/build_all_tables.py` 用 pandas 按天幂等加工 7 天 ODS/DIM → `dws_panel`（3,360,000 行）+ ADS 表，约 6 分钟。
+- **口径核对（2026-09-07）**：日充电量 2,465,487.45 kWh、峰值 204,550.6 kW@slot72（2.8504%）、slot 69 功率 174,246.0 kW、`125_120` slot73=138.8 kW；缺测率 3.12% / 17.53% / 16.86%（10,519÷337,320、10,519÷60,000、56,878÷337,320）全部与 v1.2 §11 一致。
+- **快照口径**：`ads_grid_heatmap` 保存全部 28,110 网格日快照（无桩网格电量/功率为 0、`load_ratio` 为 NULL/undefined、车辆均值来自车侧全网格 ODS）。
+
+## ADR-08：历史 9 接口与实时 7 接口实现（B）
+- **历史**：`HistoryService` 完整实现 `/history/{overview,heatmap,rankings,daily-trend,pile-structure,supply,timeseries,grid/{grid_id},quality}`，覆盖全量 28,110/分时 5,000 点热力、区划聚合、96 点曲线、网格详情与质量审计。
+- **实时**：`RealtimeService` 实现 `/realtime/{overview,heatmap,timeseries,alerts,alerts/{id}/ack,rules,rules/{rule_id}}`；`infra/realtime/consume_window_agg.py` 消费 `cpw-window-agg` + `cpw-heartbeat`，幂等写 `rt_grid_15min`（5,000 格补齐）、重算 `rt_alert`（R-OVERLOAD p0 固定、R-CITY-PEAK p1、R-MISSING p1，p0 修改返回 422）、读取 `rt_stream_state` 判定 `running/stale/waiting`（读接口不刷新心跳）。
+- **生成器**：`realtime/gen_10s_stream.py` 增加车侧去重（2079 行）与 `cpw-heartbeat` 活动信号（2 秒），librdkafka 强制 `broker.address.family=v4` 规避 Windows localhost IPv6 重试。
+- **端口**：`LocalDataSourcePorts` 实现 `select(mysql/cpw_ro)/grid_get/street_scan(96行)/realtime_read`，Hive 未连接时显式 503 不静默降级；`forecast_read` 留给 C。

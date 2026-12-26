@@ -93,3 +93,6 @@ docker compose up -d mysql
 uvicorn app.main:app --app-dir backend --reload --port 8000    # http://127.0.0.1:8000/docs & /api/v1/health
 cd frontend; npm install; npm run dev                          # http://127.0.0.1:5173/history
 ```
+
+### 2.4 B 的完整运行手册（Docker / ETL / Kafka+Flink 消费者 / 测试）
+详见 **[`docs/runbook.md`](docs/runbook.md)**：包含 MySQL 端口冲突处理、Connector JAR 下载、建 topic、提交 Flink SQL、离线 ETL、实时消费者与停止/重置命令。

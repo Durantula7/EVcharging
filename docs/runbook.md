@@ -81,7 +81,7 @@ docker compose --profile all config -q
 docker compose exec mysql mysql -uroot -pchange_me_dev -e "SHOW DATABASES; SELECT VERSION();"
 
 # Kafka：建 5 个 topic 并查看（容器内用 broker:19092）
-foreach ($topic in 'cpw-vehicle','cpw-power','cpw-pile','cpw-window-agg','cpw-alert') {
+foreach ($topic in 'cpw-vehicle','cpw-power','cpw-pile','cpw-window-agg','cpw-alert','cpw-heartbeat') {
   docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
     --create --if-not-exists --topic $topic --partitions 1 --replication-factor 1
 }
@@ -104,6 +104,35 @@ Invoke-RestMethod http://localhost:8081/jobs/overview | ConvertTo-Json -Depth 5
 - `cpw-window-agg` 中 `window_start/window_end` 以 UTC ISO 字符串输出（如 `2026-09-07 09:00:00Z` = 北京时间 17:00），后续消费写 MySQL 时需转换为 `Asia/Shanghai`。
 
 > 系统环境变量优先级提示：Docker Compose 与 Pydantic 均优先读取系统环境变量而不是 `.env`。若本机存在系统级 `MYSQL_PASSWORD`（本机实测存在），`cpw_rw` 的密码会以系统变量为准；要使用 `.env` 中的密码，请先在当前终端清掉同名系统变量再启动 compose/uvicorn。
+
+## 3.1 离线 ETL 与账户初始化（B）
+
+```powershell
+# 1) 初始化服务库：01-15 表 DDL + 规则种子 + cpw_ro 只读账号
+.\.venv\Scripts\python.exe infra\etl\bootstrap_db.py
+
+# 2) 本地 ETL：演示日 2026-09-07（约 45~60 秒）
+.\.venv\Scripts\python.exe infra\etl\build_all_tables.py --dates 20260907
+
+# 3) 7 天全量（约 5~6 分钟；按天幂等覆盖，可随时重跑）
+.\.venv\Scripts\python.exe infra\etl\build_all_tables.py --dates all
+```
+
+产出表：`dim_*`、`dws_panel`（5,000×96×7=3,360,000 行）、`ads_kpi`、`ads_district_supply`、`ads_street_daily`、`ads_grid_heatmap`（28,110×7 快照）、`ads_grid_gap`、`ads_pile_structure`、`ads_quality`。
+
+## 3.2 实时消费者（Flink 输出 → MySQL）
+
+```powershell
+# 先创建心跳 topic（若未创建）
+docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
+  --create --if-not-exists --topic cpw-heartbeat --partitions 1 --replication-factor 1
+
+# 启动消费者（Windows 本机建议用 127.0.0.1 避开 localhost IPv6 重试）
+.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092
+
+# 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳）
+.\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092
+```
 
 ## 4. FastAPI 与实时最小验证
 

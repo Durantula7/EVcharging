@@ -1,0 +1,133 @@
+"""Realtime consumer (Role B): cpw-window-agg + cpw-heartbeat -> MySQL rt_grid_15min / rt_alert.
+
+Run from repo root (venv, confluent-kafka installed):
+    .\\.venv\\Scripts\\python.exe infra\\realtime\\consume_window_agg.py --bootstrap localhost:9092
+
+Behaviour (v1.2 §6.2):
+- Aggregates Flink output rows by (window_start, window_end); when the topic is idle for
+  `--flush-idle` seconds, writes the completed window idempotently to rt_grid_15min
+  (5,000 piled-grid skeleton), recomputes alerts, and commits Kafka offsets.
+- Heartbeat messages on cpw-heartbeat update rt_stream_state.last_update only; API reads
+  never refresh the heartbeat, so stopping the producer/consumer turns /health stale >8s.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = REPO_ROOT / "backend"
+for _p in (str(REPO_ROOT), str(BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from app.services.realtime import RealtimeService  # noqa: E402
+
+SH_TZ = timezone(timedelta(hours=8))
+
+
+def parse_flink_ts(value: str) -> datetime:
+    s = str(value).strip()
+    if s.endswith("Z"):
+        dt = datetime.fromisoformat(s[:-1]).replace(tzinfo=timezone.utc)
+        return dt.astimezone(SH_TZ).replace(tzinfo=None)
+    return datetime.fromisoformat(s.replace("T", " "))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bootstrap", default="localhost:9092")
+    ap.add_argument("--group-id", default="cpw-window-agg-consumer")
+    ap.add_argument("--agg-topic", default="cpw-window-agg")
+    ap.add_argument("--heartbeat-topic", default="cpw-heartbeat")
+    ap.add_argument("--flush-idle", type=float, default=1.5, help="聚合主题空闲多少秒后落库已完成窗口")
+    ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
+    args = ap.parse_args()
+
+    try:
+        from confluent_kafka import Consumer, KafkaError
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit("需要 confluent-kafka：pip install confluent-kafka") from exc
+
+    topics = [args.agg_topic] + ([] if args.no_heartbeat else [args.heartbeat_topic])
+    consumer = Consumer({
+        "bootstrap.servers": args.bootstrap,
+        "group.id": args.group_id,
+        "auto.offset.reset": "earliest",
+        "enable.auto.commit": False,
+        "max.poll.interval.ms": 600000,
+        # Kafka EXTERNAL advertised listener is localhost:9092; force IPv4 so Windows
+        # does not fail on ::1 before falling back (seen in librdkafka logs).
+        "broker.address.family": "v4",
+    })
+    consumer.subscribe(topics)
+    service = RealtimeService()
+    print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}", flush=True)
+
+    buffer: dict[tuple[datetime, datetime], list[dict]] = {}
+    last_agg_msg = 0.0
+    last_status = 0.0
+    try:
+        while True:
+            msg = consumer.poll(0.5)
+            now = time.time()
+            if msg is not None:
+                if msg.error():
+                    if msg.error().code() != KafkaError._PARTITION_EOF:
+                        print(f"[consumer] error: {msg.error()}", flush=True)
+                else:
+                    topic = msg.topic()
+                    try:
+                        payload = json.loads(msg.value().decode("utf-8"))
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[consumer] bad json on {topic}: {exc}", flush=True)
+                        payload = None
+                    if payload is not None:
+                        if topic == args.heartbeat_topic:
+                            try:
+                                service.touch_heartbeat(str(payload.get("type", "heartbeat")))
+                            except Exception as exc:  # noqa: BLE001
+                                print(f"[consumer] heartbeat db error: {exc}", flush=True)
+                        elif topic == args.agg_topic:
+                            try:
+                                ws = parse_flink_ts(payload["window_start"])
+                                we = parse_flink_ts(payload["window_end"])
+                                buffer.setdefault((ws, we), []).append(payload)
+                                last_agg_msg = now
+                            except Exception as exc:  # noqa: BLE001
+                                print(f"[consumer] bad agg row: {exc} payload={payload}", flush=True)
+            if buffer and (now - last_agg_msg) >= args.flush_idle:
+                for (ws, we), rows in list(buffer.items()):
+                    t0 = time.time()
+                    try:
+                        stats = service.process_window_rows(ws, we, rows)
+                        print(f"[consumer] window {ws} -> {we} rows={len(rows)} {stats} elapsed={time.time()-t0:.1f}s", flush=True)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[consumer] process window {ws} failed: {type(exc).__name__}: {exc}", flush=True)
+                try:
+                    consumer.commit(asynchronous=False)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[consumer] commit failed: {exc}", flush=True)
+                buffer.clear()
+            else:
+                if now - last_status >= 5.0:
+                    # periodically commit heartbeat offsets only when no agg buffer is pending
+                    if not buffer:
+                        try:
+                            consumer.commit(asynchronous=True)
+                        except Exception:
+                            pass
+                    last_status = now
+    except KeyboardInterrupt:
+        print("[consumer] stopping...", flush=True)
+    finally:
+        consumer.close()
+
+
+if __name__ == "__main__":
+    main()
