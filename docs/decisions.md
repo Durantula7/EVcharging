@@ -34,3 +34,8 @@
 - **实时**：`RealtimeService` 实现 `/realtime/{overview,heatmap,timeseries,alerts,alerts/{id}/ack,rules,rules/{rule_id}}`；`infra/realtime/consume_window_agg.py` 消费 `cpw-window-agg` + `cpw-heartbeat`，幂等写 `rt_grid_15min`（5,000 格补齐）、重算 `rt_alert`（R-OVERLOAD p0 固定、R-CITY-PEAK p1、R-MISSING p1，p0 修改返回 422）、读取 `rt_stream_state` 判定 `running/stale/waiting`（读接口不刷新心跳）。
 - **生成器**：`realtime/gen_10s_stream.py` 增加车侧去重（2079 行）与 `cpw-heartbeat` 活动信号（2 秒），librdkafka 强制 `broker.address.family=v4` 规避 Windows localhost IPv6 重试。
 - **端口**：`LocalDataSourcePorts` 实现 `select(mysql/cpw_ro)/grid_get/street_scan(96行)/realtime_read`，Hive 未连接时显式 503 不静默降级；`forecast_read` 留给 C。
+
+## ADR-09：桩侧在线桩统计与本地 HBase 点查（B）
+- **在线桩**：`sql/serving/01_schema_cpw_app.sql` 增加内部表 `rt_pile_15min`（不在 18 白名单）；消费者订阅 `cpw-pile`，按窗口/网格/桩型取末值累加，写 `rt_pile_15min` 并更新 `rt_grid_15min.online_pile_count`；未收到桩侧消息的网格保持 NULL（`missing`），绝不用正常桩数代替；`overview` 返回 `ok/partial/missing` 质量。
+- **HBase**：`HBaseRepository`（happybase Thrift 9090）实现 `cpw:street_15min`（151,872=226×7×96，含无桩街道零填充）、`cpw:street_daily`（1,582）、`cpw:grid_latest`（28,110，最后一天快照）；`infra/etl/load_hbase.py` 幂等灌数；`HBASE_ENABLED=true` 时 `ports.grid_get/street_scan` 优先 HBase，异常自动降级 MySQL 并在 `source` 如实标注；本地镜像 2.1（集群目标 2.6.6）。
+- **健康检查**：`/api/v1/health` 真实探测 Kafka TCP 与 Flink REST，并如实区分 `connected` 与 `mode`（replay/kafka_flink）。

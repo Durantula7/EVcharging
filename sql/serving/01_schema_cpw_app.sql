@@ -243,3 +243,14 @@ CREATE TABLE IF NOT EXISTS rt_stream_state (
   detail       VARCHAR(255)  NULL,
   PRIMARY KEY (state_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Internal pile-side online count per window (NOT in 18 whitelist; from cpw-pile messages)
+CREATE TABLE IF NOT EXISTS rt_pile_15min (
+  grid_id      VARCHAR(16)  NOT NULL,
+  window_start DATETIME     NOT NULL,
+  window_end   DATETIME     NULL,
+  pile_total   INT          NOT NULL DEFAULT 0,
+  updated_at   DATETIME     NULL,
+  PRIMARY KEY (grid_id, window_start),
+  KEY idx_pile_window (window_start)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

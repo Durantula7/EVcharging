@@ -204,8 +204,11 @@ class RealtimeService:
         p_q = quality(int(row.get("n_power") or 0), int(row.get("miss_power") or 0))
         v_q = quality(int(row.get("n_veh") or 0), int(row.get("miss_veh") or 0))
         c_q = quality(int(row.get("n_chg") or 0), int(row.get("miss_veh") or 0))
-        online_valid = int(row.get("n_online") or 0) > 0
+        n_total = int(row.get("n") or 0)
+        n_online = int(row.get("n_online") or 0)
+        online_valid = n_online > 0
         online_val = _num(row.get("online_pile_count")) if online_valid else None
+        online_quality = "missing" if n_online == 0 else ("partial" if n_online < n_total else "ok")
 
         # alert count (open) in same window/scope
         alert_where = ["a.window_start=%s", "a.state='open'"]
@@ -228,8 +231,7 @@ class RealtimeService:
                           "unit": "辆", "quality": v_q},
             "charging_veh_count": {"value": _num(row.get("charging_veh_count")) if c_q != "missing" else None,
                                    "unit": "辆", "quality": c_q},
-            "online_pile_count": {"value": online_val, "unit": "根",
-                                  "quality": "ok" if online_valid and online_val is not None else "missing"},
+            "online_pile_count": {"value": online_val, "unit": "根", "quality": online_quality},
             "alert_count": {"value": alert_count, "unit": "条", "quality": "ok"},
         }
 
@@ -412,7 +414,7 @@ class RealtimeService:
         ph = ",".join(["%s"] * len(windows))
         rows = self.repo.fetch_all(
             f"SELECT r.window_start, MAX(r.window_end) AS window_end, {val_expr} AS value,"
-            f" {valid_expr} AS valid_count, {miss_expr} AS miss_count"
+            f" {valid_expr} AS valid_count, {miss_expr} AS miss_count, COUNT(*) AS total_rows"
             " FROM rt_grid_15min r JOIN dim_grid g ON g.grid_id=r.grid_id"
             f" LEFT JOIN {self._capacity_subquery()} ON c.grid_id=r.grid_id"
             f" WHERE r.window_start IN ({ph}){scope_sql}"
@@ -432,6 +434,8 @@ class RealtimeService:
                 if valid == 0 or val is None:
                     quality = "missing"
                     val = None
+                elif metric == "online_pile_count" and valid < int(r.get("total_rows") or 0):
+                    quality = "partial"
                 elif miss > 0:
                     quality = "partial"
                 else:
@@ -578,6 +582,20 @@ class RealtimeService:
                 chg = m.get("chg_veh", m.get("charging_veh_count"))
                 veh_map[gid] = (float(veh) if veh is not None else 0.0, float(chg) if chg is not None else 0.0)
         now = _local_now()
+        # pile side (cpw-pile) may have been processed before or after this window;
+        # merge both rt_pile_15min and any existing online_pile_count values.
+        pile_map: dict[str, int] = {
+            r["grid_id"]: int(r["pile_total"])
+            for r in self.repo.fetch_all(
+                "SELECT grid_id, pile_total FROM rt_pile_15min WHERE window_start=%s", (window_start,)
+            )
+        }
+        for r in self.repo.fetch_all(
+            "SELECT grid_id, online_pile_count FROM rt_grid_15min"
+            " WHERE window_start=%s AND online_pile_count IS NOT NULL",
+            (window_start,),
+        ):
+            pile_map.setdefault(r["grid_id"], int(r["online_pile_count"]))
         out_rows: list[tuple[Any, ...]] = []
         for gid in piled_ids:
             has_power = gid in power_map
@@ -588,7 +606,7 @@ class RealtimeService:
                 power_map.get(gid) if has_power else None,
                 veh_val if has_veh else None,
                 chg_val if has_veh else None,
-                None,  # online_pile_count from cpw-pile not wired in this first version -> missing
+                pile_map.get(gid),
                 0 if has_power else 1,
                 0 if has_veh else 1,
                 now,
@@ -611,7 +629,44 @@ class RealtimeService:
         return {
             "window_start": _iso(window_start), "window_end": _iso(window_end),
             "grids": len(piled_ids), "power_rows": len(power_map), "vehicle_rows": len(veh_map),
-            "alerts": alert_stats,
+            "pile_grids": len(pile_map), "alerts": alert_stats,
+        }
+
+    def process_pile_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Upsert pile-side online counts from cpw-pile messages (last value per grid/pile_type)."""
+        latest: dict[tuple[str, str], int] = {}
+        for m in rows:
+            gid = str(m.get("grid_id") or "")
+            ptype = str(m.get("pile_type") or "")
+            if not gid:
+                continue
+            try:
+                total = int(float(m.get("pile_total") or 0))
+            except (TypeError, ValueError):
+                total = 0
+            latest[(gid, ptype)] = total
+        by_grid: dict[str, int] = {}
+        for (gid, _ptype), total in latest.items():
+            by_grid[gid] = by_grid.get(gid, 0) + total
+        if not by_grid:
+            return {"window_start": _iso(window_start), "pile_grids": 0, "total": 0}
+        now = _local_now()
+        out_rows = [(gid, window_start, window_end, total, now) for gid, total in by_grid.items()]
+        self.repo.execute("DELETE FROM rt_pile_15min WHERE window_start=%s", (window_start,))
+        self.repo.execute_many(
+            "INSERT INTO rt_pile_15min (grid_id,window_start,window_end,pile_total,updated_at)"
+            " VALUES (%s,%s,%s,%s,%s)",
+            out_rows, chunk_size=2000,
+        )
+        # If the window was already materialized by process_window_rows, update it in place.
+        for gid, total in by_grid.items():
+            self.repo.execute(
+                "UPDATE rt_grid_15min SET online_pile_count=%s, updated_at=%s WHERE grid_id=%s AND window_start=%s",
+                (total, now, gid, window_start),
+            )
+        return {
+            "window_start": _iso(window_start), "window_end": _iso(window_end),
+            "pile_grids": len(by_grid), "total": int(sum(by_grid.values())),
         }
 
     def recompute_alerts(self, window_start: datetime) -> dict[str, int]:

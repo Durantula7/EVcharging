@@ -85,10 +85,17 @@ class LocalDataSourcePorts:
 
     def __init__(self, settings: Any = None) -> None:
         from app.config import get_settings
+        from app.data_sources.hbase_repo import HBaseRepository
         from app.data_sources.mysql_repo import MySQLRepository
 
         self.settings = settings or get_settings()
         self.ro_repo = MySQLRepository(settings=self.settings, readonly=True)
+        self.hbase = HBaseRepository(
+            enabled=bool(self.settings.hbase_enabled),
+            host=self.settings.hbase_thrift_host,
+            port=int(self.settings.hbase_thrift_port),
+            namespace=self.settings.hbase_namespace,
+        )
 
     @staticmethod
     def _now() -> str:
@@ -148,6 +155,19 @@ class LocalDataSourcePorts:
         import time
 
         started = time.perf_counter()
+        if self.hbase.enabled:
+            try:
+                rows = self.hbase.get_grid_latest(grid_id)
+                d = rows[0].get("date") if rows else None
+                return {
+                    "rows": rows,
+                    "source": "hbase.cpw:grid_latest",
+                    "data_time": f"{d}T23:45:00+08:00" if d else self._now(),
+                    "mode": "real",
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+            except Exception:  # noqa: BLE001 - automatic MySQL fallback
+                pass
         row = self.ro_repo.fetch_one("SELECT MAX(date) AS d FROM ads_grid_heatmap")
         latest = str(row["d"]) if row and row.get("d") else None
         rows: list[dict[str, Any]] = []
@@ -176,6 +196,22 @@ class LocalDataSourcePorts:
         import time
 
         started = time.perf_counter()
+        if self.hbase.enabled:
+            try:
+                rows = (
+                    self.hbase.get_street_daily(district, street, date)
+                    if daily
+                    else self.hbase.scan_street_15min(district, street, date)
+                )
+                return {
+                    "rows": rows,
+                    "source": "hbase.cpw:street_daily" if daily else "hbase.cpw:street_15min",
+                    "data_time": f"{date}T23:45:00+08:00",
+                    "mode": "real",
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+            except Exception:  # noqa: BLE001 - automatic MySQL fallback
+                pass
         if daily:
             rows = self.ro_repo.fetch_all(
                 "SELECT * FROM ads_street_daily WHERE date=%s AND district=%s AND street=%s",

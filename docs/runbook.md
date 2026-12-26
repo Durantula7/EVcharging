@@ -137,6 +137,30 @@ docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server 
 .\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092
 ```
 
+## 3.3 可选 HBase 本地点查链路（B）
+
+```powershell
+# 1) 启动本地 HBase（harisekhon/hbase:2.1，Thrift 9090；集群目标 2.6.6，验收如实说明版本）
+docker compose --profile hbase up -d hbase
+
+# 2) 安装 Python 客户端（可选依赖）
+.\.venv\Scripts\python.exe -m pip install happybase thrift
+
+# 3) 首次创建命名空间 cpw（只需一次）
+@'
+create_namespace 'cpw'
+'@ | docker compose exec -T hbase /hbase-2.1.3/bin/hbase shell -n
+
+# 4) 灌入三张 HBase 表（约 60 秒：street_daily 1,582 / street_15min 151,872 / grid_latest 28,110）
+.\.venv\Scripts\python.exe infra\etl\load_hbase.py
+
+# 5) 开启 HBase 模式（.env 中 HBASE_ENABLED=true），重启 uvicorn 后：
+#    /api/v1/health 中 hbase connected=true
+#    ports.grid_get / street_scan 走 hbase.cpw:grid_latest / hbase.cpw:street_15min（异常自动降级 MySQL）
+```
+
+> 未开启 `HBASE_ENABLED` 或 HBase 不可用时，`LocalDataSourcePorts` 自动回退 MySQL 并在 `source` 中如实写 `mysql.*`。
+
 ## 4. FastAPI 与实时最小验证
 
 ```powershell

@@ -46,6 +46,8 @@ def main() -> None:
     ap.add_argument("--agg-topic", default="cpw-window-agg")
     ap.add_argument("--heartbeat-topic", default="cpw-heartbeat")
     ap.add_argument("--flush-idle", type=float, default=1.5, help="聚合主题空闲多少秒后落库已完成窗口")
+    ap.add_argument("--pile-topic", default="cpw-pile", help="桩侧 10 秒长表 topic（在线桩统计）")
+    ap.add_argument("--no-pile", action="store_true", help="不订阅桩侧 cpw-pile 主题")
     ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
     ap.add_argument(
         "--idle-exit",
@@ -60,7 +62,7 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001
         raise SystemExit("需要 confluent-kafka：pip install confluent-kafka") from exc
 
-    topics = [args.agg_topic] + ([] if args.no_heartbeat else [args.heartbeat_topic])
+    topics = [args.agg_topic] + ([] if args.no_heartbeat else [args.heartbeat_topic]) + ([] if args.no_pile else [args.pile_topic])
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
         "group.id": args.group_id,
@@ -76,10 +78,13 @@ def main() -> None:
     print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}", flush=True)
 
     buffer: dict[tuple[datetime, datetime], list[dict]] = {}
+    pile_buffer: dict[tuple[datetime, datetime], list[dict]] = {}
     last_agg_msg = 0.0
+    last_pile_msg = 0.0
     last_status = 0.0
     last_activity = time.time()
     processed_windows = 0
+    processed_piles = 0
     try:
         while True:
             msg = consumer.poll(0.5)
@@ -110,6 +115,17 @@ def main() -> None:
                                 last_agg_msg = now
                             except Exception as exc:  # noqa: BLE001
                                 print(f"[consumer] bad agg row: {exc} payload={payload}", flush=True)
+                        elif topic == args.pile_topic:
+                            try:
+                                ts_ms = int(payload["event_ts"])
+                                dt = datetime.fromtimestamp(ts_ms / 1000.0, SH_TZ).replace(tzinfo=None)
+                                ws = dt.replace(minute=(dt.minute // 15) * 15, second=0, microsecond=0)
+                                we = ws + timedelta(minutes=15)
+                                pile_buffer.setdefault((ws, we), []).append(payload)
+                                last_pile_msg = now
+                            except Exception as exc:  # noqa: BLE001
+                                print(f"[consumer] bad pile row: {exc} payload={payload}", flush=True)
+            flushed = False
             if buffer and (now - last_agg_msg) >= args.flush_idle:
                 for (ws, we), rows in list(buffer.items()):
                     t0 = time.time()
@@ -119,26 +135,40 @@ def main() -> None:
                         processed_windows += 1
                     except Exception as exc:  # noqa: BLE001
                         print(f"[consumer] process window {ws} failed: {type(exc).__name__}: {exc}", flush=True)
-                try:
-                    consumer.commit(asynchronous=False)
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[consumer] commit failed: {exc}", flush=True)
                 buffer.clear()
+                flushed = True
+            if pile_buffer and (now - last_pile_msg) >= args.flush_idle:
+                for (ws, we), rows in list(pile_buffer.items()):
+                    t0 = time.time()
+                    try:
+                        stats = service.process_pile_rows(ws, we, rows)
+                        print(f"[consumer] pile window {ws} rows={len(rows)} {stats} elapsed={time.time()-t0:.1f}s", flush=True)
+                        processed_piles += 1
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[consumer] process pile window {ws} failed: {type(exc).__name__}: {exc}", flush=True)
+                pile_buffer.clear()
+                flushed = True
+            if flushed:
                 last_activity = time.time()
+                if not buffer and not pile_buffer:
+                    try:
+                        consumer.commit(asynchronous=False)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[consumer] commit failed: {exc}", flush=True)
             else:
                 if now - last_status >= 5.0:
-                    # periodically commit heartbeat offsets only when no agg buffer is pending
-                    if not buffer:
+                    # periodically commit heartbeat offsets only when no window/pile buffer is pending
+                    if not buffer and not pile_buffer:
                         try:
                             consumer.commit(asynchronous=True)
                         except Exception:
                             pass
                     last_status = now
                 # Test/one-shot mode: exit after N seconds without any message and no pending buffer.
-                if args.idle_exit > 0 and not buffer and (now - last_activity) >= args.idle_exit:
+                if args.idle_exit > 0 and not buffer and not pile_buffer and (now - last_activity) >= args.idle_exit:
                     print(
                         f"[consumer] idle for {args.idle_exit:.1f}s (no messages, pending=0); "
-                        f"processed_windows={processed_windows}, exiting.",
+                        f"processed_windows={processed_windows}, processed_piles={processed_piles}, exiting.",
                         flush=True,
                     )
                     break
