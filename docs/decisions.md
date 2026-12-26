@@ -38,7 +38,7 @@
 ## ADR-09：桩侧在线桩统计与本地 HBase 点查（B）
 - **在线桩**：`sql/serving/01_schema_cpw_app.sql` 增加内部表 `rt_pile_15min`（不在 18 白名单）；消费者订阅 `cpw-pile`，按窗口/网格/桩型取末值累加，写 `rt_pile_15min` 并更新 `rt_grid_15min.online_pile_count`；未收到桩侧消息的网格保持 NULL（`missing`），绝不用正常桩数代替；`overview` 返回 `ok/partial/missing` 质量。
 - **HBase**：`HBaseRepository`（happybase Thrift 9090）实现 `cpw:street_15min`（151,872=226×7×96，含无桩街道零填充）、`cpw:street_daily`（1,582）、`cpw:grid_latest`（28,110，最后一天快照）；`infra/etl/load_hbase.py` 幂等灌数；`HBASE_ENABLED=true` 时 `ports.grid_get/street_scan` 优先 HBase，异常自动降级 MySQL 并在 `source` 如实标注；本地镜像最初为 2.1.3（仅历史记录），现已按 ADR-13 替换为自建 Apache HBase 2.6.6。
-- **健康检查**：`/api/v1/health` 真实探测 Kafka TCP 与 Flink REST，并如实区分 `connected` 与 `mode`（replay/kafka_flink）。
+- **健康检查**：`/api/v1/health` 真实探测 Kafka TCP 与 Flink REST，并如实区分 `connected` 与 `mode`（replay/kafka_flink）；`REALTIME_SOURCE_MODE` 只是 health 的 mode 声明（`.env.example` 默认 `replay`，本机 `.env` 与现场演示用 `kafka_flink`），数据始终来自消费者落库的 `rt_grid_15min`。
 
 ## ADR-10：Flink provisional 未关窗部分聚合（B）
 - **决策**：`infra/flink/window.sql` 在同一作业内增加两组 `CUMULATE(TABLE ..., INTERVAL '30' SECOND, INTERVAL '15' MINUTE)` 旁路输出（filter `window_end < window_start + INTERVAL '15' MINUTE`）到新 topic `cpw-window-partial`；final 仍由 TUMBLE 写 `cpw-window-agg`。

@@ -290,7 +290,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 
 - stale：`rt_stream_state.updated_at` 超过 `REALTIME_STALE_THRESHOLD_SEC=8s` 或 Flink 不可达/两侧进度停止 → API 标明 stale/waiting 并保留最后值；stale 判定在 `RealtimeService` 读取 `rt_stream_state` 与设置项。
 - `PUT /api/v1/realtime/rules/{rule_id}` 修改阈值后，会重算受影响 final 窗口的告警（保留已 ack 状态），`R-OVERLOAD` 固定不可改。
-- `.env` 当前 `REALTIME_SOURCE_MODE=replay`；**现场演示真实实时模式时改成 `REALTIME_SOURCE_MODE=kafka_flink` 并重启 uvicorn**，此时 health 的 Kafka/Flink `mode` 与请求 `meta.mode` 会变为 real（API `source` 已是 `kafka-flink.rt_grid_15min`）。
+- `.env` 已设 `REALTIME_SOURCE_MODE=kafka_flink`（模板 `.env.example` 与 `config.py` 默认是 `replay`，只是离线开发时的安全默认声明）。该开关**只影响 `/api/v1/health` 中 Kafka/Flink 探针的 `mode` 字段**（Kafka/Flink 可达时为 real，不可达时仍如实显示 connected=false/mode=replay）；实时接口的 `data.source` 始终是真实的 `kafka-flink.rt_grid_15min`，`META.mode` 不受它影响。修改 `.env` 后需重启 uvicorn；停掉实时栈时可用 `replay` 避免 health 误报 live。
 
 ---
 
@@ -316,7 +316,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 - Hive DWD/DWS/ADS 行数与 09-07 KPI：见 §4.2、§4.3。
 - MySQL `ads_kpi` 反查（Hive 回写后）：09-07 `2,465,487.45 / 204,550.6 / slot 72 / load_ratio 0.014315298543340274`，其余 6 天见 §4.2。
 - HBase 2.6.6：`street_daily 1,582 / street_15min 151,872 / grid_latest 28,110`；`ports.grid_get`、`ports.street_scan` 走 `hbase.cpw:*` 通过。
-- 当前 `/api/v1/health`（2026-12-26 实测）：MySQL/Hive/HBase `connected=true, mode=real`；Kafka/Flink `connected=true`（`.env` `REALTIME_SOURCE_MODE=replay` 所以 `mode=replay`）；LLM `connected=false, mode=mock`。
+- 当前 `/api/v1/health`（2026-12-26 实测，`.env` 已设 `kafka_flink`）：MySQL/Hive/HBase `connected=true, mode=real`；Kafka/Flink `connected=true, mode=real`；LLM `connected=false, mode=mock`。停掉 Kafka/Flink 后，它们会如实显示 `connected=false, mode=replay`。
 - 当前实时表：`rt_grid_15min` 5,000 行（17:00 窗口，含 partial 质量标记；`online_pile_count` 4,068 非空=45,481）；`rt_grid_15min_partial` 4,996 行（17:15 窗口）；`rt_alert` 996 行；`rt_pile_15min` 4,068 行；`rt_rule_config` 4 行；`rt_stream_state` 1 行。
 - 当前运行容器（19:xx 启动实时栈后）：MySQL、Hadoop 4 件套、Hive Metastore、HiveServer2、HBase 2.6.6、Kafka、Flink JM/TM，合计约 4.3GB / 7.5GB Docker VM 内存。
 
@@ -400,7 +400,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 2. **Flink 无 HA**：JM 容器重启后作业丢失，必须重新 `sql-client.sh -f /opt/flink/sql/window.sql`；Kafka topics 也存放在容器内（如果 `down` 删除容器后重建，需重新建 topic，见 runbook §3）。
 3. **实时消费者不是容器服务**：`consume_window_agg.py` 需要在宿主机/后台手动运行（本项目一直如此）；不运行消费者则 Flink 输出不会落 MySQL，`/realtime/*` 会停在旧窗口直到 stale。建议交接后如需演示，用独立终端或进程管理器常驻（可选项见 §10）。
 4. **确定性/幂等**：`process_window_rows` 以 `(grid_id, window_start)` 幂等覆盖；重复消费同一窗口不会重复累计（缺测网格补齐 5,000）；`rt_alert` 以确定性 `alert_id` upsert 并保留 ack。
-5. **实时模式开关**：`.env` 当前 `REALTIME_SOURCE_MODE=replay`；演示真实实时链路时改 `kafka_flink` 并重启后端；`/api/v1/health` 的 `mode` 与请求 `meta.mode` 才显示 real，数据 `source` 始终是真实的 `kafka-flink.rt_grid_15min`。
+5. **实时模式开关**：`.env.example`/`config.py` 默认 `REALTIME_SOURCE_MODE=replay`（离线开发安全默认）；本机 `.env` 已改为 `kafka_flink` 并验证 health 中 Kafka/Flink `connected=true, mode=real`。该开关只影响 `/api/v1/health` 的 mode 声明，不改变数据路径：实时接口始终读 MySQL `rt_grid_15min/rt_grid_15min_partial`，`source=kafka-flink.*`。若停掉 realtime 栈，health 会如实回落到 `connected=false, mode=replay`。
 6. **Hive 4.1 坑**（均已在 SQL 中修复，改 SQL 时勿回退）：
    - `CAST('yyyy-MM-dd HH:mm' AS TIMESTAMP)` 丢时间部分 → 车侧 `slot` 用 `substr` 解析；
    - `date` 是保留字 → `cpw_app` 视图暴露 `data_date`、`dt` 与反引号 `` `date` `` 别名（MySQL 方言 SQL 在 Hive 视图上可直接跑）；
