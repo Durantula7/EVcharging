@@ -4,21 +4,29 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "preview:map": "node --experimental-strip-types scripts/preview-map.mjs",
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "demo:data": "python scripts/prepare_demo.py --days 7 1 2 3 4 5 6 && python scripts/forecast_preview.py",
+    "fixtures": "node scripts/fixtures.mjs",
+    "test": "vitest run"
   },
   "dependencies": {
-    "vue": "^3.5.12",
-    "vue-router": "^4.4.5",
+    "echarts": "^5.5.1",
     "pinia": "^2.2.6",
-    "echarts": "^5.5.1"
+    "vue": "^3.5.12",
+    "vue-router": "^4.4.5"
   },
   "devDependencies": {
+    "@napi-rs/canvas": "^0.1.80",
     "@vitejs/plugin-vue": "^5.2.1",
+    "jsdom": "^26.1.0",
+    "prettier": "^3.10.3",
     "typescript": "^5.6.3",
     "vite": "^6.0.0",
+    "vitest": "^3.2.7",
     "vue-tsc": "^2.1.10"
   }
 }

@@ -1,0 +1,736 @@
+{
+  "GET /health": {
+    "status": "degraded",
+    "service": "evcharging-api",
+    "version": "1.2.0",
+    "run_mode": "local",
+    "realtime_source_mode": "replay",
+    "forecast_mode": "placeholder",
+    "llm_enabled": false,
+    "hbase_enabled": false,
+    "raw_data_available": true,
+    "cache_entries": 0,
+    "sources": [
+      {
+        "name": "hbase",
+        "connected": false,
+        "mode": "mock",
+        "detail": "未配置"
+      }
+    ],
+    "server_time": "2026-09-07T18:00:00+08:00"
+  },
+  "GET /meta/metrics": {
+    "history_daily": [
+      "energy_kwh",
+      "avg_charge_load_kw",
+      "load_ratio",
+      "avg_veh_count",
+      "avg_charging_veh_count",
+      "pile_count"
+    ],
+    "history_slot": [
+      "charge_load_kw",
+      "load_ratio",
+      "veh_count",
+      "charging_veh_count",
+      "station_load_kw",
+      "pv_gen_kw"
+    ],
+    "realtime": [
+      "charge_load_kw",
+      "veh_count",
+      "charging_veh_count",
+      "load_ratio",
+      "online_pile_count"
+    ],
+    "forecast": [
+      "predicted_charge_load_kw",
+      "predicted_load_ratio",
+      "predicted_charging_veh_count"
+    ],
+    "definitions": [
+      {
+        "key": "charge_load_kw",
+        "label": "充电负荷",
+        "unit": "kW",
+        "description": "窗口平均功率"
+      }
+    ]
+  },
+  "GET /history/overview": {
+    "date": "2026-09-07",
+    "slot": 73,
+    "district": null,
+    "kpis": [
+      {
+        "key": "energy_kwh",
+        "label": "日充电量",
+        "value": 2465487.45,
+        "unit": "kWh",
+        "quality": "ok",
+        "formula": "SUM(charge_load_kw) × 0.25",
+        "conversion": "15 分钟等于 0.25 小时",
+        "source_table": "cpw_app.ads_kpi"
+      }
+    ],
+    "slot_metrics": {
+      "charge_load_kw": {
+        "value": 170906,
+        "unit": "kW",
+        "quality": "ok"
+      },
+      "veh_count": {
+        "value": 400000,
+        "unit": "辆",
+        "quality": "ok"
+      },
+      "charging_veh_count": {
+        "value": 15000,
+        "unit": "辆",
+        "quality": "ok"
+      }
+    },
+    "district_count": 16,
+    "street_count": 226,
+    "grids_with_pile": 5000
+  },
+  "GET /history/heatmap": {
+    "date": "2026-09-07",
+    "slot": 73,
+    "metric": "charge_load_kw",
+    "unit": "kW",
+    "mode": "grid",
+    "aggregation": "grid_center",
+    "color_domain": {
+      "min": 0,
+      "max": 300,
+      "method": "p99_sqrt"
+    },
+    "points": [
+      {
+        "grid_id": "125_120",
+        "lng": 121.516325,
+        "lat": 31.324477,
+        "district": "杨浦区",
+        "street": "长海路街道",
+        "value": 138.8,
+        "unit": "kW",
+        "quality": "ok"
+      }
+    ],
+    "returned_count": 1,
+    "total_count": 5000
+  },
+  "GET /history/rankings": {
+    "date": "2026-09-07",
+    "kind": "street",
+    "metric": "energy_kwh",
+    "unit": "kWh",
+    "items": [
+      {
+        "rank": 1,
+        "id": "长海路街道",
+        "name": "长海路街道",
+        "district": "杨浦区",
+        "value": 35000,
+        "unit": "kWh",
+        "quality": "ok"
+      }
+    ]
+  },
+  "GET /history/daily-trend": {
+    "scope": "city",
+    "scope_id": null,
+    "points": [
+      {
+        "date": "2026-09-07",
+        "energy_kwh": 2465487.45,
+        "peak_load_kw": 204550.6,
+        "load_ratio": 0.014315,
+        "quality": "ok"
+      }
+    ]
+  },
+  "GET /history/pile-structure": {
+    "date": "2026-09-07",
+    "groups": [
+      {
+        "group_key": "ac",
+        "pile_types": [
+          "ac"
+        ],
+        "pile_count": 23772,
+        "count_share": 0.4192,
+        "capacity_kw": 166404,
+        "capacity_share": 0.02319
+      }
+    ]
+  },
+  "GET /history/supply": {
+    "date": "2026-09-07",
+    "kind": "gap",
+    "formula": "0.45D + 0.25(100-S) + 0.30P",
+    "scope_note": "车流替代充电车，避免无桩格得分恒定",
+    "items": [
+      {
+        "grid_id": "125_120",
+        "lng": 121.516325,
+        "lat": 31.324477,
+        "district": "杨浦区",
+        "street": "长海路街道",
+        "score": 37,
+        "unit": "score",
+        "demand_score": 60,
+        "supply_score": 100,
+        "pressure_score": 33.3333,
+        "pile_count": 10,
+        "quality": "ok"
+      }
+    ]
+  },
+  "GET /history/timeseries": {
+    "date": "2026-09-07",
+    "scope": "grid",
+    "scope_id": "125_120",
+    "metric": "charge_load_kw",
+    "unit": "kW",
+    "points": [
+      {
+        "slot": 73,
+        "time_label": "18:00",
+        "value": 138.8,
+        "quality": "ok"
+      }
+    ]
+  },
+  "GET /history/grid/{grid_id}": {
+    "date": "2026-09-07",
+    "grid": {
+      "grid_id": "125_120",
+      "lng": 121.516325,
+      "lat": 31.324477,
+      "district": "杨浦区",
+      "street": "长海路街道",
+      "slot": 73
+    },
+    "metrics": [
+      {
+        "key": "energy_kwh",
+        "label": "日充电量",
+        "value": 2400,
+        "unit": "kWh",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "avg_charge_load_kw",
+        "label": "日均功率",
+        "value": 100,
+        "unit": "kW",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "capacity_kw",
+        "label": "装机容量",
+        "value": 100,
+        "unit": "kW",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "load_ratio",
+        "label": "平均负载率",
+        "value": 1,
+        "unit": "ratio",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "pile_count",
+        "label": "充电桩",
+        "value": 10,
+        "unit": "根",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "avg_veh_count",
+        "label": "日均车流",
+        "value": 50,
+        "unit": "辆",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "avg_charging_veh_count",
+        "label": "日均充电车",
+        "value": 5,
+        "unit": "辆",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      },
+      {
+        "key": "vehicle_pile_ratio",
+        "label": "车桩比",
+        "value": 5,
+        "unit": "辆/根",
+        "quality": "ok",
+        "source_table": "cpw_app.ads_grid_heatmap"
+      }
+    ],
+    "slot_metrics": {
+      "charge_load_kw": {
+        "value": 138.8,
+        "unit": "kW",
+        "quality": "ok"
+      }
+    }
+  },
+  "GET /history/quality": {
+    "date": "2026-09-07",
+    "items": [
+      {
+        "key": "outage_missing_rate_piled",
+        "label": "有桩网格故障窗口缺测率",
+        "value": 0.17531666666666668,
+        "unit": "ratio",
+        "numerator": 10519,
+        "denominator": 60000,
+        "quality": "ok",
+        "source_table": "cpw_app.ads_quality",
+        "note": "网侧未收到记录，slot 69–80"
+      }
+    ],
+    "pending_verification": [],
+    "definitions": {
+      "missing": "缺测",
+      "zero": "有效零值"
+    }
+  },
+  "GET /realtime/overview": {
+    "date": "2026-09-07",
+    "window": {
+      "start": "2026-09-07T17:00:00+08:00",
+      "end": "2026-09-07T17:15:00+08:00",
+      "slot": 69,
+      "phase": "final"
+    },
+    "connection": {
+      "state": "running",
+      "last_update": "2026-09-07T18:00:00+08:00",
+      "stale_seconds": 2,
+      "message": "流处理正常"
+    },
+    "metrics": {
+      "charge_load_kw": {
+        "value": 174246,
+        "unit": "kW",
+        "quality": "ok"
+      },
+      "veh_count": {
+        "value": 362296,
+        "unit": "辆",
+        "quality": "ok"
+      },
+      "charging_veh_count": {
+        "value": 14495,
+        "unit": "辆",
+        "quality": "ok"
+      },
+      "online_pile_count": {
+        "value": null,
+        "unit": "根",
+        "quality": "missing"
+      },
+      "alert_count": {
+        "value": 5,
+        "unit": "条",
+        "quality": "ok"
+      }
+    },
+    "comparison": [
+      {
+        "metric": "charge_load_kw",
+        "realtime_value": 174246,
+        "offline_value": 174246,
+        "difference": 0,
+        "unit": "kW"
+      }
+    ]
+  },
+  "GET /realtime/heatmap": {
+    "date": "2026-09-07",
+    "slot": 73,
+    "metric": "charge_load_kw",
+    "unit": "kW",
+    "mode": "grid",
+    "aggregation": "grid_center",
+    "color_domain": {
+      "min": 0,
+      "max": 300,
+      "method": "p99_sqrt"
+    },
+    "points": [
+      {
+        "grid_id": "125_120",
+        "lng": 121.516325,
+        "lat": 31.324477,
+        "district": "杨浦区",
+        "street": "长海路街道",
+        "value": 138.8,
+        "unit": "kW",
+        "quality": "ok"
+      }
+    ],
+    "returned_count": 1,
+    "total_count": 5000,
+    "window": {
+      "start": "2026-09-07T18:00:00+08:00",
+      "end": "2026-09-07T18:15:00+08:00",
+      "slot": 73,
+      "phase": "provisional"
+    },
+    "connection": {
+      "state": "running",
+      "last_update": "2026-09-07T18:00:00+08:00",
+      "stale_seconds": 2,
+      "message": "流处理正常"
+    }
+  },
+  "GET /realtime/timeseries": {
+    "metric": "charge_load_kw",
+    "unit": "kW",
+    "scope": "city",
+    "scope_id": null,
+    "points": [
+      {
+        "start": "2026-09-07T17:00:00+08:00",
+        "end": "2026-09-07T17:15:00+08:00",
+        "slot": 69,
+        "phase": "final",
+        "value": 174246,
+        "quality": "ok"
+      }
+    ]
+  },
+  "GET /realtime/alerts": {
+    "items": [
+      {
+        "alert_id": "r-69",
+        "rule_id": "R-MISSING",
+        "level": "p1",
+        "title": "缺测告警",
+        "message": "有桩格缺测率超过阈值",
+        "grid_id": null,
+        "district": null,
+        "street": null,
+        "window_start": "2026-09-07T17:00:00+08:00",
+        "window_end": "2026-09-07T17:15:00+08:00",
+        "value": 0.1784,
+        "threshold": 0.05,
+        "unit": "ratio",
+        "state": "open",
+        "created_at": "2026-09-07T17:16:00+08:00"
+      }
+    ],
+    "total": 1
+  },
+  "POST /realtime/alerts/{alert_id}/ack": {
+    "alert_id": "r-69",
+    "rule_id": "R-MISSING",
+    "level": "p1",
+    "title": "缺测告警",
+    "message": "有桩格缺测率超过阈值",
+    "grid_id": null,
+    "district": null,
+    "street": null,
+    "window_start": "2026-09-07T17:00:00+08:00",
+    "window_end": "2026-09-07T17:15:00+08:00",
+    "value": 0.1784,
+    "threshold": 0.05,
+    "unit": "ratio",
+    "state": "acknowledged",
+    "created_at": "2026-09-07T17:16:00+08:00",
+    "acknowledged_by": "operator"
+  },
+  "GET /realtime/rules": {
+    "rules": [
+      {
+        "rule_id": "R-MISSING",
+        "level": "p1",
+        "enabled": true,
+        "threshold": 0.05,
+        "unit": "ratio",
+        "comparison": ">",
+        "description": "有桩格网侧缺测率",
+        "adjustable": true
+      }
+    ]
+  },
+  "PUT /realtime/rules/{rule_id}": {
+    "rule_id": "R-MISSING",
+    "level": "p1",
+    "enabled": true,
+    "threshold": 0.25,
+    "unit": "ratio",
+    "comparison": ">",
+    "description": "有桩格网侧缺测率",
+    "adjustable": true
+  },
+  "GET /forecast/overview": {
+    "date": "2026-09-07",
+    "slot": 72,
+    "model_name": "grid_slot_mean",
+    "placeholder": false,
+    "horizon_slots": 1,
+    "lookahead_slots": 4,
+    "metrics": {
+      "wape": 0.57,
+      "mae_kw": 12,
+      "rmse_kw": 32,
+      "baseline_wape": 0.57,
+      "valid_count": 430000
+    },
+    "evaluation_scope": "当日有效网格时段配对，示例",
+    "warnings": [
+      {
+        "target_date": "2026-09-07",
+        "target_slot": 73,
+        "risk": "overload",
+        "quality": "ok",
+        "model_name": "grid_slot_mean",
+        "placeholder": false
+      },
+      {
+        "target_date": "2026-09-07",
+        "target_slot": 74,
+        "risk": "queue",
+        "quality": "ok",
+        "model_name": "grid_slot_mean",
+        "placeholder": false
+      },
+      {
+        "target_date": "2026-09-07",
+        "target_slot": 75,
+        "risk": "normal",
+        "quality": "ok",
+        "model_name": "grid_slot_mean",
+        "placeholder": false
+      },
+      {
+        "target_date": "2026-09-07",
+        "target_slot": 76,
+        "risk": "missing",
+        "quality": "missing",
+        "model_name": "grid_slot_mean",
+        "placeholder": false
+      }
+    ]
+  },
+  "GET /forecast/series": {
+    "date": "2026-09-07",
+    "scope": "grid",
+    "scope_id": "125_120",
+    "model_name": "grid_slot_mean",
+    "placeholder": false,
+    "band_method": "同粒度验证残差 P05 至 P95",
+    "points": [
+      {
+        "slot": 73,
+        "actual_kw": 138.8,
+        "predicted_kw": 130,
+        "lower_kw": 90,
+        "upper_kw": 180,
+        "quality": "ok"
+      }
+    ]
+  },
+  "GET /forecast/heatmap": {
+    "date": "2026-09-07",
+    "slot": 73,
+    "metric": "predicted_charge_load_kw",
+    "unit": "kW",
+    "mode": "grid",
+    "aggregation": "grid_center",
+    "color_domain": {
+      "min": 0,
+      "max": 300,
+      "method": "p99_sqrt"
+    },
+    "points": [
+      {
+        "grid_id": "125_120",
+        "lng": 121.516325,
+        "lat": 31.324477,
+        "district": "杨浦区",
+        "street": "长海路街道",
+        "value": 130,
+        "unit": "kW",
+        "quality": "ok"
+      }
+    ],
+    "returned_count": 1,
+    "total_count": 5000,
+    "target_slot": 73,
+    "model_name": "grid_slot_mean",
+    "placeholder": false
+  },
+  "GET /forecast/grid/{grid_id}": {
+    "grid_id": "125_120",
+    "lng": 121.516325,
+    "lat": 31.324477,
+    "district": "杨浦区",
+    "street": "长海路街道",
+    "date": "2026-09-07",
+    "target_slot": 73,
+    "issued_at": "2026-09-07T17:45:00+08:00",
+    "model_name": "grid_slot_mean",
+    "placeholder": false,
+    "predicted_charge_load_kw": 130,
+    "capacity_kw": 100,
+    "predicted_charging_veh_count": 5,
+    "pile_count": 10,
+    "overload_threshold": 0.9,
+    "queue_threshold": 0.8,
+    "risk": "overload",
+    "quality": "ok"
+  },
+  "GET /forecast/alerts": {
+    "items": [
+      {
+        "alert_id": "f-73",
+        "rule_id": "F-OVERLOAD",
+        "level": "p0",
+        "grid_id": "125_120",
+        "lng": 121.516325,
+        "lat": 31.324477,
+        "district": "杨浦区",
+        "street": "长海路街道",
+        "target_date": "2026-09-07",
+        "target_slot": 73,
+        "predicted_value": 130,
+        "threshold": 90,
+        "unit": "kW",
+        "message": "预测负荷高于容量的 90%",
+        "state": "open",
+        "model_name": "grid_slot_mean",
+        "placeholder": false
+      }
+    ],
+    "total": 1
+  },
+  "POST /forecast/alerts/{alert_id}/ack": {
+    "alert_id": "f-73",
+    "rule_id": "F-OVERLOAD",
+    "level": "p0",
+    "grid_id": "125_120",
+    "lng": 121.516325,
+    "lat": 31.324477,
+    "district": "杨浦区",
+    "street": "长海路街道",
+    "target_date": "2026-09-07",
+    "target_slot": 73,
+    "predicted_value": 130,
+    "threshold": 90,
+    "unit": "kW",
+    "message": "预测负荷高于容量的 90%",
+    "state": "acknowledged",
+    "model_name": "grid_slot_mean",
+    "placeholder": false,
+    "acknowledged_by": "operator"
+  },
+  "GET /forecast/rules": {
+    "rules": [
+      {
+        "rule_id": "F-OVERLOAD",
+        "level": "p0",
+        "enabled": true,
+        "threshold": 0.9,
+        "unit": "ratio",
+        "comparison": ">",
+        "description": "预测功率与额定容量之比",
+        "adjustable": true
+      },
+      {
+        "rule_id": "F-QUEUE",
+        "level": "p1",
+        "enabled": true,
+        "threshold": 0.8,
+        "unit": "ratio",
+        "comparison": ">",
+        "description": "预测充电车数与桩数之比",
+        "adjustable": true
+      }
+    ]
+  },
+  "PUT /forecast/rules/{rule_id}": {
+    "rule_id": "F-OVERLOAD",
+    "level": "p0",
+    "enabled": true,
+    "threshold": 0.85,
+    "unit": "ratio",
+    "comparison": ">",
+    "description": "预测功率与额定容量之比",
+    "adjustable": true
+  },
+  "POST /chat/turn": {
+    "session_id": "demo-1",
+    "turn_id": "t1",
+    "intent": "time",
+    "answer": "该网格在 18:00 的充电负荷为 138.8 kW。",
+    "chart_type": "single",
+    "chart": {
+      "title": "18:00 网格负荷",
+      "unit": "kW",
+      "rows": [
+        {
+          "label": "125_120",
+          "value": 138.8
+        }
+      ]
+    },
+    "sources": [
+      {
+        "name": "cpw_app.dws_panel",
+        "source_type": "mysql",
+        "data_time": "2026-09-07T18:00:00+08:00",
+        "mode": "mock"
+      }
+    ],
+    "plan": [
+      {
+        "step": 1,
+        "tool": "hive_query",
+        "status": "ok",
+        "summary": "查询指定网格的分时负荷"
+      }
+    ],
+    "trace": [
+      {
+        "step": 1,
+        "tool": "hive_query",
+        "strategy": "template",
+        "status": "ok",
+        "elapsed_ms": 12,
+        "row_count": 1,
+        "source": "cpw_app.dws_panel",
+        "summary": "命中一条记录"
+      }
+    ],
+    "link": {
+      "page": "history",
+      "date": "2026-09-07",
+      "focus": "杨浦区",
+      "street": "长海路街道",
+      "grid_id": "125_120",
+      "slot": 73,
+      "metric": "charge_load_kw"
+    },
+    "sql": "SELECT charge_load_kw FROM cpw_app.dws_panel WHERE grid_id='125_120' AND date='2026-09-07' AND slot=73 LIMIT 1",
+    "follow_up_questions": [
+      "这个网格下一时段有风险吗？"
+    ]
+  }
+}

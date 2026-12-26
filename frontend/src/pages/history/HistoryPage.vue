@@ -1,106 +1,499 @@
+<script setup lang="ts">
+import { computed, ref, watch, onUnmounted } from 'vue';
+import { request } from '@/api/request';
+import { format, timeLabel, type Card, type Detail } from '@/api/models';
+import ShanghaiMap from '@/components/map/ShanghaiMap.vue';
+import TrendChart from '@/components/charts/TrendChart.vue';
+import Icon from '@/components/layout/Icon.vue';
+import WindowPanel from './WindowPanel.vue';
+import ForecastPanel from './ForecastPanel.vue';
+import { useHistory } from './useHistory';
+const expanded = ref(false);
+function closeMap(e: KeyboardEvent) {
+  if (e.key === 'Escape') expanded.value = false;
+}
+window.addEventListener('keydown', closeMap);
+onUnmounted(() => window.removeEventListener('keydown', closeMap));
+const props = withDefaults(defineProps<{ live?: boolean }>(), { live: false });
+const {
+  s,
+  stream,
+  date,
+  slot,
+  district,
+  street,
+  grid,
+  mode,
+  metric,
+  playing,
+  error,
+  retry,
+  options,
+  heat,
+  detail,
+  scaleMax,
+  setSlot,
+  locate,
+  clearGrid,
+  pickDistrict,
+  pickStreet,
+  openSupply,
+  overview,
+  source,
+  districts,
+  streets,
+  piles,
+  supply,
+  supplyKind,
+  quality,
+  load,
+  cars,
+} = useHistory(!!props.live);
+const kpis = computed(() =>
+  Object.fromEntries(
+    [...(overview.value?.kpis || []), ...(quality.value?.items || [])].map((k) => [k.key, k]),
+  ),
+);
+const scope = computed(() => street.value || district.value || '全市');
+const gridData = computed(() =>
+  grid.value ? heat.value?.points.find((g) => g.grid_id === grid.value) : undefined,
+);
+const pileLabels: Record<string, string> = { ac: '交流', dc: '直流', v2g: 'V2G', unlimited: '不限档' };
+const groupColors = ['#0b7c77', '#637fa0', '#8971a4', '#b06932'];
+const fields = ['count_share', 'capacity_share'] as const;
+const question = '网格 125_120 在 18 点的充电负荷是多少？';
+const explain = ref(''),
+  outage = computed(() => date.value === '2026-09-07');
+const frame = computed(() => stream.data?.window);
+const urlDate = computed(() => date.value + '　' + (slot.value ? timeLabel(slot.value) : '全天快照'));
+const state = computed(() =>
+  stream.stale
+    ? '断流'
+    : !frame.value
+      ? '等待数据'
+      : stream.slot
+        ? '窗口回看'
+        : s.mockEnabled
+          ? '本地回放'
+          : stream.source.startsWith('回放')
+            ? '链路回放'
+            : '运行中',
+);
+function stat(key: string, label: string, icon: string, extra: string, formula = '') {
+  const actual =
+    props.live &&
+    ['charge_load_kw', 'online_pile_count', 'charging_veh_count', 'veh_count', 'alert_count'].includes(key)
+      ? stream.data?.metrics[key]
+      : undefined;
+  const daily = kpis.value[key] as Card | undefined;
+  return {
+    key,
+    label,
+    icon,
+    extra,
+    value: actual ? actual.value : daily?.value,
+    unit: actual?.unit || daily?.unit || '',
+    formula: formula || daily?.formula,
+    source: actual ? stream.source : daily?.source_table,
+    conversion: daily?.conversion,
+  };
+}
+function number(key: string) {
+  const k = kpis.value[key];
+  return format(k?.value, k?.unit, 0);
+}
+const cards = computed(() => {
+  const common = [
+    stat('grid_count', '网格总数', 'grid', '有桩网格 ' + number('grid_with_pile_count')),
+    stat('pile_count', '充电桩总数', 'plug', '正常桩 ' + number('normal_pile_count')),
+    stat('capacity_kw', '额定容量', 'bolt', '正常桩 ' + number('normal_capacity_kw') + ' kW'),
+    stat('energy_kwh', '日充电量', 'forecast', '全天累计 · 96 时段'),
+    stat('load_ratio', '日均负载率', 'realtime', '峰值 ' + number('peak_load_ratio')),
+    stat(
+      'outage_missing_rate_piled',
+      '有桩网格缺测率',
+      'alert',
+      outage.value ? '占全量 ' + number('outage_missing_rate_all') : '当日无指定故障窗口',
+    ),
+  ];
+  if (!props.live) {
+    const current = overview.value?.slot_metrics?.charge_load_kw;
+    const power = stat(
+      slot.value ? 'charge_load_kw' : 'avg_charge_load_kw',
+      slot.value ? '时段负荷' : '日均功率',
+      'realtime',
+      slot.value ? timeLabel(slot.value) : '已观测电量 ÷ 24 h',
+      slot.value ? '该时段网侧功率总和' : '日充电量 ÷ 24 h',
+    );
+    return [
+      ...common.slice(0, 4),
+      {
+        ...power,
+        source: source.value,
+        value: slot.value
+          ? current?.value
+          : kpis.value.energy_kwh?.value != null
+            ? kpis.value.energy_kwh.value / 24
+            : null,
+        unit: 'kW',
+      },
+      ...common.slice(4),
+    ];
+  }
+  return [
+    stat(
+      'charge_load_kw',
+      '全市充电负荷',
+      'realtime',
+      frame.value ? timeLabel(frame.value.slot) + ' – ' + frame.value.end.slice(11, 16) : '等待窗口',
+      '各网格窗口平均功率求和',
+    ),
+    stat('online_pile_count', '在线桩数', 'plug', '按上报桩型估算', '按上报网格及桩型的总桩数末值求和'),
+    stat('charging_veh_count', '充电车辆', 'bolt', '有桩网格 · 当前窗口', '当前窗口充电车辆数求和'),
+    stat('veh_count', '车流量', 'car', '有桩网格 · 当前窗口', '当前窗口各车型车辆数去重后求和'),
+    common[3],
+    common[4],
+    stat(
+      'alert_count',
+      '窗口告警',
+      'bell',
+      '待处理 ' + (stream.status === 'open' ? format(stream.alerts.total) : '见告警列表'),
+      '该窗口命中规则的告警总数',
+    ),
+  ];
+});
+function chooseDistrict(name: string) {
+  pickDistrict(name === district.value ? '' : name);
+}
+function setMode(m: 'grid' | 'district') {
+  if (m === 'district') clearGrid();
+  mode.value = m;
+}
+function setMetric(key: string) {
+  if (options.value.some((o) => o.key === key)) metric.value = key;
+}
+const query = ref(''),
+  lookupError = ref('');
+let lookupId = 0;
+watch([date, slot, query], () => {
+  lookupId++;
+  lookupError.value = '';
+});
+async function findGrid() {
+  const id = query.value.trim(),
+    ticket = ++lookupId;
+  lookupError.value = '';
+  if (!/^\d+_\d+$/.test(id)) {
+    lookupError.value = '请输入网格编号，例如 125_120';
+    return;
+  }
+  playing.value = false;
+  const hit = heat.value?.points.find((p) => p.grid_id === id);
+  if (hit) {
+    locate(hit);
+    return;
+  }
+  try {
+    const { data } = await request<Detail>('/history/grid/' + id, { date: date.value, slot: 0 });
+    if (ticket !== lookupId) return;
+    const pileCount = data.metrics.find((v) => v.key === 'pile_count')?.value;
+    if (pileCount === 0) openSupply({ ...data.grid, pile_count: 0 });
+    else locate(data.grid);
+  } catch (e) {
+    if (ticket === lookupId) lookupError.value = (e as Error).message;
+  }
+}
+const slide = ref<number | null>(null);
+function commit() {
+  if (slide.value != null) {
+    setSlot(slide.value);
+    slide.value = null;
+  }
+}
+</script>
 <template>
-  <div class="viewport-shell">
-    <div class="stage-1920" :style="stageStyle">
-      <NavBar />
-
-      <section class="zone-kpi">
-        历史 KPI 条（`/api/v1/history/overview` · 六组带公式/换算/来源表浮层指标卡）
-      </section>
-
-      <main class="zone-body">
-        <aside class="panel">左栏：16 区排名 (`/rankings`) / 桩型双堆叠 (`/pile-structure`) / 问数入口卡</aside>
-        <section class="panel map-main">
-          中央共享热力地图（`/api/v1/history/heatmap` · 28,110 中心点 + p99_sqrt 色带 + 零值/缺测区分）
-          <div v-if="store.focusDistrict || store.selectedGridId" class="focus-hint">
-            当前定位：{{ store.focusDistrict || '全市' }} {{ store.focusStreet }} {{ store.selectedGridId }}
+  <main class="history" :class="{ realtime: live }" @click="explain = ''">
+    <div v-if="error || (live && stream.error)" class="failure" role="alert">
+      <span>{{ error || stream.error }}</span><button @click="retry">重试</button>
+    </div>
+    <section class="kpis quick">
+      <article
+        v-for="c in cards"
+        :key="c.key"
+        class="panel stat"
+        :class="{ warn: c.icon === 'alert' || c.icon === 'bell', active: metric === c.key }"
+      >
+        <button class="kpi-main" :disabled="!options.some((o) => o.key === c.key)" @click="setMetric(c.key)">
+          <span class="kpi-label"><Icon :name="c.icon" :size="18" />{{ c.label }}</span>
+          <span class="number"
+            >{{ format(c.value, c.unit, c.key === 'charge_load_kw' ? 1 : 0) }}
+            <small>{{ c.unit === 'ratio' ? '' : c.unit }}</small></span
+          >
+          <small>{{ c.extra }}</small>
+        </button>
+        <button
+          class="help"
+          :aria-label="'查看' + c.label + '口径'"
+          @click.stop="explain = explain === c.key ? '' : c.key"
+        >
+          ?
+        </button>
+        <div v-if="explain === c.key" class="tip">{{ c.formula }} {{ c.conversion }}<br />{{ c.source }}</div>
+      </article>
+    </section>
+    <div class="middle">
+      <aside class="left">
+        <section class="panel box ranking">
+          <div class="panel-title">
+            <h2>行政区日充电量</h2>
+            <small>kWh</small>
+          </div>
+          <button
+            v-for="(d, i) in districts?.items"
+            :key="d.name"
+            class="rank"
+            :class="{ active: district === d.name }"
+            @click="chooseDistrict(d.name)"
+          >
+            <i>{{ String(i + 1).padStart(2, '0') }}</i><span>{{ d.name }}</span>
+            <span class="track"
+              ><b :style="{ width: (100 * (d.value || 0)) / (districts?.items[0].value || 1) + '%' }"
+            /></span>
+            <strong>{{ format(d.value, '', 0) }}</strong>
+          </button>
+        </section>
+        <section class="panel box structure">
+          <div class="panel-title">
+            <h2>桩型结构</h2>
+            <small>全市占比</small>
+          </div>
+          <div class="row legend">
+            <span v-for="(group, i) in piles?.groups" :key="group.group_key"
+              ><i :style="{ color: groupColors[i] }" /> {{ pileLabels[group.group_key] }}</span
+            >
+          </div>
+          <div class="row" v-for="field in fields" :key="field">
+            <small>{{ field === 'count_share' ? '数量' : '容量' }}</small>
+            <div class="stack">
+              <span
+                v-for="(group, i) in piles?.groups"
+                :key="group.group_key"
+                :style="{ width: group[field] * 100 + '%', background: groupColors[i] }"
+                :title="pileLabels[group.group_key] + ' ' + format(group[field], 'ratio')"
+                >{{ group[field] > 0.13 ? (100 * group[field]).toFixed(1) + '%' : '' }}</span
+              >
+            </div>
           </div>
         </section>
-        <aside class="panel">右栏：街道 Top10 / 供需匹配 (`/supply`) / 数据质量 (`/quality`)</aside>
-      </main>
-
-      <footer class="zone-bottom">
-        底部时间轴（slot 0~96，18:00=slot 73）+ 日内 96 点双轴曲线（`/api/v1/history/timeseries` · 标红 slot 69–80）
-      </footer>
+        <RouterLink class="panel ask" :to="{ path: '/chat', query: { q: s.lastQuestion || question } }">
+          <Icon name="chat" :size="27" />
+          <div>
+            <b>智能问数</b><small>{{ s.lastQuestion || question }}</small>
+          </div>
+          <Icon name="forward" :size="21" />
+        </RouterLink>
+      </aside>
+      <section class="panel geo" :class="{ expanded }">
+        <div class="map-head panel-title">
+          <div class="map-title">
+            <h2>{{ live ? '实时充电分布' : '充电空间分布' }}</h2>
+            <small>{{ format(heat?.points.length) }} {{ mode === 'grid' ? '个网格' : '个行政区' }}</small>
+          </div>
+          <button class="scope" @click="pickDistrict('')">{{ scope }}{{ district ? ' ×' : '' }}</button>
+          <form class="grid-search" @submit.prevent="findGrid">
+            <input
+              v-model="query"
+              type="search"
+              aria-label="网格编号"
+              maxlength="12"
+              placeholder="查网格 125_120"
+            />
+            <button title="定位网格" aria-label="定位网格"><Icon name="search" :size="17" /></button>
+            <div class="lookup" role="alert" v-if="lookupError">{{ lookupError }}</div>
+          </form>
+          <div class="segment">
+            <button :class="{ active: mode === 'grid' }" @click="setMode('grid')">网格</button
+            ><button :class="{ active: mode === 'district' }" @click="setMode('district')">区划</button>
+          </div>
+          <select :aria-label="live ? '实时地图指标' : '地图指标'" v-model="metric">
+            <option v-for="item in options" :key="item.key" :value="item.key">{{ item.label }}</option>
+          </select>
+          <button
+            type="button"
+            class="expand-map"
+            :aria-label="expanded ? '收起地图' : '展开地图'"
+            :title="expanded ? '收起地图 (Esc)' : '展开地图'"
+            @click="expanded = !expanded"
+          >
+            <Icon :name="expanded ? 'shrink' : 'expand'" :size="18" />
+          </button>
+        </div>
+        <div class="frame" :class="{ stale: live && stream.stale }">
+          <ShanghaiMap
+            :heat="heat"
+            :selected="gridData || detail?.grid"
+            :district="district"
+            :street="street"
+            :scale-max="scaleMax"
+            @district="chooseDistrict"
+            @grid="locate"
+          />
+          <div class="map-info"><i />{{ urlDate }} · {{ live ? state : source }}</div>
+          <section class="detail location" v-if="grid">
+            <div class="row">
+              <b>网格 {{ grid }}</b
+              ><button aria-label="清除定位" @click="clearGrid"><Icon name="close" :size="17" /></button>
+            </div>
+            <p>
+              {{ gridData?.district || detail?.grid.district }} ·
+              {{ gridData?.street || detail?.grid.street }}
+            </p>
+            <div class="row highlight" v-if="gridData">
+              <span>{{ options.find((o) => o.key === metric)?.label }}</span>
+              <b
+                >{{
+                  gridData.value == null
+                    ? gridData.quality === 'undefined'
+                      ? '无定义'
+                      : '缺测'
+                    : format(gridData.value, gridData.unit)
+                }}
+                {{ gridData.unit === 'ratio' ? '' : gridData.unit }}</b
+              >
+            </div>
+            <div v-for="v in detail?.metrics" :key="v.key" class="row">
+              <span>{{ v.label }}</span><b
+                >{{ format(v.value, v.unit) }} {{ v.unit === 'ratio' ? '' : v.unit }}</b
+              >
+            </div>
+            <small v-if="!detail">{{ error ? '当前数据不可用' : '读取中…' }}</small>
+            <RouterLink
+              v-if="live"
+              :to="{ path: '/history', query: { date, slot, focus: district, street, grid, metric } }"
+              >历史详情 ↗</RouterLink
+            >
+          </section>
+        </div>
+      </section>
+      <aside class="right">
+        <section class="panel box ranking streets">
+          <div class="panel-title">
+            <h2>街道日充电量 TOP 10</h2>
+            <small>{{ district || '全市' }} · kWh</small>
+          </div>
+          <button
+            class="rank"
+            v-for="(d, i) in streets?.items"
+            :key="d.name"
+            :class="{ active: street === d.name }"
+            @click="pickStreet(street === d.name ? '' : d.name, d.district)"
+          >
+            <i>{{ String(i + 1).padStart(2, '0') }}</i><span>{{ d.name }}</span>
+            <span class="track"
+              ><b :style="{ width: (100 * (d.value || 0)) / (streets?.items[0].value || 1) + '%' }"
+            /></span>
+            <strong>{{ format(d.value, '', 0) }}</strong>
+          </button>
+        </section>
+        <section class="panel box match">
+          <div class="panel-title">
+            <h2>供需匹配 <small>TOP 50</small></h2>
+            <div class="segment">
+              <button :class="{ active: supplyKind === 'gap' }" @click="supplyKind = 'gap'">缺口</button
+              ><button :class="{ active: supplyKind === 'idle' }" @click="supplyKind = 'idle'">闲置</button>
+            </div>
+            <button class="why" @click.stop="explain = explain === 'supply' ? '' : 'supply'">口径 ?</button>
+          </div>
+          <div v-if="explain === 'supply'" class="tip">
+            {{ supply?.formula }}<br />{{ supply?.scope_note }}
+          </div>
+          <div class="supply-row">
+            <small>网格编号</small><small>行政区</small><small>桩数</small><small>得分</small>
+          </div>
+          <div class="candidates" :key="supplyKind">
+            <button
+              v-for="item in supply?.items"
+              :key="item.grid_id"
+              class="supply-row"
+              :title="item.street + ' · 点击定位'"
+              @click="openSupply(item)"
+            >
+              <b>{{ item.grid_id }}</b><span>{{ item.district }}</span
+              ><span>{{ item.pile_count }}</span
+              ><strong>{{ format(item.score, '', 2) }}</strong>
+            </button>
+          </div>
+        </section>
+        <section class="panel box quality">
+          <div class="panel-title">
+            <h2>数据质量与口径</h2>
+            <small :class="{ warn: outage }">{{ outage ? '17:00–20:00 故障' : '全天监测' }}</small>
+          </div>
+          <div class="row">
+            <span>故障窗口全量缺测率</span><b>{{ number('outage_missing_rate_all_observed') }}</b>
+          </div>
+          <small>缺测不补零 · 容量含全部状态的桩</small>
+        </section>
+      </aside>
     </div>
-  </div>
+    <div class="timeline panel">
+      <button @click="playing = !playing" :aria-label="playing ? '暂停' : '播放'">
+        {{ playing ? 'Ⅱ' : '▶' }}
+      </button>
+      <button :class="{ active: !slot }" @click="setSlot(0)">全天</button>
+      <time>{{ date }}</time>
+      <input
+        type="range"
+        @pointerdown="playing = false"
+        min="0"
+        max="96"
+        :value="slide ?? slot"
+        aria-label="时段"
+        @input="slide = +($event.target as HTMLInputElement).value"
+        @change="commit"
+      />
+      <strong>{{ timeLabel(slide ?? slot) }}　{{ slide ?? slot }}/96</strong>
+      <button
+        v-if="live"
+        class="latest"
+        @click="
+          playing = false;
+          stream.go();
+        "
+        :disabled="!stream.slot && !playing"
+      >
+        回到最新
+      </button>
+      <button
+        class="reset"
+        @click="
+          pickDistrict('');
+          playing = false;
+          live ? stream.go() : setSlot(0);
+        "
+      >
+        重置
+      </button>
+    </div>
+    <footer class="bottom">
+      <section class="panel day-curve">
+        <div class="panel-title">
+          <h2>
+            日内曲线 <small>{{ scope }}</small>
+          </h2>
+          <div class="legend">
+            <i style="color: var(--accent)" /> 负荷　<i style="color: var(--blue)" /> 车流　<span
+              class="warn"
+              v-if="outage"
+              >故障窗口</span
+            >
+          </div>
+        </div>
+        <TrendChart :load="load" :cars="cars" :slot="slot" :outage="outage" @select="setSlot" />
+      </section>
+      <WindowPanel :live="live" :stream="stream" :mock="s.mockEnabled" />
+      <ForecastPanel :slot="slot" :date="date" />
+    </footer>
+  </main>
 </template>
-
-<script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
-import NavBar from '@/components/layout/NavBar.vue';
-import { useDashboardStore, type ScreenLinkQuery } from '@/stores/dashboard';
-
-const route = useRoute();
-const store = useDashboardStore();
-const scale = ref(1);
-
-function updateScale(): void {
-  scale.value = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
-}
-
-const stageStyle = computed(() => ({
-  transform: `scale(${scale.value})`,
-}));
-
-watch(
-  () => route.query,
-  (q) => {
-    store.applyQueryParams(q as ScreenLinkQuery);
-  },
-);
-
-onMounted(() => {
-  store.restoreOnce();
-  store.applyQueryParams(route.query as ScreenLinkQuery);
-  updateScale();
-  window.addEventListener('resize', updateScale);
-});
-
-onUnmounted(() => {
-  window.removeEventListener('resize', updateScale);
-});
-</script>
-
-<style scoped>
-.viewport-shell {
-  width: 100vw;
-  height: 100vh;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #0b1220;
-}
-
-.stage-1920 {
-  width: 1920px;
-  height: 1080px;
-  flex-shrink: 0;
-  transform-origin: center center;
-  display: grid;
-  grid-template-rows: 56px 88px 1fr 220px;
-  gap: 10px;
-  padding: 10px;
-}
-
-.zone-kpi,
-.zone-bottom,
-.panel {
-  background: #131f35;
-  border: 1px solid #243656;
-  border-radius: 6px;
-  padding: 12px 14px;
-}
-
-.zone-body {
-  display: grid;
-  grid-template-columns: 400px 1fr 400px;
-  gap: 10px;
-}
-
-.focus-hint {
-  margin-top: 12px;
-  color: #fbbf24;
-}
-</style>
+<style scoped src="./history.css"></style>

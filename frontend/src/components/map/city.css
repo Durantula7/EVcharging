@@ -1,0 +1,373 @@
+.city {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  user-select: none;
+  isolation: isolate;
+}
+.terrain,
+.leader {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.terrain {
+  touch-action: none;
+  cursor: grab;
+  transform-origin: 0 0;
+}
+.terrain:focus-visible {
+  outline: 2px solid #087c78;
+  outline-offset: -3px;
+}
+.terrain.pick {
+  cursor: pointer;
+}
+.terrain.dragging {
+  cursor: grabbing;
+  will-change: transform;
+}
+.tools {
+  position: absolute;
+  left: 16px;
+  top: 65px;
+  display: grid;
+  gap: 4px;
+  border-radius: 6px;
+  border: 1px solid #d2dcd7;
+  background: #fffefae6;
+  padding: 4px;
+}
+.tools button {
+  display: grid;
+  place-items: center;
+  font-size: 23px;
+  padding: 0;
+  width: 36px;
+  height: 36px;
+  color: #476360;
+}
+.tools button[aria-pressed='true'] {
+  color: #087c78;
+  background: #dcece7;
+}
+.tools svg {
+  width: 20px;
+}
+.guide-key,
+.hint,
+.hotspot {
+  position: absolute;
+  box-shadow: 0 8px 26px #263a3910;
+  background: #fffefaf5;
+  border: 1px solid #d4ddd8;
+  border-radius: 9px;
+}
+.guide-key {
+  right: 16px;
+  bottom: 15px;
+  padding: 10px 14px;
+  width: 185px;
+  color: #526c6a;
+  font-size: 14px;
+  cursor: help;
+}
+.guide-key b {
+  font-size: 15px;
+  color: #193939;
+}
+.guide-key > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ramp {
+  gap: 2px;
+  margin: 6px 0;
+}
+.ramp i {
+  height: 7px;
+  flex: 1;
+  border-radius: 1px;
+}
+.guide-key p {
+  margin-top: 5px;
+}
+.guide-key p i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: #afbfba;
+  margin-right: 6px;
+}
+.guide-key p i + i {
+  background: #6c7776;
+}
+.leader,
+.hint,
+.instructions {
+  pointer-events: none;
+}
+.hotspot {
+  pointer-events: auto;
+  color: #4b6361;
+  width: 182px;
+  padding: 9px 13px;
+  text-align: left;
+  border-color: #a9c5be;
+  font-size: 14px;
+}
+.hotspot:hover {
+  border-color: var(--accent);
+}
+.hotspot small {
+  font-size: 14px;
+  color: #526c6a;
+}
+.hotspot b {
+  display: block;
+  color: #096f6a;
+  font: 600 24px/1.26 Arial;
+}
+.hotspot em {
+  font: 15px Arial;
+  color: #698481;
+}
+.hint {
+  padding: 9px 14px;
+  line-height: 1.7;
+  max-width: 235px;
+  z-index: 4;
+  font-size: 15px;
+}
+.hint b {
+  color: #087c78;
+}
+.instructions {
+  position: absolute;
+  bottom: 15px;
+  left: 16px;
+  color: #607370;
+  font-size: 14px;
+
+  white-space: nowrap;
+}
+.scale-info {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  padding: 16px;
+  width: 226px;
+  background: #fffefbfc;
+  box-shadow: 0 12px 26px #22383219;
+  border: 1px solid #bfd1cb;
+  border-radius: 6px;
+}
+.scale-info strong {
+  display: block;
+  color: #243b38;
+  margin-bottom: 12px;
+}
+.scale-info div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  line-height: 1.75;
+}
+.scale-info div i {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+}
+.scale-info small {
+  display: block;
+  font-size: 13px;
+  margin-top: 8px;
+  line-height: 1.5;
+}
+.guide-key:hover .scale-info,
+.guide-key:focus .scale-info {
+  display: block;
+}
+.map-failure {
+  position: absolute;
+  inset: 40% 15%;
+  text-align: center;
+  color: #a34f2c;
+}
+
+.view-options,
+.depth-panel {
+  position: absolute;
+  z-index: 1;
+  border: 1px solid #d1dbd6;
+  background: #fffefaf5;
+  box-shadow: 0 6px 18px #1c3d3910;
+  border-radius: 8px;
+}
+.view-options {
+  top: 15px;
+  left: 128px;
+  padding: 3px;
+  display: flex;
+  gap: 2px;
+}
+.view-options button,
+.depth-options button {
+  color: #50716d;
+  font-size: 14px;
+  line-height: 20px;
+  padding: 6px 10px;
+}
+.view-options button[aria-pressed='true'],
+.depth-options button[aria-pressed='true'] {
+  background: #deefe9;
+  color: #076d68;
+}
+.depth-panel {
+  left: 16px;
+  bottom: 51px;
+  display: grid;
+  gap: 10px;
+  padding: 11px 12px;
+  width: 185px;
+}
+.depth-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid #d4dfda;
+  border-radius: 6px;
+}
+.depth-options button {
+  padding: 4px 6px;
+}
+.depth-panel label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 14px;
+  color: #47615c;
+}
+.depth-panel input {
+  accent-color: #087c78;
+  min-width: 0;
+  width: 67px;
+  cursor: ew-resize;
+}
+.depth-panel span {
+  color: #59726c;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.compass {
+  position: absolute;
+  left: 17px;
+  top: 305px;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .beacon {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: pulse 2.8s ease-out infinite;
+  }
+}
+@keyframes pulse {
+  from {
+    transform: scale(0.6);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+.city .guide-key {
+  background: #faf9f5df;
+  border: 0;
+  border-radius: 4px;
+  box-shadow: none;
+  padding: 9px 10px;
+}
+.city .guide-key .ramp {
+  border-radius: 1px;
+}
+.city .hotspot {
+  border: 0;
+  border-left: 2px solid #087c78;
+  border-radius: 0 6px 6px 0;
+  box-shadow: 0 5px 16px #2b444308;
+}
+.city .hotspot:hover {
+  background: #e8f4ef;
+}
+.city .hint {
+  color: #294943;
+}
+.city .guide-key p i {
+  background: #a8b7b2;
+}
+.city .guide-key p i + i {
+  background: #818987;
+}
+.city.compact .tools {
+  top: 52px;
+  left: 10px;
+  gap: 0;
+}
+.city.compact .tools button {
+  width: 29px;
+  height: 29px;
+  font-size: 19px;
+}
+.city.compact .guide-key {
+  right: 10px;
+  bottom: 10px;
+  width: 144px;
+  font-size: 12px;
+}
+.city.compact .guide-key b {
+  font-size: 13px;
+}
+.city.compact .view-options {
+  left: 100px;
+  top: 10px;
+}
+.city.compact .view-options button {
+  font-size: 12px;
+  padding: 3px 6px;
+}
+.city.compact .depth-panel {
+  left: 10px;
+  bottom: 12px;
+  width: 158px;
+  padding: 6px;
+  gap: 6px;
+}
+.city.compact .depth-panel label,
+.city.compact .depth-panel span {
+  font-size: 12px;
+}
+.city.compact .depth-panel input {
+  width: 52px;
+}
+.city.compact .compass {
+  top: 216px;
+  left: 10px;
+}
+@container (max-width:480px) {
+  .city .guide-key {
+    width: 125px;
+    font-size: 11px;
+  }
+  .city .compass {
+    display: none;
+  }
+  .city.compact .view-options button {
+    padding-inline: 3px;
+  }
+}
