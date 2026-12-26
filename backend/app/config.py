@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     mysql_ro_password: str = "CHANGE_ME"
     mysql_max_execution_time_ms: int = 10000
 
+    # [Role B] Hive 4.x (optional local Docker or course cluster; fallback MySQL)
+    hive_enabled: bool = False
+    hive_host: str = "127.0.0.1"
+    hive_port: int = 10000
+    hive_database: str = "default"
+
     # [Role B] Optional HBase point query
     hbase_enabled: bool = False
     hbase_thrift_host: str = "127.0.0.1"

@@ -1,20 +1,54 @@
-"""Database & optional HBase connection lifecycle manager (Shared Base).
+"""Database & optional HBase connection lifecycle manager (Role B).
 
-Designed so FastAPI boots cleanly even when local Docker MySQL/HBase containers are stopped;
-actual connection pools (`cpw_rw` for business/ETL writes and `cpw_ro` for Role C NL2SQL
-SELECT-only queries) will be wired in Phase 1/2.
+The API must boot even when MySQL/HBase are offline. On startup we perform a
+short, non-blocking connectivity probe so `/api/v1/health` reports honest
+`connected` flags instead of a hard-coded skeleton value.
 """
 
 from __future__ import annotations
 
+import socket
 from dataclasses import dataclass
 
 from app.config import Settings
 
 
+def _probe_mysql(settings: Settings, user: str, password: str) -> bool:
+    try:
+        import pymysql  # type: ignore
+
+        conn = pymysql.connect(
+            host=settings.mysql_host,
+            port=int(settings.mysql_port),
+            user=user,
+            password=password,
+            database=settings.mysql_database,
+            connect_timeout=2,
+            read_timeout=2,
+            write_timeout=2,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        finally:
+            conn.close()
+        return True
+    except Exception:  # noqa: BLE001 - health/startup must never crash on DB outage
+        return False
+
+
+def _probe_tcp(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 @dataclass
 class DatabaseManager:
-    """Holds dual MySQL pools (`cpw_rw` / `cpw_ro`) and optional HBase client state."""
+    """Holds dual MySQL accounts (`cpw_rw` / `cpw_ro`) and optional HBase probe state."""
 
     settings: Settings
     rw_pool_ready: bool = False
@@ -22,11 +56,12 @@ class DatabaseManager:
     hbase_ready: bool = False
 
     def init_pools(self) -> None:
-        """Initialize lazy connection pools during FastAPI lifespan startup."""
-        # Phase 2 will instantiate PyMySQL pools with MAX_EXECUTION_TIME=10000ms.
-        self.rw_pool_ready = False
-        self.ro_pool_ready = False
-        self.hbase_ready = False
+        """Probe database connectivity during FastAPI lifespan startup (never raises)."""
+        self.rw_pool_ready = _probe_mysql(self.settings, self.settings.mysql_user, self.settings.mysql_password)
+        self.ro_pool_ready = _probe_mysql(self.settings, self.settings.mysql_ro_user, self.settings.mysql_ro_password)
+        self.hbase_ready = bool(self.settings.hbase_enabled) and _probe_tcp(
+            self.settings.hbase_thrift_host, self.settings.hbase_thrift_port
+        )
 
     def close_pools(self) -> None:
         """Close open pools gracefully on FastAPI shutdown."""

@@ -1,19 +1,64 @@
-"""Health check endpoint: GET /api/v1/health (Owned by Role B, v1.2 §10.3)."""
+"""Health check endpoint: GET /api/v1/health (Role B, v1.2 §10.3).
+
+Always returns HTTP 200; dependency probes are real (MySQL, HBase, Kafka TCP,
+Flink REST) and reported honestly in `data.sources[]`.
+"""
 
 from __future__ import annotations
+
+import socket
+import urllib.request
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Request
 
 from app.cache import app_cache
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.schemas.common import ApiResponse, HealthData, Meta, SourceProbe, new_request_id
 
 router = APIRouter(tags=["health"])
 
 
+def _tcp_probe(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _parse_host_port(value: str, default_port: int) -> tuple[str, int]:
+    first = value.split(",")[0].strip()
+    if ":" in first:
+        host, port = first.rsplit(":", 1)
+        try:
+            return host or "127.0.0.1", int(port)
+        except ValueError:
+            pass
+    return first or "127.0.0.1", default_port
+
+
+def _probe_kafka(settings: Settings) -> bool:
+    host, port = _parse_host_port(settings.kafka_bootstrap_servers, 9092)
+    return _tcp_probe(host, port)
+
+
+def _probe_flink(settings: Settings) -> bool:
+    try:
+        parsed = urlparse(settings.flink_rest_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if not _tcp_probe(host, port, timeout=1.0):
+            return False
+        with urllib.request.urlopen(settings.flink_rest_url.rstrip("/") + "/overview", timeout=2) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @router.get("/health", response_model=ApiResponse[HealthData])
 def health(request: Request) -> ApiResponse[HealthData]:
-    """Always returns HTTP 200; reports `degraded` + `meta.status=partial` when required deps are offline."""
+    """Return service status with real per-dependency probes (never raises)."""
     settings = get_settings()
     data_dir = settings.resolved_raw_data_dir
     raw_ok = (data_dir / "dim").is_dir() and (data_dir / "ods").is_dir()
@@ -21,6 +66,15 @@ def health(request: Request) -> ApiResponse[HealthData]:
     mysql_ok = bool(db_mgr and db_mgr.rw_pool_ready)
     hbase_ok = bool(db_mgr and db_mgr.hbase_ready)
     rid = getattr(request.state, "request_id", None) or new_request_id()
+
+    hive_connected = bool(settings.hive_enabled) and _tcp_probe(settings.hive_host, settings.hive_port)
+    kafka_connected = _probe_kafka(settings)
+    flink_connected = _probe_flink(settings)
+    realtime_live = settings.realtime_source_mode.lower() == "kafka_flink"
+    kafka_mode = "real" if (realtime_live and kafka_connected) else "replay"
+    flink_mode = "real" if (realtime_live and flink_connected) else "replay"
+    kafka_detail = f"{settings.kafka_bootstrap_servers} {'reachable' if kafka_connected else 'unreachable'}; mode={settings.realtime_source_mode}"
+    flink_detail = f"{settings.flink_rest_url} {'reachable' if flink_connected else 'unreachable'}; mode={settings.realtime_source_mode}"
 
     sources: list[SourceProbe] = [
         SourceProbe(
@@ -31,9 +85,13 @@ def health(request: Request) -> ApiResponse[HealthData]:
         ),
         SourceProbe(
             name="hive",
-            connected=False,
-            mode="real" if settings.run_mode == "cluster" else "mock",
-            detail="本地模式使用离线 ETL 替代" if settings.run_mode == "local" else "待探测",
+            connected=hive_connected,
+            mode="real" if hive_connected else "mock",
+            detail=(
+                f"{settings.hive_host}:{settings.hive_port} reachable (HiveServer2 NOSASL)"
+                if hive_connected
+                else ("HIVE_ENABLED=true 但 HiveServer2 不可达" if settings.hive_enabled else "HIVE_ENABLED=false，本地 MySQL 降级")
+            ),
         ),
         SourceProbe(
             name="hbase",
@@ -43,25 +101,31 @@ def health(request: Request) -> ApiResponse[HealthData]:
         ),
         SourceProbe(
             name="kafka",
-            connected=False,
-            mode="replay" if settings.realtime_source_mode == "replay" else "real",
-            detail=f"mode={settings.realtime_source_mode}",
+            connected=kafka_connected,
+            mode=kafka_mode,
+            detail=kafka_detail,
         ),
         SourceProbe(
             name="flink",
-            connected=False,
-            mode="replay" if settings.realtime_source_mode == "replay" else "real",
-            detail=f"mode={settings.realtime_source_mode}",
+            connected=flink_connected,
+            mode=flink_mode,
+            detail=flink_detail,
         ),
         SourceProbe(
             name="llm",
             connected=False,
             mode="real" if settings.llm_enabled else "mock",
-            detail="已启用 OpenAI 兼容端点" if settings.llm_enabled else "未启用（走规则模板主路径）",
+            detail="已启用 OpenAI 兼容端点（未探测）" if settings.llm_enabled else "未启用（走规则模板主路径）",
         ),
     ]
 
     all_required_ready = raw_ok and mysql_ok
+    if realtime_live:
+        all_required_ready = all_required_ready and kafka_connected and flink_connected
+    if settings.hbase_enabled:
+        all_required_ready = all_required_ready and hbase_ok
+    if settings.hive_enabled:
+        all_required_ready = all_required_ready and hive_connected
     health_status = "ok" if all_required_ready else "degraded"
     meta_status = "ok" if all_required_ready else "partial"
 

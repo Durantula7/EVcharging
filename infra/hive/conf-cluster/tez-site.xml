@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tez 0.10.5 on YARN with small containers (Role B local cluster).
+     tez.lib.uris points to HDFS directories populated from the Hive image's /opt/tez
+     (see docs/runbook.md: hdfs dfs -put ... /cpw/tez/tez-0.10.5/). -->
+<configuration>
+  <property>
+    <name>tez.lib.uris</name>
+    <value>hdfs://namenode:8020/cpw/tez/tez-0.10.5/,hdfs://namenode:8020/cpw/tez/tez-0.10.5/lib/</value>
+  </property>
+  <property>
+    <name>tez.lib.uris.classpath</name>
+    <value>hdfs://namenode:8020/cpw/tez/tez-0.10.5/,hdfs://namenode:8020/cpw/tez/tez-0.10.5/lib/</value>
+  </property>
+  <property>
+    <name>tez.use.cluster.hadoop-libs</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>tez.am.resource.memory.mb</name>
+    <value>512</value>
+  </property>
+  <property>
+    <name>tez.am.resource.cpu.vcores</name>
+    <value>1</value>
+  </property>
+  <property>
+    <name>tez.am.launch.cmd-opts</name>
+    <value>-Xmx384m -XX:+UseParallelGC</value>
+  </property>
+  <property>
+    <name>tez.task.resource.memory.mb</name>
+    <value>512</value>
+  </property>
+  <property>
+    <name>tez.task.resource.cpu.vcores</name>
+    <value>1</value>
+  </property>
+  <property>
+    <name>tez.task.launch.cmd-opts</name>
+    <value>-Xmx384m -XX:+UseParallelGC</value>
+  </property>
+  <property>
+    <name>tez.container.max.java.heap.fraction</name>
+    <value>0.8</value>
+  </property>
+  <property>
+    <name>tez.runtime.io.sort.mb</name>
+    <value>50</value>
+  </property>
+  <property>
+    <name>tez.runtime.unordered.output.buffer.size-mb</name>
+    <value>50</value>
+  </property>
+  <property>
+    <name>tez.runtime.sort.buffer.size</name>
+    <value>0.5</value>
+  </property>
+  <property>
+    <name>tez.am.container.reuse.enabled</name>
+    <value>true</value>
+  </property>
+  <property>
+    <name>tez.am.max.app.attempts</name>
+    <value>2</value>
+  </property>
+  <property>
+    <name>tez.am.grouping.max-size</name>
+    <value>268435456</value>
+  </property>
+  <property>
+    <name>tez.am.grouping.min-size</name>
+    <value>16777216</value>
+  </property>
+  <property>
+    <name>tez.session.am.dag.submit.timeout.secs</name>
+    <value>300</value>
+  </property>
+  <!-- Tez default tez.counters.max=120 is too low for the multi-join DWS/ADS DAGs. -->
+  <property>
+    <name>tez.counters.max</name>
+    <value>2000</value>
+  </property>
+  <property>
+    <name>tez.counters.max.groups</name>
+    <value>500</value>
+  </property>
+</configuration>

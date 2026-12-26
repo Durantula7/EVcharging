@@ -47,8 +47,11 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from app.data_sources.ports import get_default_ports
+
         db_manager.init_pools()
         _app.state.db = db_manager
+        _app.state.ports = get_default_ports()
         try:
             yield
         finally:
