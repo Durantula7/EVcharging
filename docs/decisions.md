@@ -39,3 +39,9 @@
 - **在线桩**：`sql/serving/01_schema_cpw_app.sql` 增加内部表 `rt_pile_15min`（不在 18 白名单）；消费者订阅 `cpw-pile`，按窗口/网格/桩型取末值累加，写 `rt_pile_15min` 并更新 `rt_grid_15min.online_pile_count`；未收到桩侧消息的网格保持 NULL（`missing`），绝不用正常桩数代替；`overview` 返回 `ok/partial/missing` 质量。
 - **HBase**：`HBaseRepository`（happybase Thrift 9090）实现 `cpw:street_15min`（151,872=226×7×96，含无桩街道零填充）、`cpw:street_daily`（1,582）、`cpw:grid_latest`（28,110，最后一天快照）；`infra/etl/load_hbase.py` 幂等灌数；`HBASE_ENABLED=true` 时 `ports.grid_get/street_scan` 优先 HBase，异常自动降级 MySQL 并在 `source` 如实标注；本地镜像 2.1（集群目标 2.6.6）。
 - **健康检查**：`/api/v1/health` 真实探测 Kafka TCP 与 Flink REST，并如实区分 `connected` 与 `mode`（replay/kafka_flink）。
+
+## ADR-10：Flink provisional 未关窗部分聚合（B）
+- **决策**：`infra/flink/window.sql` 在同一作业内增加两组 `CUMULATE(TABLE ..., INTERVAL '30' SECOND, INTERVAL '15' MINUTE)` 旁路输出（filter `window_end < window_start + INTERVAL '15' MINUTE`）到新 topic `cpw-window-partial`；final 仍由 TUMBLE 写 `cpw-window-agg`。
+- **存储**：新增内部表 `rt_grid_15min_partial`（不在 18 白名单）；消费者把 CUMULATE 累积快照按 (grid_id, side) 取最新 step 合并写入，网格/桩/车分侧保留；final 窗口落库后删除该窗口 partial，迟到的 partial 若发现 final 已存在则跳过（不覆盖 final）。
+- **API**：`overview`/`heatmap` 不传 date/slot 时在 final ∪ partial 中取最新窗口；provisional 时 `window.phase=provisional`、metrics `quality=partial`（有值）或 `missing`、`alert_count=0/quality=undefined`、离线同窗值仍并排但 `comparison.difference=null` 且 `comparison_note="窗口未结束"`；`timeseries`/`alerts`/规则重算只用 final。
+- **合并保护**：final 的网侧与车侧输出可能分批到达，`process_window_rows` 会与已有 final 行按侧合并，避免后一批覆盖另一侧；实测 slot 69 final 5,000 行功率 174,246 / 车辆 362,296，slot 70 provisional 4,996 行 194,712.4 kW / 361,124.4 辆。

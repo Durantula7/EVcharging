@@ -65,6 +65,36 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertAlmostEqual(comp["charging_veh_count"]["difference"], 0.0, places=1)
         self.assertIn(d["connection"]["state"], ("running", "stale"))
 
+    def test_provisional_window_contract(self) -> None:
+        repo = MySQLRepository(readonly=False)
+        try:
+            p = repo.fetch_one("SELECT COUNT(*) AS n FROM rt_grid_15min_partial")
+        finally:
+            repo.close()
+        if not p or int(p["n"]) == 0:
+            self.skipTest("no provisional partial rows in rt_grid_15min_partial")
+        # default overview follows the newest (open/provisional) window
+        body = self._get("/api/v1/realtime/overview")
+        d = body["data"]
+        self.assertEqual(d["window"]["phase"], "provisional")
+        self.assertEqual(d["window"]["slot"], 70)
+        self.assertEqual(d["window"]["end"], "2026-09-07T17:30:00+08:00")
+        self.assertEqual(d["metrics"]["charge_load_kw"]["quality"], "partial")
+        self.assertIsNotNone(d["metrics"]["charge_load_kw"]["value"])
+        self.assertTrue(all(c["difference"] is None for c in d["comparison"]))
+        self.assertEqual(d.get("comparison_note"), "窗口未结束")
+        # provisional map follows same window, points marked partial, no final missing judgment
+        hb = self._get("/api/v1/realtime/heatmap")
+        hd = hb["data"]
+        self.assertEqual(hd["window"]["phase"], "provisional")
+        self.assertEqual(hd["window"]["slot"], 70)
+        self.assertTrue(hd["points"])
+        self.assertTrue(all(p["quality"] == "partial" for p in hd["points"] if p["value"] is not None))
+        # completed timeseries only exposes final windows
+        ts = self._get("/api/v1/realtime/timeseries", {"limit": 12})
+        self.assertTrue(all(p["phase"] == "final" for p in ts["data"]["points"]))
+        self.assertIn(69, [p["slot"] for p in ts["data"]["points"]])
+
     def test_heatmap_and_timeseries(self) -> None:
         body = self._get(
             "/api/v1/realtime/heatmap",

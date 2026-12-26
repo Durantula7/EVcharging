@@ -48,6 +48,8 @@ def main() -> None:
     ap.add_argument("--flush-idle", type=float, default=1.5, help="聚合主题空闲多少秒后落库已完成窗口")
     ap.add_argument("--pile-topic", default="cpw-pile", help="桩侧 10 秒长表 topic（在线桩统计）")
     ap.add_argument("--no-pile", action="store_true", help="不订阅桩侧 cpw-pile 主题")
+    ap.add_argument("--partial-topic", default="cpw-window-partial", help="Flink CUMULATE 未关窗部分聚合 topic")
+    ap.add_argument("--no-partial", action="store_true", help="不订阅 provisional 部分聚合主题")
     ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
     ap.add_argument(
         "--idle-exit",
@@ -62,7 +64,12 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001
         raise SystemExit("需要 confluent-kafka：pip install confluent-kafka") from exc
 
-    topics = [args.agg_topic] + ([] if args.no_heartbeat else [args.heartbeat_topic]) + ([] if args.no_pile else [args.pile_topic])
+    topics = (
+        [args.agg_topic]
+        + ([] if args.no_heartbeat else [args.heartbeat_topic])
+        + ([] if args.no_pile else [args.pile_topic])
+        + ([] if args.no_partial else [args.partial_topic])
+    )
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
         "group.id": args.group_id,
@@ -79,12 +86,16 @@ def main() -> None:
 
     buffer: dict[tuple[datetime, datetime], list[dict]] = {}
     pile_buffer: dict[tuple[datetime, datetime], list[dict]] = {}
+    # latest cumulative partial values per (window_start, full_window_end) -> grid_id -> side entries
+    partial_latest: dict[tuple[datetime, datetime], dict[str, dict]] = {}
     last_agg_msg = 0.0
     last_pile_msg = 0.0
+    last_partial_msg = 0.0
     last_status = 0.0
     last_activity = time.time()
     processed_windows = 0
     processed_piles = 0
+    processed_partials = 0
     try:
         while True:
             msg = consumer.poll(0.5)
@@ -125,6 +136,33 @@ def main() -> None:
                                 last_pile_msg = now
                             except Exception as exc:  # noqa: BLE001
                                 print(f"[consumer] bad pile row: {exc} payload={payload}", flush=True)
+                        elif topic == args.partial_topic:
+                            try:
+                                ws = parse_flink_ts(payload["window_start"])
+                                step_end = parse_flink_ts(payload["window_end"])
+                                full_we = ws + timedelta(minutes=15)
+                                gid = str(payload.get("grid_id") or "")
+                                side = str(payload.get("side") or "").lower()
+                                if gid and side in ("power", "vehicle"):
+                                    ent = partial_latest.setdefault((ws, full_we), {}).setdefault(gid, {})
+                                    if side == "power":
+                                        val = payload.get("charge_load")
+                                        prev = ent.get("power")
+                                        if prev is None or step_end >= prev[0]:
+                                            ent["power"] = (step_end, float(val) if val is not None else None)
+                                    else:
+                                        veh = payload.get("veh")
+                                        chg = payload.get("chg_veh")
+                                        prev = ent.get("vehicle")
+                                        if prev is None or step_end >= prev[0]:
+                                            ent["vehicle"] = (
+                                                step_end,
+                                                float(veh) if veh is not None else 0.0,
+                                                float(chg) if chg is not None else 0.0,
+                                            )
+                                    last_partial_msg = now
+                            except Exception as exc:  # noqa: BLE001
+                                print(f"[consumer] bad partial row: {exc} payload={payload}", flush=True)
             flushed = False
             if buffer and (now - last_agg_msg) >= args.flush_idle:
                 for (ws, we), rows in list(buffer.items()):
@@ -148,27 +186,51 @@ def main() -> None:
                         print(f"[consumer] process pile window {ws} failed: {type(exc).__name__}: {exc}", flush=True)
                 pile_buffer.clear()
                 flushed = True
+            if partial_latest and (now - last_partial_msg) >= args.flush_idle:
+                for (ws, we), grids in list(partial_latest.items()):
+                    rows: list[dict] = []
+                    for gid, ent in grids.items():
+                        if "power" in ent and ent["power"][1] is not None:
+                            rows.append({"side": "power", "grid_id": gid, "charge_load": ent["power"][1]})
+                        if "vehicle" in ent:
+                            rows.append({
+                                "side": "vehicle", "grid_id": gid,
+                                "veh": ent["vehicle"][1], "chg_veh": ent["vehicle"][2],
+                            })
+                    t0 = time.time()
+                    try:
+                        stats = service.process_partial_rows(ws, we, rows)
+                        print(f"[consumer] partial window {ws} grids={len(grids)} rows={len(rows)} {stats} elapsed={time.time()-t0:.1f}s", flush=True)
+                        processed_partials += 1
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[consumer] process partial window {ws} failed: {type(exc).__name__}: {exc}", flush=True)
+                partial_latest.clear()
+                flushed = True
             if flushed:
                 last_activity = time.time()
-                if not buffer and not pile_buffer:
+                if not buffer and not pile_buffer and not partial_latest:
                     try:
                         consumer.commit(asynchronous=False)
                     except Exception as exc:  # noqa: BLE001
                         print(f"[consumer] commit failed: {exc}", flush=True)
             else:
                 if now - last_status >= 5.0:
-                    # periodically commit heartbeat offsets only when no window/pile buffer is pending
-                    if not buffer and not pile_buffer:
+                    # periodically commit heartbeat offsets only when no window/pile/partial buffer is pending
+                    if not buffer and not pile_buffer and not partial_latest:
                         try:
                             consumer.commit(asynchronous=True)
                         except Exception:
                             pass
                     last_status = now
                 # Test/one-shot mode: exit after N seconds without any message and no pending buffer.
-                if args.idle_exit > 0 and not buffer and not pile_buffer and (now - last_activity) >= args.idle_exit:
+                if (
+                    args.idle_exit > 0 and not buffer and not pile_buffer and not partial_latest
+                    and (now - last_activity) >= args.idle_exit
+                ):
                     print(
                         f"[consumer] idle for {args.idle_exit:.1f}s (no messages, pending=0); "
-                        f"processed_windows={processed_windows}, processed_piles={processed_piles}, exiting.",
+                        f"processed_windows={processed_windows}, processed_piles={processed_piles}, "
+                        f"processed_partials={processed_partials}, exiting.",
                         flush=True,
                     )
                     break

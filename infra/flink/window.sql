@@ -61,6 +61,25 @@ CREATE TABLE cpw_window_agg_sink (
   'format' = 'json'
 );
 
+-- Provisional side output: CUMULATE emits cumulative partial aggregates every 30s
+-- inside the current 15-minute window (window_end < window_start + 15min).
+-- Only completed TUMBLE windows go to cpw-window-agg (final alerts/compare);
+-- partial rows go to cpw-window-partial (phase=provisional, no final missing judgment).
+CREATE TABLE cpw_window_partial_sink (
+  side          STRING,
+  window_start  TIMESTAMP_LTZ(3),
+  window_end    TIMESTAMP_LTZ(3),
+  grid_id       STRING,
+  charge_load   DOUBLE,
+  veh           DOUBLE,
+  chg_veh       DOUBLE
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'cpw-window-partial',
+  'properties.bootstrap.servers' = 'broker:19092',
+  'format' = 'json'
+);
+
 -- 分侧独立输出至 cpw-window-agg，由独立消费进程按 (grid_id, window_start) 补齐 5,000 有桩格并幂等写入 MySQL rt_grid_15min
 -- Flink SQL Client 的 STATEMENT SET 语法为 BEGIN STATEMENT SET; ... END;
 BEGIN STATEMENT SET;
@@ -86,5 +105,32 @@ SELECT
   SUM(num_vehicle) AS veh,
   SUM(num_vehicle_c) AS chg_veh
 FROM TABLE(TUMBLE(TABLE cpw_vehicle_10s, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
+GROUP BY window_start, window_end, grid_id;
+
+-- ---- Provisional partial aggregates (v1.2 §6.2): step=30s, max window=15min ----
+INSERT INTO cpw_window_partial_sink
+SELECT
+  'power' AS side,
+  window_start,
+  window_end,
+  grid_id,
+  AVG(charge_load) AS charge_load,
+  CAST(NULL AS DOUBLE) AS veh,
+  CAST(NULL AS DOUBLE) AS chg_veh
+FROM TABLE(CUMULATE(TABLE cpw_power_10s, DESCRIPTOR(rowtime), INTERVAL '30' SECOND, INTERVAL '15' MINUTE))
+WHERE window_end < window_start + INTERVAL '15' MINUTE
+GROUP BY window_start, window_end, grid_id;
+
+INSERT INTO cpw_window_partial_sink
+SELECT
+  'vehicle' AS side,
+  window_start,
+  window_end,
+  grid_id,
+  CAST(NULL AS DOUBLE) AS charge_load,
+  SUM(num_vehicle) AS veh,
+  SUM(num_vehicle_c) AS chg_veh
+FROM TABLE(CUMULATE(TABLE cpw_vehicle_10s, DESCRIPTOR(rowtime), INTERVAL '30' SECOND, INTERVAL '15' MINUTE))
+WHERE window_end < window_start + INTERVAL '15' MINUTE
 GROUP BY window_start, window_end, grid_id;
 END;

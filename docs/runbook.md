@@ -81,7 +81,7 @@ docker compose --profile all config -q
 docker compose exec mysql mysql -uroot -pchange_me_dev -e "SHOW DATABASES; SELECT VERSION();"
 
 # Kafka：建 5 个 topic 并查看（容器内用 broker:19092）
-foreach ($topic in 'cpw-vehicle','cpw-power','cpw-pile','cpw-window-agg','cpw-alert','cpw-heartbeat') {
+foreach ($topic in 'cpw-vehicle','cpw-power','cpw-pile','cpw-window-agg','cpw-window-partial','cpw-alert','cpw-heartbeat') {
   docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
     --create --if-not-exists --topic $topic --partitions 1 --replication-factor 1
 }
@@ -127,11 +127,22 @@ Invoke-RestMethod http://localhost:8081/jobs/overview | ConvertTo-Json -Depth 5
 docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
   --create --if-not-exists --topic cpw-heartbeat --partitions 1 --replication-factor 1
 
-# 启动消费者（常驻守护进程，Ctrl+C 停止；Windows 本机建议用 127.0.0.1 避开 localhost IPv6 重试）
+# 启动消费者（常驻守护进程，Ctrl+C 停止；默认订阅 cpw-window-agg / cpw-window-partial / cpw-heartbeat / cpw-pile）
 .\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092
 
 # 测试 / 一次性回放：消费到无新消息后自动退出（避免 shell 一直挂着）
 .\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-window-agg-test --idle-exit 5
+
+# 临时不消费 provisional 部分聚合 / 桩侧（可选）
+.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --no-partial --no-pile
+
+# Flink window.sql 现在包含两组输出：
+#   1) TUMBLE 15min -> cpw-window-agg（final，告警/对账只用它 -> rt_grid_15min）
+#   2) CUMULATE 30s step / 15min size，过滤 window_end < window_start+15min
+#      -> cpw-window-partial（provisional，-> rt_grid_15min_partial）
+# API 行为：不传 date/slot 的实时概览/热力跟随最新窗口；窗口未关时返回 phase=provisional、
+# metrics quality=partial、comparison.difference=null、comparison_note="窗口未结束"；
+# 同窗口 final 到达后自动切回 phase=final，并清理该窗口 provisional 表；timeseries/alerts 只用 final。
 
 # 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳）
 .\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092

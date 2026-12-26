@@ -196,6 +196,20 @@ CREATE TABLE IF NOT EXISTS rt_grid_15min (
   KEY idx_rt_window (window_start)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 13b internal provisional snapshot (NOT in 18 whitelist; current open 15-min window partial)
+CREATE TABLE IF NOT EXISTS rt_grid_15min_partial (
+  grid_id              VARCHAR(16)  NOT NULL,
+  window_start         DATETIME     NOT NULL,
+  window_end           DATETIME     NULL,
+  charge_load_kw       DOUBLE       NULL,
+  veh_count            DOUBLE       NULL,
+  charging_veh_count   DOUBLE       NULL,
+  online_pile_count    INT          NULL,
+  updated_at           DATETIME     NULL,
+  PRIMARY KEY (grid_id, window_start),
+  KEY idx_rt_partial_window (window_start)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 14 rt_alert
 CREATE TABLE IF NOT EXISTS rt_alert (
   alert_id          VARCHAR(64)   NOT NULL,
