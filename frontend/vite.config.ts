@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
-      host: '0.0.0.0',
+      host: '127.0.0.1',
       port: 5173,
       proxy: {
         '/api': {
@@ -28,6 +28,14 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: 'dist',
       sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('/node_modules/zrender/')) return 'renderer';
+            if (id.includes('/node_modules/echarts/')) return 'charts';
+          },
+        },
+      },
     },
   };
 });

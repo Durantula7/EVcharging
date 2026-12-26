@@ -7,7 +7,7 @@ import ChatPage from '@/pages/chat/ChatPage.vue';
 const routes: RouteRecordRaw[] = [
   {
     path: '/',
-    redirect: (to) => ({ path: '/history', query: to.query }),
+    redirect: (to) => ({ path: '/realtime', query: to.query }),
   },
   {
     path: '/history',

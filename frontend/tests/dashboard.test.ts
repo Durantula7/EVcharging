@@ -1,0 +1,275 @@
+// @vitest-environment jsdom
+import { expect, it, vi, afterEach } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { createApp, nextTick } from 'vue';
+import { readFileSync, existsSync } from 'node:fs';
+import { useDashboardStore, destination } from '../src/stores/dashboard';
+import { format, timeLabel } from '../src/api/models';
+import { request } from '../src/api/request';
+import samples from '../src/mocks/v12.json';
+import App from '../src/App.vue';
+import { router } from '../src/router';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+it('keeps slot zero and clears stale street/grid filters when changing district', () => {
+  setActivePinia(createPinia());
+  const store = useDashboardStore();
+  store.applyQueryParams(destination({ ...samples['POST /chat/turn'].link, page: 'history' }).query);
+  expect(store.selectedGridId).toBe('125_120');
+  expect(timeLabel(store.slot)).toBe('18:00');
+  store.applyQueryParams({ focus: '黄浦区', slot: '0' });
+  expect([store.focusStreet, store.selectedGridId, store.slot, store.metric]).toEqual([
+    '',
+    '',
+    0,
+    'energy_kwh',
+  ]);
+  expect(destination({ page: 'history', slot: 0 }).query.slot).toBe('0');
+  expect(format(0)).toBe('0');
+  expect(format(null)).toBe('—');
+  expect(format(1.392, 'ratio')).toBe('139.20%');
+});
+it('uses the real endpoint exactly once with no silent mock fallback', async () => {
+  setActivePinia(createPinia());
+  useDashboardStore().mockEnabled = false;
+  const fetcher = vi.fn(
+    async () =>
+      new Response(JSON.stringify({ error: { code: 'UNAVAILABLE', message: '未接通' } }), { status: 503 }),
+  );
+  vi.stubGlobal('fetch', fetcher);
+  await expect(request('/history/heatmap', { slot: 0, date: '2026-09-07' })).rejects.toThrow('未接通');
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher.mock.calls[0][0]).toContain('/api/v1/history/heatmap?slot=0&date=2026-09-07');
+});
+it('has 27 operation examples and 16 Shanghai districts', () => {
+  expect(Object.keys(samples)).toHaveLength(27);
+  const geo = JSON.parse(readFileSync('public/assets/shanghai.json', 'utf8'));
+  expect(new Set(geo.features.map((f) => f.properties.name)).size).toBe(16);
+});
+const ready = existsSync('tmp/demo/2026-09-07/day.data');
+function mockFiles() {
+  vi.stubGlobal(
+    'fetch',
+    async (path: string) =>
+      new Response(readFileSync(path.startsWith('/assets/') ? 'public' + path : '.' + path)),
+  );
+}
+it.skipIf(!ready)('matches actual CSV snapshot, missing rates and target slot', async () => {
+  setActivePinia(createPinia());
+  mockFiles();
+  const date = '2026-09-07';
+  const overview = await request<any>('/history/overview', { date });
+  expect(overview.meta.mode).toBe('mock');
+  expect(overview.data.kpis.find((k) => k.key === 'outage_missing_rate_piled').value).toBeCloseTo(
+    10519 / 60000,
+    7,
+  );
+  const daily = await request<any>('/history/heatmap', { date, slot: 0, metric: 'energy_kwh' });
+  expect(daily.data.points).toHaveLength(28110);
+  const slot = await request<any>('/history/heatmap', { date, slot: 73, metric: 'charge_load_kw' });
+  expect(slot.data.points).toHaveLength(5000);
+  expect(slot.data.points.find((p) => p.grid_id === '125_120').value).toBe(138.8);
+});
+it.skipIf(!ready)(
+  'mounts four routes and navigates from sample answer to the corresponding grid',
+  async () => {
+    mockFiles();
+    // jsdom provides layout-free DOM. Exercise ECharts initialization with a no-op canvas context.
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1020);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function () {
+      const gradient = { addColorStop: () => {} };
+      return new Proxy(
+        {
+          canvas: this,
+          createLinearGradient: () => gradient,
+          createRadialGradient: () => gradient,
+          measureText: (v) => ({ width: String(v).length * 9 }),
+        },
+        { get: (target, key) => target[key] ?? (() => {}) },
+      );
+    });
+    const pinia = createPinia();
+    const app = createApp(App).use(pinia).use(router);
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const errors: unknown[] = [];
+    app.config.errorHandler = (e) => errors.push(e);
+    await router.push('/chat?q=' + encodeURIComponent('网格 125_120 在 18 点的充电负荷是多少？'));
+    app.mount(root);
+    try {
+      await vi.waitFor(() => expect(root.textContent).toContain('138.8'));
+      await vi.waitFor(() =>
+        expect(root.querySelector('.map-slot .map-note')?.textContent).toContain('125_120'),
+      );
+      expect(root.querySelector('.map-slot .map-caption')?.textContent).toContain('18:00');
+      expect(root.querySelector('.map-slot .map-note')?.textContent).toContain('138.8');
+      const link = root.querySelector<HTMLAnchorElement>('article a')!;
+      expect(link.href).toContain('grid=125_120');
+      link.click();
+      await vi.waitFor(() => expect(root.querySelector('.detail')?.textContent).toContain('138.8'));
+      expect(root.querySelectorAll('.left .rank')).toHaveLength(16);
+      expect(root.querySelectorAll('header')).toHaveLength(1);
+      expect(root.querySelector('.map-area .terrain')).not.toBeNull();
+      root.querySelector<HTMLButtonElement>('.left .rank')!.click();
+      await nextTick();
+      expect(root.querySelector('.detail')).toBeNull();
+      await router.push('/');
+      expect(router.currentRoute.value.name).toBe('realtime');
+      await vi.waitFor(() => expect(root.textContent).toContain('174,246'));
+      expect(root.querySelectorAll('.ticks rect')).toHaveLength(12);
+      expect(root.querySelectorAll('.kpis article')).toHaveLength(7);
+      expect(root.querySelectorAll('.left .rank')).toHaveLength(16);
+      expect(root.querySelectorAll('.right .rank')).toHaveLength(10);
+      expect(root.querySelectorAll('.supply-row button, .candidates button')).toHaveLength(50);
+      const click = async (sel: string) => {
+        const el = root.querySelector<HTMLElement>(sel)!;
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        await nextTick();
+      };
+      expect(root.querySelectorAll('header .skyline')).toHaveLength(2);
+      expect(root.querySelector('.switches button:nth-child(2)')?.getAttribute('aria-pressed')).toBe('true');
+      expect(root.querySelector('.view-options')).toBeNull();
+      await click('.switches>div button:first-child');
+      expect(root.querySelectorAll('.view-options button')).toHaveLength(4);
+      await click('button[aria-label="东南视角"]');
+      expect(root.querySelector('[aria-label="东南视角"]')?.getAttribute('aria-pressed')).toBe('true');
+      const opacity = root.querySelector<HTMLInputElement>('[aria-label="柱体透明度"]')!;
+      opacity.value = '70';
+      opacity.dispatchEvent(new Event('input', { bubbles: true }));
+      await nextTick();
+      expect(root.querySelector('.depth-panel label')?.textContent).toContain('70%');
+      await click('button[aria-label="全部柱"]');
+      expect(root.querySelector('[aria-label="全部柱"]')?.getAttribute('aria-pressed')).toBe('true');
+      await click('button[aria-label="局部峰值柱"]');
+      await click('[aria-label="展开地图"]');
+      expect(root.querySelector('.geo.expanded')).not.toBeNull();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await nextTick();
+      expect(root.querySelector('.geo.expanded')).toBeNull();
+      if (existsSync('tmp/demo/2026-09-07/preview.data'))
+        await vi.waitFor(() => expect(root.querySelector('.future .spark canvas')).not.toBeNull());
+      const query = root.querySelector<HTMLInputElement>('.grid-search input')!;
+      query.value = '125_120';
+      query.dispatchEvent(new Event('input', { bubbles: true }));
+      await nextTick();
+      root
+        .querySelector('.grid-search')!
+        .dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      await vi.waitFor(() => expect(root.querySelector('.detail')?.textContent).toContain('250.7'));
+      expect(root.querySelectorAll('.detail .row').length).toBeGreaterThanOrEqual(10);
+      await click('button[aria-label="清除定位"]');
+      await click('.scope');
+      await click('.switches>div button:nth-child(2)');
+      await vi.waitFor(() =>
+        expect(root.querySelector('.switches button:nth-child(2)')?.getAttribute('aria-pressed')).toBe(
+          'true',
+        ),
+      );
+      expect(root.querySelector('.terrain')).not.toBeNull();
+      await click('.switches>div button:first-child');
+      await vi.waitFor(() => expect(root.querySelector('[aria-label="旋转视角"]')).not.toBeNull());
+      await click('[aria-label="聚焦中心城区"]');
+      await click('[aria-label="复位地图"]');
+      await click('.quick>article:nth-child(3) button');
+      await vi.waitFor(() =>
+        expect(root.querySelector<HTMLSelectElement>('[aria-label="实时地图指标"]')?.value).toBe(
+          'charging_veh_count',
+        ),
+      );
+      await click('.quick>article:first-child button');
+      await vi.waitFor(() => expect(root.querySelector('.hotspot')?.textContent).toContain('北站街道'));
+
+      expect(root.querySelector('.hotspot')?.textContent).toContain('北站街道');
+      root.querySelector<HTMLButtonElement>('.hotspot')!.click();
+      await nextTick();
+      await vi.waitFor(() => expect(root.querySelector('.location')?.textContent).toContain('115_137'));
+      root.querySelector<HTMLButtonElement>('button[aria-label="清除定位"]')!.click();
+      await click('.ticks svg g:nth-last-child(2) rect');
+      await vi.waitFor(() => expect(root.textContent).toContain('196,554.6'));
+      expect(router.currentRoute.value.query.slot).toBe('68');
+      root.querySelector<HTMLButtonElement>('.latest')!.click();
+      await vi.waitFor(() => expect(root.textContent).toContain('174,246'));
+      root.querySelector<HTMLButtonElement>('.segment button:last-child')!.click();
+      await vi.waitFor(() => expect(root.querySelector('.map-title')?.textContent).toContain('16 个行政区'));
+      await click('.window-links button:nth-child(2)');
+      await vi.waitFor(() => expect(root.querySelectorAll('.dialog form').length).toBe(3));
+      await click('.dialog button[aria-label="关闭"]');
+      await click('.events .event + button');
+      await vi.waitFor(() =>
+        expect(root.querySelector('.window-links button:last-child')?.textContent).toContain('994'),
+      );
+      await router.push('/forecast');
+      if (existsSync('tmp/demo/2026-09-07/preview.data')) {
+        await vi.waitFor(() => expect(root.textContent).toContain('排队风险'));
+        expect(root.querySelectorAll('.windows button')).toHaveLength(4);
+        root.querySelector<HTMLButtonElement>('.windows button:nth-child(2)')!.click();
+        await vi.waitFor(() => expect(root.querySelector('.forecast .map')?.textContent).toContain('18:15'));
+      }
+      await router.push('/chat');
+      await vi.waitFor(() => expect(root.querySelector('.single')?.textContent).toContain('138.8'));
+      expect(root.querySelectorAll('.sidebar a')).toHaveLength(4);
+      expect(root.querySelector('.chat-stage>.dialogue .composer')).not.toBeNull();
+      expect(root.querySelector('.chat-stage>.evidence .analysis details')).not.toBeNull();
+      expect(root.querySelector('.chat-stage>.evidence .result-actions a')).not.toBeNull();
+      expect(root.querySelector('.mast .chat-link.router-link-active')?.textContent).toBe('智能问数');
+      root.querySelector<HTMLButtonElement>('.evidence button')!.click();
+      await nextTick();
+      expect(root.querySelector('.evidence .saved')?.textContent).toContain('已收藏');
+      root.querySelector<HTMLButtonElement>('.new')!.click();
+      await nextTick();
+      expect(root.querySelectorAll('.questions button')).toHaveLength(4);
+      root.querySelector<HTMLButtonElement>('.questions button:nth-child(2)')!.click();
+      await vi.waitFor(() => expect(root.querySelectorAll('.bars > div')).toHaveLength(5));
+      root.querySelector<HTMLButtonElement>('[aria-label="收藏夹"]')!.click();
+      await nextTick();
+      root.querySelector<HTMLButtonElement>('.record')!.click();
+      await nextTick();
+      expect(root.querySelector('.single')?.textContent).toContain('138.8');
+      root.querySelector<HTMLButtonElement>('.follow button')!.click();
+      await vi.waitFor(() => expect(root.querySelector('.conclusion')?.textContent).toContain('18:15'));
+      await vi.waitFor(() =>
+        expect(root.querySelector('.map-slot .map-caption')?.textContent).toContain('18:15'),
+      );
+      expect(root.querySelectorAll('.turn')).toHaveLength(2);
+      const dailyPlot = root.querySelector<SVGSVGElement>('.map-slot .mini-load svg')!;
+      vi.spyOn(dailyPlot, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 950 } as DOMRect);
+      dailyPlot.dispatchEvent(new MouseEvent('click', { clientX: 720, bubbles: true }));
+      await vi.waitFor(() => expect(root.querySelector('.map-caption')?.textContent).toContain('18:00'));
+      await click('.mini-load button');
+      await vi.waitFor(() => expect(root.querySelector('.map-caption')?.textContent).toContain('18:15'));
+      root.querySelector<HTMLButtonElement>('.turn button')!.click();
+      await nextTick();
+      expect(root.querySelector('.single')?.textContent).toContain('138.8');
+      expect(errors).toEqual([]);
+    } finally {
+      app.unmount();
+      root.remove();
+    }
+  },
+  15000,
+);
+
+it.skipIf(!ready)(
+  'recomputes alerts when changing the missing-rate threshold and protects the fixed overload rule',
+  async () => {
+    setActivePinia(createPinia());
+    mockFiles();
+    const p = { date: '2026-09-07', slot: 69 };
+    const alerts = async () => (await request<{ total: number }>('/realtime/alerts', p)).data.total;
+    const baseline = await alerts();
+    expect(baseline).toEqual(995);
+    try {
+      await request('/realtime/rules/R-MISSING', p, 'PUT', { threshold: 0.25 });
+      expect(await alerts()).toEqual(baseline - 1);
+      await expect(request('/realtime/rules/R-OVERLOAD', p, 'PUT', { threshold: 0.1 })).rejects.toThrow();
+    } finally {
+      await request('/realtime/rules/R-MISSING', p, 'PUT', { threshold: 0.05 });
+    }
+    expect(await alerts()).toEqual(baseline);
+  },
+);

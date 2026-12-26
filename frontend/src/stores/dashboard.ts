@@ -1,135 +1,81 @@
 import { defineStore } from 'pinia';
-
-export type MapDisplayMode = 'grid' | 'district';
-
-/**
- * URL query contract aligned with 开发与协作指南.md v1.2 §8.1 & §10.6:
- *   /{page}?date=...&focus=...&street=...&slot=...&grid=...&metric=...
- * Note: `link.grid_id` maps to URL query key `grid`, and numeric `slot=0` is preserved.
- */
-export interface ScreenLinkQuery {
-  date?: string;
-  focus?: string;
-  street?: string;
-  slot?: string;
-  grid?: string;
-  grid_id?: string;
-  metric?: string;
+import { normalizeMetric, type Answer, type Screen } from '@/api/models';
+import { canMock } from '@/api/mode';
+import type { LocationQuery } from 'vue-router';
+const storageKey = 'evcharging.ui.a1';
+const clean = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+export function destination(link: NonNullable<Answer['link']>) {
+  const { page, grid_id, ...params } = link;
+  const query: Record<string, string> = {};
+  for (const [key, value] of Object.entries({ ...params, grid: grid_id })) {
+    if (value != null && value !== '') query[key] = String(value);
+  }
+  return { path: '/' + page, query };
 }
-
-const STORAGE_KEY = 'evcharging.platform.state.v1_2';
-
 export const useDashboardStore = defineStore('dashboard', {
   state: () => ({
-    hydrated: false as boolean,
-    date: '2026-09-07' as string,
-    focusDistrict: '' as string,
-    focusStreet: '' as string,
-    slot: 0 as number,
-    metric: 'charge_load_kw' as string,
-    mapMode: 'grid' as MapDisplayMode,
-    selectedGridId: '' as string,
-    mockEnabled: false as boolean,
+    date: '2026-09-07',
+    slot: 0,
+    metric: 'energy_kwh',
+    mapMode: 'grid' as 'grid' | 'district',
+    focusDistrict: '',
+    focusStreet: '',
+    selectedGridId: '',
+    mockEnabled: canMock,
+    lastPage: 'realtime' as Screen,
+    lastQuestion: '',
   }),
-
   actions: {
-    applyQueryParams(query: ScreenLinkQuery): void {
-      const incomingGrid = query.grid || query.grid_id;
-      const hasSlot = query.slot !== undefined && query.slot !== '';
-      const hasAny =
-        Boolean(query.date) ||
-        Boolean(query.focus) ||
-        Boolean(query.street) ||
-        hasSlot ||
-        Boolean(incomingGrid) ||
-        Boolean(query.metric);
-      if (!hasAny) {
-        return;
-      }
-
-      if (typeof query.date === 'string' && query.date.trim()) {
-        this.date = query.date.trim();
-      }
-      if (typeof query.focus === 'string' && query.focus.trim()) {
-        const nextDistrict = query.focus.trim();
-        const changed = nextDistrict !== this.focusDistrict;
-        this.focusDistrict = nextDistrict;
-        // Switching district clears stale street and grid unless explicitly provided
-        if (changed || !query.street) {
-          if (!query.street) this.focusStreet = '';
-        }
-        if (changed || !incomingGrid) {
-          if (!incomingGrid) this.selectedGridId = '';
-        }
-      }
-      if (typeof query.street === 'string' && query.street.trim()) {
-        this.focusStreet = query.street.trim();
-        if (!incomingGrid) this.selectedGridId = '';
-      }
-      if (hasSlot) {
-        const parsed = Number.parseInt(String(query.slot), 10);
-        if (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 96) {
-          this.slot = parsed;
-        }
-      }
-      if (typeof incomingGrid === 'string' && incomingGrid.trim()) {
-        this.selectedGridId = incomingGrid.trim();
-        this.mapMode = 'grid';
-      }
-      if (typeof query.metric === 'string' && query.metric.trim()) {
-        this.metric = query.metric.trim();
-      }
-      this.persist();
+    applyQueryParams(q: LocationQuery) {
+      if (/^2026-09-0[1-7]$/.test(clean(q.date))) this.date = clean(q.date);
+      if (q.focus !== undefined) this.pickDistrict(clean(q.focus));
+      if (clean(q.street)) this.pickStreet(clean(q.street), this.focusDistrict);
+      if (/^\d+_\d+$/.test(clean(q.grid))) this.selectGrid(clean(q.grid));
+      if (/^\d{1,2}$/.test(clean(q.slot)) && Number(q.slot) <= 96) this.slot = Number(q.slot);
+      this.metric = normalizeMetric(this.slot, clean(q.metric) || this.metric);
     },
-
-    toQueryParams(): Record<string, string> {
-      const q: Record<string, string> = {};
-      if (this.date) q.date = this.date;
-      if (this.focusDistrict) q.focus = this.focusDistrict;
-      if (this.focusStreet) q.street = this.focusStreet;
-      q.slot = String(this.slot);
-      if (this.selectedGridId) q.grid = this.selectedGridId;
-      if (this.metric) q.metric = this.metric;
-      return q;
+    pickDistrict(name: string) {
+      this.focusDistrict = name;
+      this.focusStreet = '';
+      this.selectedGridId = '';
     },
-
-    toggleMock(): void {
-      this.mockEnabled = !this.mockEnabled;
-      this.persist();
+    pickStreet(name: string, district: string) {
+      this.pickDistrict(district);
+      this.focusStreet = name;
     },
-
-    persist(): void {
+    selectGrid(id: string) {
+      this.selectedGridId = id;
+      if (id) this.mapMode = 'grid';
+    },
+    setSlot(n: number) {
+      this.metric = normalizeMetric(n, this.metric);
+      this.slot = n;
+    },
+    toggleMock() {
+      if (canMock) this.mockEnabled = !this.mockEnabled;
+    },
+    persist() {
       try {
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({
-            date: this.date,
-            focusDistrict: this.focusDistrict,
-            focusStreet: this.focusStreet,
-            slot: this.slot,
-            metric: this.metric,
-            mapMode: this.mapMode,
-            selectedGridId: this.selectedGridId,
-            mockEnabled: this.mockEnabled,
-          }),
-        );
-      } catch {
-        // Ignore storage errors
-      }
+        localStorage.setItem(storageKey, JSON.stringify(this.$state));
+      } catch {}
     },
-
-    restoreOnce(): void {
-      if (this.hydrated) return;
-      this.hydrated = true;
+    restoreOnce() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return;
-        const saved = JSON.parse(raw) as Partial<typeof this.$state>;
-        const { hydrated: _ignored, ...rest } = saved;
-        Object.assign(this.$state, rest);
-      } catch {
-        // Ignore malformed cache
-      }
+        const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
+        if (!saved) return;
+        this.applyQueryParams({
+          date: saved.date,
+          slot: String(saved.slot),
+          focus: saved.focusDistrict,
+          street: saved.focusStreet,
+          grid: saved.selectedGridId,
+          metric: saved.metric,
+        });
+        this.lastQuestion = clean(saved.lastQuestion);
+        this.mockEnabled = canMock && saved.mockEnabled !== false;
+        if (saved.mapMode === 'district' && !this.selectedGridId) this.mapMode = 'district';
+        if (['history', 'realtime', 'forecast'].includes(saved.lastPage)) this.lastPage = saved.lastPage;
+      } catch {}
     },
   },
 });

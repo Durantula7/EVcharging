@@ -48,6 +48,7 @@ async function parseErrorMessage(resp: Response, fullPath: string): Promise<stri
   if (err?.error?.message) {
     return `[${err.error.code}] ${err.error.message}`;
   }
+  if (resp.status >= 500) return '后端暂不可用，请检查服务连接或切换本地演示';
   return `HTTP ${resp.status} for ${fullPath}`;
 }
 
@@ -64,7 +65,7 @@ export async function apiGet<T>(
       }
     }
   }
-  const resp = await fetch(url.toString(), { method: 'GET' });
+  const resp = await fetch(url.toString(), { method: 'GET', signal: AbortSignal.timeout(15000) });
   if (!resp.ok) {
     throw new Error(await parseErrorMessage(resp, fullPath));
   }
@@ -77,6 +78,7 @@ export async function apiPost<T>(path: string, body: unknown): Promise<ApiEnvelo
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20000),
   });
   if (!resp.ok) {
     throw new Error(await parseErrorMessage(resp, fullPath));
@@ -102,6 +104,7 @@ export async function apiPut<T>(
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20000),
   });
   if (!resp.ok) {
     throw new Error(await parseErrorMessage(resp, fullPath));
