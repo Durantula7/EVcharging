@@ -41,8 +41,15 @@ def _run(fn: Callable[[], Any]) -> Any:
 
 def _wrap(
     request: Request, data: Any, source: str, *, connection: dict[str, Any] | None = None,
-    data_time: str | None = None,
+    data_time: str | None = None, mode: str = "replay",
 ) -> ApiResponse[Any]:
+    """Wrap a realtime response.
+
+    Per v1.2 §10.1, realtime metrics come from course data replayed through the real
+    Kafka/Flink pipeline, so meta.mode is ``replay`` with a ``kafka-flink.*`` source
+    (rule configuration endpoints pass mode="real"). When a stream ``connection`` is
+    supplied, meta.stale/meta.status reflect the live heartbeat state.
+    """
     rid = getattr(request.state, "request_id", None) or new_request_id()
     state = (connection or {}).get("state", "running")
     stale = state == "stale"
@@ -52,7 +59,7 @@ def _wrap(
             request_id=rid,
             status=meta_status,
             source=source,
-            mode="real",
+            mode=mode,
             data_time=data_time or (connection or {}).get("last_update") or shanghai_now_iso(),
             placeholder=False,
             stale=stale,
@@ -96,8 +103,10 @@ def get_realtime_timeseries(
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: RealtimeService().get_timeseries(metric, limit, scope, id))
-    return _wrap(request, data, "kafka-flink.rt_grid_15min")
+    svc = RealtimeService()
+    data = _run(lambda: svc.get_timeseries(metric, limit, scope, id))
+    conn, _ = _run(svc.get_connection_state)
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
 
 
 @router.get("/alerts")
@@ -110,20 +119,22 @@ def get_realtime_alerts(
     state: Literal["open", "acknowledged", "all"] = Query(default="all"),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: RealtimeService().get_alerts(date, slot, scope, id, state, limit))
-    return _wrap(request, data, "mysql.rt_alert")
+    svc = RealtimeService()
+    data = _run(lambda: svc.get_alerts(date, slot, scope, id, state, limit))
+    conn, _ = _run(svc.get_connection_state)
+    return _wrap(request, data, "kafka-flink.rt_alert", connection=conn)
 
 
 @router.post("/alerts/{alert_id}/ack")
 def ack_realtime_alert(request: Request, alert_id: str, payload: AlertAckRequest) -> ApiResponse[Any]:
     data = _run(lambda: RealtimeService().ack_alert(alert_id, payload.acknowledged_by))
-    return _wrap(request, data, "mysql.rt_alert")
+    return _wrap(request, data, "kafka-flink.rt_alert")
 
 
 @router.get("/rules")
 def get_realtime_rules(request: Request) -> ApiResponse[Any]:
     data = _run(lambda: RealtimeService().get_rules())
-    return _wrap(request, data, "mysql.rt_rule_config")
+    return _wrap(request, data, "mysql.rt_rule_config", mode="real")
 
 
 @router.put("/rules/{rule_id}")
@@ -135,4 +146,4 @@ def update_realtime_rule(
     slot: int | None = Query(default=None, ge=1, le=96),
 ) -> ApiResponse[Any]:
     data = _run(lambda: RealtimeService().update_rule(rule_id, payload.threshold, payload.enabled, date, slot))
-    return _wrap(request, data, "mysql.rt_rule_config")
+    return _wrap(request, data, "mysql.rt_rule_config", mode="real")

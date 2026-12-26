@@ -126,6 +126,10 @@ class RealtimeService:
             state,
         )
 
+    def get_connection_state(self) -> tuple[dict[str, Any], str]:
+        """Public accessor for the stream heartbeat state (same data as overview.connection)."""
+        return self._connection()
+
     def touch_heartbeat(self, detail: str = "heartbeat") -> None:
         now = _local_now()
         self.repo.execute(

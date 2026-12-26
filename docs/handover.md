@@ -2,7 +2,7 @@
 
 > 面向接手 B 侧（数据工程 + 公共后端 + 实时链路）的同学。接口与口径唯一基准仍是仓库根目录 **`开发与协作指南.md`（v1.2）**；运行命令细节见 [`docs/runbook.md`](runbook.md)，关键决策见 [`docs/decisions.md`](decisions.md)。
 > 本文档记录：B 侧交付了什么、代码在哪、数据在哪、怎么跑、实测结果是什么、有哪些坑和未竟事项。
-> 最后核对：2026-12-26，分支 `feat/b-docker-compose`，提交 `000a198` 之后的工作区（含本次交接文档与 `--limit-ticks` 小改动）。
+> 最后核对：2026-12-26，分支 `feat/b-docker-compose`（含交接文档、`--limit-ticks`、realtime mode/stale 语义修正）。
 
 ---
 
@@ -16,7 +16,7 @@
 | 01–15 服务表 + 3 张内部表 DDL、规则种子、`cpw_ro` 只读账号 | ✅ | `sql/serving/01_schema_cpw_app.sql`、`02_seed_rt_rules.sql`、`infra/etl/bootstrap_db.py` |
 | 本地离线 ETL（pandas，7 天）写 MySQL `cpw_app` | ✅ | `infra/etl/build_all_tables.py`；`dws_panel` 3,360,000 行，ADS 7 张表与 Hive 链路一致 |
 | Hive 四层数仓（HDFS ODS → DWD → DWS → ADS，ORC+ZSTD、`dt` 分区、16 桶） | ✅ | `sql/warehouse/03_ods_hdfs.sql`~`07_cpw_app_views.sql`；Hadoop 3.4.1 + Hive 4.1 on Tez 0.10.5/YARN |
-| Spark JDBC 覆盖写 MySQL `cpw_app.ads_*` | ✅ | `infra/spark/sync_hive_to_mysql.py`；7 表 394,371 行，约 22–25 秒，与 Python ETL 逐 cell 0 diff |
+| Spark JDBC 覆盖写 MySQL `cpw_app.ads_*` | ✅ | `infra/spark/sync_hive_to_mysql.py`；7 表 395,381 行，约 22–25 秒，与 Python ETL 逐 cell 0 diff |
 | 本地 HBase 2.6.6 点查链路（`street_15min` / `street_daily` / `grid_latest`） | ✅ | `infra/hbase/`（自建 `evcharging-hbase:2.6.6`）、`infra/etl/load_hbase.py`、`backend/app/data_sources/hbase_repo.py` |
 | Kafka + Flink 实时链路（final + provisional、车/网/桩三侧） | ✅ | `infra/flink/window.sql`、`realtime/gen_10s_stream.py`、`infra/realtime/consume_window_agg.py`、`backend/app/services/realtime/__init__.py` |
 | `LocalDataSourcePorts` 内部执行器（`select` / `grid_get` / `street_scan` / `realtime_read`） | ✅ | `backend/app/data_sources/ports.py`；`forecast_read` 按 §7.2 留给 C（抛 `NotImplementedError`） |
@@ -83,7 +83,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | 路径 | 作用 | 入口/命令 |
 |---|---|---|
 | `docker-compose.yml` | 全部服务与 profile：默认 `mysql`；`realtime`（`broker`/`jobmanager`/`taskmanager`）；`hbase`；`hadoop`/`hive`（`namenode`/`datanode`/`resourcemanager`/`nodemanager`/`hive-metastore`/`hive`）；`spark`（一次性） | `docker compose --profile all config -q` |
-| `.env` / `.env.example` | 端口、账号、Hive/HBase/Kafka/Flink 开关与地址、缓存 TTL、`REALTIME_SOURCE_MODE` 等（`.env` 不入库） | 复制 `.env.example` 后按本机端口修改 |
+| `.env` / `.env.example` | 端口、账号、Hive/HBase/Kafka/Flink 开关与地址、缓存 TTL（预留）、`REALTIME_SOURCE_MODE` 等（`.env` 不入库） | 复制 `.env.example` 后按本机端口修改 |
 | `backend/app/main.py` | FastAPI 工厂、统一错误体/请求头中间件、lifespan 初始化连接池与 ports | `uvicorn app.main:app --app-dir backend --reload --port 8000` |
 | `backend/app/api/v1/{health,meta,history,realtime}.py` | B 的 18 个操作路由（C 的 `forecast.py`/`chat.py` 同目录） | OpenAPI `/docs` |
 | `backend/app/services/history/__init__.py` | 历史 9 接口业务实现（MySQL SQL 聚合） | `HistoryService` |
@@ -92,7 +92,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | `backend/app/data_sources/mysql_repo.py` | MySQL 连接封装（读写账号/只读 `cpw_ro`） | `MySQLRepository` |
 | `backend/app/data_sources/hbase_repo.py` | HBase happybase 客户端（namespace `cpw`，列族 `d`） | `HBaseRepository` |
 | `backend/app/data_sources/path_resolver.py` | 解析 4 DIM + 21 ODS 文件（兼容 `vehicle` 双层 `dt=dt=` 目录） | `resolve_ods_file` / `resolve_dim_files` |
-| `backend/app/db.py`、`cache.py`、`config.py` | 连接池管理、进程内 TTL 缓存、Pydantic Settings | — |
+| `backend/app/db.py`、`cache.py`、`config.py` | 连接池管理、Pydantic Settings；`cache.py` 为进程内 TTL 缓存工具类（读接口尚未接入，`cache_entries` 恒为 0） | — |
 | `sql/serving/01_schema_cpw_app.sql` | 01–15 表 + 3 张内部表（18 张 `CREATE TABLE`） | `infra/etl/bootstrap_db.py` |
 | `sql/serving/02_seed_rt_rules.sql` | 4 条实时规则种子（R-OVERLOAD/R-CITY-PEAK/R-MISSING/R-UTIL-LOW） | 同上 |
 | `sql/warehouse/03_ods_hdfs.sql` | HDFS ODS/DIM 外部表 + 7 天分区 + `cpw_dim.dim_slot`（96 slot 小表） | `infra/etl/hive_bootstrap.py --files 03_ods_hdfs.sql` |
@@ -197,13 +197,13 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 
 - 统一路由前缀 `/api/v1`（`backend/app/api/router.py`），共 27 个操作：B 18、C 9。
 - 成功信封 `{meta, data}`，错误信封 `{error:{code,message,request_id,retryable}}`；状态码映射（`400/403/404/422/501/503/504`）在 `main.py`；所有响应带 `X-Request-Id`、`X-Elapsed-Ms`。
-- 配置来自 `backend/app/config.py`（`.env`）：MySQL 读写/只读账号、`HIVE_ENABLED/HOST/PORT/DATABASE`、`HBASE_ENABLED/THRIFT_*`、`KAFKA_BOOTSTRAP_SERVERS`（宿主机 `localhost:9092`；容器内 Flink 用 `broker:19092`）、`REALTIME_SOURCE_MODE`（`replay` / `kafka_flink`）、`REALTIME_STALE_THRESHOLD_SEC=8`、缓存 TTL（history 60s / realtime 5s）等。
+- 配置来自 `backend/app/config.py`（`.env`）：MySQL 读写/只读账号、`HIVE_ENABLED/HOST/PORT/DATABASE`、`HBASE_ENABLED/THRIFT_*`、`KAFKA_BOOTSTRAP_SERVERS`（宿主机 `localhost:9092`；容器内 Flink 用 `broker:19092`）、`REALTIME_SOURCE_MODE`（`replay` / `kafka_flink`）、`REALTIME_STALE_THRESHOLD_SEC=8`、缓存 TTL 配置项（`CACHE_TTL_*` 预留，当前未接入读接口）等；`MYSQL_MAX_EXECUTION_TIME_MS` 作为 `ports.select` 的 MySQL 会话超时上限（与调用方 `timeout_s` 取较小值）。`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未被读取（属脚本/C 侧配置）。
 - `LocalDataSourcePorts`（`data_sources/ports.py`，全部 `async`，返回 `{rows,source,data_time,mode,elapsed_ms}`）：
   - `select(engine, sql, params, timeout_s=10, limit=500)`：`engine` 仅 `mysql`/`hive`；仅允许 SELECT/WITH；MySQL 用 `cpw_ro` + `MAX_EXECUTION_TIME`；Hive 用 PyHive（`cpw_app` 库，NOSASL）；`forecast_read` 由 C 实现。
   - `grid_get(grid_id)`：HBase `cpw:grid_latest`，仅最后一天；查不到/异常回退 MySQL 历史（按日）。
   - `street_scan(district, street, date, daily=False)`：HBase `cpw:street_15min`（最多 96 行）或 `cpw:street_daily`；异常回退 MySQL。
   - `realtime_read(kind, filters)`：复用 `RealtimeService` 的只读查询（overview/timeseries/alerts），透传窗口与 stale。
-- `/api/v1/health`：返回 200；逐项真实探测 MySQL 连接池、HBase、Hive TCP、Kafka TCP、Flink REST `/overview`、可选 LLM、原始数据目录；`connected` 与 `mode` 如实区分（Kafka/Flink 只有在 TCP/REST 可达且 `REALTIME_SOURCE_MODE=kafka_flink` 时 `mode=real`，否则 `replay`；LLM 未启用 `mock`）。
+- `/api/v1/health`：返回 200；逐项真实探测 MySQL 连接池、HBase、Hive TCP、Kafka TCP、Flink REST `/overview`、可选 LLM、原始数据目录；`connected` 与 `mode` 如实区分：MySQL/Hive/HBase 可达为 `real`、不可达为 `mock`；**Kafka/Flink 是课程重放流水线，可达时 `connected=true, mode=replay`（`detail` 写 `pipeline=...; data=course replay`），不可达时 `connected=false, mode=mock`**；LLM 未启用 `mock`。`data.status=ok` 要求 MySQL/原始数据就绪，`REALTIME_SOURCE_MODE=kafka_flink` 时还要求 Kafka/Flink 可达，启用 HBase/Hive 时也要求其可达；否则 `data.status=degraded`、`meta.status=partial`。
 
 ### 5.2 B 的 18 个操作清单
 
@@ -227,6 +227,8 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | 16 | `POST /api/v1/realtime/alerts/{alert_id}/ack` | 告警确认（幂等） | 更新 `rt_alert.state=acknowledged` |
 | 17 | `GET /api/v1/realtime/rules` | 规则列表（含可调/固定标记） | `rt_rule_config` |
 | 18 | `PUT /api/v1/realtime/rules/{rule_id}` | 修改阈值（`R-OVERLOAD` p0 固定 → 422）；更新后重算受影响 final 窗口告警 | `rt_rule_config` + `rt_grid_15min` + `rt_alert` |
+
+> **响应 meta 口径（v1.2 §10.1）**：history / meta / health / realtime rules → `meta.mode=real`；realtime 的 overview / heatmap / timeseries / alerts / ack → `meta.mode=replay`，`source` 为 `kafka-flink.rt_grid_15min` 或 `kafka-flink.rt_alert`（课程重放经真实 Kafka/Flink 处理，不算 real 测算基线）。
 
 > C 侧 9 个操作（供了解边界，不在 B 实现）：`GET /forecast/{overview,series,heatmap,grid/{grid_id},alerts,rules}`、`POST /forecast/alerts/{alert_id}/ack`、`PUT /forecast/rules/{rule_id}`、`POST /chat/turn`。
 
@@ -288,9 +290,9 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | `R-MISSING` | p1 | 0.05（5%） | ✅ | 窗口单侧缺测网格占比超阈值 |
 | `R-UTIL-LOW` | p2 | 0.0143 | ✅ | 默认关闭（`enabled=0`） |
 
-- stale：`rt_stream_state.updated_at` 超过 `REALTIME_STALE_THRESHOLD_SEC=8s` 或 Flink 不可达/两侧进度停止 → API 标明 stale/waiting 并保留最后值；stale 判定在 `RealtimeService` 读取 `rt_stream_state` 与设置项。
+- stale：`rt_stream_state.updated_at` 超过 `REALTIME_STALE_THRESHOLD_SEC=8s` 或 Flink 不可达/两侧进度停止 → API 标明 `meta.status=stale`、`meta.stale=true`、`data_time=上一条真实心跳/窗口时间` 并保留最后值；stale 判定在 `RealtimeService._connection()` 读取 `rt_stream_state` 与设置项。**overview / heatmap / timeseries / alerts 均已统一接入该判定**（实测消费者停止后四者均返回 stale）；`rules` 是配置接口不受影响。
 - `PUT /api/v1/realtime/rules/{rule_id}` 修改阈值后，会重算受影响 final 窗口的告警（保留已 ack 状态），`R-OVERLOAD` 固定不可改。
-- `.env` 已设 `REALTIME_SOURCE_MODE=kafka_flink`（模板 `.env.example` 与 `config.py` 默认是 `replay`，只是离线开发时的安全默认声明）。该开关**只影响 `/api/v1/health` 中 Kafka/Flink 探针的 `mode` 字段**（Kafka/Flink 可达时为 real，不可达时仍如实显示 connected=false/mode=replay）；实时接口的 `data.source` 始终是真实的 `kafka-flink.rt_grid_15min`，`META.mode` 不受它影响。修改 `.env` 后需重启 uvicorn；停掉实时栈时可用 `replay` 避免 health 误报 live。
+- `.env` 已设 `REALTIME_SOURCE_MODE=kafka_flink`（模板 `.env.example` 与 `config.py` 默认 `replay`，表示离线开发时不以 live Kafka/Flink 作为必需源）。该开关影响 `/api/v1/health`：`kafka_flink` 时 health 要求 Kafka/Flink 可达，且 `sources` 中 Kafka/Flink 的 `mode` 按 v1.2 §10.1 标为 `replay`（真实 Kafka/Flink 处理的课程重放，`detail` 写 `pipeline=kafka_flink; data=course replay`），停掉后为 `connected=false, mode=mock`。**按 v1.2 §10.1，实时接口响应 `meta.mode=replay`、`source=kafka-flink.rt_grid_15min`（告警/确认为 `kafka-flink.rt_alert`），规则配置读写为 `mode=real, source=mysql.rt_rule_config`；历史/元数据等真实测算基线为 `mode=real`。** 修改 `.env` 后需重启 uvicorn。
 
 ---
 
@@ -309,14 +311,14 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | Spark | apache/spark:3.5.0 | 无（一次性 `run --rm`） | 读 HDFS ORC 写 MySQL |
 | FastAPI | 本地 `.venv`（Python 3.13） | 8000 | `--app-dir backend` |
 
-> Compose 不包含 `redis`；本机 `docker ps` 里的 `redis` 容器不是本项目的一部分。缓存为进程内 TTL（`backend/app/cache.py`）。
+> Compose 不包含 `redis`；本机 `docker ps` 里的 `redis` 容器不是本项目的一部分。`backend/app/cache.py` 是进程内 TTL 缓存工具类，但历史/实时读接口目前**未接入**（`CACHE_TTL_*` 为预留配置，`health.cache_entries` 恒为 0）。
 
 ### 6.2 数据/接口实测
 
 - Hive DWD/DWS/ADS 行数与 09-07 KPI：见 §4.2、§4.3。
 - MySQL `ads_kpi` 反查（Hive 回写后）：09-07 `2,465,487.45 / 204,550.6 / slot 72 / load_ratio 0.014315298543340274`，其余 6 天见 §4.2。
 - HBase 2.6.6：`street_daily 1,582 / street_15min 151,872 / grid_latest 28,110`；`ports.grid_get`、`ports.street_scan` 走 `hbase.cpw:*` 通过。
-- 当前 `/api/v1/health`（2026-12-26 实测，`.env` 已设 `kafka_flink`）：MySQL/Hive/HBase `connected=true, mode=real`；Kafka/Flink `connected=true, mode=real`；LLM `connected=false, mode=mock`。停掉 Kafka/Flink 后，它们会如实显示 `connected=false, mode=replay`。
+- 当前 `/api/v1/health`（2026-12-26 实测，`.env` 已设 `kafka_flink`）：MySQL/Hive/HBase `connected=true, mode=real`；Kafka/Flink `connected=true, mode=replay`（课程重放流水线）；LLM `connected=false, mode=mock`；`data.status=ok, meta.status=ok`。停掉 Kafka/Flink 后，它们会如实显示 `connected=false, mode=mock`，`data.status=degraded, meta.status=partial`。
 - 当前实时表：`rt_grid_15min` 5,000 行（17:00 窗口，含 partial 质量标记；`online_pile_count` 4,068 非空=45,481）；`rt_grid_15min_partial` 4,996 行（17:15 窗口）；`rt_alert` 996 行；`rt_pile_15min` 4,068 行；`rt_rule_config` 4 行；`rt_stream_state` 1 行。
 - 当前运行容器（19:xx 启动实时栈后）：MySQL、Hadoop 4 件套、Hive Metastore、HiveServer2、HBase 2.6.6、Kafka、Flink JM/TM，合计约 4.3GB / 7.5GB Docker VM 内存。
 
@@ -400,7 +402,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 2. **Flink 无 HA**：JM 容器重启后作业丢失，必须重新 `sql-client.sh -f /opt/flink/sql/window.sql`；Kafka topics 也存放在容器内（如果 `down` 删除容器后重建，需重新建 topic，见 runbook §3）。
 3. **实时消费者不是容器服务**：`consume_window_agg.py` 需要在宿主机/后台手动运行（本项目一直如此）；不运行消费者则 Flink 输出不会落 MySQL，`/realtime/*` 会停在旧窗口直到 stale。建议交接后如需演示，用独立终端或进程管理器常驻（可选项见 §10）。
 4. **确定性/幂等**：`process_window_rows` 以 `(grid_id, window_start)` 幂等覆盖；重复消费同一窗口不会重复累计（缺测网格补齐 5,000）；`rt_alert` 以确定性 `alert_id` upsert 并保留 ack。
-5. **实时模式开关**：`.env.example`/`config.py` 默认 `REALTIME_SOURCE_MODE=replay`（离线开发安全默认）；本机 `.env` 已改为 `kafka_flink` 并验证 health 中 Kafka/Flink `connected=true, mode=real`。该开关只影响 `/api/v1/health` 的 mode 声明，不改变数据路径：实时接口始终读 MySQL `rt_grid_15min/rt_grid_15min_partial`，`source=kafka-flink.*`。若停掉 realtime 栈，health 会如实回落到 `connected=false, mode=replay`。
+5. **实时模式/meta 语义**：`.env.example`/`config.py` 默认 `REALTIME_SOURCE_MODE=replay`；本机 `.env` 为 `kafka_flink`（health 要求 Kafka/Flink 可达；可达时 health 的 Kafka/Flink 来源 `mode=replay`，因为输入是课程重放而非线上实测）。按 v1.2 §10.1，`/realtime/*` 的 `meta.mode=replay`、`source=kafka-flink.*`；`rules` 为 `mode=real`；历史/元数据为 `mode=real`。不要再把实时接口改回 `meta.mode=real`。
 6. **Hive 4.1 坑**（均已在 SQL 中修复，改 SQL 时勿回退）：
    - `CAST('yyyy-MM-dd HH:mm' AS TIMESTAMP)` 丢时间部分 → 车侧 `slot` 用 `substr` 解析；
    - `date` 是保留字 → `cpw_app` 视图暴露 `data_date`、`dt` 与反引号 `` `date` `` 别名（MySQL 方言 SQL 在 Hive 视图上可直接跑）；
@@ -417,6 +419,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 13. **实时测试流量规模**：`cpw-window-partial` 每 30s step 每网格每侧一行，2 个 slot 可产出 ~100 万条；调试时尽量 `--no-partial` 或只发 `--limit-ticks 1` 的桩/单侧。
 14. **HBase 版本说明**：早期用社区 `harisekhon/hbase:2.1` 仅作演示，现已替换为自建 Apache HBase 2.6.6（ADR-13）；`hbase_repo.py`/`load_hbase.py` 注释已同步更新。
 15. **`logs/`、`01-数据`、`.env`、`cpw_app_pyref`**：均属本地运行物，不入库；`cpw_app_pyref` 是本次对账临时库，已删除（重建方法见 runbook §3.4.3 说明）。
+16. **未接入的缓存**：`backend/app/cache.py` 的 TTL 缓存与 `.env` 的 `CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 目前只是预留；历史/实时读接口没有缓存，`health.data.cache_entries` 恒为 0。若后续接入缓存，必须同时对 `ack`/`PUT rules` 做失效，并注意实时 `stale` 判定不能被缓存延迟。
 
 ---
 

@@ -38,7 +38,7 @@
 ## ADR-09：桩侧在线桩统计与本地 HBase 点查（B）
 - **在线桩**：`sql/serving/01_schema_cpw_app.sql` 增加内部表 `rt_pile_15min`（不在 18 白名单）；消费者订阅 `cpw-pile`，按窗口/网格/桩型取末值累加，写 `rt_pile_15min` 并更新 `rt_grid_15min.online_pile_count`；未收到桩侧消息的网格保持 NULL（`missing`），绝不用正常桩数代替；`overview` 返回 `ok/partial/missing` 质量。
 - **HBase**：`HBaseRepository`（happybase Thrift 9090）实现 `cpw:street_15min`（151,872=226×7×96，含无桩街道零填充）、`cpw:street_daily`（1,582）、`cpw:grid_latest`（28,110，最后一天快照）；`infra/etl/load_hbase.py` 幂等灌数；`HBASE_ENABLED=true` 时 `ports.grid_get/street_scan` 优先 HBase，异常自动降级 MySQL 并在 `source` 如实标注；本地镜像最初为 2.1.3（仅历史记录），现已按 ADR-13 替换为自建 Apache HBase 2.6.6。
-- **健康检查**：`/api/v1/health` 真实探测 Kafka TCP 与 Flink REST，并如实区分 `connected` 与 `mode`（replay/kafka_flink）；`REALTIME_SOURCE_MODE` 只是 health 的 mode 声明（`.env.example` 默认 `replay`，本机 `.env` 与现场演示用 `kafka_flink`），数据始终来自消费者落库的 `rt_grid_15min`。
+- **健康检查**：`/api/v1/health` 真实探测 Kafka TCP 与 Flink REST，并如实区分 `connected` 与 `mode`（见 ADR-14：Kafka/Flink 可达时为 `replay`（真实 Kafka/Flink 处理的课程重放）、不可达时为 `mock`；MySQL/Hive/HBase 可达为 `real`）。`REALTIME_SOURCE_MODE=kafka_flink` 表示启用 live Kafka/Flink 流水线并计入 health 必需源（`.env.example` 默认 `replay`；本机 `.env` 为 `kafka_flink`），数据始终来自消费者落库的 `rt_grid_*`。
 
 ## ADR-10：Flink provisional 未关窗部分聚合（B）
 - **决策**：`infra/flink/window.sql` 在同一作业内增加两组 `CUMULATE(TABLE ..., INTERVAL '30' SECOND, INTERVAL '15' MINUTE)` 旁路输出（filter `window_end < window_start + INTERVAL '15' MINUTE`）到新 topic `cpw-window-partial`；final 仍由 TUMBLE 写 `cpw-window-agg`。
@@ -74,11 +74,11 @@
   - ADS（7 张，ORC+ZSTD，7 天分区）：`ads_kpi`（7）、`ads_district_supply`（112）、`ads_street_daily`（1,582）、`ads_grid_heatmap`（196,770）、`ads_grid_gap`（196,770）、`ads_pile_structure`（28）、`ads_quality`（112，16 指标 × 7 天）；另 5 张 staging（`stg_power_slot`/`stg_outage`/`stg_power_stats`/`stg_pile_stats`/`stg_vehicle_stats`）降低大表重复扫描。
   - `cpw_app` Hive 逻辑视图：`dim_grid/dim_pile_info/dim_station_info/dim_grid_pile_profile/dws_panel/ads_kpi/.../ads_quality` 共 12 个对象，暴露 `data_date`（`YYYY-MM-DD`）、分区列 `dt`（`YYYYMMDD`）以及反引号 `` `date` `` 别名（兼容 MySQL 方言 SQL），供 C 的 `hive_query` 与 `LocalDataSourcePorts.select('hive', ...)` 使用。
 - **Spark JDBC 回写**（`infra/spark/sync_hive_to_mysql.py`，profile `spark`，`apache/spark:3.5.0` 容器一次性运行）：
-  - 直接用 Spark 读 HDFS 上的 Hive ORC 目录 `hdfs://namenode:8020/cpw/warehouse/cpw_ads.db/<table>/dt=*/`（不依赖 Hive metastore 兼容性），由 `dt` 生成 `date` 列，按表列顺序 JDBC `mode=overwrite, truncate=true` 覆盖 `cpw_app.ads_*`（`cpw_rw` 拥有 `cpw_app.*` ALL 权限）；7 张表共 394,371 行，实测约 22 秒。
+  - 直接用 Spark 读 HDFS 上的 Hive ORC 目录 `hdfs://namenode:8020/cpw/warehouse/cpw_ads.db/<table>/dt=*/`（不依赖 Hive metastore 兼容性），由 `dt` 生成 `date` 列，按表列顺序 JDBC `mode=overwrite, truncate=true` 覆盖 `cpw_app.ads_*`（`cpw_rw` 拥有 `cpw_app.*` ALL 权限）；7 张表共 395,381 行，实测约 22 秒。
 - **实测**（2026-12-26，7 天全量，HDFS ORC → Spark → MySQL `cpw_app`）：
 - **DWD**（`04_dwd.sql`）：`dwd_power_15min` 18,555,489 行（7 天）；`dwd_vehicle_15min` 36,122,792 行（7 天，按正确 `slot` 分布）；`dwd_pile_long` 39,180,300 行（12 × 3,265,025 个 grid×slot）；`tri_aligned` 3,265,025 行（09-07 `aligned_count`=451,542）。
 - **DWS**：`dws_panel` 7 天各 480,000 行，合计 **3,360,000 行**（ORC + ZSTD、`dt` 分区、`grid_id` 16 桶）。
-- **ADS**（7 张，合计 **394,371 行**）：`ads_kpi` 7（每天 1 行）｜`ads_district_supply` 112（16×7）｜`ads_street_daily` 1,582（226×7）｜`ads_grid_heatmap` 196,770（28,110×7）｜`ads_grid_gap` 196,770（28,110×7）｜`ads_pile_structure` 28（4×7）｜`ads_quality` 112（16 指标×7 天）。
+- **ADS**（7 张，合计 **395,381 行**）：`ads_kpi` 7（每天 1 行）｜`ads_district_supply` 112（16×7）｜`ads_street_daily` 1,582（226×7）｜`ads_grid_heatmap` 196,770（28,110×7）｜`ads_grid_gap` 196,770（28,110×7）｜`ads_pile_structure` 28（4×7）｜`ads_quality` 112（16 指标×7 天）。
 - **09-07 KPI（Hive → Spark → MySQL 与本地 Python ETL 一致）**：`energy_kwh=2,465,487.45`、`peak_load_kw=204,550.6`、`peak_slot=72`、`load_ratio=0.0143152985433403`（日均口径）、`avg_charge_load_kw=102,728.64375`、`capacity_kw=7,176,144`、`normal_capacity_kw=6,972,965`、`pile_count=56,708`、`normal_pile_count=54,987`、`grid_count=28,110`、`grid_with_pile_count=5,000`、`district_count=16`、`street_count=226`；峰值负载率 `peak_load_kw / capacity_kw = 0.028504`（2.8504%）；`outage_missing_rate_all = 10,519 / 337,320 = 0.0311840389`、`outage_missing_rate_piled = 10,519 / 60,000 = 0.1753166667`、`outage_missing_rate_all_observed = 56,878 / 337,320 = 0.1686173367`。
 - **09-07 质量审计（`ads_quality`，16 指标/天）**：`aligned_count=451,542`、`median_diff_kw=0`、`over_1kw_count=0`、`negative_power_rows=23`、`negative_pile_rows=43`、`pile_balance_error_rows=0/458,400`、`vehicle_duplicate_rows=2,079/5,207,190`、`invalid_vehicle_grid_rows=2,082/5,207,190`、`outage_slot_start=69`、`outage_slot_end=80`（后两者仅 09-07 有值）。
 - **Spark JDBC 回写**：`sync_hive_to_mysql.py` 一次覆盖写 7 张表（`ads_kpi 7 / ads_district_supply 112 / ads_street_daily 1,582 / ads_grid_heatmap 196,770 / ads_grid_gap 196,770 / ads_pile_structure 28 / ads_quality 112`），全量耗时约 **22–25 秒**（表级 0.7–10.4s；`ads_grid_gap` 单表回归 13.5s），`mode=overwrite, truncate=true`。
@@ -101,3 +101,14 @@
 - **决策**：`infra/hbase/Dockerfile` 以 `eclipse-temurin:11-jre` 为基础，从 Apache 官方 tarball `hbase-2.6.6-bin.tar.gz` 安装到 `/opt/hbase`；`entrypoint.sh` 运行 standalone HBase（内置 ZooKeeper，`HBASE_MANAGES_ZK=true`）→ 等 16010 就绪 → 自动创建 `cpw` 命名空间 → `hbase thrift start -p 9090`；数据卷 `hbase_data`（`/data/hbase`、`/data/zookeeper`）；镜像名 `evcharging-hbase:2.6.6`（compose `hbase` 服务 `build: ./infra/hbase`）。
 - **实测**：HBase 2.6.6 启动 healthy（Thrift 9090 与 Master UI 16010 正常），`infra/etl/load_hbase.py` 灌入 `street_daily 1,582` / `street_15min 151,872` / `grid_latest 28,110` 行成功；`ports.grid_get`、`ports.street_scan` 走 `hbase.cpw:grid_latest` / `hbase.cpw:street_15min` 实测通过。
 - **注意**：`infra/hbase/hbase-2.6.6-bin.tar.gz`（约 342MB）被 `.gitignore` 忽略，新环境需按 `docs/runbook.md` §3.3 下载后再 `docker compose --profile hbase build`。
+
+## ADR-14：口径审计修正（realtime meta.mode/stale、配置项与统计数）（B）
+
+- **背景**：对“配置/声明与实际链路是否一致”做专项审计，发现 v1.2 §10.1 明确规定“通过真实 Kafka/Flink 处理的课程重放标 replay、写明 kafka-flink 来源；真实测算基线属于 real”，而实时接口此前把 `meta.mode` 硬编码为 `real`；`timeseries`/`alerts` 的 `meta.stale` 也未跟随后台流状态。
+- **修正**：
+  - `backend/app/api/v1/realtime.py`：`_wrap` 默认 `mode="replay"`；overview/heatmap/timeseries 的 `source=kafka-flink.rt_grid_15min`，alerts/ack 的 `source=kafka-flink.rt_alert`；rules GET/PUT 为 `mode="real", source=mysql.rt_rule_config`；history/meta/health 保持 `real`。
+  - `timeseries` / `alerts` 路由接入 `RealtimeService.get_connection_state()`（复用 `_connection()` 的 `rt_stream_state` 心跳判定），与 overview/heatmap 一致输出 `meta.status=stale`、`meta.stale=true`、`data_time=最后真实心跳/窗口时间`；消费者停止后实测 overview/heatmap/timeseries/alerts 均为 stale。
+  - `backend/app/data_sources/ports.py`：`realtime_read` 返回 `mode="replay"`、alerts `source="kafka-flink.rt_alert"`；`select` 的 MySQL `MAX_EXECUTION_TIME` 改为读取 `MYSQL_MAX_EXECUTION_TIME_MS`（与调用方 `timeout_s` 取较小值）。
+  - `backend/app/api/v1/health.py`：Kafka/Flink 可达时 `connected=true, mode=replay`（`detail` 含 `pipeline=...; data=course replay`），不可达时 `connected=false, mode=mock`；`MYSQL/HIVE/HBASE/LLM` 语义不变。`REALTIME_SOURCE_MODE=kafka_flink` 仍决定是否把 Kafka/Flink 计入 health 必需源。
+- **遗留/如实记录**：`backend/app/cache.py` 的 TTL 缓存工具与 `CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 目前**未接入任何读接口**（`health.cache_entries` 恒为 0），不宣称已缓存；`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未读取（脚本/C 侧配置）。ADS 7 张表总行数修正为 **395,381**（7+112+1,582+196,770+196,770+28+112），此前文档误写 394,371。
+- **验证**：根 9/9、后端 20/20 通过；TestClient 实测 health 为 `mysql/hive/hbase connected=true mode=real`、`kafka/flink connected=true mode=replay`、`data.status=ok`；realtime overview/timeseries/alerts 为 `mode=replay, status=stale, stale=true`，rules 为 `mode=real, status=ok`，history overview 为 `mode=real, status=ok`。

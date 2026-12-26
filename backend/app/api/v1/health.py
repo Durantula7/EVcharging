@@ -71,10 +71,18 @@ def health(request: Request) -> ApiResponse[HealthData]:
     kafka_connected = _probe_kafka(settings)
     flink_connected = _probe_flink(settings)
     realtime_live = settings.realtime_source_mode.lower() == "kafka_flink"
-    kafka_mode = "real" if (realtime_live and kafka_connected) else "replay"
-    flink_mode = "real" if (realtime_live and flink_connected) else "replay"
-    kafka_detail = f"{settings.kafka_bootstrap_servers} {'reachable' if kafka_connected else 'unreachable'}; mode={settings.realtime_source_mode}"
-    flink_detail = f"{settings.flink_rest_url} {'reachable' if flink_connected else 'unreachable'}; mode={settings.realtime_source_mode}"
+    # v1.2 §10.1: course data replayed through real Kafka/Flink is mode=replay (source kafka-flink.*);
+    # an unreachable / unconfigured realtime dependency is reported as mock, never real.
+    kafka_mode = "replay" if kafka_connected else "mock"
+    flink_mode = "replay" if flink_connected else "mock"
+    kafka_detail = (
+        f"{settings.kafka_bootstrap_servers} {'reachable' if kafka_connected else 'unreachable'};"
+        f" pipeline={settings.realtime_source_mode}; data=course replay"
+    )
+    flink_detail = (
+        f"{settings.flink_rest_url} {'reachable' if flink_connected else 'unreachable'};"
+        f" pipeline={settings.realtime_source_mode}; data=course replay"
+    )
 
     sources: list[SourceProbe] = [
         SourceProbe(
