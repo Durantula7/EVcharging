@@ -62,7 +62,8 @@ CREATE TABLE cpw_window_agg_sink (
 );
 
 -- 分侧独立输出至 cpw-window-agg，由独立消费进程按 (grid_id, window_start) 补齐 5,000 有桩格并幂等写入 MySQL rt_grid_15min
-STATEMENT SET BEGIN
+-- Flink SQL Client 的 STATEMENT SET 语法为 BEGIN STATEMENT SET; ... END;
+BEGIN STATEMENT SET;
 INSERT INTO cpw_window_agg_sink
 SELECT
   'power' AS side,

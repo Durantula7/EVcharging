@@ -3,7 +3,9 @@ services:
     image: mysql:8.0.36
     container_name: evcharging-mysql
     ports:
-      - "3306:3306"
+      # Host port is configurable: if local Windows MySQL already uses 3306,
+      # set MYSQL_HOST_PORT=3307 (and MYSQL_PORT=3307) in .env.
+      - "${MYSQL_HOST_PORT:-3306}:3306"
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-cpw_app}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me_dev}
@@ -55,8 +57,14 @@ services:
     ports:
       - "8081:8081"
       - "6123:6123"
+    depends_on:
+      broker:
+        condition: service_healthy
     volumes:
-      - ./infra/flink:/opt/flink/sql:ro
+      # SQL job: infra/flink/window.sql -> /opt/flink/sql/window.sql
+      - ./infra/flink/window.sql:/opt/flink/sql/window.sql:ro
+      # Flink 1.20 Kafka SQL Connector (single-file mount, never commit JAR; see docs/runbook.md)
+      - ./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
@@ -69,7 +77,8 @@ services:
     depends_on:
       - jobmanager
     volumes:
-      - ./infra/flink:/opt/flink/sql:ro
+      - ./infra/flink/window.sql:/opt/flink/sql/window.sql:ro
+      - ./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager

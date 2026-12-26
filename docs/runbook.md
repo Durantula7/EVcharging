@@ -1,0 +1,135 @@
+# Docker 基础服务运行手册（B / v1.2）
+
+> 所有命令都在项目根目录 `C:\school\electric\EVcharging` 的 PowerShell 执行。
+> 前提：Docker Desktop 已启动（`docker info` 有输出）。
+
+## 0. 一次性准备
+
+```powershell
+# 挂载原始数据（本机路径按实际调整；已在仓库根生成 01-数据 junction 可跳过）
+cmd /c mklink /J "C:\school\electric\EVcharging\01-数据" "C:\school\electric\电力系统数据分析综合实践\01-数据"
+
+# 环境变量（.env 已被 .gitignore 忽略）
+Copy-Item .env.example .env
+# 编辑 .env：本地 Docker 默认使用 change_me_dev（与 compose 默认一致），也可改成自定义密码
+# 若本机 3306 已被本地 MySQL 占用：在 .env 设置 MYSQL_HOST_PORT=3307 与 MYSQL_PORT=3307
+# （compose 端口映射为 "${MYSQL_HOST_PORT:-3306}:3306"；当前本机 .env 已设为 3307）
+
+# Flink 1.20 Kafka SQL Connector JAR（*.jar 被 .gitignore 忽略，新环境需下载一次）
+# 已放置：infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar
+New-Item -ItemType Directory -Force -Path infra/flink/lib | Out-Null
+curl.exe --ssl-no-revoke -L -o infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar `
+  "https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.3.0-1.20/flink-sql-connector-kafka-3.3.0-1.20.jar"
+```
+
+## 1. 服务清单（docker-compose.yml）
+
+| 服务名 | 镜像 | profile | 端口 | 作用 |
+|---|---|---|---|---|
+| `mysql` | mysql:8.0.36 | 默认 | 3306 | 服务库 `cpw_app`、`cpw_rw` 账号 |
+| `broker` | apache/kafka:4.1.0 | `realtime` | 9092 | KRaft 单节点；宿主机 `localhost:9092`，容器内 `broker:19092` |
+| `jobmanager` | flink:1.20.5-scala_2.12-java17 | `realtime` | 8081、6123 | Flink 主节点 / Web UI |
+| `taskmanager` | flink:1.20.5-scala_2.12-java17 | `realtime` | — | Flink 从节点（2 slots） |
+| `hbase` | harisekhon/hbase:2.1 | `hbase` | 9090、16010 | 可选，本地演示（集群目标 2.6.6，验收如实说明版本） |
+
+Flink 容器挂载：
+- `./infra/flink/window.sql -> /opt/flink/sql/window.sql:ro`
+- `./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar -> /opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro`
+- `jobmanager` 等 `broker` 健康后再启动；`taskmanager` 等 `jobmanager`。
+
+## 2. 启动 / 停止命令
+
+```powershell
+# 启动：只起 MySQL
+docker compose up -d mysql
+
+# 启动：MySQL + Kafka + Flink（推荐开发栈）
+docker compose --profile realtime up -d
+
+# 启动：再加可选 HBase
+docker compose --profile realtime --profile hbase up -d
+
+# 状态 / 日志
+docker compose --profile realtime ps
+docker compose logs -f broker
+docker compose logs -f jobmanager
+docker compose logs -f taskmanager
+docker compose logs -f mysql
+```
+
+停止与清理：
+
+```powershell
+# 只停止（保留容器与数据，下次 start 秒起）
+docker compose --profile realtime --profile hbase stop
+docker compose --profile realtime --profile hbase start
+
+# 删除容器（保留 mysql_data 数据卷）
+docker compose --profile realtime --profile hbase down
+
+# 删除容器 + MySQL 数据卷（彻底重置，慎用）
+docker compose --profile realtime --profile hbase down -v
+```
+
+## 3. 验证基础服务
+
+```powershell
+# 校验 compose 配置
+docker compose --profile all config -q
+
+# MySQL
+docker compose exec mysql mysql -uroot -pchange_me_dev -e "SHOW DATABASES; SELECT VERSION();"
+
+# Kafka：建 5 个 topic 并查看（容器内用 broker:19092）
+foreach ($topic in 'cpw-vehicle','cpw-power','cpw-pile','cpw-window-agg','cpw-alert') {
+  docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
+    --create --if-not-exists --topic $topic --partitions 1 --replication-factor 1
+}
+docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 --list
+
+# Flink：Web/REST + Connector JAR + SQL 文件
+Invoke-RestMethod http://localhost:8081/overview
+docker compose exec -T jobmanager sh -c "ls /opt/flink/lib | grep -E 'kafka|flink-dist'"
+docker compose exec -T jobmanager ls /opt/flink/sql
+
+# 提交窗口聚合作业（Kafka source/sink + 车辆/网侧两个分侧窗口聚合）
+# 注意：Flink SQL Client 语法必须是 "BEGIN STATEMENT SET; ... END;"（window.sql 已修正）
+docker compose exec -T jobmanager /opt/flink/bin/sql-client.sh -f /opt/flink/sql/window.sql
+Invoke-RestMethod http://localhost:8081/jobs/overview | ConvertTo-Json -Depth 5
+```
+
+实测参考（本机）：
+- `window.sql` 提交后作业状态 `RUNNING`，名称含 `cpw_window_agg_sink_1` / `_2`；
+- 发送 slot 69 后 `cpw-window-agg` offset = **9,076**（网侧 4,108 + 车侧 4,968），slot 70 窗口需再发 slot 71 才会关窗；
+- `cpw-window-agg` 中 `window_start/window_end` 以 UTC ISO 字符串输出（如 `2026-09-07 09:00:00Z` = 北京时间 17:00），后续消费写 MySQL 时需转换为 `Asia/Shanghai`。
+
+> 系统环境变量优先级提示：Docker Compose 与 Pydantic 均优先读取系统环境变量而不是 `.env`。若本机存在系统级 `MYSQL_PASSWORD`（本机实测存在），`cpw_rw` 的密码会以系统变量为准；要使用 `.env` 中的密码，请先在当前终端清掉同名系统变量再启动 compose/uvicorn。
+
+## 4. FastAPI 与实时最小验证
+
+```powershell
+# 后端（项目根；先建 venv 并 pip install -r backend/requirements.txt）
+uvicorn app.main:app --app-dir backend --reload --port 8000
+# 健康检查：http://127.0.0.1:8000/api/v1/health
+
+# 生成器 dry-run（20260907 车侧为双层目录，当前生成器已兼容）
+python realtime/gen_10s_stream.py --dry-run --dt 20260907 --slots 69 --only vehicle,power
+
+# 发送 slot 69-70 到 Kafka（先 69 后 70，70 推进水位线关闭 69 窗口）
+python realtime/gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap localhost:9092
+
+# 查看聚合输出 topic 的 offset
+docker compose exec -T broker /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server broker:19092 --topic cpw-window-agg
+```
+
+## 5. 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| `open //./pipe/dockerDesktopLinuxEngine` | 先启动 Docker Desktop，等 `docker info` 正常 |
+| `no such service` | 服务名是 `broker` / `jobmanager` / `taskmanager` / `frontend` 不在此 compose |
+| Flink SQL 报 `Could not find factory 'kafka'` | 确认 `infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar` 存在并重新 `up -d`；不要挂载整个目录覆盖 `/opt/flink/lib` |
+| Kafka 容器内连不上 `localhost:9092` | 容器内用 `broker:19092`；Windows 宿主机生成器用 `localhost:9092` |
+| 端口占用（3306/9092/8081/9090/16010） | `netstat -ano | findstr ":9092"` 查占用并释放或改映射 |
+| 内存不足 | 不同时开 HBase；Docker Desktop 建议至少 8GB 内存 |
+| 修改了 compose | 重新执行 `docker compose --profile realtime up -d`（会自动重建变更容器） |

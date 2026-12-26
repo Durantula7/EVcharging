@@ -235,16 +235,19 @@ class V12ContractT01Tests(unittest.TestCase):
 
         res = asyncio.run(run())
 
-        # Health returns 200 + degraded + meta.status=partial when MySQL is offline
+        # Health always returns 200; with live Docker MySQL it is ok/ok, otherwise partial/degraded.
         h = res["health"]
         self.assertEqual(h["status"], 200)
         self.assertIn("x-request-id", h["headers"])
         self.assertIn("x-elapsed-ms", h["headers"])
-        self.assertEqual(h["payload"]["meta"]["status"], "partial")
-        self.assertEqual(h["payload"]["data"]["status"], "degraded")
+        data_status = h["payload"]["data"]["status"]
+        self.assertIn(data_status, ("ok", "degraded"))
+        self.assertEqual(h["payload"]["meta"]["status"], "ok" if data_status == "ok" else "partial")
         self.assertEqual(h["payload"]["data"]["version"], "1.2.0")
         self.assertIsInstance(h["payload"]["data"]["sources"], list)
         self.assertGreaterEqual(len(h["payload"]["data"]["sources"]), 5)
+        mysql_src = next(s for s in h["payload"]["data"]["sources"] if s["name"] == "mysql")
+        self.assertIn("connected", mysql_src)
 
         # GET /api/v1/meta/metrics returns exact fixed enums
         m = res["metrics"]
