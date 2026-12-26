@@ -55,7 +55,7 @@ d:\EVcharging/
 │   ├── etl/ / scripts/ / flink/window.sql                          # [B]
 │   ├── hadoop/ (Dockerfile + conf/{core,hdfs,yarn,mapred}-site.xml, hadoop-env.sh, yarn-env.sh)  # [B] Hadoop 3.4.1 on Java 17
 │   ├── hive/ (conf-cluster/{hive-site,tez-site}.xml + lib/)         # [B] Hive 4.1 + MySQL cpw_meta + Tez 0.10.5 on YARN
-│   ├── hive/ (conf/, 01_ods.sql / 02_ads.sql 旧单节点验证)          # [B]
+│   ├── hive/ (conf/ 旧单节点配置；旧 01_ods.sql、02_ads.sql 在 sql/warehouse/)  # [B]
 │   ├── hbase/ (Dockerfile 2.6.6 + conf/ + entrypoint.sh)            # [B] 自建 Apache HBase 2.6.6 standalone + Thrift 9090
 │   └── spark/ (sync_hive_to_mysql.py + jars/)                      # [B] Spark 3.5.0 JDBC 回写 MySQL cpw_app.ads_*
 ├── realtime/                                                       # [B] gen_10s_stream.py(双层兼容), flink_10s_aggregation.sql, rt_rule_config.csv, simulator.py

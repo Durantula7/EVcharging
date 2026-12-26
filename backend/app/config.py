@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_allow_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    # Reserved: TTL cache helper exists (app/cache.py) but read endpoints are not wired to it yet.
     cache_ttl_history_sec: int = 60
     cache_ttl_realtime_sec: int = 5
     realtime_stale_threshold_sec: int = 8

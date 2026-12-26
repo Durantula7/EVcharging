@@ -171,7 +171,9 @@ class LocalDataSourcePorts:
         try:
             with self.ro_repo._connect() as conn, conn.cursor() as cur:
                 try:
-                    cur.execute(f"SET SESSION MAX_EXECUTION_TIME={max(1, int(timeout_s * 1000))}")
+                    cap_ms = max(1, int(getattr(self.settings, "mysql_max_execution_time_ms", 10000)))
+                    limit_ms = max(1, min(int(timeout_s * 1000), cap_ms))
+                    cur.execute(f"SET SESSION MAX_EXECUTION_TIME={limit_ms}")
                 except Exception:  # noqa: BLE001
                     pass
                 cur.execute(cleaned, tuple(params))
@@ -311,7 +313,7 @@ class LocalDataSourcePorts:
                 f.get("state", "all"), int(f.get("limit", 50)),
             )
             rows = data["items"]
-            source = "mysql.rt_alert"
+            source = "kafka-flink.rt_alert"
             data_time = self._now()
         else:
             raise ValueError(f"Unsupported realtime_read kind: {kind}")
@@ -319,7 +321,7 @@ class LocalDataSourcePorts:
             "rows": rows,
             "source": source,
             "data_time": data_time,
-            "mode": "real",
+            "mode": "replay",  # course replay processed through real Kafka/Flink (v1.2 §10.1)
             "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
         }
 
