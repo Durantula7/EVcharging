@@ -1,6 +1,9 @@
-"""Thread-safe in-memory parameterized TTL cache (60s history / 5s realtime).
+"""Thread-safe in-memory parameterized TTL cache utility.
 
 Owned by: Shared Base (A / B / C co-maintained).
+NOTE: history/realtime read endpoints are currently NOT wired to this cache, so
+`health.data.cache_entries` stays 0. CACHE_TTL_HISTORY_SEC / CACHE_TTL_REALTIME_SEC
+are reserved settings until endpoint-level caching (and invalidation) is enabled.
 """
 
 from __future__ import annotations

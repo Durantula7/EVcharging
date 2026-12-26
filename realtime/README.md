@@ -52,9 +52,12 @@ python gen_10s_stream.py --dt all --slots all --only power --rate 50000
 # 5) 按真实节拍发送（每 10 秒一批）；或改 5 秒节拍
 python gen_10s_stream.py --slots 69 --only vehicle,power --realtime
 python gen_10s_stream.py --interval 5 --slots 69 --only vehicle,power
+
+# 6) 调试验证：每个时段只发前 1 个节拍（如桩侧 19,548 条，快速校验在线桩链路）
+python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --bootstrap localhost:9092
 ```
 
-常用参数：`--dt`（默认 20260907；all 为 7 天）、`--slots`（默认 69；支持 69,70 / 69-72 / all）、`--interval`（默认 10）、`--only`（默认 vehicle,power；可加 pile 或 all）、`--rate`（默认 10000 条/秒，0 不限速）、`--all-grids`、`--pile-include-zero`、`--realtime`、`--dry-run`。
+常用参数：`--dt`（默认 20260907；all 为 7 天）、`--slots`（默认 69；支持 69,70 / 69-72 / all）、`--interval`（默认 10）、`--only`（默认 vehicle,power；可加 pile 或 all）、`--rate`（默认 10000 条/秒，0 不限速）、`--all-grids`、`--pile-include-zero`、`--realtime`、`--limit-ticks`（实际发送时每时段节拍上限，0=全部；调试可设 1）、`--max-ticks`（dry-run 每时段展开节拍数）、`--dry-run`。
 依赖：写 Kafka 需 `confluent-kafka` 或 `kafka-python`；`--dry-run` 仅需 Python 标准库。
 
 ## 规模参考（10 秒粒度，5,000 个有桩网格）

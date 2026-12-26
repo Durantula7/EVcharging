@@ -1,41 +1,88 @@
-"""Realtime dashboard endpoints: /api/v1/realtime/* (Owned by Role B, 7 ops per v1.2 §10.4)."""
+"""Realtime dashboard endpoints: /api/v1/realtime/* (Role B, v1.2 §10.4, 7 operations)."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Callable, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
-from app.schemas.common import AlertAckRequest, MapMode, RuleUpdateRequest, ScopeType
+from app.schemas.common import (
+    AlertAckRequest,
+    ApiResponse,
+    MapMode,
+    Meta,
+    RuleUpdateRequest,
+    ScopeType,
+    new_request_id,
+    shanghai_now_iso,
+)
+from app.services.realtime import RealtimeService
 
 router = APIRouter(prefix="/realtime", tags=["realtime"])
 
 
-def _not_implemented(endpoint: str) -> None:
-    raise HTTPException(
-        status_code=501,
-        detail=f"{endpoint} 尚未接入实时源（归属 Role B，详见《开发与协作指南.md》v1.2 §10.4）",
+def _run(fn: Callable[[], Any]) -> Any:
+    try:
+        return fn()
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        try:
+            import pymysql
+
+            if isinstance(exc, pymysql.err.MySQLError):
+                raise HTTPException(status_code=503, detail="MySQL 数据源不可用，请确认数据库已启动") from exc
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(status_code=503, detail="数据源不可用") from exc
+
+
+def _wrap(
+    request: Request, data: Any, source: str, *, connection: dict[str, Any] | None = None,
+    data_time: str | None = None, mode: str = "replay",
+) -> ApiResponse[Any]:
+    """Wrap a realtime response.
+
+    Per v1.2 §10.1, realtime metrics come from course data replayed through the real
+    Kafka/Flink pipeline, so meta.mode is ``replay`` with a ``kafka-flink.*`` source
+    (rule configuration endpoints pass mode="real"). When a stream ``connection`` is
+    supplied, meta.stale/meta.status reflect the live heartbeat state.
+    """
+    rid = getattr(request.state, "request_id", None) or new_request_id()
+    state = (connection or {}).get("state", "running")
+    stale = state == "stale"
+    meta_status = "stale" if stale else "ok"
+    return ApiResponse(
+        meta=Meta(
+            request_id=rid,
+            status=meta_status,
+            source=source,
+            mode=mode,
+            data_time=data_time or (connection or {}).get("last_update") or shanghai_now_iso(),
+            placeholder=False,
+            stale=stale,
+        ),
+        data=data,
     )
-
-
-def _validate_window_selector(date: str | None, slot: int | None) -> None:
-    if slot is not None and not date:
-        raise HTTPException(status_code=422, detail="指定 slot 时必须同时提供 date")
 
 
 @router.get("/overview")
 def get_realtime_overview(
+    request: Request,
     date: str | None = Query(default=None),
     slot: int | None = Query(default=None, ge=1, le=96),
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
-) -> dict:
-    _validate_window_selector(date, slot)
-    _not_implemented(f"GET /api/v1/realtime/overview (date={date}, slot={slot}, scope={scope}, id={id})")
+) -> ApiResponse[Any]:
+    data = _run(lambda: RealtimeService().get_overview(date, slot, scope, id))
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=data.get("connection"))
 
 
 @router.get("/heatmap")
 def get_realtime_heatmap(
+    request: Request,
     date: str | None = Query(default=None),
     slot: int | None = Query(default=None, ge=1, le=96),
     metric: str = Query(default="charge_load_kw"),
@@ -43,63 +90,60 @@ def get_realtime_heatmap(
     zoom: float | None = Query(default=None, gt=0),
     bbox: str | None = Query(default=None),
     limit: int = Query(default=28110, ge=1, le=28110),
-) -> dict:
-    _validate_window_selector(date, slot)
-    _not_implemented(
-        f"GET /api/v1/realtime/heatmap (date={date}, slot={slot}, metric={metric}, mode={mode}, zoom={zoom}, bbox={bbox}, limit={limit})"
-    )
+) -> ApiResponse[Any]:
+    data = _run(lambda: RealtimeService().get_heatmap(date, slot, metric, mode, zoom, bbox, limit))
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=data.get("connection"))
 
 
 @router.get("/timeseries")
 def get_realtime_timeseries(
+    request: Request,
     metric: str = Query(default="charge_load_kw"),
     limit: int = Query(default=12, ge=1, le=96),
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
-) -> dict:
-    _not_implemented(f"GET /api/v1/realtime/timeseries (metric={metric}, limit={limit}, scope={scope}, id={id})")
+) -> ApiResponse[Any]:
+    svc = RealtimeService()
+    data = _run(lambda: svc.get_timeseries(metric, limit, scope, id))
+    conn, _ = _run(svc.get_connection_state)
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
 
 
 @router.get("/alerts")
 def get_realtime_alerts(
+    request: Request,
     date: str | None = Query(default=None),
     slot: int | None = Query(default=None, ge=1, le=96),
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
     state: Literal["open", "acknowledged", "all"] = Query(default="all"),
     limit: int = Query(default=50, ge=1, le=200),
-) -> dict:
-    _validate_window_selector(date, slot)
-    _not_implemented(
-        f"GET /api/v1/realtime/alerts (date={date}, slot={slot}, scope={scope}, id={id}, state={state}, limit={limit})"
-    )
+) -> ApiResponse[Any]:
+    svc = RealtimeService()
+    data = _run(lambda: svc.get_alerts(date, slot, scope, id, state, limit))
+    conn, _ = _run(svc.get_connection_state)
+    return _wrap(request, data, "kafka-flink.rt_alert", connection=conn)
 
 
 @router.post("/alerts/{alert_id}/ack")
-def ack_realtime_alert(alert_id: str, payload: AlertAckRequest) -> dict:
-    _not_implemented(f"POST /api/v1/realtime/alerts/{alert_id}/ack (by={payload.acknowledged_by})")
+def ack_realtime_alert(request: Request, alert_id: str, payload: AlertAckRequest) -> ApiResponse[Any]:
+    data = _run(lambda: RealtimeService().ack_alert(alert_id, payload.acknowledged_by))
+    return _wrap(request, data, "kafka-flink.rt_alert")
 
 
 @router.get("/rules")
-def get_realtime_rules() -> dict:
-    _not_implemented("GET /api/v1/realtime/rules")
+def get_realtime_rules(request: Request) -> ApiResponse[Any]:
+    data = _run(lambda: RealtimeService().get_rules())
+    return _wrap(request, data, "mysql.rt_rule_config", mode="real")
 
 
 @router.put("/rules/{rule_id}")
 def update_realtime_rule(
+    request: Request,
     rule_id: str,
     payload: RuleUpdateRequest,
     date: str | None = Query(default=None),
     slot: int | None = Query(default=None, ge=1, le=96),
-) -> dict:
-    _validate_window_selector(date, slot)
-    normalized = rule_id.upper()
-    if normalized == "R-OVERLOAD":
-        raise HTTPException(status_code=422, detail="安全限制：p0 级规则 R-OVERLOAD 固定不可修改或关闭")
-    if normalized == "R-MISSING" and not (0.0 < payload.threshold <= 1.0):
-        raise HTTPException(status_code=422, detail="R-MISSING 阈值须位于 (0, 1] 区间")
-    if normalized in ("R-CITY-PEAK", "R-CITY_PEAK") and payload.threshold <= 0.0:
-        raise HTTPException(status_code=422, detail="R-CITY-PEAK 阈值必须大于 0")
-    _not_implemented(
-        f"PUT /api/v1/realtime/rules/{rule_id} (threshold={payload.threshold}, enabled={payload.enabled}, date={date}, slot={slot})"
-    )
+) -> ApiResponse[Any]:
+    data = _run(lambda: RealtimeService().update_rule(rule_id, payload.threshold, payload.enabled, date, slot))
+    return _wrap(request, data, "mysql.rt_rule_config", mode="real")

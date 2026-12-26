@@ -47,3 +47,8 @@ tmp/
 *.zip
 *.parquet
 *.orc
+
+# Local Hive/Spark JDBC driver & HBase tarball (not committed)
+infra/hive/lib/mysql-connector-j-8.4.0.jar
+infra/spark/jars/*.jar
+infra/hbase/*.tar.gz

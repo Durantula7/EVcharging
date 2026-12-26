@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     mysql_ro_password: str = "CHANGE_ME"
     mysql_max_execution_time_ms: int = 10000
 
+    # [Role B] Hive 4.x (optional local Docker or course cluster; fallback MySQL)
+    hive_enabled: bool = False
+    hive_host: str = "127.0.0.1"
+    hive_port: int = 10000
+    hive_database: str = "default"
+
     # [Role B] Optional HBase point query
     hbase_enabled: bool = False
     hbase_thrift_host: str = "127.0.0.1"
@@ -61,6 +67,7 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_allow_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    # Reserved: TTL cache helper exists (app/cache.py) but read endpoints are not wired to it yet.
     cache_ttl_history_sec: int = 60
     cache_ttl_realtime_sec: int = 5
     realtime_stale_threshold_sec: int = 8
