@@ -1,0 +1,378 @@
+"""Controlled semantic metric registry for P2 NL2SQL (Owned by Role C).
+
+Every ratio metric expression MUST guard against zero division with `NULLIF(..., 0)`
+so SQL execution never emits NaN/Inf.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class MetricDef:
+    """Definition of a single controlled business metric and its table-level SQL expressions."""
+
+    key: str
+    label: str
+    unit: str
+    additive: bool
+    ratio_display: bool
+    formula: str
+    table_exprs: dict[str, str]
+    agg_table_exprs: dict[str, str] = field(default_factory=dict)
+
+
+METRIC_REGISTRY: dict[str, MetricDef] = {
+    "pile_count": MetricDef(
+        key="pile_count",
+        label="充电桩数",
+        unit="根",
+        additive=True,
+        ratio_display=False,
+        formula="COUNT(*) on dim_pile_info or SUM(pile_count)",
+        table_exprs={
+            "dim_pile_info": "COUNT(*)",
+            "dim_grid_pile_profile": "SUM(pile_count)",
+            "dim_station_info": "SUM(pile_count)",
+            "ads_kpi": "pile_count",
+            "ads_district_supply": "pile_count",
+            "ads_street_daily": "pile_count",
+            "ads_grid_heatmap": "pile_count",
+            "ads_pile_structure": "pile_count",
+        },
+        agg_table_exprs={
+            "dim_pile_info": "COUNT(*)",
+            "dim_grid_pile_profile": "SUM(pile_count)",
+            "dim_station_info": "SUM(pile_count)",
+            "ads_kpi": "SUM(pile_count)",
+            "ads_district_supply": "SUM(pile_count)",
+            "ads_street_daily": "SUM(pile_count)",
+            "ads_grid_heatmap": "SUM(pile_count)",
+            "ads_pile_structure": "SUM(pile_count)",
+        },
+    ),
+    "piled_grid_count": MetricDef(
+        key="piled_grid_count",
+        label="有桩网格数",
+        unit="个",
+        additive=False,
+        ratio_display=False,
+        formula="COUNT(DISTINCT grid_id) WHERE pile_count > 0",
+        table_exprs={
+            "dim_grid_pile_profile": "COUNT(DISTINCT grid_id)",
+            "dws_panel": "COUNT(DISTINCT grid_id)",
+            "ads_grid_heatmap": "COUNT(DISTINCT grid_id)",
+        },
+        agg_table_exprs={
+            "dim_grid_pile_profile": "COUNT(DISTINCT grid_id)",
+            "dws_panel": "COUNT(DISTINCT grid_id)",
+            "ads_grid_heatmap": "COUNT(DISTINCT grid_id)",
+        },
+    ),
+    "grid_count": MetricDef(
+        key="grid_count",
+        label="网格数",
+        unit="个",
+        additive=False,
+        ratio_display=False,
+        formula="COUNT(DISTINCT grid_id)",
+        table_exprs={
+            "dim_grid": "COUNT(DISTINCT grid_id)",
+            "dim_grid_pile_profile": "COUNT(DISTINCT grid_id)",
+            "ads_grid_heatmap": "COUNT(DISTINCT grid_id)",
+            "ads_grid_gap": "COUNT(DISTINCT grid_id)",
+            "dws_panel": "COUNT(DISTINCT grid_id)",
+        },
+        agg_table_exprs={
+            "dim_grid": "COUNT(DISTINCT grid_id)",
+            "dim_grid_pile_profile": "COUNT(DISTINCT grid_id)",
+            "ads_grid_heatmap": "COUNT(DISTINCT grid_id)",
+            "ads_grid_gap": "COUNT(DISTINCT grid_id)",
+            "dws_panel": "COUNT(DISTINCT grid_id)",
+        },
+    ),
+    "capacity_kw": MetricDef(
+        key="capacity_kw",
+        label="额定总容量",
+        unit="kW",
+        additive=True,
+        ratio_display=False,
+        formula="SUM(rated_power_kw) or capacity_kw",
+        table_exprs={
+            "dim_pile_info": "SUM(rated_power_kw)",
+            "dim_station_info": "SUM(total_power_kw)",
+            "dws_panel": "SUM(capacity_kw)",
+            "ads_kpi": "capacity_kw",
+            "ads_district_supply": "capacity_kw",
+            "ads_street_daily": "capacity_kw",
+            "ads_grid_heatmap": "capacity_kw",
+            "ads_pile_structure": "capacity_kw",
+        },
+        agg_table_exprs={
+            "dim_pile_info": "SUM(rated_power_kw)",
+            "dim_station_info": "SUM(total_power_kw)",
+            "dws_panel": "SUM(capacity_kw)",
+            "ads_kpi": "SUM(capacity_kw)",
+            "ads_district_supply": "SUM(capacity_kw)",
+            "ads_street_daily": "SUM(capacity_kw)",
+            "ads_grid_heatmap": "SUM(capacity_kw)",
+            "ads_pile_structure": "SUM(capacity_kw)",
+        },
+    ),
+    "energy_kwh": MetricDef(
+        key="energy_kwh",
+        label="充电量",
+        unit="kWh",
+        additive=True,
+        ratio_display=False,
+        formula="SUM(charge_load_kw) * 0.25",
+        table_exprs={
+            "ads_kpi": "energy_kwh",
+            "ads_district_supply": "energy_kwh",
+            "ads_street_daily": "energy_kwh",
+            "ads_grid_heatmap": "energy_kwh",
+            "dws_panel": "SUM(charge_load_kw) * 0.25",
+        },
+        agg_table_exprs={
+            "ads_kpi": "SUM(energy_kwh)",
+            "ads_district_supply": "SUM(energy_kwh)",
+            "ads_street_daily": "SUM(energy_kwh)",
+            "ads_grid_heatmap": "SUM(energy_kwh)",
+            "dws_panel": "SUM(charge_load_kw) * 0.25",
+        },
+    ),
+    "charge_load_kw": MetricDef(
+        key="charge_load_kw",
+        label="充电负荷",
+        unit="kW",
+        additive=True,
+        ratio_display=False,
+        formula="SUM(charge_load_kw)",
+        table_exprs={
+            "dws_panel": "SUM(charge_load_kw)",
+            "rt_grid_15min": "SUM(charge_load_kw)",
+            "ads_forecast": "SUM(charge_load)",
+        },
+        agg_table_exprs={
+            "dws_panel": "SUM(charge_load_kw)",
+            "rt_grid_15min": "SUM(charge_load_kw)",
+            "ads_forecast": "SUM(charge_load)",
+        },
+    ),
+    "avg_charge_load_kw": MetricDef(
+        key="avg_charge_load_kw",
+        label="日均充电负荷",
+        unit="kW",
+        additive=False,
+        ratio_display=False,
+        formula="energy_kwh / 24.0",
+        table_exprs={
+            "ads_grid_heatmap": "avg_charge_load_kw",
+            "ads_kpi": "energy_kwh / 24.0",
+            "ads_district_supply": "energy_kwh / 24.0",
+            "ads_street_daily": "energy_kwh / 24.0",
+            "dws_panel": "AVG(charge_load_kw)",
+        },
+        agg_table_exprs={
+            "ads_grid_heatmap": "SUM(avg_charge_load_kw)",
+            "ads_kpi": "SUM(energy_kwh) / 24.0",
+            "ads_district_supply": "SUM(energy_kwh) / 24.0",
+            "ads_street_daily": "SUM(energy_kwh) / 24.0",
+            "dws_panel": "AVG(charge_load_kw)",
+        },
+    ),
+    "peak_load_kw": MetricDef(
+        key="peak_load_kw",
+        label="峰值负荷",
+        unit="kW",
+        additive=False,
+        ratio_display=False,
+        formula="MAX(slot_total_charge_load_kw)",
+        table_exprs={
+            "ads_kpi": "peak_load_kw",
+            "dws_panel": "MAX(charge_load_kw)",
+        },
+        agg_table_exprs={
+            "ads_kpi": "MAX(peak_load_kw)",
+            "dws_panel": "MAX(charge_load_kw)",
+        },
+    ),
+    "load_ratio": MetricDef(
+        key="load_ratio",
+        label="负载率",
+        unit="ratio",
+        additive=False,
+        ratio_display=True,
+        formula="SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
+        table_exprs={
+            "ads_kpi": "load_ratio",
+            "ads_district_supply": "load_ratio",
+            "ads_street_daily": "load_ratio",
+            "ads_grid_heatmap": "load_ratio",
+            "dws_panel": "SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
+        },
+        agg_table_exprs={
+            "ads_kpi": "SUM(energy_kwh) / 24.0 / NULLIF(SUM(capacity_kw), 0)",
+            "ads_district_supply": "SUM(energy_kwh) / 24.0 / NULLIF(SUM(capacity_kw), 0)",
+            "ads_street_daily": "SUM(energy_kwh) / 24.0 / NULLIF(SUM(capacity_kw), 0)",
+            "ads_grid_heatmap": "SUM(avg_charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
+            "dws_panel": "SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
+        },
+    ),
+    "veh_count": MetricDef(
+        key="veh_count",
+        label="车流量",
+        unit="辆",
+        additive=True,
+        ratio_display=False,
+        formula="SUM(veh_count)",
+        table_exprs={
+            "dws_panel": "SUM(veh_count)",
+            "rt_grid_15min": "SUM(veh_count)",
+        },
+        agg_table_exprs={
+            "dws_panel": "SUM(veh_count)",
+            "rt_grid_15min": "SUM(veh_count)",
+        },
+    ),
+    "avg_veh_count": MetricDef(
+        key="avg_veh_count",
+        label="日均车辆数",
+        unit="辆",
+        additive=False,
+        ratio_display=False,
+        formula="AVG(veh_count)",
+        table_exprs={
+            "ads_grid_heatmap": "avg_veh_count",
+            "dws_panel": "AVG(veh_count)",
+        },
+        agg_table_exprs={
+            "ads_grid_heatmap": "SUM(avg_veh_count)",
+            "dws_panel": "AVG(veh_count)",
+        },
+    ),
+    "charging_veh_count": MetricDef(
+        key="charging_veh_count",
+        label="充电车辆数",
+        unit="辆",
+        additive=True,
+        ratio_display=False,
+        formula="SUM(charging_veh_count)",
+        table_exprs={
+            "dws_panel": "SUM(charging_veh_count)",
+            "rt_grid_15min": "SUM(charging_veh_count)",
+            "ads_forecast": "SUM(predicted_charging_veh_count)",
+        },
+        agg_table_exprs={
+            "dws_panel": "SUM(charging_veh_count)",
+            "rt_grid_15min": "SUM(charging_veh_count)",
+            "ads_forecast": "SUM(predicted_charging_veh_count)",
+        },
+    ),
+    "avg_charging_veh_count": MetricDef(
+        key="avg_charging_veh_count",
+        label="日均充电车辆数",
+        unit="辆",
+        additive=False,
+        ratio_display=False,
+        formula="AVG(charging_veh_count)",
+        table_exprs={
+            "ads_grid_heatmap": "avg_charging_veh_count",
+            "dws_panel": "AVG(charging_veh_count)",
+        },
+        agg_table_exprs={
+            "ads_grid_heatmap": "SUM(avg_charging_veh_count)",
+            "dws_panel": "AVG(charging_veh_count)",
+        },
+    ),
+    "gap_score": MetricDef(
+        key="gap_score",
+        label="供需缺口得分",
+        unit="score",
+        additive=False,
+        ratio_display=False,
+        formula="0.45*D + 0.25*(100-S) + 0.30*P",
+        table_exprs={
+            "ads_grid_gap": "gap_score",
+        },
+        agg_table_exprs={
+            "ads_grid_gap": "AVG(gap_score)",
+        },
+    ),
+    "idle_score": MetricDef(
+        key="idle_score",
+        label="闲置得分",
+        unit="score",
+        additive=False,
+        ratio_display=False,
+        formula="100 - P",
+        table_exprs={
+            "ads_grid_gap": "idle_score",
+        },
+        agg_table_exprs={
+            "ads_grid_gap": "AVG(idle_score)",
+        },
+    ),
+    "missing_rate": MetricDef(
+        key="missing_rate",
+        label="缺测率",
+        unit="ratio",
+        additive=False,
+        ratio_display=True,
+        formula="SUM(numerator) / NULLIF(SUM(denominator), 0)",
+        table_exprs={
+            "ads_quality": "numerator / NULLIF(denominator, 0)",
+            "dws_panel": "SUM(missing_power) / NULLIF(COUNT(*), 0)",
+        },
+        agg_table_exprs={
+            "ads_quality": "SUM(numerator) / NULLIF(SUM(denominator), 0)",
+            "dws_panel": "SUM(missing_power) / NULLIF(COUNT(*), 0)",
+        },
+    ),
+}
+
+REQUIRED_METRIC_KEYS: tuple[str, ...] = (
+    "pile_count",
+    "piled_grid_count",
+    "grid_count",
+    "capacity_kw",
+    "energy_kwh",
+    "charge_load_kw",
+    "avg_charge_load_kw",
+    "peak_load_kw",
+    "load_ratio",
+    "veh_count",
+    "avg_veh_count",
+    "charging_veh_count",
+    "avg_charging_veh_count",
+    "gap_score",
+    "idle_score",
+    "missing_rate",
+)
+
+
+def get_metric(key: str) -> MetricDef | None:
+    """Return registered `MetricDef` or `None` if unknown."""
+    return METRIC_REGISTRY.get(key)
+
+
+def get_metric_sql_expr(key: str, table: str, *, aggregated: bool = False) -> str:
+    """Resolve the controlled SQL expression for `key` on `table`."""
+    metric = METRIC_REGISTRY.get(key)
+    if metric is None:
+        raise KeyError(f"Unknown metric key: {key!r}")
+    if aggregated and table in metric.agg_table_exprs:
+        return metric.agg_table_exprs[table]
+    if table in metric.table_exprs:
+        return metric.table_exprs[table]
+    raise KeyError(f"Metric {key!r} has no SQL expression for table {table!r}")
+
+
+__all__ = [
+    "METRIC_REGISTRY",
+    "MetricDef",
+    "REQUIRED_METRIC_KEYS",
+    "get_metric",
+    "get_metric_sql_expr",
+]

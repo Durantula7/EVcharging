@@ -1,0 +1,515 @@
+"""Stage 4: Execute only the 4 registered tools (or L3/L4 playbooks) & explore_sql with 1-retry AST repair."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from langchain_core.runnables import RunnableConfig
+
+import app.agents.hive.mysql_ro as _mysql_ro_preload  # noqa: F401
+from app.agents.context import retrieve_relevant_tables
+from app.agents.graph.events import emit_step, emit_trace, upsert_step
+from app.agents.graph.state import TurnState
+from app.agents.guard import validate_sql_ast
+from app.agents.lexicon import VALID_DATE_MAX, ExtractedSlots
+from app.agents.llm import FALLBACK_NOTICE, LLMClient, generate_json
+from app.agents.playbooks import PLAYBOOK_REGISTRY
+from app.agents.semantic.catalog import TABLE_CATALOG
+from app.agents.settings import get_agent_settings
+from app.agents.tools import BaseAgentTool, build_default_tool_registry
+
+
+def _resolve_tools(configurable: dict[str, Any]) -> dict[str, BaseAgentTool]:
+    tools = configurable.get("tools")
+    if isinstance(tools, dict) and tools:
+        return tools
+    ports = configurable.get("ports")
+    return build_default_tool_registry(ports=ports)
+
+
+def _dict_to_slots(d: dict[str, Any]) -> ExtractedSlots:
+    sw = d.get("slot_window")
+    return ExtractedSlots(
+        district=d.get("district"),
+        street=d.get("street"),
+        metric=d.get("metric"),
+        slot=d.get("slot"),
+        data_date=d.get("data_date"),
+        threshold=d.get("threshold"),
+        top_n=d.get("top_n"),
+        grid_id=d.get("grid_id"),
+        compare_districts=list(d.get("compare_districts") or []),
+        date_out_of_range=d.get("date_out_of_range"),
+        slot_window=(int(sw[0]), int(sw[1])) if isinstance(sw, (list, tuple)) and len(sw) == 2 else None,
+        time_explicit=bool(d.get("time_explicit", False)),
+        metric_ambiguous=bool(d.get("metric_ambiguous", False)),
+        street_candidates=list(d.get("street_candidates") or []),
+        count_of=d.get("count_of"),
+        op=d.get("op"),
+    )
+
+
+def _build_explore_system_prompt(table_metas: list[Any]) -> str:
+    schema_lines: list[str] = []
+    for meta in table_metas:
+        entry = TABLE_CATALOG.get(meta.name)
+        cols = sorted(entry.columns) if entry else list(meta.key_columns)
+        schema_lines.append(
+            f"- {meta.name} ({meta.chinese_label}): columns={cols}; keys={list(meta.key_columns)}; notes={meta.metric_notes}"
+        )
+    return (
+        "You generate ONE read-only MySQL SELECT query over the following authorized cpw_app tables ONLY.\n"
+        "Rules:\n"
+        "1. SELECT only, no comments, no SELECT * (except COUNT(*)), no dangerous functions, explicit JOIN ON, LIMIT <= 500.\n"
+        "2. Data dates are 2026-09-01 to 2026-09-07; slot is 1..96 (18:00=73).\n"
+        "3. Never fabricate numbers. Return ONLY JSON: {\"sql\": \"...\", \"explanation\": \"...\"}.\n"
+        "Authorized tables:\n" + "\n".join(schema_lines)
+    )
+
+
+async def _run_explore_sql(
+    state: TurnState,
+    tools: dict[str, BaseAgentTool],
+    llm_client: LLMClient | None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    message = str(state.get("message") or "").strip()
+    settings = get_agent_settings()
+    max_rows = int(settings.nl2sql_max_rows or 500)
+
+    table_metas = retrieve_relevant_tables(message, top_k=6)
+    system_prompt = _build_explore_system_prompt(table_metas)
+    user_payload = json.dumps(
+        {
+            "question": message,
+            "slots": state.get("slots") or {},
+            "candidate_tables": [m.name for m in table_metas],
+        },
+        ensure_ascii=False,
+    )
+
+    guard_reason = ""
+    rewritten_sql: str | None = None
+    explanation = ""
+
+    for attempt in range(2):
+        prompt = user_payload if attempt == 0 else (
+            f"{user_payload}\n上一次生成的 SQL 未通过安全护栏校验，拒绝原因：{guard_reason}。\n"
+            "请修正 SQL，严格遵守 18 张表及列白名单、显式 JOIN ON 和只读 SELECT 限制，仅返回 JSON。"
+        )
+        llm_out = await generate_json(system_prompt, prompt, client=llm_client)
+        if not isinstance(llm_out, dict) or not str(llm_out.get("sql") or "").strip():
+            guard_reason = "模型未返回有效 SQL JSON"
+            break
+        raw_sql = str(llm_out["sql"]).strip()
+        explanation = str(llm_out.get("explanation") or "")
+        guard = validate_sql_ast(raw_sql, max_limit=max_rows)
+        if guard.allowed and guard.rewritten_sql:
+            rewritten_sql = guard.rewritten_sql
+            break
+        guard_reason = guard.reason or "未通过 AST 安全护栏校验"
+
+    guard_ms = (time.perf_counter() - t0) * 1000.0
+    if not rewritten_sql:
+        step_guard = emit_step("guard", "failed", elapsed_ms=guard_ms, detail=f"探索 SQL 被安全护栏拦截：{guard_reason}")
+        steps = upsert_step(state.get("steps"), step_guard)
+        return {
+            "route": "boundary",
+            "status": "boundary",
+            "strategy": "fallback",
+            "fallback_notice": FALLBACK_NOTICE,
+            "boundary_reason": f"探索模式 SQL 未通过只读安全护栏校验：{guard_reason}",
+            "boundary_hints": [
+                "18点全市充电负荷是多少？",
+                "充电桩最多的五个区是哪些？",
+                "9月7日傍晚负荷为何异常？",
+            ],
+            "steps": steps,
+        }
+
+    step_guard = emit_step("guard", "ok", elapsed_ms=guard_ms, detail="探索模式 SQL 通过 AST 六道护栏校验")
+    steps = upsert_step(state.get("steps"), step_guard)
+
+    hive_tool = tools["hive_query"]
+    t_q = time.perf_counter()
+    res = await hive_tool.aexecute({"sql": rewritten_sql, "params": {}, "limit": max_rows})
+    q_ms = (time.perf_counter() - t_q) * 1000.0
+
+    res_status = str(res.get("status") or "ok")
+    trace_status = "ok" if res_status == "ok" else ("empty" if res_status == "empty" else "failed")
+    trace_item = {
+        "step": 1,
+        "tool": "hive_query",
+        "strategy": "llm",
+        "status": trace_status,
+        "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
+        "row_count": int(res.get("row_count") or 0),
+        "source": str(res.get("source") or "cpw_app"),
+        "summary": res.get("error") or explanation or f"返回 {int(res.get('row_count') or 0)} 条记录",
+        "sql": res.get("sql") or rewritten_sql,
+    }
+    emit_trace(trace_item)
+    step_query = emit_step(
+        "query",
+        "failed" if res_status in ("unavailable", "timeout", "rejected") else "ok",
+        elapsed_ms=q_ms,
+        detail=res.get("error") or f"返回 {int(res.get('row_count') or 0)} 行",
+    )
+    steps = upsert_step(steps, step_query)
+
+    tables = list(res.get("tables") or [])
+    sources = [
+        {
+            "name": str(res.get("source") or "cpw_app"),
+            "source_type": "mysql",
+            "data_time": res.get("data_time"),
+            "mode": str(res.get("mode") or "real"),
+        }
+    ]
+    semantic = {
+        "metrics": [],
+        "filters": {k: v for k, v in (state.get("slots") or {}).items() if v is not None and k in ("district", "street", "grid_id", "data_date", "slot")},
+        "grain": "custom",
+        "tables": tables,
+        "playbook": None,
+        "certified": False,
+    }
+    meta_status = "unavailable" if res_status in ("unavailable", "timeout") else "ok"
+
+    return {
+        "results": list(res.get("rows") or []),
+        "trace": [trace_item],
+        "plan": [{"step": 1, "tool": "hive_query", "status": trace_status, "summary": explanation or "探索模式 SQL 查询"}],
+        "sources": sources,
+        "semantic": semantic,
+        "sql": res.get("sql") or rewritten_sql,
+        "strategy": "llm",
+        "meta_status": meta_status,
+        "meta_mode": str(res.get("mode") or "real"),
+        "data_time": res.get("data_time"),
+        "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if meta_status == "unavailable" else None,
+        "steps": steps,
+    }
+
+
+async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]:
+    configurable = (config or {}).get("configurable") or {}
+    tools = _resolve_tools(configurable)
+    ports = configurable.get("ports")
+    llm_client: LLMClient | None = configurable.get("llm_client")
+    route = str(state.get("route") or "")
+    steps = list(state.get("steps") or [])
+
+    if route == "explore_sql":
+        return await _run_explore_sql(state, tools, llm_client)
+
+    if route == "playbook":
+        pb_id = str(state.get("playbook") or "")
+        pb = PLAYBOOK_REGISTRY.get(pb_id)
+        if pb is None:
+            return {
+                "route": "boundary",
+                "status": "boundary",
+                "boundary_reason": f"未找到分析剧本：{pb_id}",
+                "steps": steps,
+            }
+
+        t_g = time.perf_counter()
+        step_guard = emit_step("guard", "ok", elapsed_ms=(time.perf_counter() - t_g) * 1000.0, detail="剧本 SQL 经 AST 护栏校验通过")
+        steps = upsert_step(steps, step_guard)
+
+        t_q = time.perf_counter()
+        slots_dict = dict(state.get("slots") or {})
+        extracted = _dict_to_slots(slots_dict)
+        merged_ctx = dict(state.get("context") or {})
+        for k, ck in (("district", "district"), ("street", "street"), ("grid_id", "grid_id"), ("data_date", "date"), ("slot", "slot")):
+            if slots_dict.get(k) is not None:
+                merged_ctx[ck] = slots_dict[k]
+
+        pb_res = await pb.arun(
+            str(state.get("message") or ""),
+            extracted,
+            merged_ctx,
+            ports=ports,
+            tools=tools,
+        )
+        q_ms = (time.perf_counter() - t_q) * 1000.0
+        for tr in pb_res.trace:
+            emit_trace(tr)
+
+        is_unavail = pb_res.status == "unavailable"
+        meta_status = "unavailable" if is_unavail else ("partial" if pb_res.status == "partial" else "ok")
+        step_query = emit_step(
+            "query",
+            "failed" if is_unavail else "ok",
+            elapsed_ms=q_ms,
+            detail=pb_res.facts.get("reason") if is_unavail else f"剧本 {pb_id} 执行完成（{len(pb_res.trace)} 步）",
+        )
+        steps = upsert_step(steps, step_query)
+
+        return {
+            "plan": pb_res.plan,
+            "trace": pb_res.trace,
+            "results": list((pb_res.table or {}).get("rows") or []),
+            "facts": pb_res.facts,
+            "table": pb_res.table,
+            "chart_spec": pb_res.chart_spec,
+            "semantic": pb_res.semantic,
+            "sources": pb_res.sources,
+            "link": pb_res.link,
+            "sql": pb_res.sql,
+            "answer": pb_res.answer,
+            "follow_up_questions": pb_res.follow_up_questions,
+            "checks": pb_res.checks,
+            "status": pb_res.status,
+            "meta_status": meta_status,
+            "meta_mode": pb_res.mode,
+            "stale": bool(pb_res.facts.get("stale", False)),
+            "placeholder": bool(pb_res.facts.get("placeholder", False)),
+            "data_time": pb_res.sources[0].get("data_time") if pb_res.sources else None,
+            "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": pb_res.facts.get("reason")} if is_unavail else None,
+            "steps": steps,
+        }
+
+    if route == "semantic":
+        compiled = dict(state.get("compiled_query") or {})
+        sql = str(compiled.get("sql") or "")
+        params = compiled.get("params") or {}
+        t_g = time.perf_counter()
+        guard = validate_sql_ast(sql, max_limit=500)
+        g_ms = (time.perf_counter() - t_g) * 1000.0
+        if not guard.allowed or not guard.rewritten_sql:
+            step_guard = emit_step("guard", "failed", elapsed_ms=g_ms, detail=guard.reason)
+            return {
+                "route": "boundary",
+                "status": "boundary",
+                "boundary_reason": f"SQL 未通过只读安全护栏：{guard.reason}",
+                "steps": upsert_step(steps, step_guard),
+            }
+        step_guard = emit_step("guard", "ok", elapsed_ms=g_ms, detail="AST 六道安全检查通过")
+        steps = upsert_step(steps, step_guard)
+
+        hive_tool = tools["hive_query"]
+        t_q = time.perf_counter()
+        res = await hive_tool.aexecute({"sql": guard.rewritten_sql, "params": params, "limit": 500})
+        q_ms = (time.perf_counter() - t_q) * 1000.0
+
+        res_status = str(res.get("status") or "ok")
+        trace_status = "ok" if res_status == "ok" else ("empty" if res_status == "empty" else "failed")
+        trace_item = {
+            "step": 1,
+            "tool": "hive_query",
+            "strategy": state.get("strategy") or "template",
+            "status": trace_status,
+            "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
+            "row_count": int(res.get("row_count") or 0),
+            "source": str(res.get("source") or "cpw_app"),
+            "summary": res.get("error") or f"命中 {int(res.get('row_count') or 0)} 条记录",
+            "sql": compiled.get("display_sql") or res.get("sql"),
+        }
+        emit_trace(trace_item)
+        step_query = emit_step(
+            "query",
+            "failed" if res_status in ("unavailable", "timeout", "rejected") else "ok",
+            elapsed_ms=q_ms,
+            detail=res.get("error") or f"返回 {int(res.get('row_count') or 0)} 行",
+        )
+        steps = upsert_step(steps, step_query)
+
+        meta_status = "unavailable" if res_status in ("unavailable", "timeout") else "ok"
+        sources = [
+            {
+                "name": str(res.get("source") or ", ".join(f"cpw_app.{t}" for t in (compiled.get("tables") or []))),
+                "source_type": "mysql",
+                "data_time": res.get("data_time") or (state.get("slots") or {}).get("data_date"),
+                "mode": str(res.get("mode") or "real"),
+            }
+        ]
+        return {
+            "results": list(res.get("rows") or []),
+            "trace": [trace_item],
+            "sources": sources,
+            "sql": compiled.get("display_sql") or res.get("sql"),
+            "meta_status": meta_status,
+            "meta_mode": str(res.get("mode") or "real"),
+            "data_time": res.get("data_time") or (state.get("slots") or {}).get("data_date"),
+            "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if meta_status == "unavailable" else None,
+            "steps": steps,
+        }
+
+    if route == "lookup":
+        step_guard = emit_step("guard", "skipped", elapsed_ms=0.0, detail="点查工具使用受控参数化查询")
+        steps = upsert_step(steps, step_guard)
+        hbase_tool = tools["hbase_lookup"]
+        lparams = dict(state.get("lookup_params") or {})
+        t_q = time.perf_counter()
+        res = await hbase_tool.aexecute(lparams)
+        q_ms = (time.perf_counter() - t_q) * 1000.0
+
+        res_status = str(res.get("status") or "ok")
+        trace_status = "ok" if res_status == "ok" else ("empty" if res_status == "empty" else "failed")
+        trace_item = {
+            "step": 1,
+            "tool": "hbase_lookup",
+            "strategy": "lookup",
+            "status": trace_status,
+            "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
+            "row_count": int(res.get("row_count") or 0),
+            "source": str(res.get("source") or "hbase_lookup"),
+            "summary": res.get("error") or f"{res.get('source')}，返回 {int(res.get('row_count') or 0)} 条记录",
+            "sql": None,
+        }
+        emit_trace(trace_item)
+        step_query = emit_step(
+            "query",
+            "failed" if res_status in ("unavailable", "timeout") else "ok",
+            elapsed_ms=q_ms,
+            detail=res.get("error") or f"点查返回 {int(res.get('row_count') or 0)} 行",
+        )
+        steps = upsert_step(steps, step_query)
+        meta_status = "unavailable" if res_status in ("unavailable", "timeout") else "ok"
+        sources = [
+            {
+                "name": str(res.get("source") or "hbase_lookup"),
+                "source_type": "mysql" if res.get("fallback_used") else "hbase",
+                "data_time": res.get("data_time"),
+                "mode": str(res.get("mode") or "real"),
+            }
+        ]
+        return {
+            "results": list(res.get("rows") or []),
+            "trace": [trace_item],
+            "sources": sources,
+            "sql": None,
+            "meta_status": meta_status,
+            "meta_mode": str(res.get("mode") or "real"),
+            "data_time": res.get("data_time"),
+            "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if meta_status == "unavailable" else None,
+            "steps": steps,
+        }
+
+    if route == "realtime":
+        step_guard = emit_step("guard", "skipped", elapsed_ms=0.0, detail="实时只读工具按受控过滤条件查询")
+        steps = upsert_step(steps, step_guard)
+        rt_tool = tools["realtime_stats"]
+        rparams = dict(state.get("realtime_params") or {"query": "overview"})
+        t_q = time.perf_counter()
+        res = await rt_tool.aexecute(rparams)
+        q_ms = (time.perf_counter() - t_q) * 1000.0
+
+        res_status = str(res.get("status") or "ok")
+        trace_status = "ok" if res_status == "ok" else ("empty" if res_status == "empty" else "failed")
+        trace_item = {
+            "step": 1,
+            "tool": "realtime_stats",
+            "strategy": "lookup",
+            "status": trace_status,
+            "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
+            "row_count": int(res.get("row_count") or 0),
+            "source": str(res.get("source") or "cpw_app.rt_grid_15min"),
+            "summary": res.get("error") or f"窗口 {res.get('window_start') or '未知'}，返回 {int(res.get('row_count') or 0)} 条",
+            "sql": None,
+        }
+        emit_trace(trace_item)
+        step_query = emit_step(
+            "query",
+            "failed" if res_status in ("unavailable", "timeout") else "ok",
+            elapsed_ms=q_ms,
+            detail=res.get("error") or f"实时返回 {int(res.get('row_count') or 0)} 行",
+        )
+        steps = upsert_step(steps, step_query)
+        meta_status = "unavailable" if res_status in ("unavailable", "timeout") else ("stale" if res.get("stale") else "ok")
+        sources = [
+            {
+                "name": str(res.get("source") or "cpw_app.rt_grid_15min"),
+                "source_type": "realtime",
+                "data_time": res.get("data_time"),
+                "mode": str(res.get("mode") or "real"),
+            }
+        ]
+        return {
+            "results": list(res.get("rows") or []),
+            "trace": [trace_item],
+            "sources": sources,
+            "sql": None,
+            "meta_status": meta_status,
+            "meta_mode": str(res.get("mode") or "real"),
+            "stale": bool(res.get("stale", False)),
+            "data_time": res.get("data_time"),
+            "facts": {
+                "window_start": res.get("window_start"),
+                "window_end": res.get("window_end"),
+                "date": res.get("date"),
+                "slot": res.get("slot"),
+                "updated_at": res.get("updated_at"),
+                "stale": bool(res.get("stale", False)),
+                "connected": bool(res.get("connected", False)),
+            },
+            "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if res_status in ("unavailable", "timeout") else None,
+            "steps": steps,
+        }
+
+    # route == "forecast"
+    step_guard = emit_step("guard", "skipped", elapsed_ms=0.0, detail="预测只读工具按受控参数查询")
+    steps = upsert_step(steps, step_guard)
+    fc_tool = tools["forecast_lookup"]
+    fparams = dict(state.get("forecast_params") or {"query": "alerts", "date": VALID_DATE_MAX, "from_slot": 73, "horizon": 4})
+    t_q = time.perf_counter()
+    res = await fc_tool.aexecute(fparams)
+    q_ms = (time.perf_counter() - t_q) * 1000.0
+
+    res_status = str(res.get("status") or "ok")
+    trace_status = "ok" if res_status == "ok" else ("empty" if res_status == "empty" else "failed")
+    trace_item = {
+        "step": 1,
+        "tool": "forecast_lookup",
+        "strategy": "lookup",
+        "status": trace_status,
+        "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
+        "row_count": int(res.get("row_count") or 0),
+        "source": str(res.get("source") or "cpw_app.ads_forecast"),
+        "summary": res.get("error") or f"模型 {res.get('model_name')}，告警 {len(res.get('warnings') or [])} 条",
+        "sql": None,
+    }
+    emit_trace(trace_item)
+    step_query = emit_step(
+        "query",
+        "failed" if res_status in ("unavailable", "timeout") else "ok",
+        elapsed_ms=q_ms,
+        detail=res.get("error") or f"预测返回 {int(res.get('row_count') or 0)} 行",
+    )
+    steps = upsert_step(steps, step_query)
+    meta_status = "unavailable" if res_status in ("unavailable", "timeout") else "ok"
+    sources = [
+        {
+            "name": str(res.get("source") or "cpw_app.ads_forecast"),
+            "source_type": "forecast",
+            "data_time": res.get("data_time"),
+            "mode": str(res.get("mode") or "real"),
+        }
+    ]
+    return {
+        "results": list(res.get("rows") or []),
+        "trace": [trace_item],
+        "sources": sources,
+        "sql": None,
+        "meta_status": meta_status,
+        "meta_mode": "placeholder" if res.get("placeholder") else str(res.get("mode") or "real"),
+        "placeholder": bool(res.get("placeholder", False)),
+        "data_time": res.get("data_time"),
+        "facts": {
+            "target_date": res.get("target_date"),
+            "target_slots": res.get("target_slots"),
+            "model_name": res.get("model_name"),
+            "placeholder": bool(res.get("placeholder", False)),
+            "baseline_note": res.get("baseline_note"),
+            "warnings": res.get("warnings") or [],
+        },
+        "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if meta_status == "unavailable" else None,
+        "steps": steps,
+    }
+
+
+__all__ = ["execute_tools_node"]

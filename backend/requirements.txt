@@ -15,6 +15,10 @@ openai>=1.50.0,<2.0.0
 python-dotenv>=1.0.0,<2.0.0
 httpx>=0.27.0,<1.0.0
 
+<<<<<<< HEAD
+# LangGraph multi-turn supervisor
+langgraph>=1.0,<2.0
+=======
 # Realtime generator / consumer: Kafka client (confluent-kafka; kafka-python is also supported)
 confluent-kafka>=2.6.0,<3.0.0
 
@@ -22,3 +26,4 @@ confluent-kafka>=2.6.0,<3.0.0
 pyhive>=0.7.0,<0.8.0
 thrift>=0.16.0,<1.0.0
 happybase>=1.2.0,<2.0.0
+>>>>>>> origin/main

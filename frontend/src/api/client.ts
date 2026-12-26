@@ -36,14 +36,14 @@ export interface ApiErrorEnvelope {
 
 export const API_V1_BASE = '/api/v1';
 
-function buildApiPath(path: string): string {
+export function buildApiPath(path: string): string {
   if (path.startsWith(API_V1_BASE)) {
     return path;
   }
   return `${API_V1_BASE}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
-async function parseErrorMessage(resp: Response, fullPath: string): Promise<string> {
+export async function parseErrorMessage(resp: Response, fullPath: string): Promise<string> {
   const err = (await resp.json().catch(() => null)) as ApiErrorEnvelope | null;
   if (err?.error?.message) {
     return `[${err.error.code}] ${err.error.message}`;
@@ -72,18 +72,49 @@ export async function apiGet<T>(
   return (await resp.json()) as ApiEnvelope<T>;
 }
 
-export async function apiPost<T>(path: string, body: unknown): Promise<ApiEnvelope<T>> {
+export type ApiPostOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export async function apiPost<T>(
+  path: string,
+  body: unknown,
+  options?: ApiPostOptions,
+): Promise<ApiEnvelope<T>> {
   const fullPath = buildApiPath(path);
-  const resp = await fetch(fullPath, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!resp.ok) {
-    throw new Error(await parseErrorMessage(resp, fullPath));
+  const timeoutMs = options?.timeoutMs ?? 20000;
+  const controller = new AbortController();
+  const externalSignal = options?.signal;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
   }
-  return (await resp.json()) as ApiEnvelope<T>;
+
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+  }, timeoutMs);
+
+  try {
+    const resp = await fetch(fullPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(await parseErrorMessage(resp, fullPath));
+    }
+    return (await resp.json()) as ApiEnvelope<T>;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 }
 
 export async function apiPut<T>(
