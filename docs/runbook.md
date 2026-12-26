@@ -2,6 +2,7 @@
 
 > 所有命令都在项目根目录 `C:\school\electric\EVcharging` 的 PowerShell 执行。
 > 前提：Docker Desktop 已启动（`docker info` 有输出）。
+> 本手册偏运行命令；B 侧交付清单、实现结构与实测证据总览见 [`docs/handover.md`](handover.md)。
 
 ## 0. 一次性准备
 

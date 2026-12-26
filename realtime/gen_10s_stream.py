@@ -76,6 +76,7 @@ def main():
     ap.add_argument("--pile-include-zero", action="store_true", help="桩侧全零桩型也发送（默认跳过）")
     ap.add_argument("--dry-run", action="store_true", help="不写 Kafka，只打印样例与计数")
     ap.add_argument("--max-ticks", type=int, default=1, help="dry-run 时每个时段最多展开的节拍数")
+    ap.add_argument("--limit-ticks", type=int, default=0, help="实际发送时每个时段最多发送的节拍数（0=全部；调试/验证可设 1）")
     a = ap.parse_args()
 
     if 900 % a.interval:
@@ -201,6 +202,8 @@ def main():
             vl = vehicle.get(slot, []) if "vehicle" in only else []
             il = pile.get(slot, []) if "pile" in only else []
             n_t = ticks if not a.dry_run else min(ticks, a.max_ticks)
+            if not a.dry_run and a.limit_ticks > 0:
+                n_t = min(n_t, a.limit_ticks)
             for sname, lst in (("vehicle", vl), ("power", pl), ("pile", il)):
                 total[sname] += len(lst) * ticks
             print("slot %d %s: grids vehicle=%d power=%d ; msgs/tick vehicle=%d power=%d pile=%d ; msgs/slot vehicle=%d power=%d pile=%d" % (

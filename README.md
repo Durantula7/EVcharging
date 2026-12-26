@@ -100,7 +100,7 @@ cd frontend; npm install; npm run dev                          # http://127.0.0.
 ```
 
 ### 2.4 B 的完整运行手册（Docker / ETL / Kafka+Flink 消费者 / 测试）
-详见 **[`docs/runbook.md`](docs/runbook.md)**：包含 MySQL 端口冲突处理、Connector JAR 下载、建 topic、提交 Flink SQL、离线 ETL、实时消费者与停止/重置命令。
+详见 **[`docs/runbook.md`](docs/runbook.md)**：包含 MySQL 端口冲突处理、Connector JAR 下载、建 topic、提交 Flink SQL、离线 ETL、实时消费者与停止/重置命令。 B 侧整体实现与交接说明见 **[`docs/handover.md`](docs/handover.md)**（交付清单、架构、数据链路、实测证据、踩坑与后续建议）。
 
 ### 2.5 B 的大数据离线数仓与 HBase 2.6.6（Hadoop 3.4.1 + Hive 4.1 on Tez/YARN + Spark 3.5.0 + HBase 2.6.6）
 详见 **[`docs/runbook.md`](docs/runbook.md)** §3.3 / §3.4 与 **[`docs/decisions.md`](docs/decisions.md)** ADR-12 / ADR-13：

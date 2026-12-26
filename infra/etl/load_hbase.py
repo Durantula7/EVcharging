@@ -1,9 +1,8 @@
 """Load serving data into local HBase (Role B): cpw:street_15min / cpw:street_daily / cpw:grid_latest.
 
 Prereqs (already documented in docs/runbook.md):
-- local HBase container running (`docker compose --profile hbase up -d hbase`, Thrift 9090)
-- namespace `cpw` created once:
-    echo "create_namespace 'cpw'" | docker compose exec -T hbase /hbase-2.1.3/bin/hbase shell -n
+- local HBase 2.6.6 container running (`docker compose --profile hbase up -d hbase`, Thrift 9090);
+  the entrypoint auto-creates namespace `cpw` and starts Thrift on 9090 (see infra/hbase/entrypoint.sh)
 
 Usage (from repo root, venv with happybase + thrift):
     .\\.venv\\Scripts\\python.exe infra\\etl\\load_hbase.py

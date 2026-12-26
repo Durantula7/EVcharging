@@ -5,7 +5,7 @@ Tables (namespace cpw, column family `d`):
 - cpw:street_daily  rowkey = district|street|date
 - cpw:grid_latest   rowkey = grid_id (last day snapshot)
 
-Local demo uses HBase 2.1 (harisekhon/hbase); course clusters target 2.6.6.
+Local stack runs self-built Apache HBase 2.6.6 (infra/hbase, standalone, Thrift 9090).
 When HBase is disabled/unreachable callers fall back to MySQL and keep an honest `source`.
 """
 
