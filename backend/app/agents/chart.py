@@ -1,10 +1,107 @@
-"""Automatic chart selector, hallucination-free conclusion builder, and P1 link generator (Role C)."""
+"""Automatic chart selector, ResultTable/ChartSpec builder, legacy chart adapter, and P1 link generator (Role C)."""
 
 from __future__ import annotations
 
+import math
+from decimal import Decimal
 from typing import Any, Literal
 
+from app.agents.semantic.metrics import METRIC_REGISTRY
+from app.schemas.chat import ChatChartType
+
 ChartType = Literal["single", "bar_horizontal", "line", "table"]
+
+_TIME_FIELDS: frozenset[str] = frozenset(
+    {
+        "slot",
+        "target_slot",
+        "p96",
+        "date",
+        "data_date",
+        "target_date",
+        "window_start",
+        "window_end",
+        "time_label",
+    }
+)
+
+_COMMON_COLUMN_META: dict[str, tuple[str, str, str]] = {
+    "slot": ("时段", "", "time"),
+    "target_slot": ("目标时段", "", "time"),
+    "time_label": ("时间", "", "time"),
+    "date": ("日期", "", "time"),
+    "data_date": ("日期", "", "time"),
+    "target_date": ("目标日期", "", "time"),
+    "window_start": ("窗口开始", "", "time"),
+    "window_end": ("窗口结束", "", "time"),
+    "district": ("行政区", "", "dimension"),
+    "street": ("街道", "", "dimension"),
+    "grid_id": ("网格ID", "", "dimension"),
+    "series": ("序列", "", "dimension"),
+    "metric_key": ("口径指标", "", "dimension"),
+    "group_key": ("桩型分组", "", "dimension"),
+    "risk": ("风险等级", "", "dimension"),
+    "model_name": ("模型", "", "dimension"),
+    "source_table": ("来源表", "", "dimension"),
+    "note": ("备注", "", "dimension"),
+    "actual_kw": ("实际负荷", "kW", "measure"),
+    "baseline_kw": ("基线负荷", "kW", "measure"),
+    "baseline_load_kw": ("基线负荷", "kW", "measure"),
+    "predicted_kw": ("预测负荷", "kW", "measure"),
+    "predicted_charge_load_kw": ("预测负荷", "kW", "measure"),
+    "predicted_charging_veh_count": ("预测充电车数", "辆", "measure"),
+    "actual_window_load_kw": ("实际窗口负荷", "kW", "measure"),
+    "baseline_window_load_kw": ("基线窗口负荷", "kW", "measure"),
+    "deviation_kw": ("负荷偏差", "kW", "measure"),
+    "deviation_pct": ("偏差比例", "ratio", "measure"),
+    "delta_kw": ("实时-离线差值", "kW", "measure"),
+    "delta_pct": ("差值比例", "ratio", "measure"),
+    "missing_power_count": ("网侧缺测数", "条", "measure"),
+    "missing_vehicle_count": ("车侧缺测数", "条", "measure"),
+    "missing_pile_count": ("桩侧缺测数", "条", "measure"),
+    "total_count": ("总记录数", "条", "measure"),
+    "total_grid_slots": ("网格时段数", "条", "measure"),
+    "high_gap_grid_count": ("高缺口网格数", "个", "measure"),
+    "avg_gap_score": ("平均缺口得分", "score", "measure"),
+    "numerator": ("分子", "", "measure"),
+    "denominator": ("分母", "", "measure"),
+    "metric_value": ("指标值", "ratio", "measure"),
+    "demand_score": ("需求得分", "score", "measure"),
+    "supply_score": ("供给得分", "score", "measure"),
+    "pressure_score": ("压力得分", "score", "measure"),
+    "lng": ("经度", "", "measure"),
+    "lat": ("纬度", "", "measure"),
+}
+
+
+def slot_to_time_label(slot: int) -> str:
+    """Convert 1-based slot (1..96) to HH:MM label (`1 -> 00:00`, `73 -> 18:00`)."""
+    clamped = max(1, min(96, int(slot)))
+    minutes = (clamped - 1) * 15
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def sanitize_value(value: Any) -> Any:
+    """Convert NaN/Inf floats and Decimals into JSON-safe values (`None` for non-finite)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Decimal):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_value(v) for v in value]
+    return value
+
+
+def sanitize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sanitize every cell across a list of row dicts, eliminating any NaN/Inf."""
+    return [{k: sanitize_value(v) for k, v in row.items()} for row in rows]
 
 
 def select_chart_type(rows: list[dict[str, Any]]) -> ChartType:
@@ -39,3 +136,415 @@ def build_dashboard_link(
     if grid:
         link["grid"] = grid
     return link
+
+
+def _infer_column_meta(
+    key: str,
+    rows: list[dict[str, Any]],
+    *,
+    default_unit: str = "",
+    metric_meta: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
+    if metric_meta and key in metric_meta:
+        custom = metric_meta[key]
+        return {
+            "key": key,
+            "label": str(custom.get("label") or key),
+            "unit": str(custom.get("unit") if custom.get("unit") is not None else default_unit),
+            "role": str(custom.get("role") or "measure"),
+        }
+
+    if key in _COMMON_COLUMN_META:
+        label, unit, role = _COMMON_COLUMN_META[key]
+        return {"key": key, "label": label, "unit": unit, "role": role}
+
+    if key in METRIC_REGISTRY:
+        m = METRIC_REGISTRY[key]
+        return {"key": key, "label": m.label, "unit": m.unit, "role": "measure"}
+
+    if key in _TIME_FIELDS:
+        return {"key": key, "label": key, "unit": "", "role": "time"}
+
+    sample_vals = [r.get(key) for r in rows if r.get(key) is not None]
+    is_numeric = bool(sample_vals) and all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) for v in sample_vals
+    )
+    if is_numeric or key.endswith(("_kw", "_kwh", "_count", "_rate", "_ratio", "_score", "_share")):
+        return {"key": key, "label": key, "unit": default_unit, "role": "measure"}
+
+    return {"key": key, "label": key, "unit": "", "role": "dimension"}
+
+
+def _normalize_highlights(highlights: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in highlights or []:
+        if not isinstance(item, dict):
+            continue
+        from_val = item.get("from", item.get("from_"))
+        out.append(
+            {
+                "field": str(item.get("field") or "slot"),
+                "from": sanitize_value(from_val),
+                "to": sanitize_value(item.get("to")),
+                "label": str(item.get("label") or ""),
+            }
+        )
+    return out
+
+
+def build_table_and_spec(
+    rows: list[dict[str, Any]],
+    *,
+    title: str,
+    unit: str = "",
+    mark_hint: str | None = None,
+    x_field: str | None = None,
+    y_field: str | None = None,
+    color_field: str | None = None,
+    highlights: list[dict[str, Any]] | None = None,
+    alternatives: list[str] | None = None,
+    metric_meta: dict[str, dict[str, str]] | None = None,
+    sort: str | None = None,
+    top_n: int | None = None,
+    truncated: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build `ResultTable`-compatible dict and `ChartSpec`-compatible dict with zero NaN/Inf."""
+    clean_rows = sanitize_rows(rows)
+
+    col_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for row in clean_rows:
+        for k in row.keys():
+            if k not in seen_keys:
+                seen_keys.add(k)
+                col_keys.append(k)
+
+    columns = [
+        _infer_column_meta(k, clean_rows, default_unit=unit, metric_meta=metric_meta)
+        for k in col_keys
+    ]
+
+    time_cols = [c["key"] for c in columns if c["role"] == "time"]
+    dim_cols = [c["key"] for c in columns if c["role"] == "dimension"]
+    measure_cols = [c["key"] for c in columns if c["role"] == "measure"]
+
+    eff_x = x_field
+    if eff_x is None:
+        if time_cols:
+            eff_x = "slot" if "slot" in time_cols else time_cols[0]
+        elif dim_cols:
+            eff_x = dim_cols[0]
+        elif col_keys:
+            eff_x = col_keys[0]
+
+    eff_y = y_field
+    if eff_y is None:
+        if measure_cols:
+            eff_y = measure_cols[0]
+        elif len(col_keys) >= 2:
+            eff_y = col_keys[1] if col_keys[0] == eff_x else col_keys[0]
+        elif col_keys:
+            eff_y = col_keys[0]
+
+    eff_mark = mark_hint
+    if eff_mark is None:
+        if not clean_rows:
+            eff_mark = "table"
+        elif len(clean_rows) == 1 and len(measure_cols) <= 1 and len(time_cols) + len(dim_cols) <= 1:
+            eff_mark = "kpi"
+        elif eff_x in time_cols:
+            eff_mark = "line"
+        elif dim_cols and measure_cols and len(clean_rows) <= 15:
+            eff_mark = "bar_horizontal"
+        else:
+            eff_mark = "table"
+
+    eff_unit = unit
+    if not eff_unit and eff_y:
+        for col in columns:
+            if col["key"] == eff_y and col["unit"]:
+                eff_unit = col["unit"]
+                break
+
+    encoding: dict[str, Any] = {}
+    if eff_x:
+        encoding["x"] = eff_x
+    if eff_y:
+        encoding["y"] = eff_y
+    if color_field:
+        encoding["color"] = color_field
+
+    if alternatives is not None:
+        eff_alternatives = list(alternatives)
+    else:
+        eff_alternatives = _default_alternatives(
+            eff_mark,
+            is_time=eff_x in time_cols if eff_x else False,
+            row_count=len(clean_rows),
+            measure_count=len(measure_cols),
+        )
+
+    table_dict: dict[str, Any] = {
+        "columns": columns,
+        "rows": clean_rows,
+        "row_count": len(clean_rows),
+        "truncated": bool(truncated or len(clean_rows) >= 500),
+    }
+
+    chart_spec_dict: dict[str, Any] = {
+        "mark": eff_mark,
+        "encoding": encoding,
+        "sort": sort,
+        "top_n": top_n,
+        "unit": eff_unit,
+        "title": title,
+        "highlights": _normalize_highlights(highlights),
+        "alternatives": eff_alternatives,
+    }
+    return table_dict, chart_spec_dict
+
+
+def _default_alternatives(
+    mark: str,
+    *,
+    is_time: bool,
+    row_count: int,
+    measure_count: int,
+) -> list[str]:
+    if row_count == 0:
+        return []
+    if mark == "kpi":
+        return ["table"]
+    if is_time:
+        candidates = ["line", "area", "bar", "table"]
+        if measure_count >= 2:
+            candidates.insert(3, "scatter")
+    else:
+        candidates = ["bar_horizontal", "bar", "table"]
+        if row_count <= 8:
+            candidates.insert(2, "pie")
+        if measure_count >= 2:
+            candidates.insert(2, "scatter")
+    return [c for c in candidates if c != mark]
+
+
+def legacy_chart(
+    table: dict[str, Any] | None,
+    chart_spec: dict[str, Any] | None,
+) -> tuple[ChatChartType, dict[str, Any] | None]:
+    """Derive exact §10.6 `(chart_type, chart)` payload from `ResultTable` + `ChartSpec`."""
+    if not table or not chart_spec:
+        return "none", None
+
+    rows = sanitize_rows(list(table.get("rows") or []))
+    if not rows:
+        return "none", None
+
+    mark = str(chart_spec.get("mark") or "table").lower()
+    if mark == "none":
+        return "none", None
+
+    title = str(chart_spec.get("title") or "")
+    unit = str(chart_spec.get("unit") or "")
+    encoding = dict(chart_spec.get("encoding") or {})
+    columns = list(table.get("columns") or [])
+    col_keys = [str(c.get("key")) for c in columns if c.get("key")] or list(rows[0].keys())
+
+    x_field = encoding.get("x")
+    y_field = encoding.get("y")
+    color_field = encoding.get("color")
+
+    if not y_field:
+        measure_keys = [c["key"] for c in columns if c.get("role") == "measure"]
+        y_field = measure_keys[0] if measure_keys else (col_keys[1] if len(col_keys) > 1 else col_keys[0])
+    if not x_field:
+        x_field = col_keys[0]
+
+    # Single KPI card
+    if mark in ("kpi", "single"):
+        first = rows[0]
+        label_val = first.get(x_field) if x_field != y_field and first.get(x_field) is not None else title
+        return "single", {
+            "title": title,
+            "unit": unit,
+            "rows": [
+                {
+                    "label": str(label_val),
+                    "value": sanitize_value(first.get(y_field)),
+                }
+            ],
+        }
+
+    # Time-series line (supports both single-series and multi-series via color_field or extra measures)
+    is_time_x = x_field in _TIME_FIELDS or any(
+        c.get("key") == x_field and c.get("role") == "time" for c in columns
+    )
+    if mark in ("line", "area") or (mark == "bar" and is_time_x):
+        return "line", _build_legacy_line_payload(
+            rows=rows,
+            columns=columns,
+            title=title,
+            unit=unit,
+            x_field=x_field,
+            y_field=y_field,
+            color_field=color_field,
+        )
+
+    # Bar / horizontal bar (and small pie mapped to bar_horizontal for legacy §10.6 compatibility)
+    if mark in ("bar_horizontal", "bar") or (mark == "pie" and len(rows) <= 15):
+        legacy_rows = [
+            {
+                "label": str(r.get(x_field) if r.get(x_field) is not None else f"项{idx + 1}"),
+                "value": sanitize_value(r.get(y_field)),
+            }
+            for idx, r in enumerate(rows)
+        ]
+        return "bar_horizontal", {
+            "title": title,
+            "unit": unit,
+            "rows": legacy_rows,
+        }
+
+    # Table (covers mark=="table", "scatter", large tables)
+    legacy_cols = [
+        {
+            "key": str(c.get("key") or ""),
+            "label": str(c.get("label") or c.get("key") or ""),
+            "unit": str(c.get("unit") or ""),
+        }
+        for c in columns
+    ]
+    return "table", {
+        "title": title,
+        "unit": unit,
+        "columns": legacy_cols,
+        "rows": rows,
+    }
+
+
+def _build_legacy_line_payload(
+    *,
+    rows: list[dict[str, Any]],
+    columns: list[dict[str, Any]],
+    title: str,
+    unit: str,
+    x_field: str,
+    y_field: str,
+    color_field: str | None,
+) -> dict[str, Any]:
+    if color_field and any(color_field in r for r in rows):
+        # Long-format multi-series -> pivot by x_field while preserving order
+        x_order: list[Any] = []
+        grouped: dict[Any, dict[str, Any]] = {}
+        series_names: list[str] = []
+        time_labels: dict[Any, str] = {}
+
+        for r in rows:
+            xv = r.get(x_field)
+            sv = str(r.get(color_field) or "默认")
+            yv = sanitize_value(r.get(y_field))
+            if xv not in grouped:
+                grouped[xv] = {}
+                x_order.append(xv)
+            if sv not in series_names:
+                series_names.append(sv)
+            grouped[xv][sv] = yv
+            if r.get("time_label"):
+                time_labels[xv] = str(r["time_label"])
+
+        primary_series = series_names[0] if series_names else ""
+        points: list[dict[str, Any]] = []
+        for xv in x_order:
+            t_label = time_labels.get(xv) or (
+                slot_to_time_label(int(xv))
+                if x_field in ("slot", "target_slot") and isinstance(xv, (int, float))
+                else str(xv)
+            )
+            pt: dict[str, Any] = {
+                "slot": int(xv) if x_field in ("slot", "target_slot") and xv is not None else xv,
+                "time_label": t_label,
+                "value": grouped[xv].get(primary_series),
+                "series": dict(grouped[xv]),
+            }
+            points.append(pt)
+
+        series_list = [
+            {
+                "name": sname,
+                "points": [
+                    {
+                        "slot": pt["slot"],
+                        "time_label": pt["time_label"],
+                        "value": grouped[xv].get(sname),
+                    }
+                    for xv, pt in zip(x_order, points)
+                ],
+            }
+            for sname in series_names
+        ]
+        return {
+            "title": title,
+            "unit": unit,
+            "points": points,
+            "series": series_list,
+        }
+
+    # Single-series or wide-format multi-measure line
+    measure_keys = [
+        str(c["key"])
+        for c in columns
+        if c.get("role") == "measure" and c.get("key") not in ("slot", "target_slot")
+    ]
+    points = []
+    for r in rows:
+        xv = r.get(x_field)
+        t_label = str(r["time_label"]) if r.get("time_label") else (
+            slot_to_time_label(int(xv))
+            if x_field in ("slot", "target_slot") and isinstance(xv, (int, float))
+            else str(xv)
+        )
+        pt = {
+            "slot": int(xv) if x_field in ("slot", "target_slot") and xv is not None else xv,
+            "time_label": t_label,
+            "value": sanitize_value(r.get(y_field)),
+        }
+        for mk in measure_keys:
+            if mk != y_field and mk in r:
+                pt[mk] = sanitize_value(r.get(mk))
+        points.append(pt)
+
+    payload: dict[str, Any] = {
+        "title": title,
+        "unit": unit,
+        "points": points,
+    }
+    if len(measure_keys) > 1:
+        col_label_map = {str(c.get("key")): str(c.get("label") or c.get("key")) for c in columns}
+        payload["series"] = [
+            {
+                "name": col_label_map.get(mk, mk),
+                "key": mk,
+                "points": [
+                    {
+                        "slot": pt["slot"],
+                        "time_label": pt["time_label"],
+                        "value": sanitize_value(r.get(mk)),
+                    }
+                    for r, pt in zip(rows, points)
+                ],
+            }
+            for mk in measure_keys
+        ]
+    return payload
+
+
+__all__ = [
+    "ChartType",
+    "build_dashboard_link",
+    "build_table_and_spec",
+    "legacy_chart",
+    "sanitize_rows",
+    "sanitize_value",
+    "select_chart_type",
+    "slot_to_time_label",
+]

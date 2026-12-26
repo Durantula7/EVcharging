@@ -1,4 +1,4 @@
-import type { QualityFlag } from './client';
+import type { ApiErrorDetail, ApiMeta, QualityFlag } from './client';
 export type Value = number | null;
 export type Metric = { value: Value; unit: string; quality: QualityFlag };
 export type Card = Metric & {
@@ -29,21 +29,160 @@ export type Catalog = {
   definitions: { key: string; label: string; unit: string }[];
 };
 export type Screen = 'history' | 'forecast' | 'realtime';
-export type Answer = {
+
+export type ChatTurnStatus = 'answered' | 'clarify' | 'boundary';
+export type ChatMode = 'strict' | 'explore';
+
+export type ChatResume = {
+  turn_id: string;
+  choice_id?: string | null;
+  text?: string | null;
+};
+
+export type ClarifyOption = {
+  id: string;
+  label: string;
+  hint?: string;
+};
+
+export type ClarifyPayload = {
+  question: string;
+  reason: string;
+  slot?: string | null;
+  options: ClarifyOption[];
+  allow_free_text?: boolean;
+};
+
+export type TableColumn = {
+  key: string;
+  label: string;
+  unit?: string;
+  role: 'time' | 'dimension' | 'measure';
+};
+
+export type ResultTable = {
+  columns: TableColumn[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  truncated?: boolean;
+};
+
+export type ChartMark = 'kpi' | 'line' | 'area' | 'bar' | 'bar_horizontal' | 'scatter' | 'pie' | 'table';
+
+export type ChartEncoding = {
+  x?: string | null;
+  y?: string | null;
+  color?: string | null;
+};
+
+export type ChartHighlight = {
+  field: string;
+  from: number | string;
+  to: number | string;
+  label: string;
+};
+
+export type ChartSpec = {
+  mark: ChartMark;
+  encoding: ChartEncoding;
+  sort?: 'asc' | 'desc' | 'none' | null;
+  top_n?: number | null;
+  unit?: string;
+  title?: string;
+  highlights?: ChartHighlight[];
+  alternatives?: ChartMark[];
+};
+
+export type SemanticMetric = {
+  key: string;
+  label: string;
+  formula?: string;
+  unit?: string;
+};
+
+export type SemanticSummary = {
+  metrics: SemanticMetric[];
+  filters?: Record<string, unknown>;
+  grain?: string;
+  tables?: string[];
+  playbook?: string | null;
+  certified?: boolean;
+};
+
+export type StageStep = {
+  stage: string;
+  status: 'running' | 'ok' | 'failed' | 'skipped';
+  elapsed_ms?: number;
+  detail?: string;
+};
+
+export type VerifyCheck = {
+  name: string;
+  passed: boolean;
+  detail?: string;
+};
+
+export type ChatTurnContext = {
+  date?: string;
+  page?: Screen;
+  slot?: number;
+  district?: string;
+  street?: string;
+  grid_id?: string;
+  metric?: string;
+};
+
+export type ChatTurnRequest = {
+  session_id: string;
+  message: string;
+  context?: ChatTurnContext | Record<string, unknown> | null;
+  parent_turn_id?: string | null;
+  mode?: ChatMode;
+  resume?: ChatResume | null;
+};
+
+export type ChatLink = {
+  page: Screen;
+  date?: string;
+  slot?: number;
+  focus?: string;
+  street?: string;
+  grid_id?: string;
+  metric?: string;
+};
+
+export type ChatPlanStep = {
+  step: number;
+  tool: string;
+  summary: string;
+  status?: string;
+};
+
+export type ChatTraceStep = {
+  step?: number;
+  tool: string;
+  strategy?: string;
+  status?: string;
+  elapsed_ms?: number;
+  row_count?: number | null;
+  source?: string | null;
+  summary: string;
+  sql?: string | null;
+};
+
+export type ChatTurnData = {
+  session_id?: string;
+  turn_id?: string;
+  intent?: string;
+  parent_turn_id?: string | null;
+  mode?: ChatMode | 'mock';
+  status?: ChatTurnStatus;
   answer: string;
-  link: {
-    page: Screen;
-    date?: string;
-    slot?: number;
-    focus?: string;
-    street?: string;
-    grid_id?: string;
-    metric?: string;
-  } | null;
-  sources: { name: string; mode: string }[];
+  link: ChatLink | null;
+  sources: { name: string; source_type?: string; data_time?: string | null; mode: string }[];
   chart_type?: 'single' | 'line' | 'bar_horizontal' | 'table' | 'none';
-  plan?: { step: number; tool: string; summary: string; status: string }[];
-  trace: { summary: string; tool: string; elapsed_ms?: number; sql?: string | null }[];
+  plan?: ChatPlanStep[];
+  trace: ChatTraceStep[];
   sql?: string | null;
   follow_up_questions?: string[];
   chart?: {
@@ -53,7 +192,56 @@ export type Answer = {
     columns?: { key: string; label: string; unit?: string }[];
     points?: { slot: number; time_label?: string; value: Value }[];
   } | null;
+  clarify?: ClarifyPayload | null;
+  table?: ResultTable | null;
+  chart_spec?: ChartSpec | null;
+  semantic?: SemanticSummary | null;
+  steps?: StageStep[];
+  checks?: VerifyCheck[];
 };
+
+export type Answer = ChatTurnData;
+
+export type ChatStreamEvent =
+  | {
+      type: 'start';
+      request_id: string;
+      session_id: string;
+      turn_id: string;
+      parent_turn_id?: string | null;
+      mode: ChatMode | 'mock';
+    }
+  | ({
+      type: 'step';
+    } & StageStep)
+  | {
+      type: 'plan';
+      plan: ChatPlanStep[];
+    }
+  | {
+      type: 'trace';
+      step?: ChatTraceStep;
+      trace?: ChatTraceStep;
+    }
+  | {
+      type: 'partial';
+      table?: ResultTable | null;
+      chart_spec?: ChartSpec | null;
+      answer?: string;
+    }
+  | {
+      type: 'heartbeat';
+      t: string | number;
+    }
+  | {
+      type: 'final';
+      meta: ApiMeta;
+      data: ChatTurnData;
+    }
+  | {
+      type: 'error';
+      error: ApiErrorDetail;
+    };
 export const timeLabel = (slot: number) =>
   slot === 0
     ? '全天'

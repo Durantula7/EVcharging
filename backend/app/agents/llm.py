@@ -1,10 +1,48 @@
-"""OpenAI-compatible LLM adapter with timeout & rule-template fallback (Owned by Role C)."""
+"""OpenAI-compatible LLM adapter with JSON-mode startup probe & rule-template fallback (Owned by Role C)."""
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
+from typing import Any
+
+from openai import AsyncOpenAI, BadRequestError, OpenAI
+
+from app.agents.settings import AgentSettings, get_agent_settings
 
 FALLBACK_NOTICE = "未使用模型，按规则生成"
+
+
+@dataclass(frozen=True)
+class LLMCapability:
+    """Cached JSON-mode capability probe result for the configured LLM endpoint."""
+
+    probed: bool
+    available: bool
+    json_mode_supported: bool
+    detail: str
+
+
+_CAPABILITY_CACHE: dict[tuple[bool, str, str, str], LLMCapability] = {}
+
+
+def reset_llm_capability_cache() -> None:
+    """Clear cached JSON-mode capability probes (intended for unit tests)."""
+    _CAPABILITY_CACHE.clear()
+
+
+def _strip_code_fence(text: str) -> str:
+    stripped = text.strip()
+    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", stripped, re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else stripped
+
+
+def _is_valid_key(api_key: str | None) -> bool:
+    if not api_key:
+        return False
+    cleaned = api_key.strip()
+    return bool(cleaned) and cleaned.upper() != "CHANGE_ME"
 
 
 @dataclass
@@ -15,6 +53,193 @@ class LLMClient:
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
     timeout_sec: int = 15
+    api_key: str = ""
+
+    @classmethod
+    def from_settings(cls, settings: AgentSettings | None = None) -> "LLMClient":
+        cfg = settings or get_agent_settings()
+        return cls(
+            enabled=cfg.llm_enabled,
+            base_url=cfg.llm_base_url or "https://api.openai.com/v1",
+            model=cfg.llm_model or "gpt-4o-mini",
+            timeout_sec=cfg.llm_timeout_sec,
+            api_key=cfg.llm_api_key or "",
+        )
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.enabled and _is_valid_key(self.api_key))
 
     def generate_sql(self, prompt: str) -> str:
-        raise NotImplementedError("LLMClient.generate_sql is owned by Role C (Phase 5).")
+        """Synchronous SQL completion helper; raises RuntimeError when LLM is disabled/unconfigured."""
+        if not self.is_configured:
+            raise RuntimeError("LLM 未启用或未配置有效 API Key")
+        client = OpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            timeout=float(self.timeout_sec),
+        )
+        try:
+            resp = client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You generate safe, read-only MySQL SELECT queries for cpw_app.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0,
+            )
+            content = resp.choices[0].message.content if resp.choices else ""
+            return (content or "").strip()
+        finally:
+            client.close()
+
+
+async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
+    """Probe `response_format={'type': 'json_object'}` once and cache; never raises."""
+    eff_client = client or LLMClient.from_settings()
+    cache_key = (
+        eff_client.enabled,
+        eff_client.base_url,
+        eff_client.model,
+        eff_client.api_key,
+    )
+    if cache_key in _CAPABILITY_CACHE:
+        return _CAPABILITY_CACHE[cache_key]
+
+    if not eff_client.enabled:
+        cap = LLMCapability(
+            probed=True,
+            available=False,
+            json_mode_supported=False,
+            detail="LLM_ENABLED=false",
+        )
+        _CAPABILITY_CACHE[cache_key] = cap
+        return cap
+
+    if not _is_valid_key(eff_client.api_key):
+        cap = LLMCapability(
+            probed=True,
+            available=False,
+            json_mode_supported=False,
+            detail="未配置有效 LLM API Key",
+        )
+        _CAPABILITY_CACHE[cache_key] = cap
+        return cap
+
+    probe_timeout = min(float(eff_client.timeout_sec), 8.0)
+    async_client = AsyncOpenAI(
+        api_key=eff_client.api_key,
+        base_url=eff_client.base_url,
+        timeout=probe_timeout,
+    )
+    try:
+        resp = await async_client.chat.completions.create(
+            model=eff_client.model,
+            messages=[
+                {"role": "system", "content": "Return a valid JSON object."},
+                {"role": "user", "content": 'Return a valid JSON object: {"ok": true}'},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=64,
+            temperature=0,
+        )
+        content = resp.choices[0].message.content if resp.choices else None
+        if not content:
+            cap = LLMCapability(
+                probed=True,
+                available=True,
+                json_mode_supported=False,
+                detail="JSON mode probe returned empty content",
+            )
+        else:
+            parsed = json.loads(_strip_code_fence(content))
+            if isinstance(parsed, dict):
+                cap = LLMCapability(
+                    probed=True,
+                    available=True,
+                    json_mode_supported=True,
+                    detail=f"JSON mode supported ({eff_client.model})",
+                )
+            else:
+                cap = LLMCapability(
+                    probed=True,
+                    available=True,
+                    json_mode_supported=False,
+                    detail="JSON mode probe returned non-object JSON",
+                )
+    except BadRequestError as exc:
+        cap = LLMCapability(
+            probed=True,
+            available=True,
+            json_mode_supported=False,
+            detail=f"JSON mode unsupported ({type(exc).__name__})",
+        )
+    except Exception as exc:
+        cap = LLMCapability(
+            probed=True,
+            available=False,
+            json_mode_supported=False,
+            detail=f"JSON mode probe failed ({type(exc).__name__})",
+        )
+    finally:
+        try:
+            await async_client.close()
+        except Exception:
+            pass
+
+    _CAPABILITY_CACHE[cache_key] = cap
+    return cap
+
+
+async def generate_json(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    client: LLMClient | None = None,
+) -> dict[str, Any] | None:
+    """Request structured JSON object from LLM if JSON mode is supported; returns `dict | None`."""
+    eff_client = client or LLMClient.from_settings()
+    cap = await probe_json_mode(eff_client)
+    if not cap.json_mode_supported:
+        return None
+
+    async_client = AsyncOpenAI(
+        api_key=eff_client.api_key,
+        base_url=eff_client.base_url,
+        timeout=float(eff_client.timeout_sec),
+    )
+    try:
+        resp = await async_client.chat.completions.create(
+            model=eff_client.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0,
+        )
+        content = resp.choices[0].message.content if resp.choices else None
+        if not content:
+            return None
+        parsed = json.loads(_strip_code_fence(content))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+    finally:
+        try:
+            await async_client.close()
+        except Exception:
+            pass
+
+
+__all__ = [
+    "FALLBACK_NOTICE",
+    "LLMCapability",
+    "LLMClient",
+    "generate_json",
+    "probe_json_mode",
+    "reset_llm_capability_cache",
+]

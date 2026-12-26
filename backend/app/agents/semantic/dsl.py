@@ -1,0 +1,166 @@
+"""Controlled QuerySpec DSL (Pydantic v2) for P2 NL2SQL (Owned by Role C)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from app.agents.semantic.metrics import METRIC_REGISTRY
+
+IntentType = Literal["aggregate", "ranking", "filter", "time", "compare", "navigate"]
+FilterOp = Literal["=", "!=", ">", ">=", "<", "<=", "IN", "BETWEEN"]
+MeasureOp = Literal["=", "!=", ">", ">=", "<", "<=", "BETWEEN"]
+
+ALLOWED_FILTER_FIELDS: frozenset[str] = frozenset(
+    {
+        "date",
+        "slot",
+        "district",
+        "street",
+        "grid_id",
+        "group_key",
+        "pile_type",
+        "operator",
+        "status",
+        "metric_key",
+        "swap_station",
+    }
+)
+
+ALLOWED_GROUP_BY_FIELDS: frozenset[str] = frozenset(
+    {
+        "date",
+        "slot",
+        "district",
+        "street",
+        "grid_id",
+        "group_key",
+        "pile_type",
+        "operator",
+        "status",
+        "metric_key",
+    }
+)
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class FilterSpec(BaseModel):
+    """Dimension or time filter predicate."""
+
+    field: str
+    op: FilterOp = "="
+    value: Any
+
+    @field_validator("field")
+    @classmethod
+    def _validate_field(cls, v: str) -> str:
+        cleaned = v.strip()
+        if cleaned not in ALLOWED_FILTER_FIELDS:
+            raise ValueError(f"Unsupported filter field: {v!r}")
+        return cleaned
+
+    @field_validator("value")
+    @classmethod
+    def _validate_value(cls, v: Any, info: Any) -> Any:
+        op = info.data.get("op")
+        if op == "IN" and not isinstance(v, (list, tuple, set)):
+            raise ValueError("IN filter requires a sequence value")
+        if op == "BETWEEN" and (not isinstance(v, (list, tuple)) or len(v) != 2):
+            raise ValueError("BETWEEN filter requires a 2-element sequence")
+        return list(v) if isinstance(v, (tuple, set)) else v
+
+
+class MeasureFilterSpec(BaseModel):
+    """Measure threshold filter predicate (e.g., load_ratio > 0.01, pile_count > 0)."""
+
+    metric: str
+    op: MeasureOp = ">"
+    value: Any
+
+    @field_validator("metric")
+    @classmethod
+    def _validate_metric(cls, v: str) -> str:
+        if v not in METRIC_REGISTRY:
+            raise ValueError(f"Unknown metric in MeasureFilterSpec: {v!r}")
+        return v
+
+
+class OrderSpec(BaseModel):
+    """Sort ordering specification."""
+
+    field: str
+    direction: Literal["ASC", "DESC"] = "DESC"
+
+
+class QuerySpec(BaseModel):
+    """Controlled semantic query specification compiled into read-only MySQL AST."""
+
+    intent: IntentType
+    metrics: list[str] = Field(default_factory=list)
+    group_by: list[str] = Field(default_factory=list)
+    filters: list[FilterSpec] = Field(default_factory=list)
+    measure_filters: list[MeasureFilterSpec] = Field(default_factory=list)
+    date: str | None = None
+    slot: int | None = None
+    order: OrderSpec | None = None
+    limit: int | None = None
+    count_of: str | None = None
+    compare_values: list[str] = Field(default_factory=list)
+
+    @field_validator("metrics")
+    @classmethod
+    def _validate_metrics(cls, v: list[str]) -> list[str]:
+        for m in v:
+            if m not in METRIC_REGISTRY:
+                raise ValueError(f"Unknown metric in QuerySpec: {m!r}")
+        return v
+
+    @field_validator("group_by")
+    @classmethod
+    def _validate_group_by(cls, v: list[str]) -> list[str]:
+        for g in v:
+            if g not in ALLOWED_GROUP_BY_FIELDS:
+                raise ValueError(f"Unsupported group_by field: {g!r}")
+        return v
+
+    @field_validator("date")
+    @classmethod
+    def _validate_date(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not _DATE_RE.match(cleaned):
+            raise ValueError(f"Invalid date format (expected YYYY-MM-DD): {v!r}")
+        return cleaned
+
+    @field_validator("slot")
+    @classmethod
+    def _validate_slot(cls, v: int | None) -> int | None:
+        if v is not None and not (1 <= v <= 96):
+            raise ValueError(f"Slot out of range (1..96): {v}")
+        return v
+
+    @field_validator("limit")
+    @classmethod
+    def _validate_limit(cls, v: int | None) -> int | None:
+        if v is not None:
+            if v <= 0:
+                raise ValueError(f"LIMIT must be positive: {v}")
+            return min(v, 500)
+        return None
+
+
+__all__ = [
+    "ALLOWED_FILTER_FIELDS",
+    "ALLOWED_GROUP_BY_FIELDS",
+    "FilterOp",
+    "FilterSpec",
+    "IntentType",
+    "MeasureFilterSpec",
+    "MeasureOp",
+    "OrderSpec",
+    "QuerySpec",
+]

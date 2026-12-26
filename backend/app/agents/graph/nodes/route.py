@@ -1,0 +1,357 @@
+"""Stage 3: Route selection across playbook | lookup | realtime | forecast | semantic | explore_sql | boundary."""
+
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from langchain_core.runnables import RunnableConfig
+
+from app.agents.graph.events import emit_plan, emit_step, upsert_step
+from app.agents.graph.state import TurnState
+from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots
+from app.agents.llm import FALLBACK_NOTICE, LLMClient, probe_json_mode
+from app.agents.playbooks import match_playbook
+from app.agents.semantic.compiler import compile_queryspec
+from app.agents.semantic.parser import parse_to_queryspec
+
+_FORBIDDEN_OBJECT_RE = re.compile(
+    r"(mysql\.user|information_schema|performance_schema|\bsys\.[a-z_]+|\bdrop\s+table|\bdelete\s+from|\bupdate\s+\w+\s+set|\binsert\s+into|\balter\s+table|\btruncate\s+table|\bsleep\s*\(|\bload_file\s*\()",
+    re.IGNORECASE,
+)
+
+
+def _dict_to_extracted_slots(d: dict[str, Any]) -> ExtractedSlots:
+    sw = d.get("slot_window")
+    slot_window = (int(sw[0]), int(sw[1])) if isinstance(sw, (list, tuple)) and len(sw) == 2 else None
+    return ExtractedSlots(
+        district=d.get("district"),
+        street=d.get("street"),
+        metric=d.get("metric"),
+        slot=d.get("slot"),
+        data_date=d.get("data_date"),
+        threshold=d.get("threshold"),
+        top_n=d.get("top_n"),
+        grid_id=d.get("grid_id"),
+        compare_districts=list(d.get("compare_districts") or []),
+        date_out_of_range=d.get("date_out_of_range"),
+        slot_window=slot_window,
+        time_explicit=bool(d.get("time_explicit", False)),
+        metric_ambiguous=bool(d.get("metric_ambiguous", False)),
+        street_candidates=list(d.get("street_candidates") or []),
+        count_of=d.get("count_of"),
+        op=d.get("op"),
+    )
+
+
+def _boundary_response(
+    reason: str,
+    *,
+    mode: str,
+    hints: list[str] | None = None,
+    fallback_notice: str = "",
+) -> dict[str, Any]:
+    default_hints = hints or [
+        "18点全市充电负荷是多少？",
+        "杨浦区长海路街道 9 月 7 日的充电负荷曲线",
+        "9月7日傍晚负荷为何异常？",
+    ]
+    return {
+        "route": "boundary",
+        "status": "boundary",
+        "intent": "boundary",
+        "strategy": "fallback",
+        "boundary_reason": reason,
+        "boundary_hints": default_hints,
+        "fallback_notice": fallback_notice,
+        "plan": [],
+    }
+
+
+async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    configurable = (config or {}).get("configurable") or {}
+    llm_client: LLMClient | None = configurable.get("llm_client")
+
+    message = str(state.get("message") or "").strip()
+    mode = str(state.get("mode") or "strict")
+    slots_dict = dict(state.get("slots") or {})
+    candidates = dict(state.get("candidates") or {})
+    extracted = _dict_to_extracted_slots(slots_dict)
+
+    merged_ctx = dict(state.get("context") or {})
+    if slots_dict.get("district"):
+        merged_ctx["district"] = slots_dict["district"]
+    if slots_dict.get("street"):
+        merged_ctx["street"] = slots_dict["street"]
+    if slots_dict.get("grid_id"):
+        merged_ctx["grid_id"] = slots_dict["grid_id"]
+    if slots_dict.get("data_date"):
+        merged_ctx["date"] = slots_dict["data_date"]
+
+    # 1. Security / date-range boundary checks (apply in BOTH strict & explore modes)
+    if _FORBIDDEN_OBJECT_RE.search(message):
+        reason = "安全边界限制：仅允许对 18 张授权数据表进行只读分析查询，已拒绝访问系统表或危险操作。"
+        res = _boundary_response(reason, mode=mode)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "failed", elapsed_ms=elapsed_ms, detail=reason)
+        return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
+
+    if slots_dict.get("date_out_of_range"):
+        oor = slots_dict["date_out_of_range"]
+        reason = f"数据范围边界：请求日期 {oor} 超出系统已接入日期范围（仅支持 {VALID_DATE_MIN} 至 {VALID_DATE_MAX}）。"
+        res = _boundary_response(
+            reason,
+            mode=mode,
+            hints=[
+                "9月7日傍晚负荷为何异常？",
+                "18点全市充电负荷是多少？",
+                "哪一天日充电量最高？",
+            ],
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "failed", elapsed_ms=elapsed_ms, detail=reason)
+        return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
+
+    # 2. L3/L4 Analysis Playbooks (fault_window, data_quality, supply_gap, realtime_risk)
+    pb = match_playbook(message, extracted, merged_ctx)
+    if pb is not None:
+        plan = [
+            {"step": 1, "tool": "playbook", "status": "ok", "summary": f"执行分析剧本「{pb.title}」"}
+        ]
+        emit_plan(plan)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("playbook", "ok", elapsed_ms=elapsed_ms, detail=f"命中剧本 {pb.playbook_id}（{pb.title}）")
+        return {
+            "route": "playbook",
+            "playbook": pb.playbook_id,
+            "intent": "playbook",
+            "strategy": "template",
+            "plan": plan,
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
+
+    # 3. HBase point lookup (street curve / street daily / grid latest snapshot)
+    has_lookup_cue = any(k in message for k in ("曲线", "点查", "最新快照", "快照", "hbase", "HBase", "负荷曲线"))
+    is_refinement = bool(candidates.get("is_refinement"))
+    if (
+        slots_dict.get("grid_id")
+        and any(k in message for k in ("最新", "快照", "点查", "hbase", "HBase", "详情"))
+        and slots_dict.get("slot") is None
+    ):
+        lookup_params = {
+            "lookup_type": "grid_latest",
+            "grid_id": slots_dict["grid_id"],
+            "district": slots_dict.get("district"),
+            "street": slots_dict.get("street"),
+            "date": slots_dict.get("data_date") or VALID_DATE_MAX,
+        }
+        plan = [{"step": 1, "tool": "hbase_lookup", "status": "ok", "summary": f"点查网格 {slots_dict['grid_id']} 最新快照"}]
+        emit_plan(plan)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 hbase_lookup (grid_latest: {slots_dict['grid_id']})")
+        return {
+            "route": "lookup",
+            "intent": "lookup",
+            "strategy": "lookup",
+            "lookup_params": lookup_params,
+            "plan": plan,
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
+
+    if (
+        slots_dict.get("street")
+        and slots_dict.get("district")
+        and slots_dict.get("slot") is None
+        and (has_lookup_cue or (is_refinement and slots_dict.get("metric") == "charge_load_kw"))
+    ):
+        is_daily_street = ("日" in message and "曲线" not in message and "分时" not in message and "15分钟" not in message and not is_refinement)
+        ltype = "street_daily" if is_daily_street else "street_15min"
+        target_date = slots_dict.get("data_date") or VALID_DATE_MAX
+        lookup_params = {
+            "lookup_type": ltype,
+            "district": slots_dict["district"],
+            "street": slots_dict["street"],
+            "date": target_date,
+        }
+        plan = [{"step": 1, "tool": "hbase_lookup", "status": "ok", "summary": f"点查 {slots_dict['district']}{slots_dict['street']} {target_date} ({ltype})"}]
+        emit_plan(plan)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 hbase_lookup ({ltype})")
+        return {
+            "route": "lookup",
+            "intent": "lookup",
+            "strategy": "lookup",
+            "lookup_params": lookup_params,
+            "plan": plan,
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
+
+    # 4. Direct Realtime or Forecast tool routes
+    if any(k in message for k in ("实时", "告警", "断流", "规则")):
+        if "告警" in message:
+            rt_q = "alerts"
+        elif "规则" in message:
+            rt_q = "rules"
+        elif "趋势" in message or "曲线" in message:
+            rt_q = "timeseries"
+        else:
+            rt_q = "overview"
+        rt_params: dict[str, Any] = {"query": rt_q}
+        for k in ("district", "street", "grid_id"):
+            if slots_dict.get(k):
+                rt_params[k] = slots_dict[k]
+        plan = [{"step": 1, "tool": "realtime_stats", "status": "ok", "summary": f"查询实时监控 ({rt_q})"}]
+        emit_plan(plan)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 realtime_stats ({rt_q})")
+        return {
+            "route": "realtime",
+            "intent": "realtime",
+            "strategy": "lookup",
+            "realtime_params": rt_params,
+            "plan": plan,
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
+
+    if any(k in message for k in ("预测", "过载", "排队", "wape", "mae", "rmse", "误差带", "未来四窗", "下一时段")):
+        if any(k in message for k in ("wape", "mae", "rmse", "评估", "误差指标")):
+            fc_q = "overview"
+        elif "曲线" in message or "误差带" in message:
+            fc_q = "series"
+        elif "规则" in message:
+            fc_q = "rules"
+        elif slots_dict.get("grid_id") and slots_dict.get("slot"):
+            fc_q = "grid"
+        else:
+            fc_q = "alerts"
+        fc_params: dict[str, Any] = {
+            "query": fc_q,
+            "date": slots_dict.get("data_date") or VALID_DATE_MAX,
+        }
+        if slots_dict.get("slot"):
+            fc_params["slot"] = slots_dict["slot"]
+        elif fc_q == "alerts":
+            fc_params["from_slot"] = 73
+            fc_params["horizon"] = 4
+        for k in ("district", "street", "grid_id"):
+            if slots_dict.get(k):
+                fc_params[k] = slots_dict[k]
+        plan = [{"step": 1, "tool": "forecast_lookup", "status": "ok", "summary": f"查询未来预测 ({fc_q})"}]
+        emit_plan(plan)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 forecast_lookup ({fc_q})")
+        return {
+            "route": "forecast",
+            "intent": "forecast",
+            "strategy": "lookup",
+            "forecast_params": fc_params,
+            "plan": plan,
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
+
+    # 5. Controlled Semantic Layer (`parse_to_queryspec` -> `compile_queryspec`)
+    default_date = slots_dict.get("data_date") or VALID_DATE_MAX
+    parse_res = await parse_to_queryspec(
+        message,
+        extracted,
+        llm_client=llm_client,
+        default_date=default_date,
+    )
+    compile_err_reason = ""
+    if parse_res.spec is not None:
+        try:
+            compiled = compile_queryspec(parse_res.spec, default_date=default_date)
+        except (KeyError, ValueError) as exc:
+            compiled = None
+            compile_err_reason = str(exc)
+
+        if compiled is not None:
+            plan = [
+                {
+                    "step": 1,
+                    "tool": "hive_query",
+                    "status": "ok",
+                    "summary": f"语义编译并查询 {', '.join(compiled.tables)}",
+                }
+            ]
+            emit_plan(plan)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            step_rec = emit_step(
+                "compile",
+                "ok",
+                elapsed_ms=elapsed_ms,
+                detail=f"受控语义编译（{parse_res.strategy}）：表 {', '.join(compiled.tables)}，粒度 {compiled.grain}",
+            )
+            return {
+                "route": "semantic",
+                "intent": parse_res.spec.intent,
+                "strategy": parse_res.strategy,
+                "query_specs": [parse_res.spec.model_dump()],
+                "compiled_query": {
+                    "sql": compiled.sql,
+                    "params": compiled.params,
+                    "display_sql": compiled.display_sql,
+                    "tables": compiled.tables,
+                    "grain": compiled.grain,
+                    "unit": compiled.unit,
+                    "formula": compiled.formula,
+                },
+                "sql": compiled.display_sql,
+                "plan": plan,
+                "steps": upsert_step(state.get("steps"), step_rec),
+            }
+
+    # 6. Unmatched or uncompilable query: `explore` -> `explore_sql` (if LLM available), `strict` -> `boundary`
+    if mode == "explore":
+        cap = await probe_json_mode(llm_client)
+        if cap.json_mode_supported:
+            plan = [
+                {"step": 1, "tool": "hive_query", "status": "ok", "summary": "探索模式：检索相关表并生成受控 SQL"}
+            ]
+            emit_plan(plan)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            detail = (
+                f"受控语义编译受限（{compile_err_reason}），转入探索模式 SQL 生成"
+                if compile_err_reason
+                else "探索模式：启用受控 LLM SQL 生成"
+            )
+            step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=detail)
+            return {
+                "route": "explore_sql",
+                "intent": "explore",
+                "strategy": "llm",
+                "plan": plan,
+                "steps": upsert_step(state.get("steps"), step_rec),
+            }
+
+        reason = (
+            f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且受控语义无法编译（{compile_err_reason}）。"
+            if compile_err_reason
+            else f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且问题未命中受控语义模板。"
+        )
+        res = _boundary_response(reason, mode=mode, fallback_notice=FALLBACK_NOTICE)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step("compile", "failed", elapsed_ms=elapsed_ms, detail=reason)
+        return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
+
+    # Strict mode boundary
+    reason = (
+        f"严谨模式边界：当前指标与空间粒度组合暂不支持受控语义编译（{compile_err_reason}）。请尝试分时段或全天汇总问法，或切换探索模式。"
+        if compile_err_reason
+        else "严谨模式边界：当前问题未命中受控语义指标、分析剧本或点查模板，为防止幻觉不盲猜执行。请参考改问建议，或切换探索模式。"
+    )
+    res = _boundary_response(reason, mode=mode)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    step_rec = emit_step("compile", "skipped", elapsed_ms=elapsed_ms, detail=reason if compile_err_reason else "严谨模式未命中受控语义，进入边界说明")
+    return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
+
+
+def route_after_route(state: TurnState) -> str:
+    if state.get("route") == "boundary":
+        return "present"
+    return "execute_tools"
+
+
+__all__ = ["route_after_route", "route_node"]

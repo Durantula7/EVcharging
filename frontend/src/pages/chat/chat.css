@@ -31,7 +31,8 @@
   border-left: 1px solid var(--rule);
   background: #fffefa;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   --gutter: clamp(18px, 2.1vw, 36px);
 }
 .top-tools,
@@ -39,11 +40,10 @@
 .chat button,
 .chat a,
 .chat label,
-.sources,
 .follow,
 .speaker,
 .questions,
-.result-actions,
+.playbook-chips,
 .question {
   display: flex;
   align-items: center;
@@ -58,6 +58,7 @@
 }
 .top-tools > div:last-child {
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 .chat h2 {
   color: var(--ink);
@@ -106,8 +107,7 @@ summary:focus-visible,
 .chat button svg,
 .chat a svg,
 .chat label svg,
-.question svg,
-.sources svg {
+.question svg {
   flex-shrink: 0;
 }
 .messages {
@@ -146,7 +146,7 @@ summary:focus-visible,
 }
 .city-summary dd {
   font:
-    600 clamp(17px, 1.43vw, 24px)/1.4 Arial,
+    600 clamp(17px, 1.43vw, 24px) / 1.4 Arial,
     sans-serif;
   letter-spacing: -0.02em;
 }
@@ -186,6 +186,22 @@ summary:focus-visible,
   margin-left: 4px;
   font-weight: 400;
 }
+.mode-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.mode-badge.explore {
+  background: #fff4df;
+  color: #965b18;
+  border: 1px solid #ecd09c;
+}
+.mode-badge.boundary {
+  background: #f5f0ec;
+  color: #8c4a32;
+  border: 1px solid #dfc5b7;
+}
 .conclusion,
 .welcome p {
   margin: 5px 0;
@@ -200,95 +216,34 @@ summary:focus-visible,
 .welcome small {
   font-size: 14px;
 }
+.boundary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #ead1aa;
+  background: #fff9ef;
+  color: #7b511b;
+  font-size: 13px;
+}
+.boundary-reask {
+  border: 1px solid #dfb67c;
+  background: #fffefa;
+  color: #965b18;
+  padding: 3px 10px;
+  font-size: 12px;
+}
 .loading p {
   margin: 0 0 10px auto;
   width: fit-content;
 }
-.loading span {
+.loading > span {
   font-size: 13px;
   color: var(--teal);
-}
-.result-actions {
-  gap: 8px;
-  flex-wrap: wrap;
-  margin: 12px 0;
-}
-.chat .result-actions button {
-  border: 1px solid var(--rule);
-  padding: 4px 10px;
-}
-.chat .locate {
-  border: 1px solid #c8dfd9;
-  padding: 4px 10px;
-  background: #edf7f4;
-  color: var(--teal);
-}
-.chat .locate:hover {
-  background: #dcefe9;
-}
-.chat .saved {
-  color: #89662b;
-  background: #fffaee;
-  border-color: #ecdab5;
-}
-.chat .saved svg {
-  fill: #eed69f;
-}
-.sources {
-  flex-wrap: wrap;
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--sub);
-  overflow-wrap: anywhere;
-  gap: 5px;
-}
-details {
-  border-top: 1px solid var(--rule);
-  font-size: 13px;
-  color: #536865;
-  line-height: 1.7;
-}
-details[open] {
-  padding-bottom: 10px;
-}
-summary {
-  cursor: pointer;
-  padding: 9px 0;
-  color: #435b58;
-  font-weight: 500;
-}
-summary span {
-  color: var(--sub);
-  float: right;
-  font-weight: 400;
-  font-size: 12px;
-}
-pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  padding: 12px;
-  background: #f5f7f5;
-  border: 1px solid var(--rule);
-  border-radius: 6px;
-  color: var(--ink);
-}
-.chat .copy {
-  color: var(--teal);
-  background: var(--mist);
-}
-.turn button {
-  width: 100%;
-  text-align: left;
-}
-.turn button span {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.selected button {
-  color: var(--teal);
-  background: var(--mist);
 }
 .input-area {
   padding: 10px var(--gutter) 16px;
@@ -298,19 +253,22 @@ pre {
   color: #99462c;
   font-size: 13px;
   overflow-wrap: anywhere;
+  margin-bottom: 6px;
 }
 .notice button {
   display: inline;
   color: var(--teal);
 }
 .follow,
-.questions {
+.questions,
+.playbook-chips {
   flex-wrap: wrap;
   gap: 7px;
-  margin-bottom: 9px;
+  margin-bottom: 8px;
 }
 .follow button,
-.questions button {
+.questions button,
+.playbook-chips button {
   font-size: 12px;
   min-height: 27px;
   padding: 3px 9px;
@@ -323,13 +281,22 @@ pre {
 .questions button svg {
   color: var(--teal);
 }
+.playbook-chips button {
+  background: #f6f8f5;
+  border-color: #d6dfd9;
+  color: #36504e;
+}
+.playbook-chips button svg {
+  color: #ba6429;
+}
 .follow button {
   color: var(--teal);
   border-color: #cfe4df;
   background: #f5faf9;
 }
 .follow button:hover:not(:disabled),
-.questions button:hover:not(:disabled) {
+.questions button:hover:not(:disabled),
+.playbook-chips button:hover:not(:disabled) {
   border-color: #75b9ad;
 }
 .composer {
@@ -338,7 +305,11 @@ pre {
   border: 1px solid #cbd9d4;
   border-radius: 10px;
 }
-.composer:focus-within {
+.composer.paused {
+  opacity: 0.65;
+  background: #f3f5f3;
+}
+.composer:focus-within:not(.paused) {
   border-color: #509e93;
   box-shadow: 0 0 0 2px #087c7810;
 }
@@ -428,6 +399,31 @@ pre {
   min-height: auto;
   flex-shrink: 0;
 }
+@media (min-width: 1440px) {
+  .chat {
+    grid-template-columns: minmax(0, 39fr) minmax(0, 61fr);
+  }
+  .workbench {
+    grid-template-columns: minmax(0, 1fr) 268px;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .top-tools {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .messages {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .input-area {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .workbench > :deep(.data-thread) {
+    grid-column: 2;
+    grid-row: 2 / 4;
+  }
+}
 @media (min-height: 950px) and (min-width: 1400px) {
   .messages {
     padding-top: 10px;
@@ -465,9 +461,6 @@ pre {
   .composer textarea {
     height: 27px;
   }
-  .result-actions {
-    margin: 7px 0;
-  }
   .analysis {
     padding-top: 9px;
   }
@@ -477,7 +470,7 @@ pre {
 }
 @media (max-width: 1120px) {
   .top-tools > div {
-    gap: 0;
+    gap: 2px;
   }
   .top-tools button,
   .top-tools a {
@@ -495,10 +488,12 @@ pre {
     --gutter: 15px;
   }
   .questions,
+  .playbook-chips,
   .follow {
     gap: 5px;
   }
   .questions button,
+  .playbook-chips button,
   .follow button {
     padding-inline: 7px;
   }
@@ -532,7 +527,7 @@ pre {
   }
   .workbench {
     border: 0;
-    grid-template-rows: auto auto auto;
+    grid-template-rows: auto auto auto auto;
   }
   .messages {
     min-height: 260px;
@@ -568,11 +563,13 @@ pre {
   .composer small {
     display: none;
   }
-  .questions button {
+  .questions button,
+  .playbook-chips button {
     font-size: 12px;
     padding: 3px 7px;
   }
-  .questions button svg {
+  .questions button svg,
+  .playbook-chips button svg {
     display: none;
   }
   .city-summary dl {
