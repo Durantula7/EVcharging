@@ -45,3 +45,10 @@
 - **存储**：新增内部表 `rt_grid_15min_partial`（不在 18 白名单）；消费者把 CUMULATE 累积快照按 (grid_id, side) 取最新 step 合并写入，网格/桩/车分侧保留；final 窗口落库后删除该窗口 partial，迟到的 partial 若发现 final 已存在则跳过（不覆盖 final）。
 - **API**：`overview`/`heatmap` 不传 date/slot 时在 final ∪ partial 中取最新窗口；provisional 时 `window.phase=provisional`、metrics `quality=partial`（有值）或 `missing`、`alert_count=0/quality=undefined`、离线同窗值仍并排但 `comparison.difference=null` 且 `comparison_note="窗口未结束"`；`timeseries`/`alerts`/规则重算只用 final。
 - **合并保护**：final 的网侧与车侧输出可能分批到达，`process_window_rows` 会与已有 final 行按侧合并，避免后一批覆盖另一侧；实测 slot 69 final 5,000 行功率 174,246 / 车辆 362,296，slot 70 provisional 4,996 行 194,712.4 kW / 361,124.4 辆。
+
+## ADR-11：本地 Docker Hive 4.1.0 实查链路（B）
+- **服务**：`docker-compose.yml` 新增 `hive`（profile `hive/all`，`apache/hive:4.1.0`，单节点、内嵌 Derby metastore、本地文件系统 warehouse、Tez/MR local，无 HDFS/YARN）。宿主端口 `${HIVE_HOST_PORT:-10000}:10000`（本机 10000 被 Sangfor 占用，本地 `.env` 用 10010）；`user: "0:0"` 解决命名卷权限；单文件挂载 `infra/hive/conf/hive-site.xml` 覆盖镜像配置（镜像缺 `find`，`HIVE_CUSTOM_CONF_DIR` 软链不可用）；`hive.server2.authentication=NOSASL` 供 PyHive/beeline 直连。
+- **SQL**：`sql/warehouse/01_ods.sql` 建 cpw_dim 4 张外部表 + cpw_ods power/vehicle/pile 分区外部表（7 天，车侧 09-03~09-07 分区指向双层目录）；`02_ads.sql` 扫描 7 天 power ODS 建 `cpw_ads.ads_power_slot` 与 `cpw_ads.ads_kpi`，并在 `cpw_app` 建白名单逻辑视图 `dim_grid/dim_pile_info/dim_station_info/dim_grid_pile_profile/ads_kpi`。
+- **适配**：`LocalDataSourcePorts.select(engine='hive', ...)` 走 PyHive（HiveServer2 NOSASL，当前库 cpw_app），返回真实表名作为 `source`、`mode=real`；`HIVE_ENABLED=false` 或不可达时返回 503 不静默降级；`/api/v1/health` 真实探测 Hive TCP 并计入必备源。
+- **实测**：Hive 查询 `cpw_ods.ods_power_15min WHERE dt='20260907'` 返回 2,606,433 行 / 2,465,487.45 kWh；`cpw_app.ads_kpi WHERE date='2026-09-07'` 返回 2,465,487.45 kWh、204,550.6 kW@slot72、load_ratio 0.0143153、capacity 7,176,144、pile_count 56,708，与 MySQL ETL 完全一致；`dim_grid` 28,110 行（杨浦区 238 行）。
+- **边界**：Hive DWD/DWS 完整分层（vehicle/pile 宽转长 5,000×96×7 骨架）仍以本地 Python ETL 落 MySQL `cpw_app` 为准；Spark JDBC 回写未在本地安装（Hive ADS 仅作实查证据与 hive_query 数据源）。

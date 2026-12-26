@@ -67,6 +67,7 @@ def health(request: Request) -> ApiResponse[HealthData]:
     hbase_ok = bool(db_mgr and db_mgr.hbase_ready)
     rid = getattr(request.state, "request_id", None) or new_request_id()
 
+    hive_connected = bool(settings.hive_enabled) and _tcp_probe(settings.hive_host, settings.hive_port)
     kafka_connected = _probe_kafka(settings)
     flink_connected = _probe_flink(settings)
     realtime_live = settings.realtime_source_mode.lower() == "kafka_flink"
@@ -84,9 +85,13 @@ def health(request: Request) -> ApiResponse[HealthData]:
         ),
         SourceProbe(
             name="hive",
-            connected=False,
-            mode="real" if settings.run_mode == "cluster" else "mock",
-            detail="本地模式使用离线 ETL 替代（HIVE 未连接）" if settings.run_mode == "local" else "待探测",
+            connected=hive_connected,
+            mode="real" if hive_connected else "mock",
+            detail=(
+                f"{settings.hive_host}:{settings.hive_port} reachable (HiveServer2 NOSASL)"
+                if hive_connected
+                else ("HIVE_ENABLED=true 但 HiveServer2 不可达" if settings.hive_enabled else "HIVE_ENABLED=false，本地 MySQL 降级")
+            ),
         ),
         SourceProbe(
             name="hbase",
@@ -119,6 +124,8 @@ def health(request: Request) -> ApiResponse[HealthData]:
         all_required_ready = all_required_ready and kafka_connected and flink_connected
     if settings.hbase_enabled:
         all_required_ready = all_required_ready and hbase_ok
+    if settings.hive_enabled:
+        all_required_ready = all_required_ready and hive_connected
     health_status = "ok" if all_required_ready else "degraded"
     meta_status = "ok" if all_required_ready else "partial"
 

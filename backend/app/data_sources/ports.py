@@ -117,17 +117,57 @@ class LocalDataSourcePorts:
         import pymysql
         from fastapi import HTTPException
 
+        import re
+
         started = time.perf_counter()
-        if engine == "hive":
-            raise HTTPException(
-                status_code=503,
-                detail="Hive 数据源未连接（HIVE_ENABLED=false / 集群不可用），不可静默改用 MySQL",
-            )
-        if engine != "mysql":
+        if engine not in ("hive", "mysql"):
             raise HTTPException(status_code=422, detail=f"不支持的查询引擎：{engine}")
         cleaned = sql.strip()
         if not cleaned.lower().startswith("select"):
             raise HTTPException(status_code=403, detail="只读校验拒绝：仅允许 SELECT")
+        if engine == "hive":
+            if not self.settings.hive_enabled:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Hive 数据源未连接（HIVE_ENABLED=false），不可静默改用 MySQL",
+                )
+            try:
+                from pyhive import hive  # type: ignore
+
+                conn = hive.Connection(
+                    host=self.settings.hive_host,
+                    port=int(self.settings.hive_port),
+                    username="root",
+                    database=self.settings.hive_database or "default",
+                    auth="NOSASL",
+                )
+                try:
+                    cur = conn.cursor()
+                    if params:
+                        cur.execute(cleaned, tuple(params))
+                    else:
+                        cur.execute(cleaned)
+                    raw_rows = cur.fetchall()
+                    col_names = [d[0].split(".")[-1] for d in (cur.description or [])]
+                    rows = [dict(zip(col_names, r)) for r in raw_rows]
+                    cur.close()
+                finally:
+                    conn.close()
+            except HTTPException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=503, detail=f"Hive 数据源不可用：{type(exc).__name__}") from exc
+            if len(rows) > int(limit):
+                rows = rows[: int(limit)]
+            m = re.search(r"\b(?:FROM|JOIN)\s+([`\"A-Za-z0-9_.]+)", cleaned, re.IGNORECASE)
+            table_ref = m.group(1).replace("`", "").replace('"', "").strip() if m else "cpw_ods"
+            return {
+                "rows": rows,
+                "source": f"hive.{table_ref}",
+                "data_time": self._now(),
+                "mode": "real",
+                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            }
         try:
             with self.ro_repo._connect() as conn, conn.cursor() as cur:
                 try:

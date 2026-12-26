@@ -95,5 +95,44 @@ services:
       - "9090:9090"
       - "16010:16010"
 
+  # Local single-node Hive 4.1.0: embedded Derby metastore + local filesystem warehouse
+  # (no HDFS/YARN). Used for local offline verification; course clusters may differ.
+  # Start: docker compose --profile hive up -d hive  (first boot initializes Derby schema ~1-2 min)
+  hive:
+    profiles: ["hive", "all"]
+    image: apache/hive:4.1.0
+    container_name: evcharging-hive
+    hostname: hive
+    # Named volume is root-owned; run as root so embedded Derby can create /opt/hive/data/metastore_db
+    user: "0:0"
+    ports:
+      - "${HIVE_HOST_PORT:-10000}:10000"
+      - "10002:10002"
+    environment:
+      SERVICE_NAME: hiveserver2
+      DB_DRIVER: derby
+      IS_RESUME: "false"
+      SERVICE_OPTS: "-Xmx900m"
+      HADOOP_HEAPSIZE: "512"
+    volumes:
+      # Single-file mount: image entrypoint lacks `find`, so HIVE_CUSTOM_CONF_DIR symlink fails;
+      # overwrite hive-site.xml directly instead.
+      - ./infra/hive/conf/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./sql/warehouse:/sql:ro
+      - ./01-数据:/data:ro
+      # DIM CSV single-file mounts (Hive LOCATION expects a directory per external table)
+      - ./01-数据/dim/sh_grid_500m.csv:/dim_tables/sh_grid_500m/sh_grid_500m.csv:ro
+      - ./01-数据/dim/pile_info.csv:/dim_tables/pile_info/pile_info.csv:ro
+      - ./01-数据/dim/station_info.csv:/dim_tables/station_info/station_info.csv:ro
+      - ./01-数据/dim/grid_pile_profile.csv:/dim_tables/grid_pile_profile/grid_pile_profile.csv:ro
+      - hive_data:/opt/hive/data
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10000' 2>/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+
 volumes:
   mysql_data:
+  hive_data:

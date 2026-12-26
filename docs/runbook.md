@@ -172,6 +172,40 @@ create_namespace 'cpw'
 
 > 未开启 `HBASE_ENABLED` 或 HBase 不可用时，`LocalDataSourcePorts` 自动回退 MySQL 并在 `source` 中如实写 `mysql.*`。
 
+## 3.4 本地 Docker Hive（4.1.0，单节点 Derby + 本地文件系统）
+
+```powershell
+# 1) 启动本地 Hive（apache/hive:4.1.0，容器内 10000；宿主端口由 HIVE_HOST_PORT 控制）
+#    本机 10000 被其他进程占用，.env 已设 HIVE_HOST_PORT=10010 / HIVE_PORT=10010 / HIVE_DATABASE=cpw_app
+docker compose --profile hive up -d hive
+docker compose ps hive        # 等 healthy（首次初始化 Derby ~30-45s）
+
+# 2) 客户端依赖（已加入 backend/requirements.txt）
+.\.venv\Scripts\python.exe -m pip install pyhive thrift
+
+# 3) 建 ODS/DIM 外部表（挂载 /data -> 01-数据, /dim_tables -> 4 张 DIM CSV）
+.\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --files 01_ods.sql
+
+# 4) 建 Hive ADS（ads_power_slot / ads_kpi）和 cpw_app 逻辑视图（dim_grid/dim_pile_info/dim_station_info/dim_grid_pile_profile/ads_kpi）
+#    约 80 秒（扫描 7 天 power ODS 18M 行）
+.\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --files 02_ads.sql
+
+# 5) 验证真实 Hive 查询（Hive 中 date 为保留字，如需按日筛选请用反引号 `date` 或直接 SELECT *）
+.\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --query "SELECT * FROM cpw_app.ads_kpi ORDER BY energy_kwh DESC LIMIT 7"
+# 期望包含: ('2026-09-07', 2465487.45, 204550.6, 72, 0.0143153, 7176144.0, 56708)
+.\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --query "SELECT COUNT(*) FROM cpw_ods.ods_power_15min WHERE dt='20260907'"
+# 期望: 2606433
+
+# 6) .env 开启 HIVE_ENABLED=true 后重启 FastAPI：
+#    - /api/v1/health 中 hive connected=true mode=real
+#    - LocalDataSourcePorts.select(engine='hive', sql) 走 PyHive（HiveServer2 NOSASL）
+#    - C 的 hive_query 可查询 cpw_app 逻辑视图（dim_grid/ads_kpi 等）或 cpw_ods/cpw_ads 明细
+```
+
+说明：
+- 镜像默认入口缺少 `find` 导致 `HIVE_CUSTOM_CONF_DIR` 软链失效，compose 改为**单文件覆盖** `/opt/hive/conf/hive-site.xml`（`infra/hive/conf/hive-site.xml`）；`user: "0:0"` 解决命名卷 root 权限导致 Derby 无法建库问题。
+- 本地 Hive 仅用于离线验证（Hive 4.1.0，无 HDFS/YARN，Tez/MR local 模式）；DWD/DWS 全量分层仍由本地 Python ETL 落 MySQL；Hive 侧已实测 ODS/DIM 外部表（7 天分区，含车侧双层目录）+ `cpw_ads.ads_kpi` 与 `cpw_app` 视图，口径与 MySQL 一致。
+
 ## 4. FastAPI 与实时最小验证
 
 ```powershell
