@@ -1,107 +1,91 @@
-"""Forecast dashboard endpoints: /api/v1/forecast/* (Owned by Role C, 8 ops per v1.2 §10.5)."""
+"""P4 backtest, same-issue lookahead, and persisted warnings."""
+from datetime import date as Date
+from typing import Annotated, Literal
 
-from __future__ import annotations
+import pymysql
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from typing import Literal
-
-from fastapi import APIRouter, HTTPException, Query
-
-from app.schemas.common import AlertAckRequest, MapMode, RuleUpdateRequest, ScopeType
+from app.schemas.common import AlertAckRequest, MapMode, Meta, RuleUpdateRequest, ScopeType
+from app.services.forecast.service import DATE, ForecastQuery, instant
 
 router = APIRouter(prefix="/forecast", tags=["forecast"])
+Slot = Annotated[int, Query(ge=1, le=96)]
+Horizon = Annotated[int, Query(ge=1, le=4)]
 
 
-def _not_implemented(endpoint: str) -> None:
-    raise HTTPException(
-        status_code=501,
-        detail=f"{endpoint} 尚未实现（归属 Role C，详见《开发与协作指南.md》v1.2 §10.5）",
-    )
+def get_query(request: Request, experiment: Literal["rolling", "blind"] = "rolling"):
+    if request.method == "POST":
+        experiment = "blind" if request.path_params["alert_id"].split(".")[1:2] == ["1"] else "rolling"
+    try:
+        with ForecastQuery(experiment, write=request.method in ("POST", "PUT")) as query:
+            yield query
+    except (pymysql.MySQLError, OSError) as exc:
+        raise HTTPException(503, "预测数据不可用，请检查 MySQL 并运行 scripts/forecast/train.py") from exc
+
+
+Service = Annotated[ForecastQuery, Depends(get_query)]
+
+
+def response(data, table="ads_forecast", stamp=None, partial=False):
+    return {"meta": Meta(source="cpw_app." + table, data_time=stamp, status="partial" if partial else "ok"),
+            "data": data}
 
 
 @router.get("/overview")
-def get_forecast_overview(
-    date: str = Query(..., description="发布基准日 YYYY-MM-DD"),
-    slot: int = Query(default=72, ge=1, le=96),
-    scope: ScopeType = Query(default="city"),
-    id: str | None = Query(default=None),
-) -> dict:
-    _not_implemented(f"GET /api/v1/forecast/overview (date={date}, slot={slot}, scope={scope}, id={id})")
+def get_forecast_overview(service: Service, date: Date, slot: Slot = 72,
+                          scope: ScopeType = "city", id: str | None = None):
+    data = service.overview(str(date), slot, scope, id)
+    stamp = instant(DATE, 1) if service.blind else instant(str(date), slot)
+    return response(data, "ads_forecast_metrics", stamp.isoformat(),
+                    any(w["quality"] != "ok" for w in data["warnings"]))
 
 
 @router.get("/series")
-def get_forecast_series(
-    date: str = Query(...),
-    scope: ScopeType = Query(default="city"),
-    id: str | None = Query(default=None),
-    from_slot: int = Query(default=1, ge=1, le=96),
-    to_slot: int = Query(default=96, ge=1, le=96),
-) -> dict:
-    _not_implemented(
-        f"GET /api/v1/forecast/series (date={date}, scope={scope}, id={id}, from_slot={from_slot}, to_slot={to_slot})"
-    )
+def get_forecast_series(service: Service, date: Date, scope: ScopeType = "city", id: str | None = None,
+                        from_slot: Slot = 1, to_slot: Slot = 96):
+    data = service.series(str(date), scope, id, from_slot, to_slot)
+    return response(data, "ads_forecast_series" if scope == "city" else "ads_forecast",
+                    instant(str(date), to_slot).isoformat(), any(p["quality"] != "ok" for p in data["points"]))
 
 
 @router.get("/heatmap")
-def get_forecast_heatmap(
-    date: str = Query(..., description="预测目标日 YYYY-MM-DD"),
-    target_slot: int = Query(..., ge=1, le=96),
-    metric: str = Query(default="predicted_charge_load_kw"),
-    mode: MapMode = Query(default="grid"),
-    zoom: float | None = Query(default=None, gt=0),
-    bbox: str | None = Query(default=None),
-    limit: int = Query(default=28110, ge=1, le=28110),
-) -> dict:
-    _not_implemented(
-        f"GET /api/v1/forecast/heatmap (date={date}, target_slot={target_slot}, metric={metric}, mode={mode}, zoom={zoom}, bbox={bbox}, limit={limit})"
-    )
+def get_forecast_heatmap(service: Service, date: Date, target_slot: Slot, horizon: Horizon = 1,
+                         metric: str = "predicted_charge_load_kw", mode: MapMode = "grid",
+                         zoom: float | None = Query(default=None, gt=0), bbox: str | None = None,
+                         limit: int = Query(default=28110, ge=1, le=28110)):
+    result = service.heatmap(str(date), target_slot, horizon, metric, mode, bbox, limit)
+    return response(result, stamp=instant(str(date), target_slot).isoformat())
 
 
 @router.get("/grid/{grid_id}")
-def get_forecast_grid_detail(
-    grid_id: str,
-    date: str = Query(..., description="预测目标日 YYYY-MM-DD"),
-    target_slot: int = Query(..., ge=1, le=96),
-) -> dict:
-    _not_implemented(f"GET /api/v1/forecast/grid/{grid_id} (date={date}, target_slot={target_slot})")
+def get_forecast_grid_detail(service: Service, grid_id: str, date: Date, target_slot: Slot, horizon: Horizon = 1):
+    row = next(service.cells(str(date), target_slot, horizon, "grid", grid_id), None)
+    if not row:
+        raise HTTPException(404, "该日期或网格无预测结果")
+    return response(row, stamp=row["issued_at"])
 
 
 @router.get("/alerts")
-def get_forecast_alerts(
-    date: str = Query(..., description="首个目标日 YYYY-MM-DD"),
-    from_slot: int = Query(default=73, ge=1, le=96),
-    horizon: int = Query(default=4, ge=1, le=4),
-    scope: ScopeType = Query(default="city"),
-    id: str | None = Query(default=None),
-    state: Literal["open", "acknowledged", "all"] = Query(default="all"),
-    limit: int = Query(default=50, ge=1, le=200),
-) -> dict:
-    _not_implemented(
-        f"GET /api/v1/forecast/alerts (date={date}, from_slot={from_slot}, horizon={horizon}, scope={scope}, id={id}, state={state}, limit={limit})"
-    )
+def get_forecast_alerts(service: Service, date: Date, from_slot: Slot = 73, horizon: Horizon = 4,
+                        scope: ScopeType = "city", id: str | None = None,
+                        state: Literal["open", "acknowledged", "all"] = "all",
+                        target_slot: int | None = Query(default=None, ge=1, le=96),
+                        limit: int = Query(default=50, ge=1, le=200)):
+    data = service.alerts(str(date), from_slot, horizon, scope, id, state, limit, target_slot)
+    return response(data, stamp=instant(str(date), from_slot).isoformat())
 
 
 @router.post("/alerts/{alert_id}/ack")
-def ack_forecast_alert(alert_id: str, payload: AlertAckRequest) -> dict:
-    _not_implemented(f"POST /api/v1/forecast/alerts/{alert_id}/ack (by={payload.acknowledged_by})")
+def ack_forecast_alert(service: Service, alert_id: str, payload: AlertAckRequest):
+    return response(service.acknowledge(alert_id, payload.acknowledged_by), "forecast_ack")
 
 
 @router.get("/rules")
-def get_forecast_rules() -> dict:
-    _not_implemented("GET /api/v1/forecast/rules")
+def get_forecast_rules(service: Service):
+    return response({"rules": list(service.rules.values())}, "forecast_rules")
 
 
 @router.put("/rules/{rule_id}")
-def update_forecast_rule(
-    rule_id: str,
-    payload: RuleUpdateRequest,
-    date: str = Query(default="2026-09-07"),
-    slot: int = Query(default=72, ge=1, le=96),
-) -> dict:
-    normalized = rule_id.upper()
-    if normalized not in ("F-OVERLOAD", "F-QUEUE"):
-        raise HTTPException(status_code=404, detail=f"未知预测规则：{rule_id}（支持 F-OVERLOAD / F-QUEUE）")
-    if not (0.0 < payload.threshold <= 1.0):
-        raise HTTPException(status_code=422, detail="预测规则阈值须满足 0 < threshold <= 1")
-    _not_implemented(
-        f"PUT /api/v1/forecast/rules/{rule_id} (threshold={payload.threshold}, enabled={payload.enabled}, date={date}, slot={slot})"
-    )
+def update_forecast_rule(service: Service, rule_id: str, payload: RuleUpdateRequest,
+                         date: Date = Date.fromisoformat(DATE), slot: Slot = 72):
+    return response(service.update_rule(rule_id.upper(), payload.threshold, payload.enabled), "forecast_rules")

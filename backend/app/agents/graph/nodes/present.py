@@ -172,7 +172,7 @@ def _build_link(state: TurnState) -> dict[str, Any] | None:
     slot = slots.get("slot") or first.get("slot") or first.get("target_slot")
     date = slots.get("data_date") or first.get("date") or first.get("target_date") or VALID_DATE_MAX
     metric = slots.get("metric")
-    if not metric and page == "forecast":
+    if page == "forecast":
         metric = "predicted_charge_load_kw"
     elif not metric:
         metric = "charge_load_kw"
@@ -231,6 +231,65 @@ def _build_semantic(state: TurnState) -> dict[str, Any] | None:
     }
 
 
+def _forecast_answer(
+    query: str, scope: str, rows: list[dict[str, Any]], facts: dict[str, Any]
+) -> str:
+    if query == "rules":
+        names = {"F-OVERLOAD": "过载", "F-QUEUE": "排队"}
+        return "当前预测预警规则为" + "、".join(
+            f"{names.get(r.get('rule_id'), r.get('rule_id'))} "
+            f"{_format_metric_value(r.get('threshold'), 'ratio')}"
+            f"（{'启用' if r.get('enabled') else '停用'}）"
+            for r in rows
+        ) + "。"
+
+    first = rows[0]
+    when = facts.get("target_date") or first.get("date") or ""
+    model = facts.get("model_name") or first.get("model_name") or "未知模型"
+    note = f"（{facts['baseline_note']}）" if facts.get("baseline_note") else ""
+    if facts.get("placeholder"):
+        note += "（含占位数据）"
+    prefix = f"{scope} {when} 使用 {model}{note} 回测。"
+    if query == "overview":
+        return (
+            f"{prefix}有效样本 {_format_metric_value(first.get('valid_count'), '条')}，"
+            f"WAPE {_format_metric_value(first.get('wape'), 'ratio')}，"
+            f"MAE {_format_metric_value(first.get('mae_kw'), 'kW')}，"
+            f"RMSE {_format_metric_value(first.get('rmse_kw'), 'kW')}。"
+            f"同段均值基线 WAPE 为 {_format_metric_value(first.get('baseline_wape'), 'ratio')}。"
+        )
+    if query in ("series", "grid"):
+        pairs = [r for r in rows if r.get("error_kw") is not None]
+        if len(rows) == 1:
+            slot = first.get("slot") or first.get("target_slot")
+            time_label = slot_to_time_label(int(slot)) if slot else ""
+            pred = first.get("predicted_kw", first.get("predicted_charge_load_kw"))
+            detail = f"{time_label} 预测负荷 {_format_metric_value(pred, 'kW')}。"
+            if pairs:
+                detail += (
+                    f"实测 {_format_metric_value(first['actual_kw'], 'kW')}，"
+                    f"预测减实测为 {first['error_kw']:+,.2f} kW。"
+                )
+            else:
+                detail += "缺少可配对的预测值或实测值，无法计算偏差。"
+            return prefix + detail
+        if not pairs:
+            return prefix + "缺少可配对的预测值和实测值，无法计算偏差。"
+        worst = max(pairs, key=lambda r: abs(r["error_kw"]))
+        mean_error = sum(abs(r["error_kw"]) for r in pairs) / len(pairs)
+        return (
+            f"{prefix}{len(pairs)} 个有效时段的平均绝对误差为 {mean_error:,.2f} kW。"
+            f"最大绝对偏差出现在 {slot_to_time_label(int(worst.get('slot') or worst['target_slot']))}，"
+            f"预测 {_format_metric_value(worst.get('predicted_kw', worst.get('predicted_charge_load_kw')), 'kW')}，"
+            f"实测 {_format_metric_value(worst['actual_kw'], 'kW')}，"
+            f"预测减实测为 {worst['error_kw']:+,.2f} kW。"
+        )
+    warns = facts.get("warnings") or []
+    overload = sum(w.get("risk") == "overload" for w in warns)
+    queue = sum(w.get("risk") == "queue" for w in warns)
+    return prefix + f"查询到 {len(rows)} 条网格预测，其中过载 {overload} 格次，排队 {queue} 格次。"
+
+
 def _build_template_answer(state: TurnState) -> str:
     route = str(state.get("route") or "")
     meta_status = str(state.get("meta_status") or "ok")
@@ -250,11 +309,13 @@ def _build_template_answer(state: TurnState) -> str:
         err_msg = (state.get("error") or {}).get("message") or "只读数据源当前不可用"
         return f"数据源当前不可用（{err_msg}），未返回任何结果行（请检查数据库或服务连接后重试）。"
 
-    if not rows:
-        return "没有找到相关数据。"
-
     if route == "playbook" and state.get("answer"):
         return str(state["answer"])
+
+    if not rows:
+        if route == "forecast":
+            return "当前条件下没有可用的预测记录。可查询 2026 年 9 月 7 日测试集。"
+        return "没有找到相关数据。"
 
     table = dict(state.get("table") or {})
     chart_spec = dict(state.get("chart_spec") or {})
@@ -308,10 +369,8 @@ def _build_template_answer(state: TurnState) -> str:
         return f"已查询到 {len(rows)} 条实时记录{stale_note}。"
 
     if route == "forecast":
-        model_name = facts.get("model_name") or "grid_slot_mean"
-        note = f"（{facts['baseline_note']}）" if facts.get("baseline_note") else ""
-        warns = facts.get("warnings") or []
-        return f"基于模型 {model_name}{note}查询到 {len(rows)} 条未来预测记录，其中触发过载/排队风险预警 {len(warns)} 条。"
+        query = str((state.get("forecast_params") or {}).get("query") or "")
+        return _forecast_answer(query, scope, rows, facts)
 
     # Semantic / explore_sql
     uncertified_prefix = "【探索模式·未经认证 SQL】" if route == "explore_sql" else ""
@@ -358,6 +417,8 @@ def _build_follow_ups(state: TurnState) -> list[str]:
             "这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载？",
             "9月7日傍晚负荷为何异常？",
         ]
+    if route == "forecast":
+        return ["全市 9月7日 预测 WAPE、MAE 和 RMSE 是多少？", "18点预测和实测负荷差多少？"]
     if slots.get("district"):
         return [
             f"{slots['district']}在18点的负荷是多少？",

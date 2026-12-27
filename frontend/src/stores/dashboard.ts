@@ -22,9 +22,14 @@ export const useDashboardStore = defineStore('dashboard', {
     focusStreet: '',
     selectedGridId: '',
     mockEnabled: canMock,
+    forecastMockEnabled: false,
+    inForecast: false,
     lastPage: 'realtime' as Screen,
     lastQuestion: '',
   }),
+  getters: {
+    usingMock: (state) => (state.inForecast ? state.forecastMockEnabled : state.mockEnabled),
+  },
   actions: {
     applyQueryParams(q: LocationQuery) {
       if (/^2026-09-0[1-7]$/.test(clean(q.date))) this.date = clean(q.date);
@@ -52,7 +57,9 @@ export const useDashboardStore = defineStore('dashboard', {
       this.slot = n;
     },
     toggleMock() {
-      if (canMock) this.mockEnabled = !this.mockEnabled;
+      if (!canMock) return;
+      if (this.inForecast) this.forecastMockEnabled = !this.forecastMockEnabled;
+      else this.mockEnabled = !this.mockEnabled;
     },
     persist() {
       try {

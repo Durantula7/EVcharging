@@ -434,6 +434,10 @@ def _match_concept_topic(message: str, cur_dict: dict[str, Any]) -> str | None:
     if "slot" in q_low and any(k in q for k in ("对应", "换算", "第几个", "怎么算", "是什么", "怎么划分")):
         return "slot_96"
 
+    # Live adjustable rule queries (forecast_rules / rt_rule_config) must query DB tools rather than static concept text.
+    if "规则" in q and any(k in q for k in ("预测", "实时", "告警", "预警")):
+        return None
+
     if any(
         cur_dict.get(k) is not None
         for k in ("district", "street", "grid_id", "data_date", "threshold", "top_n")
@@ -578,7 +582,8 @@ def _compute_blocking_reasons(
         and len(merged.get("compare_districts") or []) < 2
         and len(cur_dict.get("compare_districts") or []) < 2
     )
-    if "差多少" in message or "实时" in message or "最新窗口" in message:
+    # Comparing forecasts against observations does not require two districts.
+    if any(k in message.casefold() for k in ("差多少", "实时", "最新窗口", "预测", "回测", "wape", "mae", "rmse")):
         compare_too_few = False
 
     blocking: list[str] = []
@@ -792,7 +797,7 @@ def _rule_triage(
         )
 
     # Check direct tool routes (lookup / realtime / forecast) or rule-based semantic parser
-    if any(k in message for k in ("实时", "告警", "断流", "规则", "预测", "过载", "排队", "wape", "mae", "rmse", "误差带", "未来四窗", "下一时段")):
+    if any(k in message.casefold() for k in ("实时", "告警", "断流", "规则", "预测", "回测", "过载", "排队", "wape", "mae", "rmse", "误差带", "未来四窗", "下一时段")):
         return SupervisorDecision(route="semantic", inherit_context=inherit_ctx, source="rule", reason="命中实时或预测工具路由")
 
     if probe_slots.get("grid_id") or (probe_slots.get("street") and probe_slots.get("district")):

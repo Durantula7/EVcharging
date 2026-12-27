@@ -46,8 +46,8 @@ _REALTIME_TABLES: dict[str, str] = {
 
 _FORECAST_TABLES: dict[str, str] = {
     "overview": "ads_forecast_metrics",
-    "rules": "rt_rule_config",
-    "series": "ads_forecast",
+    "rules": "forecast_rules",
+    "series": "ads_forecast_series",
     "grid": "ads_forecast",
     "alerts": "ads_forecast",
 }
@@ -230,10 +230,14 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
 
     # 3. HBase point lookup (street curve / street daily / grid latest snapshot)
+    query_text = message.casefold()
+    asks_forecast = any(k in query_text for k in (
+        "预测", "回测", "过载", "排队", "wape", "mae", "rmse", "误差带", "未来四窗", "下一时段",
+    ))
     has_lookup_cue = any(k in message for k in ("曲线", "点查", "最新快照", "快照", "hbase", "HBase", "负荷曲线"))
     is_refinement = bool(candidates.get("is_refinement"))
     if (
-        slots_dict.get("grid_id")
+        not asks_forecast and slots_dict.get("grid_id")
         and any(k in message for k in ("最新", "快照", "点查", "hbase", "HBase", "详情"))
         and slots_dict.get("slot") is None
     ):
@@ -265,7 +269,7 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
 
     if (
-        slots_dict.get("street")
+        not asks_forecast and slots_dict.get("street")
         and slots_dict.get("district")
         and slots_dict.get("slot") is None
         and (has_lookup_cue or (is_refinement and slots_dict.get("metric") == "charge_load_kw"))
@@ -304,7 +308,7 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
 
     # 4. Direct Realtime or Forecast tool routes
-    if any(k in message for k in ("实时", "告警", "断流", "规则")):
+    if not asks_forecast and any(k in message for k in ("实时", "告警", "断流", "规则")):
         if "告警" in message:
             rt_q = "alerts"
         elif "规则" in message:
@@ -338,30 +342,34 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
             "steps": upsert_step(state.get("steps"), step_rec),
         }
 
-    if any(k in message for k in ("预测", "过载", "排队", "wape", "mae", "rmse", "误差带", "未来四窗", "下一时段")):
-        if any(k in message for k in ("wape", "mae", "rmse", "评估", "误差指标")):
-            fc_q = "overview"
-        elif "曲线" in message or "误差带" in message:
-            fc_q = "series"
-        elif "规则" in message:
+    if asks_forecast:
+        if any(k in message for k in ("规则", "阈值")):
             fc_q = "rules"
+        elif any(k in message for k in ("风险", "预警", "告警", "过载", "排队", "未来四窗")):
+            fc_q = "alerts"
+        elif any(k in query_text for k in ("wape", "mae", "rmse", "评估", "误差指标", "准确率", "效果")):
+            fc_q = "overview"
+        elif any(k in message for k in ("曲线", "误差带", "真实", "实测", "实际", "差多少", "对比", "回测")):
+            fc_q = "series"
         elif slots_dict.get("grid_id") and slots_dict.get("slot"):
             fc_q = "grid"
+        elif "误差" in message and not slots_dict.get("slot"):
+            fc_q = "overview"
         else:
-            fc_q = "alerts"
+            fc_q = "series"
         fc_params: dict[str, Any] = {
             "query": fc_q,
             "date": slots_dict.get("data_date") or VALID_DATE_MAX,
         }
-        if slots_dict.get("slot"):
+        if fc_q == "alerts":
+            fc_params["from_slot"] = slots_dict.get("slot") or 73
+            fc_params["horizon"] = 1 if slots_dict.get("slot") and "未来四窗" not in message else 4
+        elif slots_dict.get("slot") and fc_q in ("grid", "series"):
             fc_params["slot"] = slots_dict["slot"]
-        elif fc_q == "alerts":
-            fc_params["from_slot"] = 73
-            fc_params["horizon"] = 4
         for k in ("district", "street", "grid_id"):
             if slots_dict.get(k):
                 fc_params[k] = slots_dict[k]
-        plan = [{"step": 1, "tool": "forecast_lookup", "status": "ok", "summary": f"查询未来预测 ({fc_q})"}]
+        plan = [{"step": 1, "tool": "forecast_lookup", "status": "ok", "summary": f"查询测试日预测结果 ({fc_q})"}]
         emit_plan(plan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         fc_table = _FORECAST_TABLES.get(fc_q, "ads_forecast")

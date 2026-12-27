@@ -11,7 +11,12 @@ export type Card = Metric & {
 export type Overview = { kpis: Card[]; slot_metrics: Record<string, Metric>; grids_with_pile: number };
 export type Grid = { grid_id: string; district: string; street: string; lng: number; lat: number };
 export type Detail = { grid: Grid; metrics: Card[]; slot_metrics: Record<string, Metric> };
-export type Point = Grid & Metric;
+export type Point = Grid &
+  Metric & {
+    prediction_only?: boolean;
+    actual_kw?: Value;
+    risk?: 'overload' | 'queue' | 'normal' | 'missing';
+  };
 export type Heat = {
   points: Point[];
   color_domain: { max: number };

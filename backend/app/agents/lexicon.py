@@ -35,7 +35,7 @@ MAX_TOP_N = 20
 VALID_DATE_MIN = "2026-09-01"
 VALID_DATE_MAX = "2026-09-07"
 
-_GRID_ID_RE = re.compile(r"\b(\d+_\d+)\b")
+_GRID_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+_\d+)(?![A-Za-z0-9_])")
 _FULL_DATE_RE = re.compile(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})[日号]?")
 _MONTH_DAY_ZH_RE = re.compile(r"(\d{1,2})月(\d{1,2})[日号]?")
 _MONTH_DAY_DASH_RE = re.compile(r"(?<!\d)(0?\d|1[0-2])-(0?[1-9]|[12]\d|3[01])(?!\d)")

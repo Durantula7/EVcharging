@@ -591,7 +591,7 @@ class ForecastLookupTool(BaseAgentTool):
     def source_status(self) -> ToolSourceStatus:
         if self._has_custom_ports():
             return "ready"
-        return "ready" if _probe_mysql_tcp(self._ports) else "placeholder"
+        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
 
     async def _fallback_historical_mean_via_select(
         self,
@@ -830,13 +830,24 @@ class ForecastLookupTool(BaseAgentTool):
             filters["street"] = scope_id
         elif scope == "grid" and scope_id and not filters.get("grid_id"):
             filters["grid_id"] = scope_id
+        if query == "series" and not scope:
+            for key, name in (("grid_id", "grid"), ("street", "street"), ("district", "district")):
+                if filters.get(key):
+                    filters.update(scope=name, id=filters[key])
+                    break
 
         settings = get_agent_settings()
-        overload_ratio = float(params.get("overload_ratio") or settings.forecast_overload_ratio)
-        queue_ratio = float(params.get("queue_ratio") or settings.forecast_queue_ratio)
-        thresholds = WarningThreshold(overload_ratio=overload_ratio, queue_ratio=queue_ratio)
+        overload_ratio = settings.forecast_overload_ratio
+        queue_ratio = settings.forecast_queue_ratio
 
         target_date = str(filters.get("date") or "2026-09-07")
+        if query == "alerts":
+            slot = filters.pop("slot", None)
+            filters.setdefault("from_slot", slot or 73)
+            filters.setdefault("horizon", 1 if slot else 4)
+        elif query in ("grid", "heatmap"):
+            filters.setdefault("slot", filters.get("from_slot") or 73)
+            filters["horizon"] = 1
         if filters.get("slot") is not None:
             target_slots = [int(filters["slot"])]
         elif filters.get("from_slot") is not None:
@@ -946,11 +957,34 @@ class ForecastLookupTool(BaseAgentTool):
         rows = sanitize_rows(list(res.get("rows") or []))
         source = str(res.get("source") or "cpw_app.ads_forecast")
 
-        # Evaluate F-OVERLOAD (0.9) and F-QUEUE (0.8) on grid-level forecast rows
+        if query == "series" and filters.get("slot") is not None:
+            rows = [r for r in rows if r.get("slot") == int(filters["slot"])]
+        for row in rows:
+            if query in ("grid", "series"):
+                actual = row.get("actual_kw")
+                predicted = row.get("predicted_kw", row.get("predicted_charge_load_kw"))
+                row["error_kw"] = (
+                    float(predicted) - float(actual)
+                    if actual is not None and predicted is not None else None
+                )
+            if row.get("overload_threshold") is not None:
+                overload_ratio = float(row["overload_threshold"])
+            if row.get("queue_threshold") is not None:
+                queue_ratio = float(row["queue_threshold"])
+            if row.get("rule_id") == "F-OVERLOAD" and row.get("threshold") is not None:
+                overload_ratio = float(row["threshold"])
+            if row.get("rule_id") == "F-QUEUE" and row.get("threshold") is not None:
+                queue_ratio = float(row["threshold"])
+        thresholds = WarningThreshold(overload_ratio=overload_ratio, queue_ratio=queue_ratio)
+
+        # The service evaluates enabled rules at the requested issuance time.
+        # Only older baseline adapters need a local threshold calculation.
         warnings: list[dict[str, Any]] = []
         for row in rows:
-            if "grid_id" not in row:
+            if "grid_id" not in row or query not in ("heatmap", "grid", "alerts"):
                 continue
+            row.setdefault("target_date", row.get("date") or target_date)
+            row.setdefault("target_slot", row.get("slot"))
             pred_load_raw = row.get("predicted_charge_load_kw")
             if pred_load_raw is None:
                 pred_load_raw = row.get("charge_load")
@@ -962,10 +996,10 @@ class ForecastLookupTool(BaseAgentTool):
             pile_raw = row.get("pile_count")
             pile_cnt = int(pile_raw) if pile_raw is not None else 0
 
-            risk = evaluate_grid_warning(pred_load, cap, pred_veh, pile_cnt, thresholds)
+            risk = row.get("risk") or evaluate_grid_warning(pred_load, cap, pred_veh, pile_cnt, thresholds)
             row["risk"] = risk
-            row["overload_threshold"] = overload_ratio
-            row["queue_threshold"] = queue_ratio
+            row.setdefault("overload_threshold", overload_ratio)
+            row.setdefault("queue_threshold", queue_ratio)
 
             if risk in ("overload", "queue"):
                 rule_id = "F-OVERLOAD" if risk == "overload" else "F-QUEUE"
@@ -983,8 +1017,10 @@ class ForecastLookupTool(BaseAgentTool):
                         "capacity_kw": cap,
                         "predicted_charging_veh_count": pred_veh,
                         "pile_count": pile_cnt,
-                        "overload_threshold": overload_ratio,
-                        "queue_threshold": queue_ratio,
+                        "overload_threshold": row["overload_threshold"],
+                        "queue_threshold": row["queue_threshold"],
+                        "model_name": row.get("model_name"),
+                        "issued_at": row.get("issued_at"),
                     }
                 )
 
@@ -996,11 +1032,8 @@ class ForecastLookupTool(BaseAgentTool):
                     derived.append(int(s))
             target_slots = derived
 
-        model_name = "unknown"
-        for r in rows:
-            if r.get("model_name"):
-                model_name = str(r["model_name"])
-                break
+        models = list(dict.fromkeys(str(r["model_name"]) for r in rows if r.get("model_name")))
+        model_name = " / ".join(models) or "unknown"
         if model_name == "unknown" and "grid_slot_mean" in source:
             model_name = "grid_slot_mean"
 
@@ -1011,7 +1044,7 @@ class ForecastLookupTool(BaseAgentTool):
                 if r.get("source_note"):
                     baseline_note = str(r["source_note"])
                     break
-        if not baseline_note and (model_name == "grid_slot_mean" or "历史同段均值基线" in source):
+        if not baseline_note and ("grid_slot_mean" in models or model_name == "grid_slot_mean" or "历史同段均值基线" in source):
             baseline_note = "历史同段均值基线"
         if model_name == "unknown" and ("历史同段均值基线" in source or "历史同段均值基线" in baseline_note):
             model_name = "grid_slot_mean"
@@ -1029,7 +1062,7 @@ class ForecastLookupTool(BaseAgentTool):
             "queue_threshold": queue_ratio,
             "source": source,
             "mode": "placeholder" if placeholder else str(res.get("mode") or "real"),
-            "data_time": res.get("data_time") or target_date,
+            "data_time": res.get("data_time") or (target_date if rows and query != "rules" else None),
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
             "status": "ok" if rows else "empty",
         }

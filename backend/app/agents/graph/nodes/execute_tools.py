@@ -588,7 +588,10 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
         "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
         "row_count": row_count,
         "source": str(res.get("source") or "cpw_app.ads_forecast"),
-        "summary": res.get("error") or f"模型 {res.get('model_name')}，告警 {len(res.get('warnings') or [])} 条",
+        "summary": res.get("error") or (
+            f"读取 {res.get('row_count')} 条预测规则" if fparams.get("query") == "rules"
+            else f"模型 {res.get('model_name')}，告警 {len(res.get('warnings') or [])} 条"
+        ),
         "sql": None,
     }
     emit_trace(trace_item)

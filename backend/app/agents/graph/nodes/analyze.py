@@ -264,9 +264,14 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         unit = unit or "kW"
         mark_hint = None
     elif route == "forecast":
-        title = f"{title_scope} 未来预测与风险"
-        unit = unit or "kW"
-        mark_hint = "table" if rows else None
+        query = (state.get("forecast_params") or {}).get("query")
+        desc, metric_key, unit = {
+            "overview": ("预测误差评估", "wape", "ratio"),
+            "series": ("预测与实测负荷", "predicted_kw", "kW"),
+            "rules": ("预测预警规则", "threshold", "ratio"),
+        }.get(query, ("预测负荷与风险", "predicted_charge_load_kw", "kW"))
+        title = f"{title_scope} {target_date or ''} {desc}"
+        mark_hint = "line" if query == "series" and len(rows) > 1 else "table"
     else:
         title = f"{title_scope} {label}"
         mark_hint = None
@@ -299,8 +304,8 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         title=title,
         unit=unit,
         mark_hint=mark_hint,
-        x_field=preferred_x,
-        y_field=preferred_y,
+        x_field=("slot" if mark_hint == "line" else None) if route == "forecast" else preferred_x,
+        y_field=metric_key if route == "forecast" else preferred_y,
         highlights=highlights,
         metric_meta=extra_meta or None,
     )
