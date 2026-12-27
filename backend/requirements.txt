@@ -25,3 +25,10 @@ confluent-kafka>=2.6.0,<3.0.0
 pyhive>=0.7.0,<0.8.0
 thrift>=0.16.0,<1.0.0
 happybase>=1.2.0,<2.0.0
+
+# Offline ETL (infra/etl/build_all_tables.py)
+pandas>=2.2.0,<4.0.0
+numpy>=1.26.0,<3.0.0
+
+# Test runner (README: python -m pytest tests backend/tests -q)
+pytest>=8.0.0,<10.0.0

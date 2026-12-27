@@ -200,6 +200,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $FrontendDir "node_modules"))) {
 if ($cfg.ContainsKey("MYSQL_PORT") -and $cfg.ContainsKey("MYSQL_HOST_PORT") -and ($cfg["MYSQL_PORT"] -ne $cfg["MYSQL_HOST_PORT"])) {
     Write-WarnMsg ".env 中 MYSQL_PORT ($($cfg['MYSQL_PORT'])) 与 MYSQL_HOST_PORT ($($cfg['MYSQL_HOST_PORT'])) 不一致，建议保持一致。"
 }
+# Python 运行依赖预检：缺依赖时后端窗口会直接退出，这里先给出明确修复命令
+& $VenvPython -B -c "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-ErrMsg "Python 依赖缺失或未安装完整。请先执行：.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt"
+    exit 1
+}
 Write-Ok "环境与依赖检查通过"
 
 # --- 2. 启动 Docker MySQL（及可选实时栈） ---

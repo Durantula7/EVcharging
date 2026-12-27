@@ -101,6 +101,11 @@ docker compose --profile all config -q
 
 #### 首次准备（新环境执行一次）
 ```powershell
+# 0) Python 后端虚拟环境与依赖（首次；FastAPI/Agent/ETL/Kafka/Hive/HBase 客户端与 pytest）
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -U pip
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+
 # 1) 创建并编辑 .env（严禁提交 .env）
 Copy-Item .env.example .env
 # - 填入自定义数据库密码与模型配置（LLM_ENABLED / DEEPSEEK_API_KEY 等）
@@ -168,7 +173,7 @@ cd backend; ..\.venv\Scripts\python.exe -m app.agents.hive.probe --json ..\tmp\p
 #### 常见启动提示
 - **切换真实后端模式**：前端开发模式下顶栏默认可能处于「本地演示（Mock）」，点击顶栏开关切到「后端」即可直连 `127.0.0.1:8000` 与 Docker MySQL 查真数据。
 - **端口冲突（3306）**：若本机已安装 Windows `MySQL80`，在 `.env` 同时配置 `MYSQL_HOST_PORT=3307` 与 `MYSQL_PORT=3307`；如容器已按旧端口创建，运行 `docker compose up -d --force-recreate mysql` 重建即可（`start.ps1` 会自动检测并处理）。
-- **密码报错（1045）**：Docker Compose 与 Pydantic 均优先读取 Windows 系统环境变量而非 `.env`。若系统存在同名 `MYSQL_PASSWORD`，请在当前终端执行 `Remove-Item Env:MYSQL_PASSWORD -ErrorAction SilentlyContinue` 后再启动（`start.ps1` 已内置此处理）。
+- **密码报错（1045）**：Docker Compose 与 Pydantic 均优先读取 Windows 系统环境变量而非 `.env`。若系统存在同名 `MYSQL_PASSWORD`，请在当前终端执行 `Remove-Item Env:MYSQL_PASSWORD -ErrorAction SilentlyContinue` 后再启动（`start.ps1` 已内置此处理）。若 MySQL 数据卷曾用旧系统环境变量里的密码初始化，`cpw_rw` 的实际密码可能与 `.env` 不一致：把 `.env` 的 `MYSQL_PASSWORD` 改成库里的实际密码，或用 root 对齐：`docker compose exec mysql mysql -uroot -pchange_me_dev -e "ALTER USER 'cpw_rw'@'%' IDENTIFIED BY '<与 .env 一致的新密码>'; FLUSH PRIVILEGES;"`（或 `docker compose down -v` 清空卷重建，慎用，会丢全部业务表数据）。
 - **彻底重置 MySQL 数据卷（慎用）**：若首次初始化写入了错误密码且尚未保留有效数据，可执行 `docker compose down -v` 清空卷后重新跑「首次准备」第 3 步。
 
 ### 2.4 B 的完整运行手册（Docker / ETL / Kafka+Flink 消费者 / 测试）
