@@ -21,13 +21,13 @@
 | Kafka + Flink 实时链路（final + provisional、车/网/桩三侧） | ✅ | `infra/flink/window.sql`、`realtime/gen_10s_stream.py`、`infra/realtime/consume_window_agg.py`、`backend/app/services/realtime/__init__.py` |
 | `LocalDataSourcePorts` 内部执行器（`select` / `grid_get` / `street_scan` / `realtime_read`） | ✅ | `backend/app/data_sources/ports.py`；`forecast_read` 按 §7.2 留给 C（抛 `NotImplementedError`） |
 | Docker Compose、运行手册、决策记录、实现交接文档 | ✅ | `docker-compose.yml`、`docs/runbook.md`、`docs/decisions.md`、`docs/handover.md`（本文） |
-| 自动化测试 | ✅ | 根 `tests/` 9/9 通过；`backend/tests/` 83/83 通过（共 92；含 Hive 实查、HBase 点查、实时 provisional 契约、C 侧 agent/问数单测） |
+| 自动化测试 | ✅ | 根 `tests/` 9/9 通过；`backend/tests/` 86/86 通过（共 95；含 Hive 实查、HBase 点查、实时 provisional 契约、API 告警事件发布单测、C 侧 agent/问数单测） |
 
 **明确不属于 B 的范围**（避免误解为遗漏）：
 - C 侧：16–18 预测表（`ads_forecast*`）与 9 个预测/问数接口（`forecast/*` 8 个 + `chat/turn` 1 个）、`forecast_read` 实现、预测 Agent。
 - A 侧：`frontend/` 四个页面与图表。
 - `LLM_*` 默认关闭（`.env` 中 `LLM_ENABLED=false`），health 如实报 `llm mode=mock`；不影响 B 侧接口。
-- Kafka topic `cpw-alert`（7 topic 之一）：消费者在 final 窗口重算告警后发布 `created/updated/deleted` 事件（key=`alert_id`，`--alert-topic` / `--no-alert-produce` 可配）；API 的 ack/规则修改仍直接更新 MySQL `rt_alert`，不重复发 topic。
+- Kafka topic `cpw-alert`（7 topic 之一，3 分区）：消费者在 final 窗口重算告警后发布 `created/updated/deleted` 事件（`updated` 仅实际字段变化才发）；API `POST /api/v1/realtime/alerts/{alert_id}/ack` 发布 `acknowledged`，`PUT /api/v1/realtime/rules/{rule_id}` 在阈值/开关变化时发布 `rule_updated` 并重算受影响 final 窗口（产生的告警变化同样发布）。key 为 `alert_id` / `rule_id`；发布失败只记日志，不影响 MySQL 与 HTTP 200（`REALTIME_ALERT_PUBLISH_ENABLED=false` 可关闭 API 发布）。
 
 ---
 
@@ -88,6 +88,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | `backend/app/api/v1/{health,meta,history,realtime}.py` | B 的 18 个操作路由（C 的 `forecast.py`/`chat.py` 同目录） | OpenAPI `/docs` |
 | `backend/app/services/history/__init__.py` | 历史 9 接口业务实现（MySQL SQL 聚合） | `HistoryService` |
 | `backend/app/services/realtime/__init__.py` | 实时 7 接口 + 窗口落库 `process_window_rows` / `process_partial_rows` / `process_pile_rows` + 告警重算 `recompute_alerts` | `RealtimeService` |
+| `backend/app/services/realtime/alert_publisher.py` | `cpw-alert` Kafka 发布器 `AlertPublisher`（消费者与 API 共用；key=`alert_id`/`rule_id`；API 侧 `publish_api_events` 懒加载单例，失败只记日志） | `AlertPublisher` / `publish_api_events` |
 | `backend/app/data_sources/ports.py` | 公共执行器协议 `DataSourcePorts` 与实现 `LocalDataSourcePorts`；`get_default_ports()` | 供 C 的 Agent 工具调用 |
 | `backend/app/data_sources/mysql_repo.py` | MySQL 连接封装（读写账号/只读 `cpw_ro`） | `MySQLRepository` |
 | `backend/app/data_sources/hbase_repo.py` | HBase happybase 客户端（namespace `cpw`，列族 `d`） | `HBaseRepository` |
@@ -117,8 +118,8 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | `infra/spark/sync_hive_to_mysql.py` | Spark 3.5 读 HDFS ORC → JDBC overwrite 写 MySQL 7 张 `ads_*` | 见 §4.3 |
 | `infra/flink/window.sql` 挂载、`infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar` | Flink SQL 与 Kafka connector（JAR 被 `.gitignore` 忽略，需下载放置） | — |
 | `docs/runbook.md` | 全部启动/验证/停止/重置/FAQ 命令 | — |
-| `docs/decisions.md` | ADR-01 ~ ADR-13（架构与口径决策、踩坑记录） | — |
-| `tests/`、`backend/tests/` | 9 + 20 个自动化测试 | 见 §6.3 |
+| `docs/decisions.md` | ADR-01 ~ ADR-16（架构与口径决策、踩坑记录） | ✅ |
+| `tests/`、`backend/tests/` | 9 + 86 个自动化测试 | ✅ §6.3 |
 
 > 不入库但运行必需的文件（被 `.gitignore` 忽略）：`.env`、`01-数据` junction、`infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar`、`infra/hive/lib/mysql-connector-j-8.4.0.jar`、`infra/spark/jars/mysql-connector-j-8.4.0.jar`、`infra/hbase/hbase-2.6.6-bin.tar.gz`、`logs/`。新环境按 `docs/runbook.md` §0、§3.3、§3.4.1 准备。
 
@@ -197,7 +198,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 
 - 统一路由前缀 `/api/v1`（`backend/app/api/router.py`），共 27 个操作：B 18、C 9。
 - 成功信封 `{meta, data}`，错误信封 `{error:{code,message,request_id,retryable}}`；状态码映射（`400/403/404/422/501/503/504`）在 `main.py`；所有响应带 `X-Request-Id`、`X-Elapsed-Ms`。
-- 配置来自 `backend/app/config.py`（`.env`）：MySQL 读写/只读账号、`HIVE_ENABLED/HOST/PORT/DATABASE`、`HBASE_ENABLED/THRIFT_*`、`KAFKA_BOOTSTRAP_SERVERS`（宿主机 `localhost:9092`；容器内 Flink 用 `broker:19092`）、`REALTIME_SOURCE_MODE`（`replay` / `kafka_flink`）、`REALTIME_STALE_THRESHOLD_SEC=8`、缓存 TTL 配置项（`CACHE_TTL_*` 预留，当前未接入读接口）等；`MYSQL_MAX_EXECUTION_TIME_MS` 作为 `ports.select` 的 MySQL 会话超时上限（与调用方 `timeout_s` 取较小值）。`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未被读取（属脚本/C 侧配置）。
+- 配置来自 `backend/app/config.py`（`.env`）：MySQL 读写/只读账号、`HIVE_ENABLED/HOST/PORT/DATABASE`、`HBASE_ENABLED/THRIFT_*`、`KAFKA_BOOTSTRAP_SERVERS`（宿主机 `localhost:9092`；容器内 Flink 用 `broker:19092`）、`REALTIME_SOURCE_MODE`（`replay` / `kafka_flink`）、`REALTIME_STALE_THRESHOLD_SEC=8`、缓存 TTL 配置项（`CACHE_TTL_*` 预留，当前未接入读接口）等；`MYSQL_MAX_EXECUTION_TIME_MS` 作为 `ports.select` 的 MySQL 会话超时上限（与调用方 `timeout_s` 取较小值）。`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未被读取（属脚本/C 侧配置）。；新增 `KAFKA_TOPIC_ALERT`（默认 `cpw-alert`）、`REALTIME_ALERT_PUBLISH_ENABLED=true`、`REALTIME_ALERT_FLUSH_TIMEOUT_SEC=2.0` 控制 API ack/规则修改向 `cpw-alert` 发布事件。
 - `LocalDataSourcePorts`（`data_sources/ports.py`，全部 `async`，返回 `{rows,source,data_time,mode,elapsed_ms}`）：
   - `select(engine, sql, params, timeout_s=10, limit=500)`：`engine` 仅 `mysql`/`hive`；仅允许 SELECT/WITH；MySQL 用 `cpw_ro` + `MAX_EXECUTION_TIME`；Hive 用 PyHive（`cpw_app` 库，NOSASL）；`forecast_read` 由 C 实现。
   - `grid_get(grid_id)`：HBase `cpw:grid_latest`，仅最后一天；查不到/异常回退 MySQL 历史（按日）。
@@ -246,13 +247,14 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
   python realtime/gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --bootstrap localhost:9092
   ```
 - 回放哨兵：非 dry-run 且未加 `--no-sentinel` 时，生成器结束会向 `cpw-vehicle` / `cpw-power` 的**所有分区**各发一条 `is_control=true`、`event_ts = 最后选中窗口结束 + 31000ms` 的控制事件（`--sentinel-grace-ms` 可调，默认 31s > 30s 水位线宽限）。它只推进水位线、关闭最后一个 final 窗口，不参与聚合也不落库；`--only pile` 不发车/网哨兵。
+- Kafka 分区（对齐任务书参考图）：`cpw-vehicle` / `cpw-power` / `cpw-window-agg` = 6 分区，`cpw-alert` = 3 分区，`cpw-pile` / `cpw-window-partial` / `cpw-heartbeat` = 1 分区。由 `infra/realtime/init_kafka_topics.sh`（compose 一次性服务 `kafka-init`；`start.ps1 -WithRealtime` 在提交 Flink 前同步执行 `docker compose run --rm -T --no-deps kafka-init`，也可手动执行）幂等创建缺失 topic、对分区不足的 topic 执行 `--alter --partitions`（Kafka 不能缩分区）。
 - 生产者背压：一包可含 ~2.86 万条（桩 1.96 万 + 车/网 0.9 万），librdkafka 队列设为 `queue.buffering.max.messages=1000000`、`max.kbytes=1048576`、`message.timeout.ms=120000`；`BufferError` 时循环 `poll(0.2)` 重试，rate/realtime 等待用 `sleep_drain` 持续 poll 消化回执，避免 `BufferError: Local: Queue full` 导致生成器退出。
 - 规模参考（10 秒粒度、5,000 有桩网格，slot 69）：网侧 369,720 条、车侧 447,120 条、桩侧 1,759,320 条（每节拍 19,548 条 = 4,068 个网格 × 平均 ~4.8 个非零桩型）。
 
 ### 5.4 Flink 作业：`infra/flink/window.sql`
 
 - 版本：Flink 1.20.5-scala_2.12-java17 + `flink-sql-connector-kafka-3.3.0-1.20.jar`（单文件挂载）。
-- 语义：`table.local-time-zone=Asia/Shanghai`；Kafka source 以 `event_ts` 生成 rowtime，水位线 `rowtime - 30s`；`scan.startup.mode=latest-offset`（新作业从最新位点消费，作业先于生成器启动；checkpoint 恢复时按保存位点续跑）；`table.exec.source.idle-timeout=5s`。
+- 语义：`table.local-time-zone=Asia/Shanghai`；Kafka source 以 `event_ts` 生成 rowtime，水位线 `rowtime - 30s`；`scan.startup.mode=latest-offset`（新作业从最新位点消费，作业先于生成器启动；checkpoint 恢复时按保存位点续跑）；`table.exec.source.idle-timeout=5s`。；`scan.topic-partition-discovery.interval=30 s`（新提交作业 30 秒发现一次新分区）。
 - 哨兵过滤：车/网 source 增加 `is_control BOOLEAN`；`cpw_vehicle_events` / `cpw_power_events` 临时视图过滤 `is_control=true` 的哨兵行，哨兵只推进水位线、不进入 AVG/SUM/partial。
 - Checkpoint / 重启：`docker-compose.yml` 的 `FLINK_PROPERTIES` 配置 `execution.checkpointing.interval=10 s`、`EXACTLY_ONCE`、`min-pause=5 s`、`timeout=60 s`、`num-retained=3`、`state.backend.type=hashmap`、`state.checkpoints.dir=file:///opt/flink/checkpoints`、`restart-strategy.type=fixed-delay`（attempts 10、delay 10s）；`tmp/flink-checkpoints` 以 host bind 挂到 JM/TM（容器进程为 `flink` 用户，目录可写），实测 10 秒完成 `chk-1..N`。Flink 无 HA，JM 容器重建后仍需重新提交作业。
 - 两个分侧流：
@@ -274,10 +276,11 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 
 - 订阅 topic（默认 4 个）：`cpw-window-agg`、`cpw-heartbeat`、`cpw-pile`、`cpw-window-partial`；`--no-pile` / `--no-partial` / `--no-heartbeat` 可关闭。`--alert-topic cpw-alert` 为告警输出 topic（`--no-alert-produce` 可关闭发布）。
 - 落库规则：
-  - final：`buffer[(ws,we)]` 攒齐，空闲 `--flush-idle`（默认 1.5s）后调 `service.process_window_rows`：按 `(grid_id, window_start)` 幂等 upsert 5,000 行 `rt_grid_15min`（保留已有桩数/分侧合并），并重算该窗口 `rt_alert`（按 `alert_id = rule_id:YYYYMMDDHHMM:grid_id|CITY` 幂等 upsert/删除，ack 状态保留）；同时把 `created/updated/deleted` 告警事件（含窗口、网格、value/threshold/state 等）按 key=`alert_id` 发布到 `cpw-alert`（flush 10s，失败只记日志不影响落库）。
+  - final：`buffer[(ws,we)]` 攒齐，空闲 `--flush-idle`（默认 1.5s）后调 `service.process_window_rows`：按 `(grid_id, window_start)` 幂等 upsert 5,000 行 `rt_grid_15min`（保留已有桩数/分侧合并），并重算该窗口 `rt_alert`（按 `alert_id = rule_id:YYYYMMDDHHMM:grid_id|CITY` 幂等 upsert/删除，ack 状态保留）；同时把 `created/updated/deleted` 告警事件（含窗口、网格、value/threshold/state 等）按 key=`alert_id` 发布到 `cpw-alert`（flush 10s，失败只记日志不影响落库）。；`updated` 仅在实际字段变化时发布（规则重算不会刷屏），发布器 `AlertPublisher` 与 API 共用。
   - partial：每个 `(window_start, grid_id, side)` 只保留最新 step，写 `rt_grid_15min_partial`（4,996 行级别），不参与告警与对账；final 到来后删除该窗口 partial。
   - pile：按 `(window_start, window_end)` 汇总每个 `(grid_id, pile_type)` 的末值 `pile_total`，写 `rt_pile_15min` 并把合计 `online_pile_count` 更新到 `rt_grid_15min` / `rt_grid_15min_partial` 对应行；未收到桩侧消息的网格保持 NULL（missing），不以正常桩数代替。
   - heartbeat：`service.touch_heartbeat` 更新 `rt_stream_state` 的实际心跳/进度时间（**只有真实 Kafka 心跳或成功落库才续期**；API 轮询/健康检查/读库不刷新）。
+- API 写入与 `cpw-alert`：`POST /api/v1/realtime/alerts/{alert_id}/ack` 在状态真正变为 acknowledged 时发布 `acknowledged` 事件（含 `acknowledged_by` / `acknowledged_at`，key=`alert_id`）；`PUT /api/v1/realtime/rules/{rule_id}` 在阈值或开关实际变化时发布 `rule_updated`（含 `previous_threshold` / `previous_enabled`、受影响 `window_start`/`window_end`，key=`rule_id`），随后重算受影响 final 窗口并发布告警变化。API 侧 `alert_sink` 懒加载 `AlertPublisher`（`KAFKA_TOPIC_ALERT`，flush 2s），任何 Kafka 超时/失败只打印 `[realtime] alert sink failed` / `[alert-publisher]`，不影响 MySQL 写入和 HTTP 200。
 - 消费者自动提交 offset 仅在无待落库缓冲时（成功落库后提交）；`--idle-exit N` 用于测试：连续 N 秒无消息且无缓冲自动退出。
 - 实测（2026-12-26）：
   - 窗口 17:00–17:15（slot 69，final）：5,000 行，网侧 4,108 行有效、车侧 4,968 行有效；API overview 返回 `charge_load_kw=174,246.0`（partial，4,108/5,000）、`veh_count=362,295.99756`（partial）、`charging_veh_count=14,494.95873`（partial）。
@@ -285,6 +288,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
   - 桩侧补验：`--slots 69 --only pile --limit-ticks 1` 发 19,548 条 → 消费者 `pile window 17:00 rows=19548 pile_grids=4068 total=45481`；`rt_pile_15min` 4,068 行合计 45,481，`rt_grid_15min` 17:00 窗口 4,068 个网格 `online_pile_count` 非空合计 45,481（其余 932 个网格保持 NULL=missing）；API slot 69 overview 的 `online_pile_count=45,481`、quality=`partial`。
   - 告警：`rt_alert` 996 行（R-OVERLOAD p0：990 open + 5 acknowledged；R-MISSING p1：1 open；`alert_count` 指标=991 条 open/kept）。
   - 哨兵 / checkpoint / cpw-alert 实测（2026-12-27）：提交新版 `window.sql` 后 10 秒内完成 `chk-1`（`file:/opt/flink/checkpoints/<jid>/chk-1`，`state.backend=hashmap`）；用仅 1 个节拍 + 哨兵的 slot 80（19:45–20:00）回放，无后续 slot 事件，`cpw-window-agg` 增 9,089 行、Flink 自动关窗输出 final（5,000 行 `rt_grid_15min`、partial 被清理），消费者生成 `rt_alert` 897 条（896 R-OVERLOAD + 1 R-MISSING），`cpw-alert` 同步收到 897 条 `created` 事件；`__sentinel__` 未写入 `rt_grid_*`/`rt_alert`。
+  - 分区对齐 + API 事件实测（2026-12-27）：`kafka-init` 将 `cpw-vehicle/power/window-agg` 1→6、`cpw-alert` 1→3（`cpw-pile/partial/heartbeat` 保持 1）；运行中的 Flink 作业在下一个发现周期记录 `Discovered new partitions: [cpw-vehicle-1..5]`、`[cpw-power-1..5]`（`StartingOffset: -2` 即 earliest），随后 slot 81（20:00–20:15）正常关窗：9,901 行聚合结果分布到 `cpw-window-agg` 6 分区（p0 +2,940 / p1 1,093 / p2 1,671 / p3 2,021 / p4 921 / p5 1,255 = 网侧 4,940 + 车侧 4,961），消费者写 `rt_grid_15min` 5,000 行（桩侧 4,862 网格合计 54,227）、`rt_alert` 1,006 条并分布到 `cpw-alert` 3 分区（p0 +349 / p1 333 / p2 324 = 1,006），`cpw-live` 各分区 lag=0；用 `broadcast_sentinels` 在 6 分区临时 topic 实测 2 流 × 6 分区 = 12 条控制消息，每个分区均收到 2 条 `is_control=true` 记录（临时 topic 已删）。API 实测：`POST /alerts/R-OVERLOAD:202609071945:100_134/ack` 返回 200，`cpw-alert` p0 offset 2737 收到 `acknowledged`（`acknowledged_by=ops-verify`，window 19:45–20:00）；`PUT /rules/R-UTIL-LOW` 0.0143→0.015→0.0143 各产生 1 条 `rule_updated`（窗口 19:45–20:00），未产生多余告警事件，规则已还原；`pytest tests backend/tests -q` → **95 passed**。
 
 ### 5.6 实时规则与断流语义
 
@@ -296,7 +300,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | `R-UTIL-LOW` | p2 | 0.0143 | ✅ | 默认关闭（`enabled=0`） |
 
 - stale：`rt_stream_state.updated_at` 超过 `REALTIME_STALE_THRESHOLD_SEC=8s` 或 Flink 不可达/两侧进度停止 → API 标明 `meta.status=stale`、`meta.stale=true`、`data_time=上一条真实心跳/窗口时间` 并保留最后值；stale 判定在 `RealtimeService._connection()` 读取 `rt_stream_state` 与设置项。**overview / heatmap / timeseries / alerts 均已统一接入该判定**（实测消费者停止后四者均返回 stale）；`rules` 是配置接口不受影响。
-- `PUT /api/v1/realtime/rules/{rule_id}` 修改阈值后，会重算受影响 final 窗口的告警（保留已 ack 状态），`R-OVERLOAD` 固定不可改。
+- `PUT /api/v1/realtime/rules/{rule_id}` 修改阈值后，会重算受影响 final 窗口的告警（保留已 ack 状态），`R-OVERLOAD` 固定不可改。；阈值/开关实际变化时同时发布 `rule_updated` 与重算后的告警变化到 `cpw-alert`。
 - `.env` 已设 `REALTIME_SOURCE_MODE=kafka_flink`（模板 `.env.example` 与 `config.py` 默认 `replay`，表示离线开发时不以 live Kafka/Flink 作为必需源）。该开关影响 `/api/v1/health`：`kafka_flink` 时 health 要求 Kafka/Flink 可达，且 `sources` 中 Kafka/Flink 的 `mode` 按 v1.2 §10.1 标为 `replay`（真实 Kafka/Flink 处理的课程重放，`detail` 写 `pipeline=kafka_flink; data=course replay`），停掉后为 `connected=false, mode=mock`。**按 v1.2 §10.1，实时接口响应 `meta.mode=replay`、`source=kafka-flink.rt_grid_15min`（告警/确认为 `kafka-flink.rt_alert`），规则配置读写为 `mode=real, source=mysql.rt_rule_config`；历史/元数据等真实测算基线为 `mode=real`。** 修改 `.env` 后需重启 uvicorn。
 
 ---
@@ -336,7 +340,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 
 # 后端：20 个测试（history 9 接口、realtime 7 接口、agents/forecast 契约、Hive 集成实查）
 .\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
-# 实测: 根 9 + 后端 83 = 92 passed（含 test_hive_integration：select(hive) 查 cpw_app.ads_kpi / dim_grid，health hive connected=true；C 侧 agent/问数 63 个测试）
+  # 实测: 根 9 + 后端 86 = 95 passed（含 test_hive_integration：select(hive) 查 cpw_app.ads_kpi / dim_grid，health hive connected=true；C 侧 agent/问数 63 个测试；新增 API 告警事件单测 3 个）
 ```
 > 注意：`.venv` 没有安装 `pytest`，用 `unittest discover`；`backend/tests/common/test_hive_integration.py` 在 Hive 不可达时自动 skip，Hive 可达时真实查询 Hive。
 
@@ -425,7 +429,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 14. **HBase 版本说明**：早期用社区 `harisekhon/hbase:2.1` 仅作演示，现已替换为自建 Apache HBase 2.6.6（ADR-13）；`hbase_repo.py`/`load_hbase.py` 注释已同步更新。
 15. **`logs/`、`01-数据`、`.env`、`cpw_app_pyref`**：均属本地运行物，不入库；`cpw_app_pyref` 是本次对账临时库，已删除（重建方法见 runbook §3.4.3 说明）。
 16. **未接入的缓存**：`backend/app/cache.py` 的 TTL 缓存与 `.env` 的 `CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 目前只是预留；历史/实时读接口没有缓存，`health.data.cache_entries` 恒为 0。若后续接入缓存，必须同时对 `ack`/`PUT rules` 做失效，并注意实时 `stale` 判定不能被缓存延迟。
-17. **参考图分区数差异**：任务书 PPT 标注 `cpw-vehicle/power/window-agg` 6 分区、`cpw-alert` 3 分区；本地单节点 Compose 为 1 分区（按 `grid_id`/`alert_id` 做 key，功能等价）。多节点部署时可用 `kafka-topics.sh --alter --partitions` 扩分区；哨兵已按 topic 元数据向所有分区广播，扩分区后仍然有效。
+17. **参考图分区数（已对齐）**：任务书 PPT 标注 `cpw-vehicle/power/window-agg` 6 分区、`cpw-alert` 3 分区；本地已由 `kafka-init`（`infra/realtime/init_kafka_topics.sh`）对齐为 6/6/6/3（另 3 个 topic 1 分区），`start.ps1 -WithRealtime` 自动执行，可重复运行但只增不减。单机单 broker 下多分区仍由 1 个 Flink source subtask / 1 个消费者实例处理，但 key 分布与并行扩展已和参考图一致；哨兵按 topic 元数据向每个分区各发一条。
 
 ---
 
@@ -433,7 +437,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 
 - [ ] 能启动 MySQL + backend，`GET /api/v1/health` 返回 200，`mysql/hive/hbase` `connected=true`（Kafka/Flink 视是否启动）。
 - [ ] 能跑 `bootstrap_db.py` 与 `build_all_tables.py --dates 20260907`（会重建当日 MySQL 数据，幂等）。
-- [ ] 能跑 `python -m unittest discover -s tests`（9）与 `backend/tests`（20）。
+- [ ] 能跑 `python -m unittest discover -s tests`（9）与 `backend/tests`（86，共 95；或 `pytest tests backend/tests -q`）。
 - [ ] 能跑实时链路：`docker compose --profile realtime up -d` → 提交 `window.sql` → 启动消费者 → `gen_10s_stream.py --slots 69-70 --only vehicle,power,pile`（或先用 `--limit-ticks 1` 发桩侧）→ 查 `/api/v1/realtime/overview`。
 - [ ] 如需改数仓 SQL：知道 `hive_bootstrap.py` 的执行方式、Tez counters/`dim_slot`/`substr` 三处坑，改完用 `cpw_app_pyref` 对账流程验证 0 diff。
 - [ ] 知道 `forecast_read` 是 C 的接口，B 侧不实现；C 的 Agent 通过 `LocalDataSourcePorts` 调 `select`/`grid_get`/`street_scan`/`realtime_read`。
@@ -448,7 +452,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 3. **partial 主题减量**：把 `CUMULATE` 输出频次降低（如 60s step）或改成只在 API 层从 final 聚合 provisional，减少 Kafka 流量与消费者内存。
 4. **Hive 结果完全替代 Python ETL 的 ADS**：目前 MySQL `ads_*` 可由 Spark 覆盖，但 `dws_panel` 的 MySQL 表仍由 Python ETL 写入；若要统一，可再增加 `dws_panel` 的 Spark 回写（需处理 3,360,000 行写入耗时）。
 5. **LLM/预测集成**：`FORECAST_MODE=placeholder`、`LLM_ENABLED=false` 是 C 侧配置；B 侧无需改动，但 health 会如实显示 `llm mock`。
-6. **`cpw-alert` 主题（已完成 2026-12-27）**：消费者在 final 窗口重算告警后发布 `created/updated/deleted` 事件；API ack/规则修改仍只写 MySQL，如后续需要可复用发布逻辑。
+6. **`cpw-alert` 主题（已完成 2026-12-27，ADR-16 扩展）**：消费者在 final 窗口重算后发布 `created/updated/deleted`；API ack 发布 `acknowledged`、PUT rules 发布 `rule_updated`（并重算受影响窗口），API 发布失败只记日志。
 
 ---
 

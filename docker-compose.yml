@@ -49,6 +49,19 @@ services:
       retries: 10
       start_period: 20s
 
+  # One-shot topic bootstrap: creates missing topics and aligns partition counts with the
+  # reference layout (cpw-vehicle/power/window-agg=6, cpw-alert=3, others=1). Safe to re-run.
+  kafka-init:
+    profiles: ["realtime", "all"]
+    image: apache/kafka:4.1.0
+    depends_on:
+      broker:
+        condition: service_healthy
+    volumes:
+      - ./infra/realtime/init_kafka_topics.sh:/opt/kafka-init/init_kafka_topics.sh:ro
+    entrypoint: ["bash", "/opt/kafka-init/init_kafka_topics.sh"]
+    restart: "no"
+
   jobmanager:
     profiles: ["realtime", "all"]
     image: flink:1.20.5-scala_2.12-java17

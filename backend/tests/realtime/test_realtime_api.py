@@ -6,6 +6,7 @@ import sys
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[3]
 for _p in (str(_ROOT), str(_ROOT / "backend")):
@@ -32,12 +33,16 @@ def _ready() -> bool:
 class RealtimeApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        # Do not publish test ack/rule events to the real cpw-alert topic; capture them instead.
+        cls._publish_patch = patch("app.api.v1.realtime.publish_api_events")
+        cls.publish_mock = cls._publish_patch.start()
         cls._ctx = TestClient(create_app())
         cls.client = cls._ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._ctx.__exit__(None, None, None)
+        cls._publish_patch.stop()
 
     def _get(self, path: str, params: dict | None = None):
         r = self.client.get(path, params=params)
@@ -152,6 +157,12 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertEqual(r1.status_code, 200, r1.text)
         self.assertEqual(r1.json()["data"]["state"], "acknowledged")
         self.assertEqual(r1.json()["data"]["acknowledged_by"], "tester")
+        ack_events = [
+            ev for call in self.publish_mock.call_args_list for ev in call.args[0]
+            if ev.get("event") == "acknowledged" and ev.get("alert_id") == aid
+        ]
+        self.assertEqual(len(ack_events), 1)
+        self.assertEqual(ack_events[0]["acknowledged_by"], "tester")
         r2 = self.client.post(f"/api/v1/realtime/alerts/{aid}/ack", json={"acknowledged_by": "tester2"})
         self.assertEqual(r2.status_code, 200, r2.text)
         self.assertEqual(r2.json()["data"]["state"], "acknowledged")

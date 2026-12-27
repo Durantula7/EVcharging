@@ -25,6 +25,35 @@ PILE_TYPES = ["v2g_30", "v2g_60", "v2g_120", "v2g_inf", "ac", "dc_30", "dc_60", 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def sentinel_payload(stream, sentinel_ts):
+    """Control event broadcast at replay end: advances the watermark, never aggregated."""
+    if stream == "vehicle":
+        return json.dumps({
+            "event_ts": sentinel_ts, "grid_id": "__sentinel__",
+            "vehicle_type": "__control__", "num_vehicle": 0.0, "num_vehicle_c": 0.0,
+            "avg_soc": 0.0, "is_control": True,
+        }, separators=(",", ":")).encode("utf-8")
+    return json.dumps({
+        "event_ts": sentinel_ts, "grid_id": "__sentinel__",
+        "charge_load": 0.0, "station_load": 0.0, "pv_gen": 0.0, "is_control": True,
+    }, separators=(",", ":")).encode("utf-8")
+
+
+def broadcast_sentinels(send_part, flush, topic_partitions, topics, sentinel_ts, grace_ms=31000):
+    """Send one is_control event to every partition of each topic (Flink min-watermark needs all)."""
+    sentinels = 0
+    for stream, topic in topics:
+        payload = sentinel_payload(stream, sentinel_ts)
+        parts = topic_partitions(topic)
+        for p in parts:
+            send_part(topic, p, "__sentinel__", payload)
+            sentinels += 1
+        print("sentinel -> %s partitions=%s event_ts=%d (last window end + %dms)" % (
+            topic, parts, sentinel_ts, int(grace_ms)), flush=True)
+    flush()
+    return sentinels
+
+
 def parse_slots(s):
     s = s.strip()
     if s.lower() == "all":
@@ -302,27 +331,14 @@ def main():
             # broadcast to every partition so Flink's min-watermark advances and closes the last
             # window. Flink SQL filters is_control=true before window aggregation (never counted).
             sentinel_ts = max_window_end_ms + max(0, int(a.sentinel_grace_ms))
-            for sname, topic in (("vehicle", a.topic_vehicle), ("power", a.topic_power)):
-                if sname not in only:
-                    continue
-                if sname == "vehicle":
-                    spayload = {
-                        "event_ts": sentinel_ts, "grid_id": "__sentinel__",
-                        "vehicle_type": "__control__", "num_vehicle": 0.0, "num_vehicle_c": 0.0,
-                        "avg_soc": 0.0, "is_control": True,
-                    }
-                else:
-                    spayload = {
-                        "event_ts": sentinel_ts, "grid_id": "__sentinel__",
-                        "charge_load": 0.0, "station_load": 0.0, "pv_gen": 0.0, "is_control": True,
-                    }
-                sval = json.dumps(spayload, separators=(",", ":")).encode("utf-8")
-                parts = topic_partitions(topic)
-                for p in parts:
-                    send_part(topic, p, "__sentinel__", sval)
-                    sentinels += 1
-                print("sentinel -> %s partitions=%s event_ts=%d (last window end + %dms)" % (
-                    topic, parts, sentinel_ts, int(a.sentinel_grace_ms)), flush=True)
+            sentinel_topics = [
+                (sname, topic)
+                for sname, topic in (("vehicle", a.topic_vehicle), ("power", a.topic_power))
+                if sname in only
+            ]
+            sentinels = broadcast_sentinels(
+                send_part, flush, topic_partitions, sentinel_topics, sentinel_ts, a.sentinel_grace_ms
+            )
         if hb_enabled:
             try:
                 hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(time.time() * 1000)).encode("utf-8")

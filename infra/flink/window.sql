@@ -27,6 +27,7 @@ CREATE TABLE cpw_vehicle_10s (
   'properties.bootstrap.servers' = 'broker:19092',
   'properties.group.id' = 'cpw-10s-vehicle',
   'scan.startup.mode' = 'latest-offset',
+  'scan.topic-partition-discovery.interval' = '30 s',
   'format' = 'json',
   'json.ignore-parse-errors' = 'true'
 );
@@ -52,6 +53,7 @@ CREATE TABLE cpw_power_10s (
   'properties.bootstrap.servers' = 'broker:19092',
   'properties.group.id' = 'cpw-10s-power',
   'scan.startup.mode' = 'latest-offset',
+  'scan.topic-partition-discovery.interval' = '30 s',
   'format' = 'json',
   'json.ignore-parse-errors' = 'true'
 );

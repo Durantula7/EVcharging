@@ -77,6 +77,8 @@ python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --b
 - `cpw-vehicle`、`cpw-power`：进入 15 分钟滚动窗口（`TUMBLE`，事件时间 + 30 s 水位线）——`charge_load = AVG(10 秒采样)`（kW），`veh = SUM(num_vehicle)`，`chg_veh = SUM(num_vehicle_c)`；参考 `flink_10s_aggregation.sql`；
 - `cpw-pile`：15 分钟窗口内按 `grid_id, pile_type` 取窗口末值或均值（`pile_total / pile_occupied / pile_free / pile_power`），用于桩型结构与桩状态展示，不参与三条告警规则；
 - 聚合结果写入 `rt_grid_15min` / `rt_alert`，与离线时间汇总（DWD 步骤 02 的 AVG / SUM）同一口径；
+- Kafka 分区（对齐任务书参考图）：`cpw-vehicle` / `cpw-power` / `cpw-window-agg` = 6，`cpw-alert` = 3，`cpw-pile` / `cpw-window-partial` / `cpw-heartbeat` = 1；由 `infra/realtime/init_kafka_topics.sh`（compose `kafka-init` 服务，`..\start.ps1 -WithRealtime` 会自动同步执行）幂等创建/扩容，Kafka 不支持缩分区；
+- `cpw-alert` 事件：消费者在 final 窗口重算告警后发 `created/updated/deleted`（`updated` 仅实际变化才发）；API 的 `POST /api/v1/realtime/alerts/{alert_id}/ack` 发 `acknowledged`、`PUT /api/v1/realtime/rules/{rule_id}` 发 `rule_updated` 并重算受影响窗口；key 分别为 `alert_id` / `rule_id`，发布失败只记日志不影响 MySQL 与 HTTP 响应；
 - 回放结束时（默认，`--no-sentinel` 可关）向 `cpw-vehicle` / `cpw-power` 的**每个分区**发送 `is_control=true` 的哨兵事件：`event_ts = 最后选中窗口结束 + 31000ms`，只推进水位线、关闭最后一个 final 窗口，不进 AVG/SUM；Flink `window.sql` 用 `is_control` 过滤哨兵。
 
 ## 与 01-数据 的关系

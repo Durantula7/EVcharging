@@ -16,7 +16,8 @@
 
 .EXAMPLE
     .\start.ps1 -WithRealtime
-    同时启动 Kafka + Flink 实时栈（--profile realtime），并自动提交 window.sql、拉起实时消费者
+    同时启动 Kafka + Flink 实时栈（--profile realtime），自动创建/扩齐 Kafka topic 分区
+    （cpw-vehicle/power/window-agg=6，cpw-alert=3），再提交 window.sql、拉起实时消费者
     （消费组 cpw-live，--offset-reset latest）和真实节拍回放生成器（默认 slots 71-96，vehicle,power,pile）。
     可用 -RealtimeSlots / -RealtimeOnly / -RealtimeGroup 调整；-Stop 会一并停止这些进程。
 
@@ -273,6 +274,30 @@ if (-not $SkipDocker) {
             exit 1
         }
         Write-Ok "evcharging-mysql 已就绪 (127.0.0.1:$MysqlPort)"
+
+        if ($WithRealtime) {
+            Write-Host "  等待 evcharging-broker 就绪并对齐 Kafka topic 分区..." -ForegroundColor Gray
+            $brokerHealthy = $false
+            for ($i = 0; $i -lt 30; $i++) {
+                $brokerStatus = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" evcharging-broker 2>$null)
+                if ($brokerStatus -eq "healthy") {
+                    $brokerHealthy = $true
+                    break
+                }
+                Start-Sleep -Seconds 2
+            }
+            if ($brokerHealthy) {
+                & docker compose --profile realtime run --rm -T --no-deps kafka-init 2>&1 |
+                    ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Ok "Kafka topics 已对齐（cpw-vehicle/power/window-agg=6 分区，cpw-alert=3 分区）"
+                } else {
+                    Write-WarnMsg "Kafka topic 初始化返回码 $LASTEXITCODE，将按现有分区继续"
+                }
+            } else {
+                Write-WarnMsg "evcharging-broker 未在 60 秒内就绪，跳过 topic 分区初始化"
+            }
+        }
 
         if ($CheckDb) {
             Write-Host "  正在运行只读探针 (app.agents.hive.probe)..." -ForegroundColor Gray

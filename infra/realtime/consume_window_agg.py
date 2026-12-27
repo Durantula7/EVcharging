@@ -68,7 +68,7 @@ def main() -> None:
     args = ap.parse_args()
 
     try:
-        from confluent_kafka import Consumer, Producer, KafkaError
+        from confluent_kafka import Consumer, KafkaError
     except Exception as exc:  # noqa: BLE001
         raise SystemExit("需要 confluent-kafka：pip install confluent-kafka") from exc
 
@@ -89,27 +89,13 @@ def main() -> None:
         "broker.address.family": "v4",
     })
     consumer.subscribe(topics)
-    alert_producer = None
+    alert_publisher = None
     publish_alerts = None
     if not args.no_alert_produce:
-        alert_producer = Producer({
-            "bootstrap.servers": args.bootstrap,
-            "linger.ms": 20,
-            "compression.type": "lz4",
-            "broker.address.family": "v4",
-        })
+        from app.services.realtime.alert_publisher import AlertPublisher
 
-        def publish_alerts(events):
-            for ev in events:
-                alert_producer.produce(
-                    args.alert_topic,
-                    key=str(ev.get("alert_id") or "").encode("utf-8"),
-                    value=json.dumps(ev, ensure_ascii=False, default=str).encode("utf-8"),
-                )
-                alert_producer.poll(0)
-            remaining = alert_producer.flush(10)
-            if remaining:
-                print(f"[consumer] alert topic flush timeout remaining={remaining}", flush=True)
+        alert_publisher = AlertPublisher(args.bootstrap, args.alert_topic, flush_timeout=10.0)
+        publish_alerts = alert_publisher.publish
 
     service = RealtimeService(alert_sink=publish_alerts)
     print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}"
@@ -269,8 +255,8 @@ def main() -> None:
         print("[consumer] stopping...", flush=True)
     finally:
         consumer.close()
-        if alert_producer is not None:
-            alert_producer.flush(10)
+        if alert_publisher is not None:
+            alert_publisher.close()
 
 
 if __name__ == "__main__":

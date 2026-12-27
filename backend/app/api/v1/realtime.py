@@ -17,8 +17,14 @@ from app.schemas.common import (
     shanghai_now_iso,
 )
 from app.services.realtime import RealtimeService
+from app.services.realtime.alert_publisher import publish_api_events
 
 router = APIRouter(prefix="/realtime", tags=["realtime"])
+
+
+def _write_service() -> RealtimeService:
+    """RealtimeService for API writes: ack/rules publish their events to cpw-alert (best-effort)."""
+    return RealtimeService(alert_sink=publish_api_events)
 
 
 def _run(fn: Callable[[], Any]) -> Any:
@@ -127,7 +133,7 @@ def get_realtime_alerts(
 
 @router.post("/alerts/{alert_id}/ack")
 def ack_realtime_alert(request: Request, alert_id: str, payload: AlertAckRequest) -> ApiResponse[Any]:
-    data = _run(lambda: RealtimeService().ack_alert(alert_id, payload.acknowledged_by))
+    data = _run(lambda: _write_service().ack_alert(alert_id, payload.acknowledged_by))
     return _wrap(request, data, "kafka-flink.rt_alert")
 
 
@@ -145,5 +151,5 @@ def update_realtime_rule(
     date: str | None = Query(default=None),
     slot: int | None = Query(default=None, ge=1, le=96),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: RealtimeService().update_rule(rule_id, payload.threshold, payload.enabled, date, slot))
+    data = _run(lambda: _write_service().update_rule(rule_id, payload.threshold, payload.enabled, date, slot))
     return _wrap(request, data, "mysql.rt_rule_config", mode="real")

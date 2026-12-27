@@ -118,7 +118,7 @@
 - **背景**：对齐任务书 4.2 与参考图，此前有 3 项差距：告警只写 MySQL `rt_alert` 未发布到 `cpw-alert`；Flink 未配置 checkpoint/自动重启；回放生成器结束时不发控制哨兵导致最后一个窗口停在 provisional。另外 `cpw-vehicle`/`cpw-power` 作业用 `earliest-offset`，新作业重启会重放全部历史 Kafka 积压。
 - **cpw-alert**：
   - `RealtimeService.recompute_alerts` 在每条 `created/updated/deleted` 告警变更时生成事件（`event, alert_id, rule_id, level, state, grid_id, district, street, window_start, window_end, value, threshold, unit, title, message, published_at`），通过可选的 `alert_sink` 回调交给消费者；`process_window_rows` 返回的 `alerts` 统计新增 `alert_events`。
-  - `consume_window_agg.py` 新增 `--alert-topic`（默认 `cpw-alert`）与 `--no-alert-produce`，用 confluent-kafka Producer（linger 20ms、lz4、key=`alert_id`）发布并在每次重算后 flush 10s；发布失败只记日志不影响落库与 offset 提交。API 的 `ack`/规则修改仍只写 MySQL `rt_alert`。
+  - `consume_window_agg.py` 新增 `--alert-topic`（默认 `cpw-alert`）与 `--no-alert-produce`，用 confluent-kafka Producer（linger 20ms、lz4、key=`alert_id`）发布并在每次重算后 flush 10s；发布失败只记日志不影响落库与 offset 提交（API 的 `ack`/规则修改当时仍只写 MySQL，已由 ADR-16 补齐发布）。
 - **checkpoint / restart**：
   - `docker-compose.yml` 的 `FLINK_PROPERTIES`（jobmanager 与 taskmanager）增加：`execution.checkpointing.interval: 10 s`、`mode: EXACTLY_ONCE`、`min-pause: 5 s`、`timeout: 60 s`、`num-retained: 3`、`state.backend.type: hashmap`、`state.checkpoints.dir: file:///opt/flink/checkpoints`、`restart-strategy.type: fixed-delay`（attempts 10、delay 10 s）。
   - Flink 容器进程以 `flink` 用户运行；命名卷根目录为 root 不可写，改用 host bind `./tmp/flink-checkpoints:/opt/flink/checkpoints`（`start.ps1 -WithRealtime` 会先创建目录）；实测提交后 10 秒产出 `chk-1` 于 `file:/opt/flink/checkpoints/<jid>/chk-1`，`state_backend=hashmap`。
@@ -129,4 +129,31 @@
   - 新 `window.sql` 提交成功（Job RUNNING，1/2 slots），10s 间隔 checkpoint `chk-1..4` 完成，`tmp/flink-checkpoints/<jid>/chk-1/_metadata` 存在。
   - 哨兵关窗：请求 `gen_10s_stream.py --slots 80 --only vehicle,power --limit-ticks 1 --rate 50000` 仅发 9,089 条业务事件 + 2 条哨兵（event_ts=最后窗口结束+31s）；Flink 自动把 19:45–20:00 关成 final，`cpw-window-agg` 增 9,089 行；消费者写 `rt_grid_15min` 5,000 行（partial 19:45 被清理）、`rt_alert` 897 条（896 R-OVERLOAD + 1 R-MISSING），`cpw-alert` 同步收到 897 条 `created` 事件（offset 0→897）；`rt_grid_15min`/`rt_grid_15min_partial`/`rt_alert` 中 `__sentinel__` 均为 0 行。
   - 测试后清理 19:45 测试窗口与旧消费组，从 slot 79（19:30）恢复 `--realtime` 回放；`pytest tests backend/tests -q` 92 passed。
-- **未改**：Kafka topic 分区数仍为本地单分区（参考图 6/6/6/3 是分布式部署参考；`cpw-alert` 3 分区可在多节点部署时扩分区）；API ack/规则修改不重发 cpw-alert，如需统一可复用 `RealtimeService.alert_sink`。
+- **当时未改、后由 ADR-16 补齐**：Kafka topic 分区数对齐参考图（`cpw-vehicle/power/window-agg`=6、`cpw-alert`=3）；API ack/规则修改也发布到 `cpw-alert`。
+
+## ADR-16：Kafka 分区对齐参考图 + API ack/规则修改发布 cpw-alert（B）
+
+- **背景**：ADR-15 遗留两项与参考图/任务书不完全一致：本地 topic 仍 1 分区（参考图 `cpw-vehicle`/`cpw-power`/`cpw-window-agg` 6 分区、`cpw-alert` 3 分区）；API 的告警确认和规则修改只写 MySQL，`cpw-alert` 订阅者看不到人工确认/规则变更。
+- **分区对齐**：
+  - 新增 `infra/realtime/init_kafka_topics.sh`（bash，容器内以 `broker:19092` 运行）：按 `cpw-vehicle:6 cpw-power:6 cpw-window-agg:6 cpw-alert:3 cpw-pile:1 cpw-window-partial:1 cpw-heartbeat:1` 创建缺失 topic；对已存在且分区不足的 topic 调用 `kafka-topics.sh --alter --partitions`（Kafka 不支持缩分区，超出的保持不变）；幂等，可重复执行。
+  - `docker-compose.yml` 新增一次性 `kafka-init` 服务（`profiles: realtime/all`，`depends_on broker: service_healthy`，只读挂载脚本，`restart: "no"`）；`start.ps1 -WithRealtime` 在 MySQL 就绪后等待 `evcharging-broker` healthy，并同步执行 `docker compose --profile realtime run --rm -T --no-deps kafka-init`，保证 Flink 提交/生成器启动前分区已到位。
+  - `infra/flink/window.sql` 两个 Kafka source 增加 `scan.topic-partition-discovery.interval=30 s`；Flink Kafka connector 3.3.0 基于 FLIP-288 默认开启动态分区发现，且运行中后发现的 topic/partition 以 `earliest` 读取（实测 JM 日志 `Discovered new partitions: [cpw-vehicle-1..5]` / `[cpw-power-1..5]`，`StartingOffset: -2` 即 earliest），因此对运行中的作业在线扩分区不丢消息。
+  - 消费者在 `--offset-reset latest` 下对新增分区的首次消费从 latest 开始：已有消费组在线扩容时需重启消费者，让它在 Flink sink 写入新分区前完成分区分配（新分区 end offset=0 时从 0 开始）；本次实测停旧消费者→`kafka-init` 扩容→启动新消费者，新分区随后从 offset 0 正常消费，group lag=0。
+  - `kafka-init` 只作用于 7 个业务 topic，不影响 `__consumer_offsets` 等内部 topic。
+- **API 写入发布 `cpw-alert`**：
+  - 新增 `backend/app/services/realtime/alert_publisher.py`：`AlertPublisher(bootstrap_servers, topic, flush_timeout)` 封装 confluent-kafka Producer（`linger.ms=20`、`lz4`、`queue.buffering.max.messages=200000`，线程锁串行化、`BufferError` 时 `poll(0.1)` 重试、`flush` 后报告超时/投递失败）；`publish(events)` 以 `alert_id`（无则 `rule_id`）为 key，同一告警的事件落在同一分区。
+  - 消费者 `consume_window_agg.py` 改用 `AlertPublisher(args.bootstrap, args.alert_topic, flush_timeout=10)`，删除重复 Producer 代码；`--no-alert-produce` 保留。
+  - `RealtimeService`：抽出 `_build_alert_event(...)`；`ack_alert` 仅在状态真正从非 acknowledged 变为 acknowledged 时更新 MySQL 并发布 `acknowledged`（`acknowledged_by`、`acknowledged_at`，key=`alert_id`）；幂等重复 ack 不重复发；`update_rule` 在阈值/开关实际变化时发布 `rule_updated`（`previous_threshold`、`previous_enabled`、`level`、`unit`、`comparison`、受影响窗口，key=`rule_id`），随后重算受影响 final 窗口；`recompute_alerts` 改为只有字段实际变化才 `UPDATE`+发 `updated`（`value`/`threshold` 用 1e-12 容差），避免规则重算刷屏；发布统一走 `_emit_events`，异常只打印不影响 MySQL。
+  - `backend/app/api/v1/realtime.py`：ack / rules 端点用 `_write_service()` 注入 `publish_api_events`（懒加载进程级 `AlertPublisher`，`KAFKA_TOPIC_ALERT`、`REALTIME_ALERT_PUBLISH_ENABLED`、`REALTIME_ALERT_FLUSH_TIMEOUT_SEC=2.0`）。测试中通过 mock 捕获发布事件，不污染真实 topic。
+- **事件 schema 补充**：
+  - `created` / `updated` / `deleted`（窗口告警重算）：原字段不变，`updated` 仅实际变化时产生。
+  - `acknowledged`：`event=acknowledged, alert_id, rule_id, level, state=acknowledged, grid_id, district, street, window_start, window_end, value, threshold, unit, title, message, acknowledged_by, acknowledged_at, published_at`。
+  - `rule_updated`：`event=rule_updated, rule_id, level, enabled, threshold, previous_enabled, previous_threshold, unit, comparison, window_start, window_end, published_at`（无 final 窗口时窗口字段为 null）。
+- **验证**（2026-12-27）：
+  - `kafka-init`：`cpw-vehicle/power/window-agg increased partitions 1 -> 6`、`cpw-alert 1 -> 3`，其余 3 个 topic 保持 1；重跑幂等（`kafka-init` 服务已并入 compose）。
+  - 运行中作业：JM 14:10:34 日志 `Discovered new partitions: [cpw-vehicle-1..5]` / `[cpw-power-1..5]`，`StartingOffset: -2`（earliest）；旧作业按默认 5 分钟周期发现（新 `window.sql` 改为 30s，下次提交生效）。之后 `cpw-vehicle`/`cpw-power` 各 6 分区均持续写入（分区 1..5 每分区约 5 万+/时段），`cpw-window-agg` 聚合结果也分布到 6 分区。
+  - 6 分区关窗：slot 81（20:00–20:15）经 6 分区 `cpw-window-agg` 输出 9,901 行（p0 +2,940 / p1 1,093 / p2 1,671 / p3 2,021 / p4 921 / p5 1,255 = 网侧 4,940 + 车侧 4,961），`rt_grid_15min` 20:00 共 5,000 行（桩侧 4,862 网格合计 54,227），`rt_alert` 新增 1,006 条；`cpw-alert` 3 分区增量 p0 +349 / p1 333 / p2 324 = 1,006，与告警条数一致；`cpw-live` 9 个分区 offset 全部追平（lag=0）。
+  - 哨兵多分区：`broadcast_sentinels` 在 6 分区临时 topic 上发送 2 流 × 6 分区 = 12 条，按分区消费每个分区均收到 vehicle/power 两条 `is_control=true`、`event_ts=...`、`grid_id=__sentinel__`（临时 topic 已删除）。
+  - API 发布：`POST /api/v1/realtime/alerts/R-OVERLOAD:202609071945:100_134/ack`（`acknowledged_by=ops-verify`）HTTP 200 → `cpw-alert` p0 offset 2737 新增 1 条 `acknowledged`（key=alert_id，window 19:45–20:00，含 `acknowledged_at`）；`PUT /api/v1/realtime/rules/R-UTIL-LOW` 0.0143→0.015→0.0143（enabled=false）两次均 HTTP 200，分别产生 1 条 `rule_updated`（p0 offset 2738/2739，previous_threshold 0.0143/0.015，threshold 0.015/0.0143，window 19:45–20:00），重算未产生多余告警事件（`updated` 仅在字段实际变化时发布），规则已恢复原值。
+  - 测试：新增 `backend/tests/realtime/test_realtime_alert_events.py`（ack 事件字段/幂等/404/发布异常不影响 MySQL、`rule_updated` 仅变更时发、p0 固定），`test_realtime_api.py` 对 API 发布器打桩并断言 `acknowledged` 事件；`pytest tests backend/tests -q` → 95 passed（根 9 + 后端 86）。
+- **限制/约定**：API 发布与消费者一样是 best-effort（Kafka 不可用/超时只记日志，HTTP 仍 200/MySQL 为准）；`cpw-alert` 分区数扩容后，同一 `rule_id`/`alert_id` 的旧消息仍在旧分区，新事件按新分区数哈希；`REALTIME_ALERT_PUBLISH_ENABLED=false` 可完全关闭 API 发布（窗口告警仍由消费者发布）。
