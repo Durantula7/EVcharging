@@ -3,12 +3,13 @@
 """Reset realtime replay state before a fresh 2026-09-07 00:00 replay.
 
 Run from the repo root (used automatically by ``start.ps1 -WithRealtime``):
-    .\\.venv\\Scripts\\python.exe -B infra\\realtime\\reset_realtime.py [--keep-rules]
+    .\\.venv\\Scripts\\python.exe -B infra\\realtime\\reset_realtime.py [--reset-rules]
 
 What it clears (MySQL ``cpw_app`` realtime state only; historical/offline tables are untouched):
   - rt_grid_15min, rt_grid_15min_partial, rt_pile_15min, rt_alert, rt_stream_state
-  - rt_rule_config is restored to the v1.2 seed defaults unless ``--keep-rules`` is given
-    (R-OVERLOAD 5%, R-CITY-PEAK 230000 kW, R-MISSING 5%, R-UTIL-LOW 1.43% disabled)
+  - rt_rule_config is PRESERVED by default because p1 thresholds are user-adjustable dashboard
+    configuration, not replay progress. Pass ``--reset-rules`` to restore the v1.2 seed defaults
+    (R-OVERLOAD 5%, R-CITY-PEAK 230000 kW, R-MISSING 5%, R-UTIL-LOW 1.43% disabled).
 
 Kafka topics and Flink checkpoints are intentionally NOT handled here: the caller cancels the
 old Flink job and rotates/deletes the consumer group so new readers start from latest offsets.
@@ -45,15 +46,15 @@ RULE_DEFAULTS: tuple[tuple[str, float, str, str, int, int], ...] = (
 )
 
 
-def reset_realtime_state(repo: Any, *, keep_rules: bool = False) -> dict[str, Any]:
-    """Delete realtime run state and restore default rules; returns before/after row counts."""
+def reset_realtime_state(repo: Any, *, reset_rules: bool = False) -> dict[str, Any]:
+    """Delete realtime run state (rules preserved unless reset_rules); returns before/after counts."""
     before = {
         t: int((repo.fetch_one(f"SELECT COUNT(*) AS n FROM {t}") or {"n": 0})["n"])
         for t in RESET_TABLES
     }
     for t in RESET_TABLES:
         repo.execute(f"DELETE FROM {t}")
-    if not keep_rules:
+    if reset_rules:
         for rule_id, threshold, unit, level, enabled, adjustable in RULE_DEFAULTS:
             repo.execute(
                 "INSERT INTO rt_rule_config"
@@ -71,19 +72,22 @@ def reset_realtime_state(repo: Any, *, keep_rules: bool = False) -> dict[str, An
     rules = repo.fetch_all(
         "SELECT rule_id, threshold, enabled FROM rt_rule_config ORDER BY rule_id"
     )
-    return {"deleted": before, "remaining": after, "keep_rules": keep_rules, "rules": rules}
+    return {"deleted": before, "remaining": after, "reset_rules": reset_rules, "rules": rules}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--keep-rules", action="store_true", help="保留当前 rt_rule_config（默认恢复种子阈值/开关）")
+    ap.add_argument(
+        "--reset-rules", action="store_true",
+        help="同时把 rt_rule_config 恢复为种子默认值（默认保留大屏调整过的 p1 阈值与开关）",
+    )
     args = ap.parse_args()
 
     from app.data_sources.mysql_repo import MySQLRepository
 
     repo = MySQLRepository(readonly=False)
     try:
-        summary = reset_realtime_state(repo, keep_rules=args.keep_rules)
+        summary = reset_realtime_state(repo, reset_rules=args.reset_rules)
     finally:
         repo.close()
     summary["rules"] = [

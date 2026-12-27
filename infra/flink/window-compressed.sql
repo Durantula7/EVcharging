@@ -1,19 +1,20 @@
 -- ============================================================================
 -- Flink 1.20 SQL 实时窗口作业 · 压缩回放档（挂载路径：/opt/flink/sql/window-compressed.sql）
 -- 由 window.sql 派生：仅把两个 CUMULATE 的 partial 步长从 30s 调为 5 分钟（300s），
--- 水位线（30s）、TUMBLE 逻辑、sink topic 与 window.sql 完全一致（tests 会校验两份 SQL 的非注释行一致）。
--- 使用场景：start.ps1 -WithRealtime（默认 10 秒/时段压缩演示）；真实 1x 节拍仍使用 window.sql。
+-- 水位线（30s）、TUMBLE 逻辑、sink schema/topic 与 window.sql 完全一致（tests 校验非注释行一致）。
+-- 使用场景：显式开启压缩演示（start.ps1 -WithRealtime -RealtimeSlotSeconds 10）；默认契约档仍用 window.sql。
 -- ============================================================================
--- 归属：Role B（依据《开发与协作指南.md》§6.2）
 -- 说明：
 --   1. 容器内 Kafka 地址使用 broker:19092（宿主机生成器使用 localhost:9092）
 --   2. 车侧与网侧独立做 15 分钟滚动窗口聚合，避免 INNER JOIN 丢掉单侧有效网格
 --   3. 正式运行前需挂载与 Flink 1.20 匹配的 flink-sql-connector-kafka JAR（不入库）
 --   4. 回放结束的哨兵事件（is_control=true）只推进水位线，进入窗口前被过滤，不参与聚合
 --   5. 新提交作业从 latest-offset 起消费（作业先于生成器启动）；故障重启用 checkpoint 恢复位点
+--   6. 不设置 table.exec.source.idle-timeout：6 个分区每个节拍都会收到 keyed 网格消息，
+--      让水位线等待全部分区（min watermark）才能避免压缩/加速回放时把晚到的车侧节拍当迟到丢弃
+--   7. charge_ratio = chg_veh / veh（车侧输出；veh=0 时 NULL），网侧行为 NULL
 -- ============================================================================
 SET 'table.local-time-zone' = 'Asia/Shanghai';
-SET 'table.exec.source.idle-timeout' = '5 s';
 
 CREATE TABLE cpw_vehicle_10s (
   event_ts       BIGINT,
@@ -74,7 +75,8 @@ CREATE TABLE cpw_window_agg_sink (
   grid_id       STRING,
   charge_load   DOUBLE,
   veh           DOUBLE,
-  chg_veh       DOUBLE
+  chg_veh       DOUBLE,
+  charge_ratio  DOUBLE
 ) WITH (
   'connector' = 'kafka',
   'topic' = 'cpw-window-agg',
@@ -82,7 +84,7 @@ CREATE TABLE cpw_window_agg_sink (
   'format' = 'json'
 );
 
--- Provisional side output (compressed replay): CUMULATE emits cumulative partial aggregates every 5 minutes (300s)
+-- Provisional side output (compressed replay): CUMULATE emits cumulative partial aggregates every 5 minutes
 -- inside the current 15-minute window (window_end < window_start + 15min).
 -- Only completed TUMBLE windows go to cpw-window-agg (final alerts/compare);
 -- partial rows go to cpw-window-partial (phase=provisional, no final missing judgment).
@@ -93,7 +95,8 @@ CREATE TABLE cpw_window_partial_sink (
   grid_id       STRING,
   charge_load   DOUBLE,
   veh           DOUBLE,
-  chg_veh       DOUBLE
+  chg_veh       DOUBLE,
+  charge_ratio  DOUBLE
 ) WITH (
   'connector' = 'kafka',
   'topic' = 'cpw-window-partial',
@@ -112,7 +115,8 @@ SELECT
   grid_id,
   AVG(charge_load) AS charge_load,
   CAST(NULL AS DOUBLE) AS veh,
-  CAST(NULL AS DOUBLE) AS chg_veh
+  CAST(NULL AS DOUBLE) AS chg_veh,
+  CAST(NULL AS DOUBLE) AS charge_ratio
 FROM TABLE(TUMBLE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
 GROUP BY window_start, window_end, grid_id;
 
@@ -124,7 +128,9 @@ SELECT
   grid_id,
   CAST(NULL AS DOUBLE) AS charge_load,
   SUM(num_vehicle) AS veh,
-  SUM(num_vehicle_c) AS chg_veh
+  SUM(num_vehicle_c) AS chg_veh,
+  CASE WHEN SUM(num_vehicle) > 0 THEN SUM(num_vehicle_c) / SUM(num_vehicle)
+       ELSE CAST(NULL AS DOUBLE) END AS charge_ratio
 FROM TABLE(TUMBLE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
 GROUP BY window_start, window_end, grid_id;
 
@@ -137,7 +143,8 @@ SELECT
   grid_id,
   AVG(charge_load) AS charge_load,
   CAST(NULL AS DOUBLE) AS veh,
-  CAST(NULL AS DOUBLE) AS chg_veh
+  CAST(NULL AS DOUBLE) AS chg_veh,
+  CAST(NULL AS DOUBLE) AS charge_ratio
 FROM TABLE(CUMULATE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '5' MINUTE, INTERVAL '15' MINUTE))
 WHERE window_end < window_start + INTERVAL '15' MINUTE
 GROUP BY window_start, window_end, grid_id;
@@ -150,7 +157,9 @@ SELECT
   grid_id,
   CAST(NULL AS DOUBLE) AS charge_load,
   SUM(num_vehicle) AS veh,
-  SUM(num_vehicle_c) AS chg_veh
+  SUM(num_vehicle_c) AS chg_veh,
+  CASE WHEN SUM(num_vehicle) > 0 THEN SUM(num_vehicle_c) / SUM(num_vehicle)
+       ELSE CAST(NULL AS DOUBLE) END AS charge_ratio
 FROM TABLE(CUMULATE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '5' MINUTE, INTERVAL '15' MINUTE))
 WHERE window_end < window_start + INTERVAL '15' MINUTE
 GROUP BY window_start, window_end, grid_id;

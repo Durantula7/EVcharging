@@ -7,9 +7,11 @@
 --   3. 正式运行前需挂载与 Flink 1.20 匹配的 flink-sql-connector-kafka JAR（不入库）
 --   4. 回放结束的哨兵事件（is_control=true）只推进水位线，进入窗口前被过滤，不参与聚合
 --   5. 新提交作业从 latest-offset 起消费（作业先于生成器启动）；故障重启用 checkpoint 恢复位点
+--   6. 不设置 table.exec.source.idle-timeout：6 个分区每个节拍都会收到 keyed 网格消息，
+--      让水位线等待全部分区（min watermark）才能避免压缩/加速回放时把晚到的车侧节拍当迟到丢弃
+--   7. charge_ratio = chg_veh / veh（车侧输出；veh=0 时 NULL），网侧行为 NULL
 -- ============================================================================
 SET 'table.local-time-zone' = 'Asia/Shanghai';
-SET 'table.exec.source.idle-timeout' = '5 s';
 
 CREATE TABLE cpw_vehicle_10s (
   event_ts       BIGINT,
@@ -70,7 +72,8 @@ CREATE TABLE cpw_window_agg_sink (
   grid_id       STRING,
   charge_load   DOUBLE,
   veh           DOUBLE,
-  chg_veh       DOUBLE
+  chg_veh       DOUBLE,
+  charge_ratio  DOUBLE
 ) WITH (
   'connector' = 'kafka',
   'topic' = 'cpw-window-agg',
@@ -89,7 +92,8 @@ CREATE TABLE cpw_window_partial_sink (
   grid_id       STRING,
   charge_load   DOUBLE,
   veh           DOUBLE,
-  chg_veh       DOUBLE
+  chg_veh       DOUBLE,
+  charge_ratio  DOUBLE
 ) WITH (
   'connector' = 'kafka',
   'topic' = 'cpw-window-partial',
@@ -108,7 +112,8 @@ SELECT
   grid_id,
   AVG(charge_load) AS charge_load,
   CAST(NULL AS DOUBLE) AS veh,
-  CAST(NULL AS DOUBLE) AS chg_veh
+  CAST(NULL AS DOUBLE) AS chg_veh,
+  CAST(NULL AS DOUBLE) AS charge_ratio
 FROM TABLE(TUMBLE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
 GROUP BY window_start, window_end, grid_id;
 
@@ -120,7 +125,9 @@ SELECT
   grid_id,
   CAST(NULL AS DOUBLE) AS charge_load,
   SUM(num_vehicle) AS veh,
-  SUM(num_vehicle_c) AS chg_veh
+  SUM(num_vehicle_c) AS chg_veh,
+  CASE WHEN SUM(num_vehicle) > 0 THEN SUM(num_vehicle_c) / SUM(num_vehicle)
+       ELSE CAST(NULL AS DOUBLE) END AS charge_ratio
 FROM TABLE(TUMBLE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
 GROUP BY window_start, window_end, grid_id;
 
@@ -133,7 +140,8 @@ SELECT
   grid_id,
   AVG(charge_load) AS charge_load,
   CAST(NULL AS DOUBLE) AS veh,
-  CAST(NULL AS DOUBLE) AS chg_veh
+  CAST(NULL AS DOUBLE) AS chg_veh,
+  CAST(NULL AS DOUBLE) AS charge_ratio
 FROM TABLE(CUMULATE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '30' SECOND, INTERVAL '15' MINUTE))
 WHERE window_end < window_start + INTERVAL '15' MINUTE
 GROUP BY window_start, window_end, grid_id;
@@ -146,7 +154,9 @@ SELECT
   grid_id,
   CAST(NULL AS DOUBLE) AS charge_load,
   SUM(num_vehicle) AS veh,
-  SUM(num_vehicle_c) AS chg_veh
+  SUM(num_vehicle_c) AS chg_veh,
+  CASE WHEN SUM(num_vehicle) > 0 THEN SUM(num_vehicle_c) / SUM(num_vehicle)
+       ELSE CAST(NULL AS DOUBLE) END AS charge_ratio
 FROM TABLE(CUMULATE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '30' SECOND, INTERVAL '15' MINUTE))
 WHERE window_end < window_start + INTERVAL '15' MINUTE
 GROUP BY window_start, window_end, grid_id;

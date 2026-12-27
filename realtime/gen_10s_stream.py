@@ -318,8 +318,11 @@ def main():
                 print("dt=%s vehicle duplicate rows skipped=%d" % (dt, dup_skipped), flush=True)
             for (slot, g), (nv, nc, socw) in agg.items():
                 soc = fmt(socw / nv, 4) if nv > 0 else "0.0"
+                # Keep 9 decimals per tick: 90 ticks × 5,000 grids at 6 decimals can drift ~0.03
+                # vehicles on the window SUM; 9 decimals keeps the final SUM exact to <0.001
+                # while matching offline dws_panel after final rounding ("均分后保留精度，最终汇总再舍入").
                 vehicle.setdefault(slot, []).append((g, '"grid_id":"%s","vehicle_type":"全部车型","num_vehicle":%s,"num_vehicle_c":%s,"avg_soc":%s}' % (
-                    g, fmt(nv / ticks), fmt(nc / ticks), soc)))
+                    g, fmt(nv / ticks, 9), fmt(nc / ticks, 9), soc)))
         if "pile" in only:
             p = resolve_ods_csv(a.data, "pile", dt, "charge_15min.csv")
             with open(p, encoding="utf-8-sig", newline="") as f:
@@ -378,9 +381,18 @@ def main():
                                 if wait > 0: wait_until(time.time() + wait)
                 if wall_tick > 0 and not a.dry_run:
                     tick_g += 1
+                    now = time.time()
                     if pace_t0 is None:
-                        pace_t0 = time.time()
-                    wait_until(pace_t0 + tick_g * wall_tick)
+                        pace_t0 = now
+                    target = pace_t0 + tick_g * wall_tick
+                    if target <= now:
+                        # Behind schedule (e.g. the first tick of a slot transmits the whole pile
+                        # snapshot): rebase instead of firing the remaining ticks back-to-back.
+                        # Bursty catch-up makes per-partition watermarks skew and can drop late
+                        # vehicle ticks as "late" once the business window closes.
+                        pace_t0 = now - tick_g * wall_tick
+                        target = now
+                    wait_until(target)
             if not a.dry_run:
                 flush()
                 send_heartbeat()

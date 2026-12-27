@@ -18,9 +18,11 @@
     .\start.ps1 -WithRealtime
     同时启动 Kafka + Flink 实时栈（--profile realtime），对齐 Kafka topic 分区与保留策略，
     并在新一轮回放前自动重置：取消旧 Flink 作业、清空 checkpoint、删除消费组、清空 MySQL rt_* 表
-    （规则恢复种子默认，-KeepRealtimeRules 可保留），再提交 window-compressed.sql、启动消费者与
-    压缩回放生成器：默认从 2026-09-07 00:00 起回放 slots 1-96，每时段 10 秒墙钟（×90，全天约 16 分钟）。
-    -RealtimeSlotSeconds 0 使用真实 1x 节拍（每 15 分钟业务时段=15 分钟墙钟，提交 window.sql）；
+    （rt_rule_config 默认保留大屏调整过的 p1 阈值/开关，-ResetRealtimeRules 才恢复种子默认）。
+    默认提交 window.sql、启动消费者与契约要求的真实 1x 节拍生成器：从 2026-09-07 00:00 起
+    回放 slots 1-96，每 10 秒一批、每 15 分钟 90 个节拍（全天约 24 小时，可用 -RealtimeSlots 收窄）。
+    快速演示可显式加速：-RealtimeSlotSeconds 10（每 15 分钟业务时段=10 秒墙钟，×90，全天约 16 分钟；
+    提交 window-compressed.sql，6 个事件节拍/时段；该档是演示扩展，契约验收请用默认 1x 真实节拍）。
     -ResumeReplay 续播不清空；-RealtimeSlots / -RealtimeOnly / -RealtimeGroup 可调整范围与数据侧。
     -Stop 会一并停止这些进程。
 
@@ -38,9 +40,9 @@ param(
     [switch]$SkipDocker,
     [switch]$WithRealtime,
     [string]$RealtimeSlots = "1-96",
-    [double]$RealtimeSlotSeconds = 10,
+    [double]$RealtimeSlotSeconds = 0,
     [switch]$ResumeReplay,
-    [switch]$KeepRealtimeRules,
+    [switch]$ResetRealtimeRules,
     [string]$RealtimeOnly = "vehicle,power,pile",
     [string]$RealtimeGroup = "cpw-live",
     [switch]$CheckDb,
@@ -498,7 +500,7 @@ if ($WithRealtime) {
                 Write-WarnMsg "消费组 $RealtimeGroup 删除失败（可能仍有旧成员），本轮改用新消费组 $RealtimeActiveGroup"
             }
             $resetArgs = @("-B", "infra\realtime\reset_realtime.py")
-            if ($KeepRealtimeRules) { $resetArgs += "--keep-rules" }
+            if ($ResetRealtimeRules) { $resetArgs += "--reset-rules" }
             Push-Location $RepoRoot
             try {
                 & $VenvPython @resetArgs
@@ -509,10 +511,10 @@ if ($WithRealtime) {
                 Write-ErrMsg "清空 rt_* 实时表失败，无法开始新一轮回放（请检查 MySQL 连接与权限）"
                 exit 1
             }
-            if ($KeepRealtimeRules) {
-                Write-Ok "rt_* 实时表已清空（规则配置保留）"
-            } else {
+            if ($ResetRealtimeRules) {
                 Write-Ok "rt_* 实时表已清空（rt_rule_config 恢复种子默认）"
+            } else {
+                Write-Ok "rt_* 实时表已清空（rt_rule_config 保留当前阈值/开关）"
             }
             Write-Host "  正在提交 Flink SQL: $flinkWindowSql ..." -ForegroundColor Gray
             if (Submit-FlinkWindowSql $flinkWindowSql) {

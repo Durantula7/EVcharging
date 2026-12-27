@@ -48,20 +48,30 @@ class RealtimeReplayAssetsTest(unittest.TestCase):
             self.assertIn("TABLE(TUMBLE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))", sql)
             self.assertIn("TABLE(TUMBLE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))", sql)
             self.assertEqual(sql.count("WATERMARK FOR rowtime AS rowtime - INTERVAL '30' SECOND"), 2)
+            # Watermark correctness: never exclude a partition via source idle-timeout.
+            self.assertNotIn("table.exec.source.idle-timeout", sql)
+            # Charging ratio is part of the §6.2 aggregation schema (vehicle rows; power rows NULL).
+            self.assertEqual(sql.count("charge_ratio  DOUBLE"), 2)
+            self.assertEqual(sql.count("AS charge_ratio"), 4)
+            # No double-counting of idle-timeout retries or incomplete tick batches is masked here.
 
     def test_compose_mounts_both_window_sql_files(self) -> None:
         compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("/opt/flink/sql/window.sql:ro", compose)
         self.assertIn("/opt/flink/sql/window-compressed.sql:ro", compose)
 
-    def test_start_ps1_defaults_to_compressed_00_00_replay_with_reset_switches(self) -> None:
+    def test_start_ps1_defaults_to_real_1x_replay_with_reset_switches(self) -> None:
         text = (REPO_ROOT / "start.ps1").read_text(encoding="utf-8-sig")
         self.assertIn('[string]$RealtimeSlots = "1-96"', text)
-        self.assertIn("[double]$RealtimeSlotSeconds = 10", text)
+        # Plan A: task-book compliant 1x real tick is the default; compressed replay is opt-in.
+        self.assertIn("[double]$RealtimeSlotSeconds = 0", text)
         self.assertIn("[switch]$ResumeReplay", text)
-        self.assertIn("[switch]$KeepRealtimeRules", text)
+        self.assertIn("[switch]$ResetRealtimeRules", text)
+        self.assertNotIn("KeepRealtimeRules", text)
         self.assertIn("/opt/flink/sql/window-compressed.sql", text)
+        self.assertIn("/opt/flink/sql/window.sql", text)
         self.assertIn("reset_realtime.py", text)
+        self.assertIn("--reset-rules", text)
         self.assertIn("--stop-file", text)
 
     def test_generator_cli_exposes_compressed_flags_and_validates_compact_ticks(self) -> None:
@@ -81,7 +91,7 @@ class RealtimeReplayAssetsTest(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("--compact-ticks", bad.stderr + bad.stdout)
 
-    def test_reset_helper_clears_run_tables_and_restores_seed_rules(self) -> None:
+    def test_reset_helper_clears_run_tables_and_preserves_rules_by_default(self) -> None:
         mod = _load_reset_module()
         self.assertEqual(
             set(mod.RESET_TABLES),
@@ -109,17 +119,19 @@ class RealtimeReplayAssetsTest(unittest.TestCase):
                 return 1
 
         repo = FakeRepo()
-        summary = mod.reset_realtime_state(repo, keep_rules=False)
+        summary = mod.reset_realtime_state(repo)
         self.assertTrue(all(v == 0 for v in summary["remaining"].values()))
         self.assertTrue(all(v == 3 for v in summary["deleted"].values()))
-        upserts = [s for s in repo.executed if s.startswith("INSERT INTO rt_rule_config")]
-        self.assertEqual(len(upserts), 4)
-        self.assertIn("ON DUPLICATE KEY UPDATE threshold=VALUES(threshold)", upserts[0])
+        self.assertFalse(summary["reset_rules"])
+        # p1 thresholds are dashboard configuration and must survive replay resets by default.
+        self.assertFalse(any(s.startswith("INSERT INTO rt_rule_config") for s in repo.executed))
 
         repo2 = FakeRepo()
-        mod.reset_realtime_state(repo2, keep_rules=True)
-        self.assertFalse(any(s.startswith("INSERT INTO rt_rule_config") for s in repo2.executed))
+        mod.reset_realtime_state(repo2, reset_rules=True)
         self.assertTrue(all(v == 0 for v in repo2.counts.values()))
+        upserts = [s for s in repo2.executed if s.startswith("INSERT INTO rt_rule_config")]
+        self.assertEqual(len(upserts), 4)
+        self.assertIn("ON DUPLICATE KEY UPDATE threshold=VALUES(threshold)", upserts[0])
 
 
 if __name__ == "__main__":

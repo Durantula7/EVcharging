@@ -105,6 +105,10 @@ function number(key: string) {
   const k = kpis.value[key];
   return format(k?.value, k?.unit, 0);
 }
+const chargingExtra = computed(() => {
+  const ratio = stream.data?.metrics.charge_ratio?.value;
+  return (ratio == null ? '' : '充电比例 ' + format(ratio, 'ratio') + ' · ') + '有桩网格 · 当前窗口';
+});
 const cards = computed(() => {
   const common = [
     stat('grid_count', '网格总数', 'grid', '有桩网格 ' + number('grid_with_pile_count')),
@@ -152,7 +156,7 @@ const cards = computed(() => {
       '各网格窗口平均功率求和',
     ),
     stat('online_pile_count', '在线桩数', 'plug', '按上报桩型估算', '按上报网格及桩型的总桩数末值求和'),
-    stat('charging_veh_count', '充电车辆', 'bolt', '有桩网格 · 当前窗口', '当前窗口充电车辆数求和'),
+    stat('charging_veh_count', '充电车辆', 'bolt', chargingExtra.value, '当前窗口充电车辆数合计；充电比例 = 充电车辆 ÷ 车流量'),
     stat('veh_count', '车流量', 'car', '有桩网格 · 当前窗口', '当前窗口各车型车辆数去重后求和'),
     common[3],
     common[4],

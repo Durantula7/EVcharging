@@ -64,11 +64,12 @@ python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --b
 
 ## 压缩回放（演示档）与真实节拍
 
-- **真实 1x 节拍**（契约验收/原始行为）：`--realtime` 每 10 秒发一批，每时段 90 个事件节拍；Flink 使用 `infra/flink/window.sql`（CUMULATE 30 秒）。
-- **压缩回放**（`start.ps1 -WithRealtime` 默认）：`--slot-seconds 10` 表示每 15 分钟业务时段占 10 秒墙钟（×90，全天 96 时段约 16 分钟），`--compact-ticks 6`（默认）表示每时段 6 个事件节拍（事件间隔 150 秒，车辆数按 6 份均分，窗口 SUM/AVG 与 90 节拍一致）；桩侧每时段只发 1 次快照；压缩模式默认不限发送速率（`--rate` 显式指定时生效），等待期间持续 poll 并每 2 秒发心跳。Flink 使用 `infra/flink/window-compressed.sql`（仅 CUMULATE 步长改为 5 分钟，其余与 `window.sql` 一致，tests 校验两份非注释行一致）。
-- 示例：`python gen_10s_stream.py --slots 1-96 --only vehicle,power,pile --slot-seconds 10`；`--slot-seconds 0 --realtime` 回到真实节拍。
-- 新一轮从 00:00 回放前必须重置有状态进度：`start.ps1 -WithRealtime` 会自动取消旧 Flink 作业、清 `tmp/flink-checkpoints`、删除消费组 `cpw-live`（失败则本轮换新组名）、运行 `infra/realtime/reset_realtime.py` 清空 `rt_grid_15min / rt_grid_15min_partial / rt_pile_15min / rt_alert / rt_stream_state` 并恢复 `rt_rule_config` 种子（`-KeepRealtimeRules` 保留当前规则）；Kafka topic 不清空，仅通过 `kafka-init` 配置 `retention.ms=7 天`。`-ResumeReplay` 可跳过重置续播。消费者支持 `--stop-file`：重置前 `start.ps1` 写入 `tmp/realtime_consumer.stop`，消费者优雅 `close()` 离开消费组。
-- 实时页中来自 `/history/*` 的全天离线区块（日充电量/日均负载率、行政区/街道排行、桩型结构、供需匹配、数据质量、底部日内曲线）在 live 模式会明确标注“离线全天基线”，不代表回放进度；实时进度看顶部 4 个实时 KPI、地图、窗口面板、告警与时间轴当前窗口。
+- **真实 1x 节拍**（`start.ps1 -WithRealtime` 默认，契约验收档）：`--realtime` 每 10 秒发一批，每时段 90 个事件节拍，车侧流量 ÷90、桩侧各节拍保持；Flink 使用 `infra/flink/window.sql`（CUMULATE 30 秒）。
+- **压缩回放**（显式 `-RealtimeSlotSeconds <秒>` 开启，如 10）：`--slot-seconds 10` 表示每 15 分钟业务时段占 10 秒墙钟（×90，全天 96 时段约 16 分钟），`--compact-ticks 6`（默认）表示每时段 6 个事件节拍（事件间隔 150 秒，车辆数按 6 份均分，窗口 SUM/AVG 与 90 节拍一致）；桩侧每时段只发 1 次快照；压缩模式默认不限发送速率（`--rate` 显式指定时生效），等待期间持续 poll 并每 2 秒发心跳。Flink 使用 `infra/flink/window-compressed.sql`（仅 CUMULATE 步长改为 5 分钟，sink schema 与 `window.sql` 一致，tests 校验两份非注释行一致）。该档是演示扩展，不替代任务书的 10 秒/90 节拍契约。
+- 示例：`python gen_10s_stream.py --slots 1-96 --only vehicle,power,pile --slot-seconds 10`；`--slot-seconds 0 --realtime` 或省略 `--slot-seconds` 即真实 1x 节拍。两个 Flink SQL 均不设置 `table.exec.source.idle-timeout`（6 分区每节拍都有 keyed 消息，水位线等待全部分区，避免压缩节拍被提前判 idle 导致车侧节拍按迟到丢弃）；生成器落后时不补发积压节拍（rebase，保证相邻节拍至少间隔一个墙钟 tick），避免分区水位线倾斜。
+- 全窗口口径核对：`python infra/realtime/verify_replay_parity.py --date 2026-09-07 --grid-level`（只读对比 `rt_grid_15min` 与离线 `dws_panel` 的功率/车辆/充电车合计、缺测标记与逐网格差值，差异非零退出 1）。
+- 新一轮从 00:00 回放前必须重置有状态进度：`start.ps1 -WithRealtime` 会自动取消旧 Flink 作业、清 `tmp/flink-checkpoints`、删除消费组 `cpw-live`（失败则本轮换新组名）、运行 `infra/realtime/reset_realtime.py` 清空 `rt_grid_15min / rt_grid_15min_partial / rt_pile_15min / rt_alert / rt_stream_state`；**`rt_rule_config` 默认保留**大屏调整过的 p1 阈值/开关，只有显式 `-ResetRealtimeRules` 才恢复种子默认。Kafka topic 不清空，仅通过 `kafka-init` 配置 `retention.ms=7 天`。`-ResumeReplay` 可跳过重置续播。消费者支持 `--stop-file`：重置前 `start.ps1` 写入 `tmp/realtime_consumer.stop`，消费者优雅 `close()` 离开消费组。
+- 实时页中来自 `/history/*` 的全天离线区块（日充电量/日均负载率、行政区/街道排行、桩型结构、供需匹配、数据质量、底部日内曲线）在 live 模式会明确标注“离线全天基线”，不代表回放进度；实时进度看顶部 4 个实时 KPI、地图、窗口面板、告警与时间轴当前窗口。 实时聚合口径还输出 `charge_ratio = chg_veh ÷ veh`（`cpw-window-agg`/`cpw-window-partial` 车侧行与实时概览 metrics 均提供，车流量为 0 时为空，前端充电车辆卡展示充电比例）。
 依赖：写 Kafka 需 `confluent-kafka` 或 `kafka-python`；`--dry-run` 仅需 Python 标准库。生成器已配置大 producer 队列与背压重试（每拍 ~2.86 万条），rate/realtime 等待期间会持续 poll 消费回执。
 
 ## 规模参考（10 秒粒度，5,000 个有桩网格）

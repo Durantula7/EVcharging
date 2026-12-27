@@ -1,0 +1,128 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Read-only parity check: rt_grid_15min (Flink realtime sink) vs offline dws_panel (same window).
+
+Run from the repo root:
+    .\\.venv\\Scripts\\python.exe -B infra\\realtime\\verify_replay_parity.py --date 2026-09-07
+    .\\.venv\\Scripts\\python.exe -B infra\\realtime\\verify_replay_parity.py --date 2026-09-07 --grid-level
+
+Checks per completed 15-minute window (slot):
+  - charge_load_kw, veh_count, charging_veh_count totals (tolerance for float/format rounding)
+  - missing_power / missing_vehicle grid counts (must equal offline)
+  - optional --grid-level: per-grid load/veh/chg values and missing flags
+Exits non-zero if any window mismatches (task book §4.2: "按上述口径聚合后与离线 dws_panel 同窗口一致").
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = REPO_ROOT / "backend"
+for _p in (str(REPO_ROOT), str(BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+SLOT_EXPR = "1 + (HOUR(window_start) * 60 + MINUTE(window_start)) DIV 15"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--date", default="2026-09-07")
+    ap.add_argument("--tol-load", type=float, default=0.06)
+    ap.add_argument("--tol-veh", type=float, default=0.02)
+    ap.add_argument("--grid-level", action="store_true")
+    ap.add_argument("--require-complete", action="store_true", help="要求已完成窗口数等于离线窗口数（全天 96）")
+    args = ap.parse_args()
+
+    from app.data_sources.mysql_repo import MySQLRepository
+
+    repo = MySQLRepository(readonly=False)
+    try:
+        rt_rows = repo.fetch_all(
+            f"SELECT window_start, {SLOT_EXPR} AS slot, COUNT(*) AS n,"
+            " COUNT(charge_load_kw) AS n_power, COUNT(veh_count) AS n_veh,"
+            " COALESCE(SUM(charge_load_kw),0) AS load_kw, COALESCE(SUM(veh_count),0) AS veh,"
+            " COALESCE(SUM(charging_veh_count),0) AS chg,"
+            " COALESCE(SUM(missing_power),0) AS mp, COALESCE(SUM(missing_vehicle),0) AS mv"
+            " FROM rt_grid_15min WHERE DATE(window_start)=%s"
+            " GROUP BY window_start ORDER BY window_start",
+            (args.date,),
+        )
+        off_rows = repo.fetch_all(
+            "SELECT slot, COUNT(*) AS n, COUNT(charge_load_kw) AS n_power, COUNT(veh_count) AS n_veh,"
+            " COALESCE(SUM(charge_load_kw),0) AS load_kw, COALESCE(SUM(veh_count),0) AS veh,"
+            " COALESCE(SUM(charging_veh_count),0) AS chg,"
+            " COALESCE(SUM(missing_power),0) AS mp, COALESCE(SUM(missing_vehicle),0) AS mv"
+            " FROM dws_panel WHERE date=%s GROUP BY slot ORDER BY slot",
+            (args.date,),
+        )
+        off = {int(r["slot"]): r for r in off_rows}
+        mismatches = []
+        checked = 0
+        for r in rt_rows:
+            slot = int(r["slot"])
+            o = off.get(slot)
+            checked += 1
+            if o is None:
+                mismatches.append({"slot": slot, "window_start": str(r["window_start"]), "reason": "missing in dws_panel"})
+                continue
+            diff = {
+                "load_kw": round(float(r["load_kw"]) - float(o["load_kw"]), 4),
+                "veh": round(float(r["veh"]) - float(o["veh"]), 4),
+                "chg": round(float(r["chg"]) - float(o["chg"]), 4),
+                "n": int(r["n"]) - int(o["n"]),
+                "mp": int(r["mp"]) - int(o["mp"]),
+                "mv": int(r["mv"]) - int(o["mv"]),
+            }
+            bad = (
+                abs(diff["load_kw"]) > args.tol_load
+                or abs(diff["veh"]) > args.tol_veh
+                or abs(diff["chg"]) > args.tol_veh
+                or diff["n"] != 0
+                or diff["mp"] != 0
+                or diff["mv"] != 0
+            )
+            grid_bad = None
+            if args.grid_level:
+                grow = repo.fetch_one(
+                    "SELECT"
+                    " SUM(CASE WHEN ABS(COALESCE(r.charge_load_kw,-999999)-COALESCE(p.charge_load_kw,-999999)) > %s THEN 1 ELSE 0 END) AS load_mismatch,"
+                    " SUM(CASE WHEN ABS(COALESCE(r.veh_count,-999999)-COALESCE(p.veh_count,-999999)) > %s THEN 1 ELSE 0 END) AS veh_mismatch,"
+                    " SUM(CASE WHEN ABS(COALESCE(r.charging_veh_count,-999999)-COALESCE(p.charging_veh_count,-999999)) > %s THEN 1 ELSE 0 END) AS chg_mismatch,"
+                    " SUM(CASE WHEN COALESCE(r.missing_power,0) <> COALESCE(p.missing_power,0)"
+                    "   OR COALESCE(r.missing_vehicle,0) <> COALESCE(p.missing_vehicle,0) THEN 1 ELSE 0 END) AS flag_bad"
+                    " FROM rt_grid_15min r JOIN dws_panel p"
+                    "   ON p.date=%s AND p.slot=%s AND p.grid_id=r.grid_id"
+                    " WHERE r.window_start=%s",
+                    (args.tol_load, args.tol_veh, args.tol_veh, args.date, slot, r["window_start"]),
+                ) or {}
+                grid_bad = {k: int(v or 0) for k, v in grow.items()}
+                bad = bad or any(grid_bad.values())
+            if bad:
+                mismatches.append({
+                    "slot": slot, "window_start": str(r["window_start"]), "diff": diff,
+                    **({"grid_mismatch": grid_bad} if grid_bad is not None else {}),
+                })
+        complete_ok = (checked == len(off)) if args.require_complete else True
+        summary = {
+            "date": args.date,
+            "windows_checked": checked,
+            "offline_windows": len(off),
+            "grid_level": bool(args.grid_level),
+            "require_complete": bool(args.require_complete),
+            "ok": not mismatches and checked > 0 and complete_ok,
+            "mismatches": mismatches,
+        }
+        print(json.dumps(summary, ensure_ascii=False, default=str))
+        if not summary["ok"]:
+            raise SystemExit(1)
+    finally:
+        repo.close()
+
+
+if __name__ == "__main__":
+    main()
