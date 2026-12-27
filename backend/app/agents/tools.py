@@ -24,7 +24,12 @@ from app.agents.chart import sanitize_rows, sanitize_value
 from app.agents.guard import validate_sql_ast
 from app.agents.lexicon import hour_to_slot
 from app.agents.settings import get_agent_settings
-from app.services.forecast import WarningThreshold, evaluate_grid_warning
+from app.data_sources.mysql_repo import (
+    FORECAST_MISSING_TABLE_NOTE,
+    FORECAST_MISSING_TABLE_SOURCE,
+    is_mysql_missing_table_error,
+)
+from app.services.forecast import WarningThreshold, compute_metrics, evaluate_grid_warning
 
 if TYPE_CHECKING:
     from app.data_sources.ports import DataSourcePorts
@@ -588,6 +593,209 @@ class ForecastLookupTool(BaseAgentTool):
             return "ready"
         return "ready" if _probe_mysql_tcp(self._ports) else "placeholder"
 
+    async def _fallback_historical_mean_via_select(
+        self,
+        ports: DataSourcePorts,
+        query: str,
+        target_date: str,
+        target_slots: list[int],
+        filters: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Fallback historical same-slot mean baseline via `ports.select` on MySQL 1146."""
+        baseline_start = "2026-09-02"
+        baseline_end = "2026-09-04"
+
+        if query == "overview":
+            clauses = ["(p.date BETWEEN :p1 AND :p2 OR p.date = :p3)", "p.missing_power = 0"]
+            qparams: dict[str, Any] = {
+                "p1": baseline_start,
+                "p2": baseline_end,
+                "p3": target_date,
+            }
+            idx = 4
+            scope_parts: list[str] = []
+            for col_expr, key in (
+                ("g.district", "district"),
+                ("g.street", "street"),
+                ("p.grid_id", "grid_id"),
+            ):
+                if filters.get(key):
+                    clauses.append(f"{col_expr} = :p{idx}")
+                    qparams[f"p{idx}"] = filters[key]
+                    scope_parts.append(str(filters[key]))
+                    idx += 1
+            scope_label = "/".join(scope_parts) if scope_parts else str(filters.get("scope") or "city")
+            sql_ov = (
+                "SELECT sub.slot, "
+                "AVG(CASE WHEN sub.date BETWEEN :p1 AND :p2 THEN sub.slot_load_kw END) AS predicted_kw, "
+                "MAX(CASE WHEN sub.date = :p3 THEN sub.slot_load_kw END) AS actual_kw "
+                "FROM ("
+                "  SELECT p.date, p.slot, SUM(p.charge_load_kw) AS slot_load_kw "
+                "  FROM dws_panel AS p "
+                "  JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+                f"  WHERE {' AND '.join(clauses)} "
+                "  GROUP BY p.date, p.slot"
+                ") AS sub "
+                "GROUP BY sub.slot ORDER BY sub.slot ASC LIMIT 96"
+            )
+            sel = await ports.select("mysql", sql_ov, qparams, limit=96)
+            slot_rows = list(sel.get("rows") or [])
+            paired = [
+                (float(r["actual_kw"]), float(r["predicted_kw"]))
+                for r in slot_rows
+                if r.get("actual_kw") is not None and r.get("predicted_kw") is not None
+            ]
+            if paired:
+                metrics = compute_metrics([a for a, _ in paired], [p for _, p in paired])
+                rows = [
+                    {
+                        "date": target_date,
+                        "model_name": "grid_slot_mean",
+                        "evaluation_scope": scope_label,
+                        "wape": round(metrics["wape"], 6),
+                        "mae_kw": round(metrics["mae"], 2),
+                        "rmse_kw": round(metrics["rmse"], 2),
+                        "baseline_wape": round(metrics["wape"], 6),
+                        "valid_count": len(paired),
+                        "placeholder": True,
+                        "source_note": FORECAST_MISSING_TABLE_NOTE,
+                    }
+                ]
+            else:
+                pred_vals = [float(r["predicted_kw"]) for r in slot_rows if r.get("predicted_kw") is not None]
+                rows = (
+                    [
+                        {
+                            "date": target_date,
+                            "model_name": "grid_slot_mean",
+                            "evaluation_scope": scope_label,
+                            "wape": None,
+                            "mae_kw": None,
+                            "rmse_kw": None,
+                            "baseline_wape": None,
+                            "avg_predicted_kw": round(sum(pred_vals) / len(pred_vals), 2) if pred_vals else None,
+                            "valid_count": len(pred_vals),
+                            "placeholder": True,
+                            "source_note": FORECAST_MISSING_TABLE_NOTE,
+                        }
+                    ]
+                    if slot_rows
+                    else []
+                )
+            return {
+                "rows": rows,
+                "source": FORECAST_MISSING_TABLE_SOURCE,
+                "data_time": target_date,
+                "mode": "placeholder",
+                "elapsed_ms": float(sel.get("elapsed_ms") or 0.0),
+                "placeholder": True,
+                "source_note": FORECAST_MISSING_TABLE_NOTE,
+            }
+
+        if query == "series":
+            clauses = ["p.date BETWEEN :p1 AND :p2", "p.missing_power = 0"]
+            qparams = {"p1": baseline_start, "p2": baseline_end}
+            idx = 3
+            for col_expr, key in (
+                ("g.district", "district"),
+                ("g.street", "street"),
+                ("p.grid_id", "grid_id"),
+            ):
+                if filters.get(key):
+                    clauses.append(f"{col_expr} = :p{idx}")
+                    qparams[f"p{idx}"] = filters[key]
+                    idx += 1
+            sql_series = (
+                "SELECT sub.slot, AVG(sub.slot_load_kw) AS predicted_kw "
+                "FROM ("
+                "  SELECT p.date, p.slot, SUM(p.charge_load_kw) AS slot_load_kw "
+                "  FROM dws_panel AS p "
+                "  JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+                f"  WHERE {' AND '.join(clauses)} "
+                "  GROUP BY p.date, p.slot"
+                ") AS sub "
+                "GROUP BY sub.slot ORDER BY sub.slot ASC LIMIT 96"
+            )
+            sel = await ports.select("mysql", sql_series, qparams, limit=96)
+            rows = [
+                {
+                    **dict(r),
+                    "date": target_date,
+                    "model_name": "grid_slot_mean",
+                    "placeholder": True,
+                    "source_note": FORECAST_MISSING_TABLE_NOTE,
+                }
+                for r in (sel.get("rows") or [])
+            ]
+            return {
+                "rows": rows,
+                "source": FORECAST_MISSING_TABLE_SOURCE,
+                "data_time": target_date,
+                "mode": "placeholder",
+                "elapsed_ms": float(sel.get("elapsed_ms") or 0.0),
+                "placeholder": True,
+                "source_note": FORECAST_MISSING_TABLE_NOTE,
+            }
+
+        eff_slots = target_slots or [73, 74, 75, 76]
+        clauses = ["p.date BETWEEN :p1 AND :p2"]
+        qparams = {"p1": baseline_start, "p2": baseline_end}
+        idx = 3
+        slot_ph: list[str] = []
+        for s in eff_slots:
+            slot_ph.append(f":p{idx}")
+            qparams[f"p{idx}"] = int(s)
+            idx += 1
+        clauses.append(f"p.slot IN ({', '.join(slot_ph)})")
+        for col_expr, key in (
+            ("g.district", "district"),
+            ("g.street", "street"),
+            ("p.grid_id", "grid_id"),
+        ):
+            if filters.get(key):
+                clauses.append(f"{col_expr} = :p{idx}")
+                qparams[f"p{idx}"] = filters[key]
+                idx += 1
+        sql_baseline = (
+            "SELECT "
+            "p.slot AS target_slot, "
+            "p.grid_id, g.district, g.street, g.lng, g.lat, "
+            "AVG(CASE WHEN p.missing_power = 0 THEN p.charge_load_kw END) AS predicted_charge_load_kw, "
+            "AVG(CASE WHEN p.missing_vehicle = 0 THEN p.charging_veh_count END) AS predicted_charging_veh_count, "
+            "COALESCE(pi.capacity_kw, AVG(p.capacity_kw), 0) AS capacity_kw, "
+            "COALESCE(pi.pile_count, 0) AS pile_count "
+            "FROM dws_panel AS p "
+            "JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+            "LEFT JOIN ("
+            "  SELECT grid_id, SUM(rated_power_kw) AS capacity_kw, COUNT(*) AS pile_count "
+            "  FROM dim_pile_info GROUP BY grid_id"
+            ") AS pi ON p.grid_id = pi.grid_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "GROUP BY p.slot, p.grid_id, g.district, g.street, g.lng, g.lat, pi.capacity_kw, pi.pile_count "
+            "ORDER BY p.slot ASC, predicted_charge_load_kw DESC LIMIT 500"
+        )
+        sel = await ports.select("mysql", sql_baseline, qparams, limit=500)
+        rows = [
+            {
+                **dict(r),
+                "target_date": target_date,
+                "date": target_date,
+                "model_name": "grid_slot_mean",
+                "placeholder": True,
+                "source_note": FORECAST_MISSING_TABLE_NOTE,
+            }
+            for r in (sel.get("rows") or [])
+        ]
+        return {
+            "rows": rows,
+            "source": FORECAST_MISSING_TABLE_SOURCE,
+            "data_time": target_date,
+            "mode": "placeholder",
+            "elapsed_ms": float(sel.get("elapsed_ms") or 0.0),
+            "placeholder": True,
+            "source_note": FORECAST_MISSING_TABLE_NOTE,
+        }
+
     async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
         query = str(params.get("query") or "overview").strip()
         if query not in ("overview", "series", "heatmap", "grid", "alerts", "rules"):
@@ -665,25 +873,75 @@ class ForecastLookupTool(BaseAgentTool):
                 "status": "timeout",
                 "error": str(exc),
             }
-        except DataSourceUnavailableError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "target_date": target_date,
-                "target_slots": target_slots,
-                "model_name": "unknown",
-                "placeholder": False,
-                "baseline_note": "",
-                "warnings": [],
-                "overload_threshold": overload_ratio,
-                "queue_threshold": queue_ratio,
-                "source": "cpw_app.ads_forecast",
-                "mode": "real",
-                "data_time": target_date,
-                "elapsed_ms": 0.0,
-                "status": "unavailable",
-                "error": str(exc),
-            }
+        except Exception as exc:
+            if is_mysql_missing_table_error(exc):
+                try:
+                    res = await self._fallback_historical_mean_via_select(
+                        ports,
+                        query,
+                        target_date,
+                        target_slots,
+                        filters,
+                    )
+                except DataSourceTimeoutError as fb_exc:
+                    return {
+                        "rows": [],
+                        "row_count": 0,
+                        "target_date": target_date,
+                        "target_slots": target_slots,
+                        "model_name": "grid_slot_mean",
+                        "placeholder": True,
+                        "baseline_note": FORECAST_MISSING_TABLE_NOTE,
+                        "warnings": [],
+                        "overload_threshold": overload_ratio,
+                        "queue_threshold": queue_ratio,
+                        "source": FORECAST_MISSING_TABLE_SOURCE,
+                        "mode": "placeholder",
+                        "data_time": target_date,
+                        "elapsed_ms": 0.0,
+                        "status": "timeout",
+                        "error": str(fb_exc),
+                    }
+                except DataSourceUnavailableError as fb_exc:
+                    return {
+                        "rows": [],
+                        "row_count": 0,
+                        "target_date": target_date,
+                        "target_slots": target_slots,
+                        "model_name": "grid_slot_mean",
+                        "placeholder": True,
+                        "baseline_note": FORECAST_MISSING_TABLE_NOTE,
+                        "warnings": [],
+                        "overload_threshold": overload_ratio,
+                        "queue_threshold": queue_ratio,
+                        "source": FORECAST_MISSING_TABLE_SOURCE,
+                        "mode": "placeholder",
+                        "data_time": target_date,
+                        "elapsed_ms": 0.0,
+                        "status": "unavailable",
+                        "error": str(fb_exc),
+                    }
+            elif isinstance(exc, DataSourceUnavailableError):
+                return {
+                    "rows": [],
+                    "row_count": 0,
+                    "target_date": target_date,
+                    "target_slots": target_slots,
+                    "model_name": "unknown",
+                    "placeholder": False,
+                    "baseline_note": "",
+                    "warnings": [],
+                    "overload_threshold": overload_ratio,
+                    "queue_threshold": queue_ratio,
+                    "source": "cpw_app.ads_forecast",
+                    "mode": "real",
+                    "data_time": target_date,
+                    "elapsed_ms": 0.0,
+                    "status": "unavailable",
+                    "error": str(exc),
+                }
+            else:
+                raise
 
         rows = sanitize_rows(list(res.get("rows") or []))
         source = str(res.get("source") or "cpw_app.ads_forecast")
@@ -746,14 +1004,17 @@ class ForecastLookupTool(BaseAgentTool):
         if model_name == "unknown" and "grid_slot_mean" in source:
             model_name = "grid_slot_mean"
 
-        placeholder = any(bool(r.get("placeholder", False)) for r in rows)
-        baseline_note = ""
-        for r in rows:
-            if r.get("source_note"):
-                baseline_note = str(r["source_note"])
-                break
+        placeholder = any(bool(r.get("placeholder", False)) for r in rows) or bool(res.get("placeholder", False))
+        baseline_note = str(res.get("baseline_note") or res.get("source_note") or "")
+        if not baseline_note:
+            for r in rows:
+                if r.get("source_note"):
+                    baseline_note = str(r["source_note"])
+                    break
         if not baseline_note and (model_name == "grid_slot_mean" or "历史同段均值基线" in source):
             baseline_note = "历史同段均值基线"
+        if model_name == "unknown" and ("历史同段均值基线" in source or "历史同段均值基线" in baseline_note):
+            model_name = "grid_slot_mean"
 
         return {
             "rows": rows,
@@ -767,7 +1028,7 @@ class ForecastLookupTool(BaseAgentTool):
             "overload_threshold": overload_ratio,
             "queue_threshold": queue_ratio,
             "source": source,
-            "mode": str(res.get("mode") or "real"),
+            "mode": "placeholder" if placeholder else str(res.get("mode") or "real"),
             "data_time": res.get("data_time") or target_date,
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
             "status": "ok" if rows else "empty",

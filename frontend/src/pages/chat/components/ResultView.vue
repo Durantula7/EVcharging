@@ -2,27 +2,33 @@
 import { computed, ref } from 'vue';
 import type { ChartMark, ChatTurnData } from '@/api/models';
 import { destination } from '@/stores/dashboard';
-import type { TurnViewPatch } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { getMarkCompatibility, resolveDefaultMark } from '../charting/compat';
 import { exportChartPng, exportTableCsv } from '../charting/export';
 import { normalizeSpec } from '../charting/spec';
+import type { ChartViewConfig } from '../charting/transform';
 import ChartCanvas, { type DatumClickPayload } from './ChartCanvas.vue';
 import ChartQuickConfig from './ChartQuickConfig.vue';
 import ChartVariantStrip from './ChartVariantStrip.vue';
 import DataTable from './DataTable.vue';
 import KpiCard from './KpiCard.vue';
 
-const props = defineProps<{
-  result: ChatTurnData;
-  view?: TurnViewPatch;
-  favorite: boolean;
-  canFavorite: boolean;
-  date?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    result: ChatTurnData;
+    view?: ChartViewConfig;
+    favorite: boolean;
+    canFavorite: boolean;
+    date?: string;
+    studio?: boolean;
+  }>(),
+  {
+    studio: false,
+  },
+);
 
 const emit = defineEmits<{
-  (e: 'update-view', patch: TurnViewPatch): void;
+  (e: 'update-view', patch: ChartViewConfig): void;
   (e: 'toggle-favorite'): void;
   (e: 'use-sample'): void;
   (e: 'datum-click', payload: DatumClickPayload): void;
@@ -63,7 +69,7 @@ function onSelectMark(mark: ChartMark) {
   emit('update-view', { mark });
 }
 
-function onUpdateView(patch: TurnViewPatch) {
+function onUpdateView(patch: ChartViewConfig) {
   emit('update-view', patch);
 }
 
@@ -145,6 +151,7 @@ function onExportCsv() {
         :spec="spec"
         :view="view"
         :date="date"
+        :studio="studio"
         @datum-click="emit('datum-click', $event)"
       />
     </div>

@@ -254,7 +254,14 @@ async def clarify_gate_node(state: TurnState, config: RunnableConfig) -> dict[st
     if clarify_count >= MAX_CLARIFY_ROUNDS:
         def_slots, def_cands = _apply_defaults(slots, candidates)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("clarify_gate", "ok", elapsed_ms=elapsed_ms, detail="已达最大澄清次数(2次)，按默认口径继续")
+        step_rec = emit_step(
+            "clarify_gate",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail="已达最大澄清次数(2次)，按默认口径继续",
+            title="歧义澄清确认",
+            tags=["已达上限", "默认口径继续"],
+        )
         return {
             "slots": def_slots,
             "candidates": def_cands,
@@ -276,13 +283,23 @@ async def clarify_gate_node(state: TurnState, config: RunnableConfig) -> dict[st
         upd_slots, upd_cands = _apply_defaults(upd_slots, upd_cands)
         resolved = True
         detail = f"第 {new_count} 次澄清仍未明确，已按默认口径继续"
+        clarify_tags = [f"第 {new_count} 轮", "默认口径继续"]
     elif resolved:
         detail = f"澄清完成（第 {new_count} 轮）"
+        clarify_tags = [f"第 {new_count} 轮", "已确认"]
     else:
         detail = f"第 {new_count} 次澄清仍存在歧义，继续追问"
+        clarify_tags = [f"第 {new_count} 轮", "继续追问"]
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    step_rec = emit_step("clarify_gate", "ok", elapsed_ms=elapsed_ms, detail=detail)
+    step_rec = emit_step(
+        "clarify_gate",
+        "ok",
+        elapsed_ms=elapsed_ms,
+        detail=detail,
+        title="歧义澄清确认",
+        tags=clarify_tags,
+    )
     return {
         "slots": upd_slots,
         "candidates": upd_cands,

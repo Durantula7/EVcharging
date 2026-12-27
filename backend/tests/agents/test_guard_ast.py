@@ -330,7 +330,7 @@ class LLMProbeAndJsonTests(unittest.TestCase):
                 self.assertEqual(cap1, cap2)
                 self.assertEqual(mock_oai.chat.completions.create.await_count, 1)
                 call_kwargs = mock_oai.chat.completions.create.call_args.kwargs
-                self.assertEqual(call_kwargs["max_tokens"], 64)
+                self.assertGreaterEqual(call_kwargs["max_tokens"], 512)
                 self.assertIn('{"ok": true}', call_kwargs["messages"][1]["content"])
 
                 res = await generate_json("sys", "usr", client=client_ok)

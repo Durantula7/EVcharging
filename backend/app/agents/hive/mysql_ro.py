@@ -26,6 +26,11 @@ from sqlglot import exp
 
 from app.agents.guard import validate_sql_ast
 from app.agents.settings import AgentSettings, get_agent_settings
+from app.data_sources.mysql_repo import (
+    FORECAST_MISSING_TABLE_NOTE,
+    FORECAST_MISSING_TABLE_SOURCE,
+    is_mysql_missing_table_error,
+)
 from app.data_sources.ports import (
     ForecastReadKind,
     PortQueryResult,
@@ -33,10 +38,15 @@ from app.data_sources.ports import (
     SqlEngine,
 )
 from app.schemas.common import SHANGHAI_TZ
+from app.services.forecast.metrics import compute_metrics
 
 
 class DataSourceUnavailableError(RuntimeError):
     """Raised when MySQL / Hive / HBase is unreachable or refuses credentials."""
+
+
+class MissingTableError(DataSourceUnavailableError):
+    """Raised when MySQL reports Error 1146 (Table '...' doesn't exist)."""
 
 
 class DataSourceTimeoutError(TimeoutError):
@@ -221,6 +231,15 @@ class AgentPorts:
                 raise DataSourceTimeoutError(f"MySQL 查询执行超时（errno={errno}）") from exc
             raise DataSourceUnavailableError(
                 f"MySQL 只读数据源不可用（{self.settings.mysql_host}:{self.settings.mysql_port}, errno={errno}）"
+            ) from exc
+        except pymysql.err.ProgrammingError as exc:
+            errno = exc.args[0] if exc.args else None
+            if is_mysql_missing_table_error(exc):
+                raise MissingTableError(
+                    f"MySQL 数据表不存在（errno={errno or 1146}）: {exc}"
+                ) from exc
+            raise DataSourceUnavailableError(
+                f"MySQL 只读数据源查询失败（ProgrammingError, errno={errno}）: {exc}"
             ) from exc
         except (pymysql.err.InterfaceError, pymysql.MySQLError, OSError) as exc:
             raise DataSourceUnavailableError(
@@ -517,111 +536,218 @@ class AgentPorts:
             )
 
         target_date = str(flt.get("date") or "2026-09-07")
+        missing_table_fallback = False
 
         # Step 1: Try real forecast rows (placeholder = 0) in tables 16-18
-        if kind == "series":
-            sql_real = (
-                "SELECT date, slot, model_name, actual_kw, predicted_kw, lower_kw, upper_kw, "
-                "valid_count, band_method, placeholder "
-                "FROM ads_forecast_series "
-                "WHERE placeholder = 0 AND date = :p1 "
-                "ORDER BY slot ASC LIMIT 96"
-            )
-            rows, elapsed_ms, _ = await self._run_guarded_sql(
-                sql_real, {"p1": target_date}, limit=96
-            )
-            if rows:
-                return PortQueryResult(
-                    rows=rows,
-                    source="cpw_app.ads_forecast_series",
-                    data_time=target_date,
-                    mode="real",
-                    elapsed_ms=elapsed_ms,
+        try:
+            if kind == "series":
+                sql_real = (
+                    "SELECT date, slot, model_name, actual_kw, predicted_kw, lower_kw, upper_kw, "
+                    "valid_count, band_method, placeholder "
+                    "FROM ads_forecast_series "
+                    "WHERE placeholder = 0 AND date = :p1 "
+                    "ORDER BY slot ASC LIMIT 96"
                 )
-        elif kind == "overview":
-            sql_metrics = (
-                "SELECT date, model_name, evaluation_scope, wape, mae_kw, rmse_kw, "
-                "baseline_wape, valid_count, placeholder "
-                "FROM ads_forecast_metrics "
-                "WHERE placeholder = 0 AND date = :p1 "
-                "LIMIT 20"
-            )
-            rows, elapsed_ms, _ = await self._run_guarded_sql(
-                sql_metrics, {"p1": target_date}, limit=20
-            )
-            if rows:
-                return PortQueryResult(
-                    rows=rows,
-                    source="cpw_app.ads_forecast_metrics",
-                    data_time=target_date,
-                    mode="real",
-                    elapsed_ms=elapsed_ms,
+                rows, elapsed_ms, _ = await self._run_guarded_sql(
+                    sql_real, {"p1": target_date}, limit=96
                 )
-        else:
-            # heatmap / grid / alerts from ads_forecast where placeholder = 0
-            clauses = ["f.placeholder = 0", "f.data_date = :p1"]
-            params: dict[str, Any] = {"p1": target_date}
-            idx = 2
-            target_slots = _resolve_target_slots(flt)
-            slot_placeholders: list[str] = []
-            for s in target_slots:
-                slot_placeholders.append(f":p{idx}")
-                params[f"p{idx}"] = int(s)
-                idx += 1
-            if slot_placeholders:
-                clauses.append(f"f.slot IN ({', '.join(slot_placeholders)})")
-            for col_expr, key in (
-                ("d.district", "district"),
-                ("d.street", "street"),
-                ("f.grid_id", "grid_id"),
-            ):
-                if flt.get(key):
-                    clauses.append(f"{col_expr} = :p{idx}")
-                    params[f"p{idx}"] = flt[key]
+                if rows:
+                    return PortQueryResult(
+                        rows=rows,
+                        source="cpw_app.ads_forecast_series",
+                        data_time=target_date,
+                        mode="real",
+                        elapsed_ms=elapsed_ms,
+                    )
+            elif kind == "overview":
+                sql_metrics = (
+                    "SELECT date, model_name, evaluation_scope, wape, mae_kw, rmse_kw, "
+                    "baseline_wape, valid_count, placeholder "
+                    "FROM ads_forecast_metrics "
+                    "WHERE placeholder = 0 AND date = :p1 "
+                    "LIMIT 20"
+                )
+                rows, elapsed_ms, _ = await self._run_guarded_sql(
+                    sql_metrics, {"p1": target_date}, limit=20
+                )
+                if rows:
+                    return PortQueryResult(
+                        rows=rows,
+                        source="cpw_app.ads_forecast_metrics",
+                        data_time=target_date,
+                        mode="real",
+                        elapsed_ms=elapsed_ms,
+                    )
+            else:
+                # heatmap / grid / alerts from ads_forecast where placeholder = 0
+                clauses = ["f.placeholder = 0", "f.data_date = :p1"]
+                params: dict[str, Any] = {"p1": target_date}
+                idx = 2
+                target_slots = _resolve_target_slots(flt)
+                slot_placeholders: list[str] = []
+                for s in target_slots:
+                    slot_placeholders.append(f":p{idx}")
+                    params[f"p{idx}"] = int(s)
                     idx += 1
-            sql_real = (
-                "SELECT f.grid_id, d.district, d.street, d.lng, d.lat, "
-                "f.data_date AS target_date, f.slot AS target_slot, "
-                "f.charge_load AS predicted_charge_load_kw, "
-                "f.predicted_charging_veh_count, "
-                "COALESCE(pi.capacity_kw, h.capacity_kw, 0) AS capacity_kw, "
-                "COALESCE(pi.pile_count, h.pile_count, 0) AS pile_count, "
-                "f.model_name, f.issued_at, f.placeholder "
-                "FROM ads_forecast AS f "
-                "JOIN dim_grid AS d ON f.grid_id = d.grid_id "
-                "LEFT JOIN ("
-                "  SELECT grid_id, SUM(rated_power_kw) AS capacity_kw, COUNT(*) AS pile_count "
-                "  FROM dim_pile_info GROUP BY grid_id"
-                ") AS pi ON f.grid_id = pi.grid_id "
-                "LEFT JOIN ads_grid_heatmap AS h ON f.grid_id = h.grid_id AND f.data_date = h.date "
-                f"WHERE {' AND '.join(clauses)} "
-                "ORDER BY f.slot ASC, f.charge_load DESC LIMIT 500"
-            )
-            rows, elapsed_ms, _ = await self._run_guarded_sql(sql_real, params, limit=500)
-            if rows:
-                return PortQueryResult(
-                    rows=rows,
-                    source="cpw_app.ads_forecast",
-                    data_time=target_date,
-                    mode="real",
-                    elapsed_ms=elapsed_ms,
+                if slot_placeholders:
+                    clauses.append(f"f.slot IN ({', '.join(slot_placeholders)})")
+                for col_expr, key in (
+                    ("d.district", "district"),
+                    ("d.street", "street"),
+                    ("f.grid_id", "grid_id"),
+                ):
+                    if flt.get(key):
+                        clauses.append(f"{col_expr} = :p{idx}")
+                        params[f"p{idx}"] = flt[key]
+                        idx += 1
+                sql_real = (
+                    "SELECT f.grid_id, d.district, d.street, d.lng, d.lat, "
+                    "f.data_date AS target_date, f.slot AS target_slot, "
+                    "f.charge_load AS predicted_charge_load_kw, "
+                    "f.predicted_charging_veh_count, "
+                    "COALESCE(pi.capacity_kw, h.capacity_kw, 0) AS capacity_kw, "
+                    "COALESCE(pi.pile_count, h.pile_count, 0) AS pile_count, "
+                    "f.model_name, f.issued_at, f.placeholder "
+                    "FROM ads_forecast AS f "
+                    "JOIN dim_grid AS d ON f.grid_id = d.grid_id "
+                    "LEFT JOIN ("
+                    "  SELECT grid_id, SUM(rated_power_kw) AS capacity_kw, COUNT(*) AS pile_count "
+                    "  FROM dim_pile_info GROUP BY grid_id"
+                    ") AS pi ON f.grid_id = pi.grid_id "
+                    "LEFT JOIN ads_grid_heatmap AS h ON f.grid_id = h.grid_id AND f.data_date = h.date "
+                    f"WHERE {' AND '.join(clauses)} "
+                    "ORDER BY f.slot ASC, f.charge_load DESC LIMIT 500"
                 )
+                rows, elapsed_ms, _ = await self._run_guarded_sql(sql_real, params, limit=500)
+                if rows:
+                    return PortQueryResult(
+                        rows=rows,
+                        source="cpw_app.ads_forecast",
+                        data_time=target_date,
+                        mode="real",
+                        elapsed_ms=elapsed_ms,
+                    )
+        except Exception as exc:
+            if is_mysql_missing_table_error(exc):
+                missing_table_fallback = True
+            else:
+                raise
 
-        # Step 2: Real forecast rows empty -> compute grid_slot_mean from dws_panel (09-02..09-04)
-        return await self._compute_grid_slot_mean_baseline(kind, target_date, flt)
+        # Step 2: Real forecast rows empty or table missing (MySQL 1146) -> compute grid_slot_mean from dws_panel
+        return await self._compute_grid_slot_mean_baseline(
+            kind,
+            target_date,
+            flt,
+            missing_table_fallback=missing_table_fallback,
+        )
 
     async def _compute_grid_slot_mean_baseline(
         self,
         kind: ForecastReadKind,
         target_date: str,
         flt: dict[str, Any],
+        *,
+        missing_table_fallback: bool = False,
     ) -> PortQueryResult:
         baseline_start = "2026-09-02"
         baseline_end = "2026-09-04"
+        placeholder_flag = bool(missing_table_fallback)
+        source_label = (
+            FORECAST_MISSING_TABLE_SOURCE
+            if missing_table_fallback
+            else "cpw_app.dws_panel (grid_slot_mean 历史同段均值基线)"
+        )
+        source_note = FORECAST_MISSING_TABLE_NOTE if missing_table_fallback else "历史同段均值基线"
+        result_mode = "placeholder" if missing_table_fallback else "real"
+
+        if kind == "overview":
+            clauses = ["(p.date BETWEEN :p1 AND :p2 OR p.date = :p3)", "p.missing_power = 0"]
+            params: dict[str, Any] = {
+                "p1": baseline_start,
+                "p2": baseline_end,
+                "p3": target_date,
+            }
+            idx = 4
+            scope_parts: list[str] = []
+            for col_expr, key in (
+                ("g.district", "district"),
+                ("g.street", "street"),
+                ("p.grid_id", "grid_id"),
+            ):
+                if flt.get(key):
+                    clauses.append(f"{col_expr} = :p{idx}")
+                    params[f"p{idx}"] = flt[key]
+                    scope_parts.append(str(flt[key]))
+                    idx += 1
+            scope_label = "/".join(scope_parts) if scope_parts else str(flt.get("scope") or "city")
+            sql_overview = (
+                "SELECT sub.slot, "
+                "AVG(CASE WHEN sub.date BETWEEN :p1 AND :p2 THEN sub.slot_load_kw END) AS predicted_kw, "
+                "MAX(CASE WHEN sub.date = :p3 THEN sub.slot_load_kw END) AS actual_kw "
+                "FROM ("
+                "  SELECT p.date, p.slot, SUM(p.charge_load_kw) AS slot_load_kw "
+                "  FROM dws_panel AS p "
+                "  JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+                f"  WHERE {' AND '.join(clauses)} "
+                "  GROUP BY p.date, p.slot"
+                ") AS sub "
+                "GROUP BY sub.slot "
+                "ORDER BY sub.slot ASC LIMIT 96"
+            )
+            slot_rows, elapsed_ms, _ = await self._run_guarded_sql(sql_overview, params, limit=96)
+            paired = [
+                (float(r["actual_kw"]), float(r["predicted_kw"]))
+                for r in slot_rows
+                if r.get("actual_kw") is not None and r.get("predicted_kw") is not None
+            ]
+            if paired:
+                metrics = compute_metrics([a for a, _ in paired], [p for _, p in paired])
+                overview_rows = [
+                    {
+                        "date": target_date,
+                        "model_name": "grid_slot_mean",
+                        "evaluation_scope": scope_label,
+                        "wape": round(metrics["wape"], 6),
+                        "mae_kw": round(metrics["mae"], 2),
+                        "rmse_kw": round(metrics["rmse"], 2),
+                        "baseline_wape": round(metrics["wape"], 6),
+                        "valid_count": len(paired),
+                        "placeholder": placeholder_flag,
+                        "source_note": source_note,
+                    }
+                ]
+            else:
+                pred_vals = [float(r["predicted_kw"]) for r in slot_rows if r.get("predicted_kw") is not None]
+                overview_rows = (
+                    [
+                        {
+                            "date": target_date,
+                            "model_name": "grid_slot_mean",
+                            "evaluation_scope": scope_label,
+                            "wape": None,
+                            "mae_kw": None,
+                            "rmse_kw": None,
+                            "baseline_wape": None,
+                            "avg_predicted_kw": round(sum(pred_vals) / len(pred_vals), 2) if pred_vals else None,
+                            "valid_count": len(pred_vals),
+                            "placeholder": placeholder_flag,
+                            "source_note": source_note,
+                        }
+                    ]
+                    if slot_rows
+                    else []
+                )
+            return PortQueryResult(
+                rows=overview_rows,
+                source=source_label,
+                data_time=target_date,
+                mode=result_mode,
+                elapsed_ms=elapsed_ms,
+            )
 
         if kind == "series":
             clauses = ["p.date BETWEEN :p1 AND :p2", "p.missing_power = 0"]
-            params: dict[str, Any] = {"p1": baseline_start, "p2": baseline_end}
+            params = {"p1": baseline_start, "p2": baseline_end}
             idx = 3
             for col_expr, key in (
                 ("g.district", "district"),
@@ -648,17 +774,17 @@ class AgentPorts:
             for row in rows:
                 row["date"] = target_date
                 row["model_name"] = "grid_slot_mean"
-                row["placeholder"] = False
-                row["source_note"] = "历史同段均值基线"
+                row["placeholder"] = placeholder_flag
+                row["source_note"] = source_note
             return PortQueryResult(
                 rows=rows,
-                source="cpw_app.dws_panel (grid_slot_mean 历史同段均值基线)",
+                source=source_label,
                 data_time=target_date,
-                mode="real",
+                mode=result_mode,
                 elapsed_ms=elapsed_ms,
             )
 
-        # heatmap / grid / alerts / overview -> grid-slot baseline joined with dim_grid + dim_pile_info
+        # heatmap / grid / alerts -> grid-slot baseline joined with dim_grid + dim_pile_info
         target_slots = _resolve_target_slots(flt)
         clauses = ["p.date BETWEEN :p1 AND :p2"]
         params = {"p1": baseline_start, "p2": baseline_end}
@@ -703,13 +829,13 @@ class AgentPorts:
             row["target_date"] = target_date
             row["date"] = target_date
             row["model_name"] = "grid_slot_mean"
-            row["placeholder"] = False
-            row["source_note"] = "历史同段均值基线"
+            row["placeholder"] = placeholder_flag
+            row["source_note"] = source_note
         return PortQueryResult(
             rows=rows,
-            source="cpw_app.dws_panel (grid_slot_mean 历史同段均值基线)",
+            source=source_label,
             data_time=target_date,
-            mode="real",
+            mode=result_mode,
             elapsed_ms=elapsed_ms,
         )
 
@@ -730,5 +856,6 @@ __all__ = [
     "AgentPorts",
     "DataSourceTimeoutError",
     "DataSourceUnavailableError",
+    "MissingTableError",
     "_bind_sql_params",
 ]

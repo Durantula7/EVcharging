@@ -1,7 +1,15 @@
 import { useDashboardStore } from '@/stores/dashboard';
 import { buildApiPath, parseErrorMessage, type ApiEnvelope } from './client';
 import { canMock } from './mode';
-import type { ChatStreamEvent, ChatTurnData, ChatTurnRequest } from './models';
+import type {
+  ChatStreamEvent,
+  ChatTurnData,
+  ChatTurnRequest,
+  PersistedSessionDetail,
+  PersistedSessionSummary,
+  PersistedTurnRecord,
+  PersistedTurnView,
+} from './models';
 
 export type StreamChatCallbacks = {
   onEvent?: (ev: ChatStreamEvent) => void;
@@ -242,4 +250,102 @@ export async function streamChatTurn(
     clearTimeout(totalTimer);
     externalSignal?.removeEventListener('abort', onExternalAbort);
   }
+}
+
+export type PatchChatTurnPayload = {
+  view?: PersistedTurnView;
+  favorite?: boolean;
+};
+
+function isMockModeActive(): boolean {
+  return canMock && useDashboardStore().mockEnabled;
+}
+
+export async function listChatSessions(limit = 50): Promise<PersistedSessionSummary[]> {
+  if (isMockModeActive()) {
+    return [];
+  }
+  const basePath = buildApiPath('/chat/sessions');
+  const fullPath = limit > 0 ? `${basePath}?limit=${encodeURIComponent(String(limit))}` : basePath;
+  const resp = await fetch(fullPath, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, fullPath));
+  }
+  const payload = (await resp.json().catch(() => null)) as {
+    data?: { sessions?: PersistedSessionSummary[] };
+  } | null;
+  return Array.isArray(payload?.data?.sessions) ? payload.data.sessions : [];
+}
+
+export async function getChatSession(sessionId: string): Promise<PersistedSessionDetail | null> {
+  if (isMockModeActive() || !sessionId) {
+    return null;
+  }
+  const fullPath = buildApiPath(`/chat/sessions/${encodeURIComponent(sessionId)}`);
+  const resp = await fetch(fullPath, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (resp.status === 404) {
+    return null;
+  }
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, fullPath));
+  }
+  const payload = (await resp.json().catch(() => null)) as {
+    data?: { session?: PersistedSessionDetail };
+  } | null;
+  return payload?.data?.session ?? null;
+}
+
+export async function deleteChatSession(sessionId: string): Promise<boolean> {
+  if (isMockModeActive() || !sessionId) {
+    return false;
+  }
+  const fullPath = buildApiPath(`/chat/sessions/${encodeURIComponent(sessionId)}`);
+  const resp = await fetch(fullPath, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json' },
+  });
+  if (resp.status === 404) {
+    return false;
+  }
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, fullPath));
+  }
+  const payload = (await resp.json().catch(() => null)) as {
+    data?: { deleted?: boolean };
+  } | null;
+  return Boolean(payload?.data?.deleted ?? true);
+}
+
+export async function patchChatTurn(
+  turnId: string,
+  patch: PatchChatTurnPayload,
+): Promise<PersistedTurnRecord | null> {
+  if (isMockModeActive() || !turnId) {
+    return null;
+  }
+  const fullPath = buildApiPath(`/chat/turns/${encodeURIComponent(turnId)}`);
+  const resp = await fetch(fullPath, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(patch),
+  });
+  if (resp.status === 404) {
+    return null;
+  }
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, fullPath));
+  }
+  const payload = (await resp.json().catch(() => null)) as {
+    data?: { turn?: PersistedTurnRecord };
+  } | null;
+  return payload?.data?.turn ?? null;
 }

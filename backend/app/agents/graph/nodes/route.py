@@ -21,6 +21,37 @@ _FORBIDDEN_OBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INTENT_LABELS: dict[str, str] = {
+    "aggregate": "指标汇总",
+    "ranking": "排名分析",
+    "filter": "阈值筛选",
+    "time": "分时趋势",
+    "compare": "多区对比",
+    "navigate": "定位导航",
+}
+
+_PLAYBOOK_TABLES: dict[str, tuple[str, ...]] = {
+    "fault_window": ("dws_panel", "dim_grid"),
+    "data_quality": ("ads_quality", "dws_panel"),
+    "supply_gap": ("ads_grid_gap", "dim_grid"),
+    "realtime_risk": ("rt_grid_15min", "dws_panel", "ads_forecast"),
+}
+
+_REALTIME_TABLES: dict[str, str] = {
+    "alerts": "rt_alert",
+    "rules": "rt_rule_config",
+    "timeseries": "rt_grid_15min",
+    "overview": "rt_grid_15min",
+}
+
+_FORECAST_TABLES: dict[str, str] = {
+    "overview": "ads_forecast_metrics",
+    "rules": "rt_rule_config",
+    "series": "ads_forecast",
+    "grid": "ads_forecast",
+    "alerts": "ads_forecast",
+}
+
 
 def _dict_to_extracted_slots(d: dict[str, Any]) -> ExtractedSlots:
     sw = d.get("slot_window")
@@ -76,11 +107,14 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
 
     message = str(state.get("message") or "").strip()
     mode = str(state.get("mode") or "strict")
+    supervisor_route = str(state.get("supervisor_route") or "")
+    supervisor_source = str(state.get("supervisor_source") or "rule")
     slots_dict = dict(state.get("slots") or {})
     candidates = dict(state.get("candidates") or {})
     extracted = _dict_to_extracted_slots(slots_dict)
 
-    merged_ctx = dict(state.get("context") or {})
+    # Use ONLY slots approved by understand_node (prevents context pollution on fresh/chitchat/concept turns)
+    merged_ctx: dict[str, Any] = {}
     if slots_dict.get("district"):
         merged_ctx["district"] = slots_dict["district"]
     if slots_dict.get("street"):
@@ -89,13 +123,22 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         merged_ctx["grid_id"] = slots_dict["grid_id"]
     if slots_dict.get("data_date"):
         merged_ctx["date"] = slots_dict["data_date"]
+    if slots_dict.get("slot") is not None:
+        merged_ctx["slot"] = slots_dict["slot"]
 
     # 1. Security / date-range boundary checks (apply in BOTH strict & explore modes)
     if _FORBIDDEN_OBJECT_RE.search(message):
         reason = "安全边界限制：仅允许对 18 张授权数据表进行只读分析查询，已拒绝访问系统表或危险操作。"
         res = _boundary_response(reason, mode=mode)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "failed", elapsed_ms=elapsed_ms, detail=reason)
+        step_rec = emit_step(
+            "compile",
+            "failed",
+            elapsed_ms=elapsed_ms,
+            detail=reason,
+            title="路由与数据源",
+            tags=["安全边界拦截", "0 查库直出"],
+        )
         return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
 
     if slots_dict.get("date_out_of_range"):
@@ -111,8 +154,54 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
             ],
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "failed", elapsed_ms=elapsed_ms, detail=reason)
+        step_rec = emit_step(
+            "compile",
+            "failed",
+            elapsed_ms=elapsed_ms,
+            detail=reason,
+            title="路由与数据源",
+            tags=["日期越界拦截", "0 查库直出"],
+        )
         return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
+
+    # 1.5 Direct zero-DB routes decided by Route-2 Supervisor (`chitchat` / `concept`)
+    if supervisor_route == "chitchat":
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step(
+            "compile",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail="闲聊直答，0 查库直出",
+            title="路由与数据源",
+            tags=["闲聊直答", "0 查库直出"],
+        )
+        return {
+            "route": "chitchat",
+            "intent": "chitchat",
+            "status": "answered",
+            "strategy": "llm" if supervisor_source == "llm" else "template",
+            "plan": [],
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
+
+    if supervisor_route == "concept":
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        step_rec = emit_step(
+            "compile",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail="平台指标口径与规则直答，0 查库直出",
+            title="路由与数据源",
+            tags=["概念口径", "0 查库直出"],
+        )
+        return {
+            "route": "concept",
+            "intent": "concept",
+            "status": "answered",
+            "strategy": "llm" if supervisor_source == "llm" else "template",
+            "plan": [],
+            "steps": upsert_step(state.get("steps"), step_rec),
+        }
 
     # 2. L3/L4 Analysis Playbooks (fault_window, data_quality, supply_gap, realtime_risk)
     pb = match_playbook(message, extracted, merged_ctx)
@@ -122,7 +211,15 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         ]
         emit_plan(plan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("playbook", "ok", elapsed_ms=elapsed_ms, detail=f"命中剧本 {pb.playbook_id}（{pb.title}）")
+        pb_tables = _PLAYBOOK_TABLES.get(pb.playbook_id, ())
+        step_rec = emit_step(
+            "playbook",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail=f"命中剧本 {pb.playbook_id}（{pb.title}）",
+            title="路由与数据源",
+            tags=[f"剧本: {pb.title}", *(f"⊞ {t}" for t in pb_tables)],
+        )
         return {
             "route": "playbook",
             "playbook": pb.playbook_id,
@@ -150,7 +247,14 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         plan = [{"step": 1, "tool": "hbase_lookup", "status": "ok", "summary": f"点查网格 {slots_dict['grid_id']} 最新快照"}]
         emit_plan(plan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 hbase_lookup (grid_latest: {slots_dict['grid_id']})")
+        step_rec = emit_step(
+            "compile",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail=f"路由至 hbase_lookup (grid_latest: {slots_dict['grid_id']})",
+            title="路由与数据源",
+            tags=["HBase 点查", "网格快照", "⊞ ads_grid_heatmap"],
+        )
         return {
             "route": "lookup",
             "intent": "lookup",
@@ -178,7 +282,18 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         plan = [{"step": 1, "tool": "hbase_lookup", "status": "ok", "summary": f"点查 {slots_dict['district']}{slots_dict['street']} {target_date} ({ltype})"}]
         emit_plan(plan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 hbase_lookup ({ltype})")
+        step_rec = emit_step(
+            "compile",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail=f"路由至 hbase_lookup ({ltype})",
+            title="路由与数据源",
+            tags=[
+                "HBase 点查",
+                "街道日汇总" if ltype == "street_daily" else "街道分时曲线",
+                "⊞ ads_street_daily" if ltype == "street_daily" else "⊞ dws_panel",
+            ],
+        )
         return {
             "route": "lookup",
             "intent": "lookup",
@@ -205,7 +320,15 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         plan = [{"step": 1, "tool": "realtime_stats", "status": "ok", "summary": f"查询实时监控 ({rt_q})"}]
         emit_plan(plan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 realtime_stats ({rt_q})")
+        rt_table = _REALTIME_TABLES.get(rt_q, "rt_grid_15min")
+        step_rec = emit_step(
+            "compile",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail=f"路由至 realtime_stats ({rt_q})",
+            title="路由与数据源",
+            tags=["实时监控工具", f"⊞ {rt_table}"],
+        )
         return {
             "route": "realtime",
             "intent": "realtime",
@@ -241,7 +364,15 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         plan = [{"step": 1, "tool": "forecast_lookup", "status": "ok", "summary": f"查询未来预测 ({fc_q})"}]
         emit_plan(plan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=f"路由至 forecast_lookup ({fc_q})")
+        fc_table = _FORECAST_TABLES.get(fc_q, "ads_forecast")
+        step_rec = emit_step(
+            "compile",
+            "ok",
+            elapsed_ms=elapsed_ms,
+            detail=f"路由至 forecast_lookup ({fc_q})",
+            title="路由与数据源",
+            tags=["未来预测工具", f"⊞ {fc_table}"],
+        )
         return {
             "route": "forecast",
             "intent": "forecast",
@@ -252,72 +383,89 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
 
     # 5. Controlled Semantic Layer (`parse_to_queryspec` -> `compile_queryspec`)
-    default_date = slots_dict.get("data_date") or VALID_DATE_MAX
-    parse_res = await parse_to_queryspec(
-        message,
-        extracted,
-        llm_client=llm_client,
-        default_date=default_date,
-    )
+    # Skip controlled semantic layer if Route-2 Supervisor explicitly classified this as open_sql
     compile_err_reason = ""
-    if parse_res.spec is not None:
-        try:
-            compiled = compile_queryspec(parse_res.spec, default_date=default_date)
-        except (KeyError, ValueError) as exc:
-            compiled = None
-            compile_err_reason = str(exc)
+    if supervisor_route != "open_sql":
+        default_date = slots_dict.get("data_date") or VALID_DATE_MAX
+        parse_res = await parse_to_queryspec(
+            message,
+            extracted,
+            llm_client=llm_client,
+            default_date=default_date,
+        )
+        if parse_res.spec is not None:
+            try:
+                compiled = compile_queryspec(parse_res.spec, default_date=default_date)
+            except (KeyError, ValueError) as exc:
+                compiled = None
+                compile_err_reason = str(exc)
 
-        if compiled is not None:
-            plan = [
-                {
-                    "step": 1,
-                    "tool": "hive_query",
-                    "status": "ok",
-                    "summary": f"语义编译并查询 {', '.join(compiled.tables)}",
+            if compiled is not None:
+                plan = [
+                    {
+                        "step": 1,
+                        "tool": "hive_query",
+                        "status": "ok",
+                        "summary": f"语义编译并查询 {', '.join(compiled.tables)}",
+                    }
+                ]
+                emit_plan(plan)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                intent_label = _INTENT_LABELS.get(parse_res.spec.intent, parse_res.spec.intent)
+                step_rec = emit_step(
+                    "compile",
+                    "ok",
+                    elapsed_ms=elapsed_ms,
+                    detail=f"受控语义编译（{parse_res.strategy}）：表 {', '.join(compiled.tables)}，粒度 {compiled.grain}",
+                    title="路由与数据源",
+                    tags=["受控语义层", intent_label, *(f"⊞ {t}" for t in compiled.tables)],
+                )
+                return {
+                    "route": "semantic",
+                    "intent": parse_res.spec.intent,
+                    "strategy": parse_res.strategy,
+                    "query_specs": [parse_res.spec.model_dump()],
+                    "compiled_query": {
+                        "sql": compiled.sql,
+                        "params": compiled.params,
+                        "display_sql": compiled.display_sql,
+                        "tables": compiled.tables,
+                        "grain": compiled.grain,
+                        "unit": compiled.unit,
+                        "formula": compiled.formula,
+                    },
+                    "sql": compiled.display_sql,
+                    "plan": plan,
+                    "steps": upsert_step(state.get("steps"), step_rec),
                 }
-            ]
-            emit_plan(plan)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            step_rec = emit_step(
-                "compile",
-                "ok",
-                elapsed_ms=elapsed_ms,
-                detail=f"受控语义编译（{parse_res.strategy}）：表 {', '.join(compiled.tables)}，粒度 {compiled.grain}",
-            )
-            return {
-                "route": "semantic",
-                "intent": parse_res.spec.intent,
-                "strategy": parse_res.strategy,
-                "query_specs": [parse_res.spec.model_dump()],
-                "compiled_query": {
-                    "sql": compiled.sql,
-                    "params": compiled.params,
-                    "display_sql": compiled.display_sql,
-                    "tables": compiled.tables,
-                    "grain": compiled.grain,
-                    "unit": compiled.unit,
-                    "formula": compiled.formula,
-                },
-                "sql": compiled.display_sql,
-                "plan": plan,
-                "steps": upsert_step(state.get("steps"), step_rec),
-            }
 
-    # 6. Unmatched or uncompilable query: `explore` -> `explore_sql` (if LLM available), `strict` -> `boundary`
-    if mode == "explore":
+    # 6. Route-2 automatic open_sql (when LLM JSON mode available, no manual toggle needed) or offline boundary
+    can_try_open_sql = (
+        mode == "explore"
+        or supervisor_route == "open_sql"
+        or (llm_client is not None and llm_client.is_configured)
+    )
+    if can_try_open_sql:
         cap = await probe_json_mode(llm_client)
         if cap.json_mode_supported:
             plan = [
-                {"step": 1, "tool": "hive_query", "status": "ok", "summary": "探索模式：检索相关表并生成受控 SQL"}
+                {"step": 1, "tool": "hive_query", "status": "ok", "summary": "开放探索：检索相关表并生成受控 SQL"}
             ]
             emit_plan(plan)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             detail = (
-                f"受控语义编译受限（{compile_err_reason}），转入探索模式 SQL 生成"
+                f"受控语义编译受限（{compile_err_reason}），自动转入开放探索 SQL 生成"
                 if compile_err_reason
-                else "探索模式：启用受控 LLM SQL 生成"
+                else "自动路由至开放探索 SQL 生成（受 6 关 AST 安全护栏保护）"
             )
-            step_rec = emit_step("compile", "ok", elapsed_ms=elapsed_ms, detail=detail)
+            step_rec = emit_step(
+                "compile",
+                "ok",
+                elapsed_ms=elapsed_ms,
+                detail=detail,
+                title="路由与数据源",
+                tags=["开放探索 SQL", "AI 生成 SQL"],
+            )
             return {
                 "route": "explore_sql",
                 "intent": "explore",
@@ -326,30 +474,45 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
                 "steps": upsert_step(state.get("steps"), step_rec),
             }
 
-        reason = (
-            f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且受控语义无法编译（{compile_err_reason}）。"
-            if compile_err_reason
-            else f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且问题未命中受控语义模板。"
-        )
-        res = _boundary_response(reason, mode=mode, fallback_notice=FALLBACK_NOTICE)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        step_rec = emit_step("compile", "failed", elapsed_ms=elapsed_ms, detail=reason)
-        return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
+        if mode == "explore":
+            reason = (
+                f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且受控语义无法编译（{compile_err_reason}）。"
+                if compile_err_reason
+                else f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且问题未命中受控语义模板。"
+            )
+            res = _boundary_response(reason, mode=mode, fallback_notice=FALLBACK_NOTICE)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            step_rec = emit_step(
+                "compile",
+                "failed",
+                elapsed_ms=elapsed_ms,
+                detail=reason,
+                title="路由与数据源",
+                tags=["探索模式降级", "0 查库直出"],
+            )
+            return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
 
-    # Strict mode boundary
+    # Offline / strict mode boundary when LLM is unavailable
     reason = (
-        f"严谨模式边界：当前指标与空间粒度组合暂不支持受控语义编译（{compile_err_reason}）。请尝试分时段或全天汇总问法，或切换探索模式。"
+        f"严谨模式边界：当前指标与空间粒度组合暂不支持受控语义编译（{compile_err_reason}）。请尝试分时段或全天汇总问法，或启用模型探索模式。"
         if compile_err_reason
-        else "严谨模式边界：当前问题未命中受控语义指标、分析剧本或点查模板，为防止幻觉不盲猜执行。请参考改问建议，或切换探索模式。"
+        else "严谨模式边界：当前问题未命中受控语义指标、分析剧本或点查模板，且模型未启用/不可用，为防止幻觉不盲猜执行。请参考改问建议，或切换探索模式。"
     )
     res = _boundary_response(reason, mode=mode)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    step_rec = emit_step("compile", "skipped", elapsed_ms=elapsed_ms, detail=reason if compile_err_reason else "严谨模式未命中受控语义，进入边界说明")
+    step_rec = emit_step(
+        "compile",
+        "skipped",
+        elapsed_ms=elapsed_ms,
+        detail=reason if compile_err_reason else "未命中受控语义且模型未启用，进入边界说明",
+        title="路由与数据源",
+        tags=["严谨模式边界", "0 查库直出"],
+    )
     return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
 
 
 def route_after_route(state: TurnState) -> str:
-    if state.get("route") == "boundary":
+    if state.get("route") in ("boundary", "chitchat", "concept"):
         return "present"
     return "execute_tools"
 
