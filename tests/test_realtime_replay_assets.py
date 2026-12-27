@@ -73,6 +73,10 @@ class RealtimeReplayAssetsTest(unittest.TestCase):
         self.assertIn("reset_realtime.py", text)
         self.assertIn("--reset-rules", text)
         self.assertIn("--stop-file", text)
+        # Native stderr warnings from Docker/Java must not abort start.ps1 under PS 5.1 Stop mode.
+        self.assertIn("function Invoke-NativeText", text)
+        self.assertIn("function Invoke-NativeToFile", text)
+        self.assertNotIn("docker compose exec -T jobmanager /opt/flink/bin/sql-client.sh", text)
 
     def test_generator_cli_exposes_compressed_flags_and_validates_compact_ticks(self) -> None:
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}

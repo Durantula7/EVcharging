@@ -109,11 +109,36 @@ function Test-PortListening([int]$Port) {
     return [bool]$conn
 }
 
+function Invoke-NativeText([string]$FilePath, [string[]]$Arguments) {
+    # Windows PowerShell 5.1 turns native stderr into NativeCommandError when redirected and
+    # $ErrorActionPreference='Stop'; Docker/Java emit harmless warnings on stderr, so capture
+    # both streams with Continue and report the real process exit code instead.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = (& $FilePath @Arguments 2>&1 | Out-String)
+        return [pscustomobject]@{ Output = $out; ExitCode = $LASTEXITCODE }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-NativeToFile([string]$FilePath, [string[]]$Arguments, [string]$LogFile) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $FilePath @Arguments *> $LogFile
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Stop-ProcessTree([int]$ProcessId) {
     if ($ProcessId -le 0) { return }
     $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -eq $proc) { return }
-    & taskkill.exe /PID $ProcessId /T /F 2>&1 | Out-Null
+    [void](Invoke-NativeText -FilePath "taskkill.exe" -Arguments @("/PID", "$ProcessId", "/T", "/F"))
 }
 
 function Stop-RealtimeConsumerGracefully([string]$StopFile, [int]$TimeoutSec = 6) {
@@ -169,7 +194,7 @@ function Get-FlinkActiveWindowJobs {
 function Cancel-FlinkWindowJobs {
     $jobs = @(Get-FlinkActiveWindowJobs)
     foreach ($job in $jobs) {
-        & curl.exe -s -X PATCH "http://localhost:8081/jobs/$($job.jid)?mode=cancel" 2>$null | Out-Null
+        [void](Invoke-NativeText -FilePath "curl.exe" -Arguments @("-s", "-X", "PATCH", "http://localhost:8081/jobs/$($job.jid)?mode=cancel"))
     }
     $deadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $deadline) {
@@ -191,9 +216,12 @@ function Remove-KafkaGroup([string]$Group) {
     Push-Location $RepoRoot
     try {
         for ($i = 0; $i -lt 15; $i++) {
-            $out = (& docker compose exec -T broker /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server broker:19092 --delete --group $Group 2>&1 | Out-String)
-            if ($LASTEXITCODE -eq 0) { return $true }
-            if ($out -match 'does not exist|not found') { return $true }
+            $res = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "compose", "exec", "-T", "broker", "/opt/kafka/bin/kafka-consumer-groups.sh",
+                "--bootstrap-server", "broker:19092", "--delete", "--group", $Group
+            )
+            if ($res.ExitCode -eq 0) { return $true }
+            if ($res.Output -match 'does not exist|not found') { return $true }
             Start-Sleep -Seconds 1
         }
         return $false
@@ -207,8 +235,11 @@ function Wait-KafkaConsumerReady([string]$Group, [int]$TimeoutSec = 20) {
     try {
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         while ((Get-Date) -lt $deadline) {
-            $out = (& docker compose exec -T broker /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server broker:19092 --describe --group $Group 2>&1 | Out-String)
-            if ($LASTEXITCODE -eq 0 -and $out -match 'cpw-window-agg' -and $out -match 'rdkafka|consumer-') { return $true }
+            $res = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "compose", "exec", "-T", "broker", "/opt/kafka/bin/kafka-consumer-groups.sh",
+                "--bootstrap-server", "broker:19092", "--describe", "--group", $Group
+            )
+            if ($res.ExitCode -eq 0 -and $res.Output -match 'cpw-window-agg' -and $res.Output -match 'rdkafka|consumer-') { return $true }
             Start-Sleep -Milliseconds 700
         }
         return $false
@@ -223,7 +254,9 @@ function Submit-FlinkWindowSql([string]$SqlPath) {
     }
     Push-Location $RepoRoot
     try {
-        & docker compose exec -T jobmanager /opt/flink/bin/sql-client.sh -f $SqlPath *> (Join-Path $TmpDir "flink-submit.log")
+        [void](Invoke-NativeToFile -FilePath "docker" -Arguments @(
+            "compose", "exec", "-T", "jobmanager", "/opt/flink/bin/sql-client.sh", "-f", $SqlPath
+        ) -LogFile (Join-Path $TmpDir "flink-submit.log"))
     } finally {
         Pop-Location
     }
@@ -346,8 +379,10 @@ if ($cfg.ContainsKey("MYSQL_PORT") -and $cfg.ContainsKey("MYSQL_HOST_PORT") -and
     Write-WarnMsg ".env 中 MYSQL_PORT ($($cfg['MYSQL_PORT'])) 与 MYSQL_HOST_PORT ($($cfg['MYSQL_HOST_PORT'])) 不一致，建议保持一致。"
 }
 # Python 运行依赖预检：缺依赖时后端窗口会直接退出，这里先给出明确修复命令
-& $VenvPython -B -c "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$depProbe = Invoke-NativeText -FilePath $VenvPython -Arguments @(
+    "-B", "-c", "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift"
+)
+if ($depProbe.ExitCode -ne 0) {
     Write-ErrMsg "Python 依赖缺失或未安装完整。请先执行：.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt"
     exit 1
 }
@@ -370,8 +405,8 @@ if ($WithRealtime -and -not $ResumeReplay) {
 # --- 2. 启动 Docker MySQL（及可选实时栈） ---
 if (-not $SkipDocker) {
     Write-Step "2/5 启动 Docker 数据库服务"
-    & docker info 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    $dockerInfo = Invoke-NativeText -FilePath "docker" -Arguments @("info")
+    if ($dockerInfo.ExitCode -ne 0) {
         Write-ErrMsg "Docker 引擎未运行，请先打开 Docker Desktop 等待就绪后再重试（或使用 -SkipDocker 仅跑演示模式）。"
         exit 1
     }
@@ -393,7 +428,8 @@ if (-not $SkipDocker) {
         }
 
         # 核对端口映射确实指向 $MysqlPort（防止沿用旧容器）
-        $mappedPort = (& docker port evcharging-mysql 3306 2>&1 | Out-String).Trim()
+        $portInfo = Invoke-NativeText -FilePath "docker" -Arguments @("port", "evcharging-mysql", "3306")
+        $mappedPort = $portInfo.Output.Trim()
         if ($mappedPort -notmatch ":$MysqlPort(\s|$)") {
             Write-WarnMsg "检测到 evcharging-mysql 端口映射异常（当前: '$mappedPort'，期望: :$MysqlPort），正在重建容器..."
             & docker compose up -d --force-recreate mysql
@@ -407,7 +443,10 @@ if (-not $SkipDocker) {
         Write-Host "  等待 evcharging-mysql 健康就绪..." -ForegroundColor Gray
         $healthy = $false
         for ($i = 0; $i -lt 45; $i++) {
-            $status = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" evcharging-mysql 2>$null)
+            $inspect = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", "evcharging-mysql"
+            )
+            $status = $inspect.Output.Trim()
             if ($status -eq "healthy") {
                 $healthy = $true
                 break
@@ -424,7 +463,10 @@ if (-not $SkipDocker) {
             Write-Host "  等待 evcharging-broker 就绪并对齐 Kafka topic 分区..." -ForegroundColor Gray
             $brokerHealthy = $false
             for ($i = 0; $i -lt 30; $i++) {
-                $brokerStatus = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" evcharging-broker 2>$null)
+                $inspect = Invoke-NativeText -FilePath "docker" -Arguments @(
+                    "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", "evcharging-broker"
+                )
+                $brokerStatus = $inspect.Output.Trim()
                 if ($brokerStatus -eq "healthy") {
                     $brokerHealthy = $true
                     break
@@ -432,12 +474,16 @@ if (-not $SkipDocker) {
                 Start-Sleep -Seconds 2
             }
             if ($brokerHealthy) {
-                & docker compose --profile realtime run --rm -T --no-deps kafka-init 2>&1 |
-                    ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
-                if ($LASTEXITCODE -eq 0) {
+                $kafkaInit = Invoke-NativeText -FilePath "docker" -Arguments @(
+                    "compose", "--profile", "realtime", "run", "--rm", "-T", "--no-deps", "kafka-init"
+                )
+                $kafkaInit.Output -split "`r?`n" | Where-Object { $_ -ne "" } | ForEach-Object {
+                    Write-Host "  $_" -ForegroundColor DarkGray
+                }
+                if ($kafkaInit.ExitCode -eq 0) {
                     Write-Ok "Kafka topics 已对齐（cpw-vehicle/power/window-agg=6 分区，cpw-alert=3 分区）"
                 } else {
-                    Write-WarnMsg "Kafka topic 初始化返回码 $LASTEXITCODE，将按现有分区继续"
+                    Write-WarnMsg "Kafka topic 初始化返回码 $($kafkaInit.ExitCode)，将按现有分区继续"
                 }
             } else {
                 Write-WarnMsg "evcharging-broker 未在 60 秒内就绪，跳过 topic 分区初始化"
