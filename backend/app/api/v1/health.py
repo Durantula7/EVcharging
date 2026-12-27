@@ -99,6 +99,8 @@ def health(request: Request) -> ApiResponse[HealthData]:
         f" pipeline={settings.realtime_source_mode}; data=course replay"
     )
 
+    from app.agents.llm import last_json_probe
+    probe = last_json_probe() if settings.llm_enabled else None
     sources: list[SourceProbe] = [
         SourceProbe(
             name="mysql",
@@ -136,9 +138,11 @@ def health(request: Request) -> ApiResponse[HealthData]:
         ),
         SourceProbe(
             name="llm",
-            connected=False,
+            connected=bool(probe and probe.json_mode_supported),
             mode="real" if settings.llm_enabled else "mock",
-            detail="已启用 OpenAI 兼容端点（未探测）" if settings.llm_enabled else "未启用（走规则模板主路径）",
+            detail=("最近一次模型探测：" + probe.detail) if probe else (
+                "已启用，首次问数时探测" if settings.llm_enabled else "未启用（走规则模板主路径）"
+            ),
         ),
     ]
 
