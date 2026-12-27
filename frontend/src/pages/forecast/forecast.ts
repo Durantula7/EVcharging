@@ -1,6 +1,6 @@
-import { ref, shallowRef, watch } from 'vue';
-import { request, type Query } from '@/api/request';
-import type { ApiMeta } from '@/api/client';
+import type { Ref } from 'vue';
+import { useAsyncResource } from '@/composables/useAsyncResource';
+import type { Query } from '@/api/request';
 import type { Grid, Value } from '@/api/models';
 
 export const risks = {
@@ -128,33 +128,25 @@ export function deviation(point?: Sample) {
 }
 
 // A new selection clears the old result immediately. Late responses cannot replace newer data.
-export function useForecast<T>(query: () => { path: string; params?: Query } | undefined) {
-  const data = shallowRef<T>();
-  const meta = shallowRef<ApiMeta>();
-  const error = ref('');
-  const attempts = ref(0);
-  watch(
-    [query, attempts],
-    async ([options], _, cleanup) => {
-      data.value = undefined;
-      meta.value = undefined;
-      error.value = '';
-      if (!options) return;
-      let obsolete = false;
-      cleanup(() => {
-        obsolete = true;
-      });
-      try {
-        const response = await request<T>('/forecast/' + options.path, options.params);
-        if (obsolete) return;
-        if (response.meta.status === 'unavailable' || !response.data) throw Error('当前时段未返回结果');
-        data.value = response.data;
-        meta.value = response.meta;
-      } catch (cause) {
-        if (!obsolete) error.value = (cause as Error).message;
-      }
+// Keep passSignal: false so request('/forecast/' + path, params) preserves its exact 2-argument call signature.
+export function useForecast<T>(
+  query: () => { path: string; params?: Query } | undefined,
+  enabled?: Ref<boolean>,
+) {
+  return useAsyncResource<T>(
+    () => {
+      const options = query();
+      return options ? { path: '/forecast/' + options.path, params: options.params } : undefined;
     },
-    { immediate: true },
+    {
+      passSignal: false,
+      keepPrevious: false,
+      enabled,
+      validate: (response) => {
+        if (response.meta.status === 'unavailable' || !response.data) {
+          throw Error('当前时段未返回结果');
+        }
+      },
+    },
   );
-  return { data, meta, error, retry: () => attempts.value++ };
 }

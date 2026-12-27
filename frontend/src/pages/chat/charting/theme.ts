@@ -51,7 +51,7 @@ export const FAULT_WINDOW_RANGE = {
 
 export const WARM_GRID_OPTION: GridComponentOption = {
   left: 12,
-  right: 20,
+  right: 26,
   top: 28,
   bottom: 10,
   containLabel: true,

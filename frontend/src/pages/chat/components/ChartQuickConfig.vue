@@ -751,8 +751,9 @@ function onResetView() {
   border-color: rgba(8, 124, 120, 0.45);
 }
 
-.apple-select:focus {
-  outline: none;
+.apple-select:focus-visible {
+  outline: 2px solid var(--teal, #087C78);
+  outline-offset: 1px;
   border-color: var(--teal, #087C78);
   box-shadow: 0 0 0 3px var(--teal-ring, rgba(8, 124, 120, 0.22));
 }

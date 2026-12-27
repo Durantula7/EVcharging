@@ -28,11 +28,32 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: 'dist',
       sourcemap: false,
+      cssCodeSplit: true,
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes('/node_modules/zrender/')) return 'renderer';
-            if (id.includes('/node_modules/echarts/')) return 'charts';
+            const normalized = id.replace(/\\/g, '/');
+            if (
+              normalized.includes('/node_modules/vue/') ||
+              normalized.includes('/node_modules/@vue/') ||
+              normalized.includes('/node_modules/vue-router/') ||
+              normalized.includes('/node_modules/pinia/')
+            ) {
+              return 'framework';
+            }
+            if (normalized.includes('/node_modules/zrender/')) return 'renderer';
+            if (
+              normalized.includes('/node_modules/echarts/core') ||
+              normalized.includes('/node_modules/echarts/lib/core') ||
+              normalized.includes('/node_modules/echarts/lib/util') ||
+              normalized.includes('/node_modules/echarts/lib/model') ||
+              normalized.includes('/node_modules/echarts/lib/view') ||
+              normalized.includes('/node_modules/echarts/lib/coord') ||
+              normalized.includes('/node_modules/echarts/renderers') ||
+              normalized.includes('/node_modules/echarts/lib/renderer')
+            ) {
+              return 'echarts-core';
+            }
           },
         },
       },

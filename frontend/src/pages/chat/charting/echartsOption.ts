@@ -491,7 +491,7 @@ export function buildEChartsOption({
 
     return {
       ...baseOption,
-      grid: { ...WARM_GRID_OPTION, top: showLegend ? 30 : 12, bottom: 10 },
+      grid: { ...WARM_GRID_OPTION, top: showLegend ? 30 : 12, bottom: 10, right: 34 },
       legend: showLegend ? WARM_LEGEND_OPTION : undefined,
       tooltip: {
         ...WARM_TOOLTIP_OPTION,

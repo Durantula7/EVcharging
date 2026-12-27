@@ -101,19 +101,26 @@ const secondaryMeasures = computed(() => {
 <style scoped>
 .kpi-card {
   padding: 6px 0 4px;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif);
+  font-variant-numeric: tabular-nums;
 }
 .single {
-  font: 600 clamp(25px, 2.4vw, 36px) / 1.3 Arial, sans-serif;
-  color: #087c78;
+  font-size: clamp(25px, 2.4vw, 36px);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--teal, #087c78);
   padding: 6px 0 4px;
+  overflow-wrap: anywhere;
 }
 .single small {
-  color: #617370;
-  font: 14px Arial, sans-serif;
+  color: var(--ink-muted, #617370);
+  font-size: 14px;
+  font-weight: 400;
 }
 .kpi-context {
   font-size: 12px;
-  color: #607270;
+  color: var(--ink-muted, #607270);
 }
 .kpi-extras {
   display: flex;
@@ -121,20 +128,20 @@ const secondaryMeasures = computed(() => {
   gap: 16px;
   margin-top: 10px;
   padding-top: 10px;
-  border-top: 1px dashed #d9e0db;
+  border-top: 1px dashed var(--line, #d9e0db);
 }
 .kpi-extras dt {
   font-size: 12px;
-  color: #607270;
+  color: var(--ink-muted, #607270);
 }
 .kpi-extras dd {
   font-size: 15px;
   font-weight: 600;
-  color: #192f32;
+  color: var(--ink, #192f32);
 }
 .kpi-extras dd small {
   font-size: 11px;
   font-weight: 400;
-  color: #607270;
+  color: var(--ink-muted, #607270);
 }
 </style>

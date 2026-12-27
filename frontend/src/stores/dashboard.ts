@@ -4,6 +4,8 @@ import { canMock } from '@/api/mode';
 import type { LocationQuery } from 'vue-router';
 const storageKey = 'evcharging.ui.a1';
 const clean = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+let lastPersistedJson = '';
+let persistPending = false;
 export function destination(link: NonNullable<Answer['link']>) {
   const { page, grid_id, ...params } = link;
   const query: Record<string, string> = {};
@@ -63,13 +65,26 @@ export const useDashboardStore = defineStore('dashboard', {
     },
     persist() {
       try {
-        localStorage.setItem(storageKey, JSON.stringify(this.$state));
+        const serialized = JSON.stringify(this.$state);
+        if (serialized === lastPersistedJson) return;
+        lastPersistedJson = serialized;
+        localStorage.setItem(storageKey, serialized);
       } catch {}
+    },
+    schedulePersist() {
+      if (persistPending) return;
+      persistPending = true;
+      queueMicrotask(() => {
+        persistPending = false;
+        this.persist();
+      });
     },
     restoreOnce() {
       try {
-        const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
+        const raw = localStorage.getItem(storageKey);
+        const saved = JSON.parse(raw || 'null');
         if (!saved) return;
+        lastPersistedJson = raw || '';
         this.applyQueryParams({
           date: saved.date,
           slot: String(saved.slot),

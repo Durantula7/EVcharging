@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue';
 import { format } from '@/api/models';
 import type { Reading } from '@/api/live';
+import StateView from '@/components/ui/StateView.vue';
+
 const props = defineProps<{ points: Reading[]; active?: string }>();
 const emit = defineEmits<{ pick: [point: Reading] }>();
 const hover = ref(-1);
@@ -86,13 +88,20 @@ const index = computed(() =>
           width="40"
           height="160"
           fill="transparent"
+          tabindex="0"
+          role="button"
+          :aria-label="p.start.slice(11, 16) + '，充电负荷 ' + format(p.value) + ' kW'"
           @pointerenter="hover = i"
           @pointerleave="hover = -1"
+          @focus="hover = i"
+          @blur="hover = -1"
           @click="emit('pick', p)"
+          @keydown.enter.prevent="emit('pick', p)"
+          @keydown.space.prevent="emit('pick', p)"
         />
       </g>
     </svg>
-    <div v-else class="dim">等待窗口数据</div>
+    <StateView v-else state="empty" compact message="等待窗口数据" />
     <span v-if="line[hover]" :style="{ left: Math.min(34, Math.max(0, line[hover].x / 5.5 - 30)) + '%' }"
       >{{ line[hover].start.slice(11, 16) }} · {{ format(line[hover].value) }} kW</span
     >
@@ -106,23 +115,33 @@ const index = computed(() =>
   place-items: center;
 }
 text {
-  fill: #607273;
-  font: 15px Arial;
+  fill: var(--dim, #607273);
+  font: 15px var(--font-sans, system-ui, sans-serif);
+  font-variant-numeric: tabular-nums;
 }
 rect {
   cursor: pointer;
+  transition: fill var(--dur-fast, 140ms) var(--ease-out, ease);
+}
+rect:focus-visible {
+  outline: 2px solid var(--accent, #087c78);
+  outline-offset: -2px;
+  stroke: var(--accent, #087c78);
+  stroke-width: 2;
+  fill: rgba(8, 124, 120, 0.08);
 }
 span {
   pointer-events: none;
   position: absolute;
   bottom: 15px;
-  padding: 8px 12px;
-  color: #192f32;
+  padding: 6px 10px;
+  color: var(--ink, #192f32);
   background: var(--panel);
   border: 1px solid var(--line);
-  box-shadow: 0 4px 12px #163a3212;
-  border-radius: 5px;
+  box-shadow: var(--shadow-sm, 0 4px 12px #163a3212);
+  border-radius: var(--radius-sm, 5px);
   white-space: nowrap;
-  font-size: 14px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 </style>

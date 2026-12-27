@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, onMounted, onUnmounted, watch } from 'vue';
+import { ref, shallowRef, computed, onMounted, onUnmounted, onActivated, onDeactivated, watch } from 'vue';
 import { format, type Grid, type Heat, type Point } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
+import StateView from '@/components/ui/StateView.vue';
+import { loadMapAssets } from './mapAssets';
 import {
-  areasFrom,
   cameraProjection,
   colors,
   drawTerrain,
@@ -68,6 +69,7 @@ function turn(old: ReturnType<typeof startView>, angle: number, tilt: number) {
   next.y = -scale * Math.sin(tilt) * (eastOffset * Math.sin(change) + southOffset * Math.cos(change));
   return next;
 }
+const loading = ref(true);
 const fault = ref('');
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, hi));
 const unit = computed(() => (props.heat?.unit === 'ratio' ? '' : props.heat?.unit));
@@ -89,9 +91,9 @@ const tag = computed(() => {
   )
     return null;
   const { width: w, height: h } = viewport.value;
-  const y = clamp(f.top - 102, 66, h - 210);
+  const y = clamp(f.top - 102, 54, Math.max(54, h - 180));
   const right = f.x < w * 0.6;
-  const left = right ? w - 204 : 84;
+  const left = clamp(right ? w - 204 : 84, 10, Math.max(10, w - 192));
   return { point: f.point, x: f.x, y: f.top, top: y, left, end: right ? left : left + 182 };
 });
 let areas: Area[] = [];
@@ -283,8 +285,8 @@ function move(e: PointerEvent) {
       ? {
           point,
           name: point?.district || region?.name || '',
-          x: clamp(x + 18, 5, viewport.value.width - 240),
-          y: clamp(y - 90, 5, viewport.value.height - 95),
+          x: clamp(x + 18, 8, Math.max(8, viewport.value.width - 240)),
+          y: clamp(y - 90, 8, Math.max(8, viewport.value.height - 95)),
         }
       : undefined;
 }
@@ -303,7 +305,26 @@ function end(e: PointerEvent) {
 }
 function keys(e: KeyboardEvent) {
   const v = cam.value;
-  if (props.flat && e.key.startsWith('Arrow')) return;
+  if (props.flat && e.key.startsWith('Arrow')) {
+    const step = 36;
+    switch (e.key) {
+      case 'ArrowLeft':
+        cam.value.x += step;
+        break;
+      case 'ArrowRight':
+        cam.value.x -= step;
+        break;
+      case 'ArrowUp':
+        cam.value.y += step;
+        break;
+      case 'ArrowDown':
+        cam.value.y -= step;
+        break;
+    }
+    e.preventDefault();
+    schedule();
+    return;
+  }
   switch (e.key) {
     case 'ArrowLeft':
       cam.value = turn(v, v.angle - 0.14, v.tilt);
@@ -355,28 +376,53 @@ watch(
     schedule();
   },
 );
-onMounted(async () => {
+async function loadAssets() {
+  loading.value = true;
+  fault.value = '';
   try {
-    const [geo, partitions] = await Promise.all([
-      fetch('/assets/shanghai.json').then((r) => r.json()),
-      fetch('/assets/street-lines.json')
-        .then((r) => r.json())
-        .catch(() => []),
-    ]);
-    areas = areasFrom(geo);
-    streets = partitions;
-    if (disposed || !canvas.value) return;
-    if (typeof ResizeObserver !== 'undefined') {
-      sizeObserver = new ResizeObserver(schedule);
+    const assets = await loadMapAssets();
+    if (disposed) return;
+    areas = assets.areas;
+    streets = assets.streets;
+    loading.value = false;
+    if (!canvas.value) return;
+    if (!sizeObserver && typeof ResizeObserver !== 'undefined') {
+      sizeObserver = new ResizeObserver(() => {
+        const el = canvas.value;
+        if (!el || !el.clientWidth || !el.clientHeight) return;
+        if (el.clientWidth === viewport.value.width && el.clientHeight === viewport.value.height) {
+          return;
+        }
+        schedule();
+      });
       sizeObserver.observe(canvas.value);
     }
     draw();
   } catch (e) {
     if (!disposed) {
       console.error(e);
-      fault.value = '区界文件读取失败，请刷新页面。';
+      loading.value = false;
+      fault.value = '区界文件读取失败，请重试。';
     }
   }
+}
+onMounted(loadAssets);
+onActivated(() => {
+  const el = canvas.value;
+  if (!el || !areas.length) return;
+  if (el.clientWidth > 0 && el.clientHeight > 0 && (el.clientWidth !== viewport.value.width || el.clientHeight !== viewport.value.height)) {
+    schedule();
+  }
+});
+onDeactivated(() => {
+  hover.value = undefined;
+  wheeling.value = false;
+  dragging.value = false;
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  clearTimeout(settle);
 });
 watch(
   () => [
@@ -410,6 +456,7 @@ onUnmounted(() => {
       <button
         v-for="v in views"
         :key="v.title"
+        type="button"
         :title="v.title"
         :aria-label="v.title"
         :aria-pressed="Math.abs(cam.angle - v.angle) < 0.001"
@@ -435,8 +482,9 @@ onUnmounted(() => {
       @contextmenu.prevent
     />
     <div v-if="!flat" class="depth-panel">
-      <div v-if="heat?.mode === 'grid'" class="depth-options">
+      <div v-if="heat?.mode === 'grid'" class="depth-options" role="group" aria-label="柱体显示密度">
         <button
+          type="button"
           aria-label="局部峰值柱"
           :aria-pressed="density === 'peaks'"
           title="保留全部网格点，突出邻近网格中的峰值"
@@ -445,6 +493,7 @@ onUnmounted(() => {
           峰值柱
         </button>
         <button
+          type="button"
           aria-label="全部柱"
           :aria-pressed="density === 'all'"
           title="所有正值网格均显示柱体"
@@ -477,12 +526,18 @@ onUnmounted(() => {
         </g>
       </svg>
     </div>
-    <div class="map-failure" v-if="fault">{{ fault }}</div>
-    <div class="tools">
-      <button @click="zoom(1.32)" title="放大" aria-label="放大">＋</button>
-      <button @click="zoom(1 / 1.32)" title="缩小" aria-label="缩小">−</button>
+    <div v-if="fault" class="map-failure">
+      <StateView state="error" :message="fault" compact @retry="loadAssets" />
+    </div>
+    <div v-else-if="loading" class="map-loading">
+      <StateView state="loading" message="正在加载地图…" compact />
+    </div>
+    <div class="tools" role="toolbar" aria-label="地图操作工具">
+      <button type="button" @click="zoom(1.32)" title="放大" aria-label="放大">＋</button>
+      <button type="button" @click="zoom(1 / 1.32)" title="缩小" aria-label="缩小">−</button>
       <button
         v-if="!flat"
+        type="button"
         :aria-pressed="rotateTool"
         @click="rotateTool = !rotateTool"
         title="切换旋转与平移"
@@ -490,8 +545,12 @@ onUnmounted(() => {
       >
         <Icon name="rotate" />
       </button>
-      <button @click="centerCity" title="聚焦中心城区" aria-label="聚焦中心城区"><Icon name="pin" /></button>
-      <button @click="reset" title="恢复默认视角" aria-label="复位地图"><Icon name="reset" /></button>
+      <button type="button" @click="centerCity" title="聚焦中心城区" aria-label="聚焦中心城区">
+        <Icon name="pin" />
+      </button>
+      <button type="button" @click="reset" title="恢复默认视角" aria-label="复位地图">
+        <Icon name="reset" />
+      </button>
     </div>
     <div class="guide-key" v-if="heat" tabindex="0" :aria-label="flat ? '强度分级图例' : '柱高分级图例'">
       <div>
@@ -534,8 +593,10 @@ onUnmounted(() => {
         <circle :cx="tag.x" :cy="tag.y" r="12" stroke="#c64c30" fill="none" class="beacon" />
       </svg>
       <button
+        type="button"
         class="hotspot"
         :style="{ top: tag.top + 'px', left: tag.left + 'px' }"
+        :aria-label="'定位峰值网格 ' + tag.point.grid_id + ' ' + tag.point.street"
         @click="emit('grid', tag.point)"
       >
         <small>峰值网格 · {{ tag.point.district }}</small>

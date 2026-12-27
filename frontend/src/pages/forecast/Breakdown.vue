@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ref, useId } from 'vue';
 import { format, timeLabel, type Value } from '@/api/models';
 import { predictionOnly, type Sample } from './forecast';
 const props = defineProps<{
@@ -12,8 +12,29 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ choose: [slot: number] }>();
 const dialog = ref<HTMLDialogElement>();
+const headingId = useId();
+let previousFocus: HTMLElement | null = null;
+
+function close() {
+  dialog.value?.close();
+}
+
+function onClose() {
+  if (previousFocus && previousFocus.isConnected) {
+    previousFocus.focus();
+  }
+  previousFocus = null;
+}
+
+function onBackdropClick(e: MouseEvent) {
+  if (e.target === dialog.value) {
+    close();
+  }
+}
+
 defineExpose({
   open() {
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialog.value?.showModal();
     dialog.value?.querySelector('.current')?.scrollIntoView({ block: 'center' });
   },
@@ -80,11 +101,19 @@ function download() {
 }
 </script>
 <template>
-  <dialog ref="dialog" class="breakdown">
-    <div class="row">
-      <h2>{{ grid || '全市' }} · {{ blind ? '整日盲测' : '15 分钟滚动' }}明细</h2>
-      <button class="primary" @click="download">导出 CSV</button>
-      <button @click="dialog?.close()" aria-label="关闭明细">关闭</button>
+  <dialog
+    ref="dialog"
+    class="breakdown"
+    :aria-labelledby="headingId"
+    @click="onBackdropClick"
+    @close="onClose"
+  >
+    <div class="row head-row">
+      <h2 :id="headingId">{{ grid || '全市' }} · {{ blind ? '整日盲测' : '15 分钟滚动' }}明细</h2>
+      <div class="head-actions">
+        <button type="button" class="primary" @click="download">导出 CSV</button>
+        <button type="button" class="close-btn" @click="close" aria-label="关闭明细">关闭</button>
+      </div>
     </div>
     <p>
       {{ date }}　单位 kW　·　红色底纹为故障窗口。预测总量包含缺测网格，偏差只按有效配对计算。点击时刻定位。
@@ -115,9 +144,10 @@ function download() {
           >
             <td>
               <button
+                type="button"
                 @click="
                   emit('choose', p.slot);
-                  dialog?.close();
+                  close();
                 "
               >
                 {{ timeLabel(p.slot) }}
@@ -149,63 +179,95 @@ function download() {
 </template>
 <style scoped>
 .breakdown {
-  width: min(1240px, 94vw);
+  width: min(1160px, 94vw);
   max-width: 94vw;
+  max-height: 88dvh;
   border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 26px;
-  background: var(--panel);
-  color: inherit;
+  border-radius: var(--radius-lg, 14px);
+  padding: 24px;
+  background: var(--bg-card);
+  color: var(--ink);
+  box-shadow: var(--shadow-popover);
 }
 .breakdown::backdrop {
-  background: #142d3050;
+  background: rgba(22, 45, 47, 0.34);
+  backdrop-filter: blur(2px);
+}
+.head-row {
+  flex-wrap: wrap;
+  gap: 10px 14px;
 }
 .breakdown h2 {
   margin-right: auto;
+  font-size: var(--text-lg, 18px);
+}
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.close-btn {
+  border: 1px solid var(--line);
+  background: var(--bg-rail);
+  color: var(--ink-sub);
 }
 .breakdown p {
-  margin: 14px 0;
+  margin: 12px 0;
   color: var(--dim);
+  font-size: var(--text-sm, 13px);
 }
 .scroll {
-  max-height: 58vh;
+  max-height: 58dvh;
   overflow: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm, 6px);
 }
 .breakdown table {
   width: 100%;
+  min-width: 720px;
   border-collapse: collapse;
   text-align: right;
+  font-size: var(--text-sm, 13px);
+  font-variant-numeric: tabular-nums;
 }
 .breakdown td,
 .breakdown th {
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--line);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-hairline);
 }
 .breakdown th {
   position: sticky;
   top: 0;
-  background: #ebf2ee;
+  background: var(--bg-rail);
+  color: var(--ink-sub);
+  font-weight: 600;
 }
 .breakdown td button {
-  padding: 0;
+  padding: 2px 4px;
   color: var(--accent);
   font-weight: 600;
 }
 .unmatched {
   text-align: left;
-  color: #975010;
+  color: var(--warning);
 }
 .gap {
-  background: #fcf2ec;
+  background: var(--danger-soft);
 }
 .current,
 .breakdown tbody tr:hover {
-  background: #e1f2ed;
+  background: var(--accent-soft);
 }
 .above {
-  color: #a64630;
+  color: var(--danger);
 }
 .below {
-  color: #42659b;
+  color: var(--blue);
+}
+
+@media (max-width: 767px) {
+  .breakdown {
+    padding: 16px;
+  }
 }
 </style>

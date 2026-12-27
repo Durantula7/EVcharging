@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { ref, watch, shallowRef } from 'vue';
-import { request } from '@/api/request';
+import { computed } from 'vue';
+import { useAsyncResource } from '@/composables/useAsyncResource';
 import ForecastCurve from '../forecast/ForecastCurve.vue';
 import { timeLabel, type Value } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
+import SkeletonBlock from '@/components/ui/SkeletonBlock.vue';
+import StateView from '@/components/ui/StateView.vue';
+
 const props = defineProps<{ slot: number; date: string }>();
 type Card = {
   target_date: string;
@@ -17,53 +20,33 @@ type Serie = {
   points: { slot: number; actual_kw: Value; predicted_kw: Value; lower_kw: Value; upper_kw: Value }[];
   band_method: string;
 };
-const trend = shallowRef<Serie>();
-const noCurve = ref('');
-watch(
-  () => props.date,
-  async (date, _, cleanup) => {
-    let cancelled = false;
-    cleanup(() => {
-      cancelled = true;
-    });
-    trend.value = undefined;
-    noCurve.value = '';
-    try {
-      const result = await request<Serie>('/forecast/series', { date });
-      if (!cancelled) trend.value = result.data;
-    } catch (e) {
-      if (!cancelled) noCurve.value = (e as Error).message;
-    }
-  },
-  { immediate: true },
+
+const seriesRes = useAsyncResource<Serie>(
+  () => ({ path: '/forecast/series', params: { date: props.date } }),
+  { keepPrevious: true },
 );
-const cards = ref<Card[]>([]);
-const error = ref(''),
-  demo = ref(false);
+
+const overviewRes = useAsyncResource<{ warnings: Card[]; placeholder: boolean }>(
+  () => ({
+    path: '/forecast/overview',
+    params: { date: props.date, slot: props.slot || 72 },
+  }),
+  { keepPrevious: true },
+);
+
+const trend = computed(() => seriesRes.data.value ?? undefined);
+const noCurve = seriesRes.error;
+const cards = computed(() => overviewRes.data.value?.warnings ?? []);
+const error = overviewRes.error;
+const demo = computed(() =>
+  Boolean(overviewRes.meta.value?.placeholder || overviewRes.data.value?.placeholder),
+);
 const labels = { overload: '过载', queue: '排队', normal: '正常', missing: '缺失' };
-watch(
-  () => [props.date, props.slot],
-  async (_, __, cleanup) => {
-    let expired = false;
-    cleanup(() => {
-      expired = true;
-    });
-    error.value = '';
-    cards.value = [];
-    try {
-      const r = await request<{ warnings: Card[]; placeholder: boolean }>('/forecast/overview', {
-        date: props.date,
-        slot: props.slot || 72,
-      });
-      if (expired) return;
-      cards.value = r.data.warnings;
-      demo.value = r.meta.placeholder || r.data.placeholder;
-    } catch (e) {
-      if (!expired) error.value = (e as Error).message;
-    }
-  },
-  { immediate: true },
-);
+
+function retryAll() {
+  if (seriesRes.error.value) seriesRes.retry();
+  if (overviewRes.error.value) overviewRes.retry();
+}
 </script>
 <template>
   <section class="panel future">
@@ -75,7 +58,7 @@ watch(
         >查看预测 <Icon name="forward" :size="16"
       /></RouterLink>
     </div>
-    <div v-if="error" class="center-state dim">{{ error }}</div>
+    <StateView v-if="error && !cards.length" state="error" compact :message="error" @retry="retryAll" />
     <template v-else>
       <div class="spark" v-if="trend">
         <ForecastCurve compact :points="trend.points" :slot="slot || 72" />
@@ -83,8 +66,15 @@ watch(
           <span>预测 / kW</span><span>实际 / kW</span><span>误差带</span>
         </div>
       </div>
-      <small v-else class="center-state">{{ noCurve || '正在读取曲线…' }}</small>
-      <div class="four">
+      <SkeletonBlock v-else-if="seriesRes.pending.value && !noCurve" variant="chart" height="92px" />
+      <StateView
+        v-else
+        :state="noCurve ? 'error' : 'empty'"
+        compact
+        :message="noCurve || '暂无预测曲线'"
+        @retry="seriesRes.retry"
+      />
+      <div v-if="cards.length" class="four">
         <RouterLink
           v-for="r in cards"
           :key="r.target_slot"
@@ -100,14 +90,19 @@ watch(
           <b><i />{{ labels[r.risk] }}</b>
         </RouterLink>
       </div>
+      <SkeletonBlock v-else-if="overviewRes.pending.value" variant="line" :lines="1" />
+      <StateView v-else state="empty" compact message="暂无预测预警" />
     </template>
   </section>
 </template>
 <style scoped>
 .future {
   display: grid;
-  grid-template-rows: 28px minmax(0, 1fr) 40px;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 6px;
+}
+.panel-title {
+  flex-wrap: wrap;
 }
 .panel-title a {
   display: flex;
@@ -117,7 +112,7 @@ watch(
 }
 .four {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   border-top: 1px solid var(--line);
   padding-top: 5px;
 }
@@ -128,7 +123,8 @@ watch(
   align-items: center;
   justify-content: space-evenly;
   border-left: 1px solid var(--line);
-  transition: background-color 0.15s;
+  padding: 4px 2px;
+  transition: background-color var(--dur-fast, 140ms) var(--ease-out, ease);
 }
 .four a:first-child {
   border-left: none;
@@ -137,14 +133,15 @@ watch(
   background: #edf5f1;
 }
 .four time {
-  font: 500 16px Arial;
-  color: #192f32;
+  font: 500 15px var(--font-sans, system-ui, sans-serif);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink, #192f32);
 }
 .four b {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 15px;
+  font-size: 14px;
 }
 .four i {
   width: 7px;
@@ -153,13 +150,13 @@ watch(
   background: currentColor;
 }
 .four .overload {
-  color: #aa4032;
+  color: var(--danger, #aa4032);
 }
 .four .queue {
-  color: #94500e;
+  color: var(--warning, #94500e);
 }
 .four .normal {
-  color: #137561;
+  color: var(--success, #137561);
 }
 .spark {
   display: grid;
@@ -189,5 +186,25 @@ watch(
   border: 0;
   height: 8px;
   background: #badfd6;
+}
+@media (max-width: 767px) {
+  .spark {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .key {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .four a {
+    border-left: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm, 6px);
+    padding: 6px 8px;
+  }
 }
 </style>
