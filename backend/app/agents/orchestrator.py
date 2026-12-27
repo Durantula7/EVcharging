@@ -60,6 +60,177 @@ class ChatTurnError(RuntimeError):
         self.retryable = retryable
 
 
+_NON_CONTEXT_INTENTS: frozenset[str] = frozenset({"chitchat", "chat", "concept", "boundary", "clarify"})
+
+
+def _extract_slots_from_persisted_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized context slots from a persisted ChatTurnData dict (skipping non-data turns)."""
+    if not isinstance(result, dict):
+        return {}
+    intent = str(result.get("intent") or "").lower()
+    status = str(result.get("status") or "").lower()
+    if intent in _NON_CONTEXT_INTENTS or status in ("boundary", "clarify"):
+        return {}
+
+    slots: dict[str, Any] = {}
+    semantic = result.get("semantic") if isinstance(result.get("semantic"), dict) else None
+    link = result.get("link") if isinstance(result.get("link"), dict) else None
+    if not semantic and not link:
+        return {}
+
+    filters = semantic.get("filters") if isinstance(semantic, dict) and isinstance(semantic.get("filters"), dict) else {}
+    if filters.get("district"):
+        slots["district"] = str(filters["district"])
+    elif link and link.get("focus"):
+        slots["district"] = str(link["focus"])
+
+    if filters.get("street"):
+        slots["street"] = str(filters["street"])
+    elif not filters.get("district") and link and link.get("street"):
+        slots["street"] = str(link["street"])
+
+    if filters.get("grid_id"):
+        slots["grid_id"] = str(filters["grid_id"])
+    elif link and link.get("grid_id"):
+        slots["grid_id"] = str(link["grid_id"])
+
+    date_val = filters.get("data_date") or filters.get("date") or (link.get("date") if link else None)
+    if date_val:
+        slots["data_date"] = str(date_val)
+
+    raw_slot = filters.get("slot") if filters.get("slot") is not None else (link.get("slot") if link else None)
+    if isinstance(raw_slot, int) and 1 <= raw_slot <= 96:
+        slots["slot"] = raw_slot
+
+    metrics = semantic.get("metrics") if isinstance(semantic, dict) and isinstance(semantic.get("metrics"), list) else []
+    if metrics and isinstance(metrics[0], dict) and metrics[0].get("key"):
+        slots["metric"] = str(metrics[0]["key"])
+    elif link and link.get("metric"):
+        slots["metric"] = str(link["metric"])
+
+    return slots
+
+
+def _merge_slot_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for s in records:
+        if not s:
+            continue
+        new_district = s.get("district")
+        new_street = s.get("street")
+        new_grid = s.get("grid_id")
+        if new_district and new_district != merged.get("district"):
+            merged["district"] = new_district
+            merged.pop("street", None)
+            merged.pop("grid_id", None)
+        elif new_district:
+            merged["district"] = new_district
+        if new_street:
+            if new_street != merged.get("street") and not new_grid:
+                merged.pop("grid_id", None)
+            merged["street"] = new_street
+        if new_grid:
+            merged["grid_id"] = new_grid
+        if s.get("data_date"):
+            merged["data_date"] = s["data_date"]
+        if isinstance(s.get("slot"), int) and 1 <= s["slot"] <= 96:
+            merged["slot"] = s["slot"]
+        if s.get("metric"):
+            merged["metric"] = s["metric"]
+    return merged
+
+
+def _recover_from_sqlite(
+    session_id: str,
+    parent_turn_id: str | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Lazily recover prior session slots & recent turn summaries from SQLite after restart.
+
+    Returns `(recovered_slots, recent_turns, parent_found_in_db)`.
+    Gracefully no-ops when `app.agents.storage` is unavailable or DB has no rows.
+    """
+    try:
+        from app.agents.storage import get_chat_history_store  # type: ignore[import-not-found]
+    except Exception:
+        return {}, [], False
+
+    try:
+        store = get_chat_history_store()
+        rows = store.get_recent_turns(session_id, limit=6)
+    except Exception:
+        return {}, [], False
+
+    if not rows:
+        return {}, [], False
+
+    # Ensure oldest-to-newest order regardless of store sort order
+    ordered = sorted(rows, key=lambda r: int(r.get("turn_index") or 0))
+    parent_found = bool(parent_turn_id and any(str(r.get("turn_id") or "") == parent_turn_id for r in ordered))
+
+    if parent_turn_id and parent_found:
+        cut: list[dict[str, Any]] = []
+        for r in ordered:
+            cut.append(r)
+            if str(r.get("turn_id") or "") == parent_turn_id:
+                break
+        ordered = cut
+
+    slot_records: list[dict[str, Any]] = []
+    recent_summaries: list[dict[str, Any]] = []
+    for r in ordered:
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        extracted = _extract_slots_from_persisted_result(res)
+        if extracted:
+            slot_records.append(extracted)
+        recent_summaries.append(
+            {
+                "turn_id": str(r.get("turn_id") or ""),
+                "question": str(r.get("question") or ""),
+                "intent": str(res.get("intent") or ""),
+                "slots": extracted,
+                "answer_excerpt": str(res.get("answer") or "")[:120],
+            }
+        )
+
+    return _merge_slot_records(slot_records), recent_summaries[-4:], parent_found
+
+
+async def _collect_memory_recent_turns(
+    graph: Any,
+    session_id: str,
+    parent_turn_id: str | None,
+    *,
+    max_turns: int = 4,
+) -> list[dict[str, Any]]:
+    if not parent_turn_id:
+        return []
+    chain: list[dict[str, Any]] = []
+    visited: set[str] = set()
+    cur_id: str | None = parent_turn_id
+    while cur_id and len(chain) < max_turns and cur_id not in visited:
+        visited.add(cur_id)
+        cfg = {"configurable": {"thread_id": make_thread_id(session_id, cur_id)}}
+        try:
+            snap = await graph.aget_state(cfg)
+        except Exception:
+            snap = None
+        vals = dict(getattr(snap, "values", {}) or {}) if snap is not None else {}
+        if not vals:
+            break
+        chain.append(
+            {
+                "turn_id": str(vals.get("turn_id") or cur_id),
+                "question": str(vals.get("message") or ""),
+                "intent": str(vals.get("intent") or ""),
+                "slots": dict(vals.get("slots") or {}),
+                "answer_excerpt": str(vals.get("answer") or "")[:120],
+            }
+        )
+        cur_id = vals.get("parent_turn_id")
+    chain.reverse()
+    return chain
+
+
 def _context_to_dict(ctx: ChatTurnContext | dict[str, Any] | None) -> dict[str, Any]:
     if ctx is None:
         return {}
@@ -187,6 +358,7 @@ class AgentOrchestrator:
                 inherited: dict[str, Any] = {}
                 expired_notice = False
 
+                recent_turns: list[dict[str, Any]] = []
                 if request.resume is not None:
                     resume_tid = make_thread_id(request.session_id, request.resume.turn_id)
                     resume_cfg = {"configurable": {"thread_id": resume_tid}}
@@ -206,12 +378,27 @@ class AgentOrchestrator:
                             request.session_id,
                             request.parent_turn_id,
                         )
+                        recent_turns = await _collect_memory_recent_turns(
+                            self.graph, request.session_id, request.parent_turn_id
+                        )
                 else:
                     inherited, expired_notice = await lineage(
                         self.graph,
                         request.session_id,
                         request.parent_turn_id,
                     )
+                    recent_turns = await _collect_memory_recent_turns(
+                        self.graph, request.session_id, request.parent_turn_id
+                    )
+                    if not inherited and not recent_turns:
+                        db_slots, db_recent, parent_found = _recover_from_sqlite(
+                            request.session_id, request.parent_turn_id
+                        )
+                        if db_recent and (request.parent_turn_id is None or parent_found):
+                            inherited = db_slots
+                            recent_turns = db_recent
+                            if parent_found:
+                                expired_notice = False
 
                 yield build_start_event(
                     request_id=rid,
@@ -249,6 +436,7 @@ class AgentOrchestrator:
                         "message": request.message,
                         "context": ctx_dict,
                         "inherited": inherited,
+                        "recent_turns": recent_turns,
                         "expired_notice": expired_notice,
                         "clarify_count": 0,
                         "retry": 0,
@@ -273,6 +461,8 @@ class AgentOrchestrator:
                                     "status": payload.get("status"),
                                     "elapsed_ms": payload.get("elapsed_ms", 0.0),
                                     "detail": payload.get("detail", ""),
+                                    "title": str(payload.get("title") or ""),
+                                    "tags": list(payload.get("tags") or []),
                                 },
                             )
                         yield payload
@@ -283,11 +473,14 @@ class AgentOrchestrator:
                 if interrupted_payload is not None:
                     self.memory_index.register_turn(request.session_id, turn_id, self.checkpointer)
                     clarify_obj = ClarifyPayload.model_validate(interrupted_payload)
+                    clarify_tags = [t for t in ("等待确认", f"槽位: {clarify_obj.slot}" if clarify_obj.slot else "") if t]
                     clarify_step = build_step_event(
                         "clarify_gate",
                         "running",
                         elapsed_ms=0.0,
                         detail=clarify_obj.question,
+                        title="歧义澄清确认",
+                        tags=clarify_tags,
                     )
                     yield clarify_step
                     accumulated_steps = upsert_step(
@@ -297,6 +490,8 @@ class AgentOrchestrator:
                             "status": "running",
                             "elapsed_ms": 0.0,
                             "detail": clarify_obj.question,
+                            "title": "歧义澄清确认",
+                            "tags": clarify_tags,
                         },
                     )
                     turn_data = ChatTurnData(
@@ -345,7 +540,10 @@ class AgentOrchestrator:
                         parent_turn_id=request.parent_turn_id,
                         mode=mode,  # type: ignore[arg-type]
                         status="answered",
+                        steps=accumulated_steps,  # type: ignore[arg-type]
                     ).model_dump()
+                elif not final_data.get("steps") and accumulated_steps:
+                    final_data = {**final_data, "steps": accumulated_steps}
 
                 meta_dict = _build_meta_from_state(final_values, request_id=rid)
                 yield build_final_event(meta_dict, final_data)

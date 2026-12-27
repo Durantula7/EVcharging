@@ -8,9 +8,49 @@ internal `ports.py` adapter. C's Agent must execute SELECTs through the read-onl
 from __future__ import annotations
 
 from contextlib import contextmanager
+import re
 from typing import Any, Iterator, Sequence
 
 from app.config import Settings, get_settings
+
+FORECAST_TABLES: frozenset[str] = frozenset(
+    {
+        "ads_forecast",
+        "ads_forecast_series",
+        "ads_forecast_metrics",
+        "ads_forecast_alerts",
+    }
+)
+FORECAST_MISSING_TABLE_SOURCE = "cpw_app.dws_panel (历史同段均值基线)"
+FORECAST_MISSING_TABLE_NOTE = "预测表缺失（MySQL 1146），已自动降级为历史同段均值基线"
+_FORECAST_TABLE_RE = re.compile(
+    r"\b(?:cpw_app\.)?`?(ads_forecast(?:_series|_metrics|_alerts)?)`?\b",
+    re.IGNORECASE,
+)
+
+
+def is_mysql_missing_table_error(exc: BaseException | None) -> bool:
+    """Return True when `exc` (or its causal chain) represents MySQL Error 1146 (missing table)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        errno = getattr(cur, "errno", None)
+        if errno == 1146:
+            return True
+        args = getattr(cur, "args", ())
+        if args and args[0] == 1146:
+            return True
+        msg = str(cur).lower()
+        if "1146" in msg or "doesn't exist" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def is_forecast_table_sql(sql: str) -> bool:
+    """Return True when a SQL statement references any `ads_forecast*` table."""
+    return bool(_FORECAST_TABLE_RE.search(sql or ""))
 
 
 class MySQLRepository:
@@ -107,7 +147,106 @@ class MySQLRepository:
                 return list(cur.fetchall())
         except Exception as exc:  # noqa: BLE001
             self.last_error = f"{type(exc).__name__}: {exc}"
+            if is_forecast_table_sql(sql) and is_mysql_missing_table_error(exc):
+                return self.fetch_forecast_slot_mean_baseline(sql=sql)
             raise
+
+    def fetch_forecast_slot_mean_baseline(
+        self,
+        *,
+        sql: str = "",
+        target_date: str = "2026-09-07",
+        slots: Sequence[int] | None = None,
+        district: str | None = None,
+        street: str | None = None,
+        grid_id: str | None = None,
+        baseline_start: str = "2026-09-02",
+        baseline_end: str = "2026-09-04",
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Compute historical same-slot mean baseline from `dws_panel` when forecast tables are absent (1146)."""
+        sql_l = (sql or "").lower()
+        if "ads_forecast_series" in sql_l:
+            clauses = ["p.date BETWEEN %s AND %s", "p.missing_power = 0"]
+            qparams: list[Any] = [baseline_start, baseline_end]
+            if district:
+                clauses.append("g.district = %s")
+                qparams.append(district)
+            if street:
+                clauses.append("g.street = %s")
+                qparams.append(street)
+            if grid_id:
+                clauses.append("p.grid_id = %s")
+                qparams.append(grid_id)
+            baseline_sql = (
+                "SELECT sub.slot, AVG(sub.slot_load_kw) AS predicted_kw "
+                "FROM ("
+                "  SELECT p.date, p.slot, SUM(p.charge_load_kw) AS slot_load_kw "
+                "  FROM dws_panel AS p "
+                "  JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+                f"  WHERE {' AND '.join(clauses)} "
+                "  GROUP BY p.date, p.slot"
+                ") AS sub "
+                "GROUP BY sub.slot ORDER BY sub.slot ASC LIMIT 96"
+            )
+            with self._connect() as conn, conn.cursor() as cur:
+                cur.execute(baseline_sql, tuple(qparams))
+                rows = list(cur.fetchall())
+            for row in rows:
+                row["date"] = target_date
+                row["model_name"] = "grid_slot_mean"
+                row["placeholder"] = True
+                row["source"] = FORECAST_MISSING_TABLE_SOURCE
+                row["source_note"] = FORECAST_MISSING_TABLE_NOTE
+            return rows
+
+        target_slots = [int(s) for s in (slots or (73, 74, 75, 76)) if 1 <= int(s) <= 96]
+        clauses = ["p.date BETWEEN %s AND %s"]
+        qparams = [baseline_start, baseline_end]
+        if target_slots:
+            placeholders = ", ".join(["%s"] * len(target_slots))
+            clauses.append(f"p.slot IN ({placeholders})")
+            qparams.extend(target_slots)
+        if district:
+            clauses.append("g.district = %s")
+            qparams.append(district)
+        if street:
+            clauses.append("g.street = %s")
+            qparams.append(street)
+        if grid_id:
+            clauses.append("p.grid_id = %s")
+            qparams.append(grid_id)
+
+        eff_limit = max(1, min(int(limit), 500))
+        baseline_sql = (
+            "SELECT "
+            "p.slot AS target_slot, "
+            "p.grid_id, g.district, g.street, g.lng, g.lat, "
+            "AVG(CASE WHEN p.missing_power = 0 THEN p.charge_load_kw END) AS predicted_charge_load_kw, "
+            "AVG(CASE WHEN p.missing_vehicle = 0 THEN p.charging_veh_count END) AS predicted_charging_veh_count, "
+            "COALESCE(pi.capacity_kw, AVG(p.capacity_kw), 0) AS capacity_kw, "
+            "COALESCE(pi.pile_count, 0) AS pile_count "
+            "FROM dws_panel AS p "
+            "JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+            "LEFT JOIN ("
+            "  SELECT grid_id, SUM(rated_power_kw) AS capacity_kw, COUNT(*) AS pile_count "
+            "  FROM dim_pile_info GROUP BY grid_id"
+            ") AS pi ON p.grid_id = pi.grid_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "GROUP BY p.slot, p.grid_id, g.district, g.street, g.lng, g.lat, pi.capacity_kw, pi.pile_count "
+            f"ORDER BY p.slot ASC, predicted_charge_load_kw DESC LIMIT {eff_limit}"
+        )
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(baseline_sql, tuple(qparams))
+            rows = list(cur.fetchall())
+        for row in rows:
+            row["target_date"] = target_date
+            row["date"] = target_date
+            row["model_name"] = "grid_slot_mean"
+            row["placeholder"] = True
+            row["source"] = FORECAST_MISSING_TABLE_SOURCE
+            row["source_note"] = FORECAST_MISSING_TABLE_NOTE
+        return rows
 
     def fetch_one(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
         rows = self.fetch_all(sql, params)

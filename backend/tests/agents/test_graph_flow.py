@@ -17,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 
+from app.agents.graph.events import build_step_event, emit_step, upsert_step  # noqa: E402
 from app.agents.graph.memory import SessionMemoryIndex, lineage, make_thread_id  # noqa: E402
 from app.agents.hive.mysql_ro import DataSourceUnavailableError  # noqa: E402
 from app.agents.llm import FALLBACK_NOTICE, LLMCapability, LLMClient  # noqa: E402
@@ -33,7 +34,7 @@ from app.data_sources.ports import (  # noqa: E402
     RealtimeReadKind,
     SqlEngine,
 )
-from app.schemas.chat import ChatResume, ChatTurnRequest  # noqa: E402
+from app.schemas.chat import ChatResume, ChatTurnRequest, StageStep  # noqa: E402
 
 
 def _assert_no_nan_or_inf(obj: Any, path: str = "root") -> None:
@@ -139,6 +140,20 @@ class GraphFakePorts:
                 elapsed_ms=2.1,
             )
         if "from `ads_street_daily`" in sql_l:
+            if "浦东新区" in str(params) or "pudong" in sql_l:
+                return PortQueryResult(
+                    rows=[
+                        {"district": "浦东新区", "street": "张江镇", "energy_kwh": 41174.03},
+                        {"district": "浦东新区", "street": "高桥镇", "energy_kwh": 33063.38},
+                        {"district": "浦东新区", "street": "三林镇", "energy_kwh": 29742.85},
+                        {"district": "浦东新区", "street": "康桥镇", "energy_kwh": 27110.50},
+                        {"district": "浦东新区", "street": "川沙新镇", "energy_kwh": 24805.12},
+                    ],
+                    source="cpw_app.ads_street_daily",
+                    data_time="2026-09-07",
+                    mode="real",
+                    elapsed_ms=2.2,
+                )
             return PortQueryResult(
                 rows=[
                     {"district": "杨浦区", "street": f"街道{i}", "energy_kwh": 35000.0 - i * 1000.0}
@@ -632,6 +647,8 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
             patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch("app.agents.graph.nodes.execute_tools.generate_json", new=AsyncMock(side_effect=llm_side_effects)) as gen_mock,
         ):
@@ -655,6 +672,8 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
             patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
                 "app.agents.graph.nodes.execute_tools.generate_json",
@@ -715,6 +734,8 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
             patch("app.agents.graph.nodes.route.parse_to_queryspec", new=AsyncMock(return_value=fake_parse)),
             patch("app.agents.graph.nodes.route.compile_queryspec", side_effect=ValueError("unsupported combination")),
             patch(
@@ -780,6 +801,252 @@ class GraphFlowEndToEndTests(unittest.TestCase):
             asyncio.run(orc.handle_turn(ChatTurnRequest(session_id="to-s2", message="18点全市充电负荷是多少？")))
         self.assertEqual(ctx.exception.status_code, 504)
         self.assertEqual(ctx.exception.code, "QUERY_TIMEOUT")
+
+    def test_structured_stage_steps_across_routes_clarify_explore_and_checkpoint(self) -> None:
+        # 1. Backward compatibility on StageStep & event builders
+        legacy_step = StageStep(stage="understand", status="ok", elapsed_ms=1.5)
+        self.assertEqual(legacy_step.title, "")
+        self.assertEqual(legacy_step.tags, [])
+
+        raw_ev = build_step_event("understand", "ok", detail="d")
+        self.assertEqual(raw_ev["title"], "")
+        self.assertEqual(raw_ev["tags"], [])
+
+        dedup_step = emit_step("query", "ok", title="只读查询执行", tags=["MySQL cpw_ro", "", "MySQL cpw_ro", "5 行"])
+        self.assertEqual(dedup_step["title"], "只读查询执行")
+        self.assertEqual(dedup_step["tags"], ["MySQL cpw_ro", "5 行"])
+
+        def _collapse_live_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            acc: list[dict[str, Any]] = []
+            for ev in events:
+                if ev.get("type") == "step":
+                    acc = upsert_step(
+                        acc,
+                        {
+                            "stage": ev["stage"],
+                            "status": ev["status"],
+                            "elapsed_ms": ev["elapsed_ms"],
+                            "detail": ev["detail"],
+                            "title": ev["title"],
+                            "tags": ev["tags"],
+                        },
+                    )
+            return acc
+
+        ports = GraphFakePorts()
+        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+
+        # 2. Semantic ranking query -> live NDJSON steps == final.data.steps == checkpoint persisted steps
+        sem_events = _collect_stream(
+            orc,
+            ChatTurnRequest(session_id="step-sem", message="充电桩最多的五个区是哪些？"),
+        )
+        sem_final = next(e for e in sem_events if e["type"] == "final")
+        sem_steps = sem_final["data"]["steps"]
+        self.assertEqual(_collapse_live_steps(sem_events), sem_steps)
+
+        snap = asyncio.run(
+            orc.graph.aget_state({"configurable": {"thread_id": make_thread_id("step-sem", sem_final["data"]["turn_id"])}})
+        )
+        self.assertEqual(snap.values["data"]["steps"], sem_steps)
+
+        sem_by_stage = {s["stage"]: s for s in sem_steps}
+        self.assertEqual(sem_by_stage["understand"]["title"], "意图识别与规划")
+        self.assertIn("排名分析", sem_by_stage["understand"]["tags"])
+        self.assertIn("独立新问", sem_by_stage["understand"]["tags"])
+
+        self.assertEqual(sem_by_stage["compile"]["title"], "路由与数据源")
+        self.assertIn("受控语义层", sem_by_stage["compile"]["tags"])
+        self.assertIn("⊞ ads_district_supply", sem_by_stage["compile"]["tags"])
+
+        self.assertEqual(sem_by_stage["guard"]["title"], "6 关 AST 安全护栏")
+        self.assertIn("只读 SELECT", sem_by_stage["guard"]["tags"])
+        self.assertIn("已通过", sem_by_stage["guard"]["tags"])
+
+        self.assertEqual(sem_by_stage["query"]["title"], "只读查询执行")
+        self.assertIn("MySQL cpw_ro", sem_by_stage["query"]["tags"])
+        self.assertIn("5 行", sem_by_stage["query"]["tags"])
+
+        self.assertEqual(sem_by_stage["analyze"]["title"], "特征提取与自动选图")
+        self.assertIn("横向条形图", sem_by_stage["analyze"]["tags"])
+
+        self.assertEqual(sem_by_stage["verify"]["title"], "结果核验")
+        self.assertIn("数值复算一致", sem_by_stage["verify"]["tags"])
+
+        self.assertEqual(sem_by_stage["present"]["title"], "深度解读生成")
+        self.assertIn("模板化解读", sem_by_stage["present"]["tags"])
+        self.assertIn("认证口径", sem_by_stage["present"]["tags"])
+
+        # 3. Multi-turn lookup -> playbook inheritance (独立新问 -> 承接上轮)
+        t1_events = _collect_stream(
+            orc,
+            ChatTurnRequest(session_id="step-chain", message="杨浦区长海路街道 9 月 7 日的充电负荷曲线"),
+        )
+        t1_final = next(e for e in t1_events if e["type"] == "final")
+        self.assertEqual(_collapse_live_steps(t1_events), t1_final["data"]["steps"])
+        t1_by_stage = {s["stage"]: s for s in t1_final["data"]["steps"]}
+        self.assertIn("独立新问", t1_by_stage["understand"]["tags"])
+        self.assertIn("杨浦区", t1_by_stage["understand"]["tags"])
+        self.assertIn("长海路街道", t1_by_stage["understand"]["tags"])
+        self.assertIn("HBase 点查", t1_by_stage["compile"]["tags"])
+        self.assertIn("⊞ dws_panel", t1_by_stage["compile"]["tags"])
+        self.assertIn("HBase 回退 MySQL", t1_by_stage["query"]["tags"])
+
+        t2_events = _collect_stream(
+            orc,
+            ChatTurnRequest(
+                session_id="step-chain",
+                parent_turn_id=t1_final["data"]["turn_id"],
+                message="这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载",
+            ),
+        )
+        t2_final = next(e for e in t2_events if e["type"] == "final")
+        self.assertEqual(_collapse_live_steps(t2_events), t2_final["data"]["steps"])
+        t2_by_stage = {s["stage"]: s for s in t2_final["data"]["steps"]}
+        self.assertIn("承接上轮", t2_by_stage["understand"]["tags"])
+        self.assertIn("专题剧本", t2_by_stage["understand"]["tags"])
+        self.assertEqual(t2_by_stage["playbook"]["title"], "路由与数据源")
+        self.assertTrue(any(t.startswith("剧本: ") for t in t2_by_stage["playbook"]["tags"]))
+        self.assertIn("⊞ rt_grid_15min", t2_by_stage["playbook"]["tags"])
+        self.assertIn("剧本模板解读", t2_by_stage["present"]["tags"])
+
+        # 4. Realtime & Forecast routes
+        rt_events = _collect_stream(orc, ChatTurnRequest(session_id="step-rt", message="当前实时充电负荷概况"))
+        rt_final = next(e for e in rt_events if e["type"] == "final")
+        rt_by_stage = {s["stage"]: s for s in rt_final["data"]["steps"]}
+        self.assertIn("实时监控工具", rt_by_stage["compile"]["tags"])
+        self.assertIn("⊞ rt_grid_15min", rt_by_stage["compile"]["tags"])
+        self.assertIn("实时监控", rt_by_stage["query"]["tags"])
+
+        fc_events = _collect_stream(orc, ChatTurnRequest(session_id="step-fc", message="查看未来四窗预测过载预警"))
+        fc_final = next(e for e in fc_events if e["type"] == "final")
+        self.assertEqual(_collapse_live_steps(fc_events), fc_final["data"]["steps"])
+        fc_by_stage = {s["stage"]: s for s in fc_final["data"]["steps"]}
+        self.assertIn("未来预测工具", fc_by_stage["compile"]["tags"])
+        self.assertIn("⊞ ads_forecast", fc_by_stage["compile"]["tags"])
+        self.assertIn("降级历史均值基线", fc_by_stage["query"]["tags"])
+
+        # 5. Boundary route
+        bd_events = _collect_stream(
+            orc,
+            ChatTurnRequest(session_id="step-bd", mode="strict", message="帮我算一下每个区的网格密度分布"),
+        )
+        bd_final = next(e for e in bd_events if e["type"] == "final")
+        self.assertEqual(_collapse_live_steps(bd_events), bd_final["data"]["steps"])
+        bd_by_stage = {s["stage"]: s for s in bd_final["data"]["steps"]}
+        self.assertEqual(bd_by_stage["compile"]["title"], "路由与数据源")
+        self.assertIn("0 查库直出", bd_by_stage["compile"]["tags"])
+        self.assertIn("边界引导回复", bd_by_stage["present"]["tags"])
+
+        # 6. Clarify interrupt & resume preserve title & tags in live & final steps
+        cl_events = _collect_stream(
+            orc,
+            ChatTurnRequest(session_id="step-cl", message="杨浦区的负荷是多少？"),
+        )
+        cl_final = next(e for e in cl_events if e["type"] == "final")
+        self.assertEqual(cl_final["data"]["status"], "clarify")
+        self.assertEqual(_collapse_live_steps(cl_events), cl_final["data"]["steps"])
+        cl_by_stage = {s["stage"]: s for s in cl_final["data"]["steps"]}
+        self.assertEqual(cl_by_stage["clarify_gate"]["title"], "歧义澄清确认")
+        self.assertIn("等待确认", cl_by_stage["clarify_gate"]["tags"])
+
+        cl_res_events = _collect_stream(
+            orc,
+            ChatTurnRequest(
+                session_id="step-cl",
+                message="日均充电负荷 (kW)",
+                resume=ChatResume(turn_id=cl_final["data"]["turn_id"], choice_id="avg_charge_load_kw"),
+            ),
+        )
+        cl_res_final = next(e for e in cl_res_events if e["type"] == "final")
+        cl_res_by_stage = {s["stage"]: s for s in cl_res_final["data"]["steps"]}
+        self.assertEqual(cl_res_by_stage["clarify_gate"]["title"], "歧义澄清确认")
+        self.assertIn("已确认", cl_res_by_stage["clarify_gate"]["tags"])
+
+        # 7. Explore SQL: 1-retry guard repair ("自动修正通过") and double-fail guard block ("已拦截")
+        orc_explore = AgentOrchestrator(
+            ports=ports,
+            llm_client=LLMClient(enabled=True, api_key="sk-test"),
+            settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test"),
+        )
+        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+        with (
+            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
+            patch(
+                "app.agents.graph.nodes.execute_tools.generate_json",
+                new=AsyncMock(
+                    side_effect=[
+                        {"sql": "SELECT * FROM dim_grid", "explanation": "bad"},
+                        {"sql": "SELECT district, COUNT(DISTINCT grid_id) AS grid_count FROM dim_grid GROUP BY district LIMIT 16", "explanation": "ok"},
+                    ]
+                ),
+            ),
+        ):
+            exp_events = _collect_stream(
+                orc_explore,
+                ChatTurnRequest(session_id="step-exp", mode="explore", message="帮我统计各运营商充电站V2G能力占比"),
+            )
+        exp_final = next(e for e in exp_events if e["type"] == "final")
+        self.assertEqual(_collapse_live_steps(exp_events), exp_final["data"]["steps"])
+        exp_by_stage = {s["stage"]: s for s in exp_final["data"]["steps"]}
+        self.assertIn("开放探索 SQL", exp_by_stage["compile"]["tags"])
+        self.assertEqual(exp_by_stage["guard"]["title"], "6 关 AST 安全护栏")
+        self.assertIn("自动修正通过", exp_by_stage["guard"]["tags"])
+        self.assertIn("MySQL cpw_ro", exp_by_stage["query"]["tags"])
+        self.assertIn("⊞ dim_grid", exp_by_stage["query"]["tags"])
+        self.assertIn("2 行", exp_by_stage["query"]["tags"])
+        self.assertIn("AI 生成 SQL", exp_by_stage["present"]["tags"])
+
+        with (
+            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
+            patch(
+                "app.agents.graph.nodes.execute_tools.generate_json",
+                new=AsyncMock(return_value={"sql": "SELECT * FROM mysql.user", "explanation": "bad"}),
+            ),
+        ):
+            blk_events = _collect_stream(
+                orc_explore,
+                ChatTurnRequest(session_id="step-exp-blk", mode="explore", message="帮我统计各运营商充电站V2G能力占比"),
+            )
+        blk_final = next(e for e in blk_events if e["type"] == "final")
+        self.assertEqual(_collapse_live_steps(blk_events), blk_final["data"]["steps"])
+        blk_by_stage = {s["stage"]: s for s in blk_final["data"]["steps"]}
+        self.assertEqual(blk_by_stage["guard"]["status"], "failed")
+        self.assertEqual(blk_by_stage["guard"]["title"], "6 关 AST 安全护栏")
+        self.assertIn("已拦截", blk_by_stage["guard"]["tags"])
+
+    def test_multi_dimension_street_ranking_uses_street_as_x_and_conclusion_label(self) -> None:
+        orc = AgentOrchestrator(ports=GraphFakePorts(), settings=AgentSettings(llm_enabled=False))
+        res = asyncio.run(
+            orc.handle_turn(
+                ChatTurnRequest(
+                    session_id="street-rank-s1",
+                    message="2026-09-07 浦东新区充电量排名前 5 的街道有哪些？",
+                )
+            )
+        )
+        self.assertEqual(res.data.status, "answered")
+        self.assertEqual(res.data.chart_type, "bar_horizontal")
+        self.assertIsNotNone(res.data.chart_spec)
+        assert res.data.chart_spec is not None
+        self.assertEqual(res.data.chart_spec.encoding.get("x"), "street")
+        self.assertEqual(res.data.chart_spec.encoding.get("y"), "energy_kwh")
+
+        assert res.data.chart is not None
+        bar_labels = [row["label"] for row in res.data.chart["rows"]]
+        self.assertEqual(bar_labels, ["张江镇", "高桥镇", "三林镇", "康桥镇", "川沙新镇"])
+        self.assertIn("张江镇", res.data.answer)
+        self.assertIn("高桥镇", res.data.answer)
+        self.assertIn("三林镇", res.data.answer)
+        self.assertNotIn("浦东新区(41,174.03 kWh)", res.data.answer)
 
     def test_default_orchestrator_singleton_lifecycle(self) -> None:
         reset_default_orchestrator()

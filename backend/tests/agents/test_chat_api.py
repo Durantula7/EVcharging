@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import sys
+import tempfile
 import unittest
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -220,7 +222,29 @@ async def _call_asgi(
 
 class ChatApiTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev_db_path = os.environ.get("CHAT_HISTORY_DB_PATH")
+        os.environ["CHAT_HISTORY_DB_PATH"] = str(Path(self._tmpdir.name) / "test_chat_api.db")
+        try:
+            from app.agents.storage import reset_chat_history_store
+
+            reset_chat_history_store()
+        except Exception:
+            pass
         self.app = create_app()
+
+    def tearDown(self) -> None:
+        try:
+            from app.agents.storage import reset_chat_history_store
+
+            reset_chat_history_store()
+        except Exception:
+            pass
+        if self._prev_db_path is None:
+            os.environ.pop("CHAT_HISTORY_DB_PATH", None)
+        else:
+            os.environ["CHAT_HISTORY_DB_PATH"] = self._prev_db_path
+        self._tmpdir.cleanup()
 
     def test_exact_27_routes_preserved(self) -> None:
         openapi_paths = self.app.openapi()["paths"]
@@ -304,6 +328,27 @@ class ChatApiTests(unittest.TestCase):
             "link",
         ):
             self.assertEqual(final_ev["data"][comparable_key], json_payload["data"][comparable_key])
+
+        # Verify structured title & tags on live NDJSON step events match final & JSON payloads
+        live_step_events = [ev for ev in events if ev["type"] == "step"]
+        self.assertGreaterEqual(len(live_step_events), 5)
+        live_by_stage: dict[str, dict[str, Any]] = {}
+        for ev in live_step_events:
+            self.assertIsInstance(ev.get("title"), str)
+            self.assertTrue(ev["title"].strip(), ev)
+            self.assertIsInstance(ev.get("tags"), list)
+            live_by_stage[ev["stage"]] = ev
+
+        final_steps = final_ev["data"]["steps"]
+        json_steps = json_payload["data"]["steps"]
+        self.assertEqual(
+            [(s["stage"], s["status"], s["title"], s["tags"]) for s in final_steps],
+            [(s["stage"], s["status"], s["title"], s["tags"]) for s in json_steps],
+        )
+        for st in final_steps:
+            self.assertIn(st["stage"], live_by_stage)
+            self.assertEqual(st["title"], live_by_stage[st["stage"]]["title"])
+            self.assertEqual(st["tags"], live_by_stage[st["stage"]]["tags"])
 
     def test_with_heartbeat_keeps_anext_alive_and_emits_single_terminal_event(self) -> None:
         self.assertEqual(chat_api.DEFAULT_HEARTBEAT_SEC, 5.0)

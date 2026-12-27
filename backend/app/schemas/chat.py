@@ -121,6 +121,8 @@ class StageStep(BaseModel):
     status: StageStatus
     elapsed_ms: float = 0.0
     detail: str = ""
+    title: str = ""
+    tags: list[str] = Field(default_factory=list)
 
 
 class VerifyCheck(BaseModel):
@@ -169,7 +171,7 @@ class ChatTurnData(BaseModel):
     """Structured multi-turn QA payload wrapped inside unified `{meta, data}` envelope."""
 
     session_id: str
-    turn_id: str
+    turn_id: str | None = None
     intent: str = "unknown"
     answer: str
     chart_type: ChatChartType = "none"

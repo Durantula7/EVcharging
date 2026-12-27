@@ -30,7 +30,14 @@ async def verify_node(state: TurnState, config: RunnableConfig) -> dict[str, Any
 
     if route == "boundary":
         checks = [{"name": "boundary_enforced", "passed": True, "detail": state.get("boundary_reason") or "已拦截超范围请求"}]
-        step_rec = emit_step("verify", "skipped", elapsed_ms=(time.perf_counter() - t0) * 1000.0, detail="边界说明无需数据核验")
+        step_rec = emit_step(
+            "verify",
+            "skipped",
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            detail="边界说明无需数据核验",
+            title="结果核验",
+            tags=["边界护栏生效"],
+        )
         return {"checks": checks, "should_retry": False, "steps": upsert_step(steps, step_rec)}
 
     # 1. Sanitize all outputs against NaN / Inf
@@ -130,12 +137,25 @@ async def verify_node(state: TurnState, config: RunnableConfig) -> dict[str, Any
         }
     )
 
+    passed_cnt = sum(1 for c in checks if c.get("passed"))
+    total_cnt = len(checks)
+    if meta_status == "unavailable":
+        verify_tags = ["数据源不可用", "0 伪造行"]
+    elif not clean_results:
+        verify_tags = ["无匹配数据", f"{passed_cnt}/{total_cnt} 项通过"]
+    elif no_nan_passed and slot_valid and facts_ok:
+        verify_tags = [f"{passed_cnt}/{total_cnt} 项通过", "数值复算一致"]
+    else:
+        verify_tags = [f"{passed_cnt}/{total_cnt} 项通过", "存在核验告警"]
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     step_rec = emit_step(
         "verify",
         "ok" if (meta_status != "unavailable" and no_nan_passed and slot_valid) else "failed",
         elapsed_ms=elapsed_ms,
         detail=f"完成 {len(checks)} 项一致性与口径核验",
+        title="结果核验",
+        tags=verify_tags,
     )
     return {
         "results": clean_results,

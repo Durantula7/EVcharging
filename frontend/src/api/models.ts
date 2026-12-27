@@ -11,7 +11,12 @@ export type Card = Metric & {
 export type Overview = { kpis: Card[]; slot_metrics: Record<string, Metric>; grids_with_pile: number };
 export type Grid = { grid_id: string; district: string; street: string; lng: number; lat: number };
 export type Detail = { grid: Grid; metrics: Card[]; slot_metrics: Record<string, Metric> };
-export type Point = Grid & Metric;
+export type Point = Grid &
+  Metric & {
+    prediction_only?: boolean;
+    actual_kw?: Value;
+    risk?: 'overload' | 'queue' | 'normal' | 'missing';
+  };
 export type Heat = {
   points: Point[];
   color_domain: { max: number };
@@ -114,6 +119,47 @@ export type StageStep = {
   status: 'running' | 'ok' | 'failed' | 'skipped';
   elapsed_ms?: number;
   detail?: string;
+  title?: string;
+  tags?: string[];
+};
+
+export type PersistedTurnView = {
+  mark?: ChartMark;
+  encoding?: Partial<ChartEncoding>;
+  sort?: 'asc' | 'desc' | 'none';
+  topN?: number;
+  fault?: boolean;
+};
+
+export type PersistedSessionSummary = {
+  session_id: string;
+  title: string;
+  turn_count: number;
+  created_at: string;
+  updated_at: string;
+  last_question?: string;
+};
+
+export type PersistedTurnRecord = {
+  turn_id: string;
+  session_id: string;
+  turn_index: number;
+  question: string;
+  date: string;
+  status: string;
+  result: ChatTurnData;
+  view?: PersistedTurnView | null;
+  favorite: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PersistedSessionDetail = {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  turns: PersistedTurnRecord[];
 };
 
 export type VerifyCheck = {

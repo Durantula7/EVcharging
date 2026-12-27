@@ -129,24 +129,31 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
         _CAPABILITY_CACHE[cache_key] = cap
         return cap
 
-    probe_timeout = min(float(eff_client.timeout_sec), 8.0)
+    probe_timeout = min(float(eff_client.timeout_sec or 15), 15.0)
     async_client = AsyncOpenAI(
         api_key=eff_client.api_key,
         base_url=eff_client.base_url,
         timeout=probe_timeout,
     )
+    should_cache = False
     try:
-        resp = await async_client.chat.completions.create(
-            model=eff_client.model,
-            messages=[
-                {"role": "system", "content": "Return a valid JSON object."},
-                {"role": "user", "content": 'Return a valid JSON object: {"ok": true}'},
-            ],
-            response_format={"type": "json_object"},
-            max_tokens=64,
-            temperature=0,
-        )
-        content = resp.choices[0].message.content if resp.choices else None
+        content: str | None = None
+        for attempt_max_tokens in (512, 1536):
+            resp = await async_client.chat.completions.create(
+                model=eff_client.model,
+                messages=[
+                    {"role": "system", "content": "Return ONLY a minimal valid JSON object with no explanation."},
+                    {"role": "user", "content": 'Return {"ok": true}'},
+                ],
+                response_format={"type": "json_object"},
+                max_tokens=attempt_max_tokens,
+                temperature=0,
+            )
+            raw_content = resp.choices[0].message.content if resp.choices else None
+            if raw_content and raw_content.strip():
+                content = raw_content
+                break
+
         if not content:
             cap = LLMCapability(
                 probed=True,
@@ -154,6 +161,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
                 json_mode_supported=False,
                 detail="JSON mode probe returned empty content",
             )
+            should_cache = False
         else:
             parsed = json.loads(_strip_code_fence(content))
             if isinstance(parsed, dict):
@@ -163,6 +171,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
                     json_mode_supported=True,
                     detail=f"JSON mode supported ({eff_client.model})",
                 )
+                should_cache = True
             else:
                 cap = LLMCapability(
                     probed=True,
@@ -170,6 +179,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
                     json_mode_supported=False,
                     detail="JSON mode probe returned non-object JSON",
                 )
+                should_cache = False
     except BadRequestError as exc:
         cap = LLMCapability(
             probed=True,
@@ -177,6 +187,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
             json_mode_supported=False,
             detail=f"JSON mode unsupported ({type(exc).__name__})",
         )
+        should_cache = True
     except Exception as exc:
         cap = LLMCapability(
             probed=True,
@@ -184,13 +195,15 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
             json_mode_supported=False,
             detail=f"JSON mode probe failed ({type(exc).__name__})",
         )
+        should_cache = False
     finally:
         try:
             await async_client.close()
         except Exception:
             pass
 
-    _CAPABILITY_CACHE[cache_key] = cap
+    if should_cache:
+        _CAPABILITY_CACHE[cache_key] = cap
     return cap
 
 
@@ -199,6 +212,8 @@ async def generate_json(
     user_prompt: str,
     *,
     client: LLMClient | None = None,
+    timeout_sec: float | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     """Request structured JSON object from LLM if JSON mode is supported; returns `dict | None`."""
     eff_client = client or LLMClient.from_settings()
@@ -206,21 +221,25 @@ async def generate_json(
     if not cap.json_mode_supported:
         return None
 
+    eff_timeout = float(timeout_sec) if timeout_sec is not None else float(eff_client.timeout_sec)
     async_client = AsyncOpenAI(
         api_key=eff_client.api_key,
         base_url=eff_client.base_url,
-        timeout=float(eff_client.timeout_sec),
+        timeout=eff_timeout,
     )
     try:
-        resp = await async_client.chat.completions.create(
-            model=eff_client.model,
-            messages=[
+        req_kwargs: dict[str, Any] = {
+            "model": eff_client.model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            response_format={"type": "json_object"},
-            temperature=0,
-        )
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+        }
+        if max_tokens is not None and int(max_tokens) > 0:
+            req_kwargs["max_tokens"] = int(max_tokens)
+        resp = await async_client.chat.completions.create(**req_kwargs)
         content = resp.choices[0].message.content if resp.choices else None
         if not content:
             return None

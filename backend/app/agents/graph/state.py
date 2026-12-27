@@ -58,6 +58,14 @@ class TurnState(TypedDict, total=False):
     boundary_reason: str
     boundary_hints: list[str]
     intent: str
+    supervisor_route: str
+    supervisor_source: str
+    supervisor_reason: str
+    supervisor_reply: str
+    supervisor_follow_ups: list[str]
+    inherit_context: bool
+    recent_turns: list[dict[str, Any]]
+    concept_topic: str | None
 
 
 __all__ = ["TurnState"]

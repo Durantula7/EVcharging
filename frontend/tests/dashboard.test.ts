@@ -102,15 +102,27 @@ it.skipIf(!ready)(
     await router.push('/chat?q=' + encodeURIComponent('网格 125_120 在 18 点的充电负荷是多少？'));
     app.mount(root);
     try {
-      await vi.waitFor(() => expect(root.textContent).toContain('138.8'));
+      await vi.waitFor(() => {
+        expect(root.textContent).toContain('138.8');
+        expect(root.querySelector('article.timeline-turn .result-card')).not.toBeNull();
+        expect(root.querySelector('.stage-progress.live')).toBeNull();
+      });
+      expect(root.querySelector('.timeline-pane')).not.toBeNull();
+      expect(root.querySelector('.workbench-pane')).not.toBeNull();
+      expect(root.querySelector('.map-slot')).toBeNull();
+      expect(root.querySelector('.lazy-map-shell')).toBeNull();
+      const findTab = (label: string) =>
+        Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn')).find((b) =>
+          b.textContent?.includes(label),
+        )!;
+      findTab('地理分布').click();
+      await nextTick();
       await vi.waitFor(() =>
-        expect(root.querySelector('.map-slot .map-note')?.textContent).toContain('125_120'),
+        expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('125_120'),
       );
-      expect(root.querySelector('.map-slot .map-caption')?.textContent).toContain('18:00');
-      expect(root.querySelector('.map-slot .map-note')?.textContent).toContain('138.8');
-      const link = root.querySelector<HTMLAnchorElement>('article a')!;
-      expect(link.href).toContain('grid=125_120');
-      link.click();
+      expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:00');
+      expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('138.8');
+      root.querySelector<HTMLButtonElement>('.action-bar button.jump-btn')!.click();
       await vi.waitFor(() => expect(root.querySelector('.detail')?.textContent).toContain('138.8'));
       expect(root.querySelectorAll('.left .rank')).toHaveLength(16);
       expect(root.querySelectorAll('header')).toHaveLength(1);
@@ -203,7 +215,7 @@ it.skipIf(!ready)(
       await vi.waitFor(() =>
         expect(root.querySelector('.window-links button:last-child')?.textContent).toContain('994'),
       );
-      await router.push('/forecast');
+      await router.push('/forecast?source=mock');
       if (existsSync('tmp/demo/2026-09-07/preview.data')) {
         await vi.waitFor(() => expect(root.textContent).toContain('排队风险'));
         expect(root.querySelectorAll('.windows button')).toHaveLength(4);
@@ -213,41 +225,48 @@ it.skipIf(!ready)(
       await router.push('/chat');
       await vi.waitFor(() => expect(root.querySelector('.single')?.textContent).toContain('138.8'));
       expect(root.querySelectorAll('.sidebar a')).toHaveLength(4);
-      expect(root.querySelector('.chat-stage>.dialogue .composer')).not.toBeNull();
-      expect(root.querySelector('.chat-stage>.evidence .analysis details')).not.toBeNull();
-      expect(root.querySelector('.chat-stage>.evidence .result-actions a')).not.toBeNull();
+      expect(root.querySelector('.timeline-pane .composer')).not.toBeNull();
+      expect(root.querySelector('.workbench-pane .evidence-tabs-panel')).not.toBeNull();
+      expect(root.querySelector('.action-bar button.jump-btn')).not.toBeNull();
+      expect(root.querySelector('.map-slot')).toBeNull();
+      expect(root.querySelector('.mode-toggle')).toBeNull();
+      expect(root.querySelector('.boundary-inline')).toBeNull();
       expect(root.querySelector('.mast .chat-link.router-link-active')?.textContent).toBe('智能问数');
-      root.querySelector<HTMLButtonElement>('.result-actions button.favorite')!.click();
+      root.querySelector<HTMLButtonElement>('.action-bar button.fav-btn')!.click();
       await nextTick();
-      expect(root.querySelector('.result-actions button.favorite.saved')?.textContent).toContain('已收藏');
-      root.querySelector<HTMLButtonElement>('.new')!.click();
+      expect(root.querySelector('.action-bar button.fav-btn.saved')?.textContent).toContain('已收藏');
+      root.querySelector<HTMLButtonElement>('.new-chat-btn')!.click();
       await nextTick();
-      expect(root.querySelectorAll('.questions button')).toHaveLength(4);
-      root.querySelector<HTMLButtonElement>('.questions button:nth-child(2)')!.click();
-      await vi.waitFor(() =>
-        expect(root.querySelectorAll('.result-chart .sr-table tbody tr')).toHaveLength(5),
-      );
-      expect(
-        root.querySelector('.result-chart .variant-strip button[aria-pressed="true"]')?.textContent?.trim(),
-      ).toBe('条形图');
+      expect(root.querySelectorAll('[aria-label="精选分析示例"] .starter-card')).toHaveLength(4);
+      root.querySelector<HTMLButtonElement>('[aria-label="精选分析示例"] .starter-card:nth-child(2)')!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelectorAll('.studio-card .sr-table tbody tr')).toHaveLength(5);
+        expect(root.querySelector('article.timeline-turn .result-card')).not.toBeNull();
+        expect(root.querySelector('.stage-progress.live')).toBeNull();
+      });
       root.querySelector<HTMLButtonElement>('[aria-label="收藏夹"]')!.click();
       await nextTick();
-      root.querySelector<HTMLButtonElement>('.record')!.click();
+      root.querySelector<HTMLButtonElement>('.favorites-drawer .fav-record-main')!.click();
       await nextTick();
       expect(root.querySelector('.single')?.textContent).toContain('138.8');
-      root.querySelector<HTMLButtonElement>('.follow button')!.click();
-      await vi.waitFor(() => expect(root.querySelector('.conclusion')?.textContent).toContain('18:15'));
+      root.querySelector<HTMLButtonElement>('.follow-strip .follow-chip')!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('.conclusion-text')?.textContent).toContain('18:15');
+        expect(root.querySelectorAll('article.timeline-turn')).toHaveLength(2);
+        expect(root.querySelector('.stage-progress.live')).toBeNull();
+      });
+      findTab('地理分布').click();
+      await nextTick();
       await vi.waitFor(() =>
-        expect(root.querySelector('.map-slot .map-caption')?.textContent).toContain('18:15'),
+        expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'),
       );
-      expect(root.querySelectorAll('.turn')).toHaveLength(2);
-      const dailyPlot = root.querySelector<SVGSVGElement>('.map-slot .mini-load svg')!;
+      const dailyPlot = root.querySelector<SVGSVGElement>('.lazy-map-shell .mini-load svg')!;
       vi.spyOn(dailyPlot, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 950 } as DOMRect);
       dailyPlot.dispatchEvent(new MouseEvent('click', { clientX: 720, bubbles: true }));
-      await vi.waitFor(() => expect(root.querySelector('.map-caption')?.textContent).toContain('18:00'));
-      await click('.mini-load button');
-      await vi.waitFor(() => expect(root.querySelector('.map-caption')?.textContent).toContain('18:15'));
-      root.querySelector<HTMLButtonElement>('.turn button')!.click();
+      await vi.waitFor(() => expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:00'));
+      await click('.lazy-map-shell .mini-load button');
+      await vi.waitFor(() => expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'));
+      root.querySelector<HTMLElement>('article.timeline-turn:first-child .result-card')!.click();
       await nextTick();
       expect(root.querySelector('.single')?.textContent).toContain('138.8');
       expect(errors).toEqual([]);

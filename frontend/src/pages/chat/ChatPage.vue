@@ -1,20 +1,24 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { request } from '@/api/request';
 import { format, type Card, type ChatLink, type Overview } from '@/api/models';
-import { useChatThreadStore, type TurnNode, type TurnViewPatch } from '@/stores/chatThread';
-import { useDashboardStore } from '@/stores/dashboard';
+import { useChatThreadStore, type TurnNode } from '@/stores/chatThread';
+import { destination, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
-import QuestionMap from '@/components/map/QuestionMap.vue';
+import type { ChartViewConfig } from './charting/transform';
 import AgentPausePanel from './components/AgentPausePanel.vue';
+import AgentTimelineTurn from './components/AgentTimelineTurn.vue';
 import type { DatumClickPayload } from './components/ChartCanvas.vue';
-import DataThread from './components/DataThread.vue';
-import EvidencePanel from './components/EvidencePanel.vue';
-import ModeToggle from './components/ModeToggle.vue';
-import ResultView from './components/ResultView.vue';
+import ResultWorkbench, {
+  type MapOverridePayload,
+  type PendingPartialVisual,
+  type WorkbenchTurn,
+} from './components/ResultWorkbench.vue';
 import StageProgress from './components/StageProgress.vue';
 import { playbooks, questions } from './questions';
+
+type PopoverKind = 'sessions' | 'overview' | 'prompts' | null;
 
 const route = useRoute();
 const router = useRouter();
@@ -22,15 +26,16 @@ const store = useDashboardStore();
 const chatThread = useChatThreadStore();
 
 const draft = ref('');
-const drawer = ref<'all' | 'saved' | null>(null);
+const drawerOpen = ref(false);
+const activePopover = ref<PopoverKind>(null);
+const mobileTab = ref<'timeline' | 'workbench'>('timeline');
 const editor = ref<HTMLTextAreaElement>();
-const messages = ref<HTMLElement>();
-const mapOverride = ref<ChatLink | null>(null);
-const previewView = ref<TurnViewPatch | undefined>(undefined);
+const timelineScroll = ref<HTMLElement>();
+const mapOverride = ref<MapOverridePayload | null>(null);
 
 const summary = ref<Record<string, Card>>({});
 const overviewError = ref('');
-const stats = [
+const stats: ReadonlyArray<readonly [string, string]> = [
   ['grid_count', '网格总数'],
   ['pile_count', '充电桩数'],
   ['energy_kwh', '日充电量'],
@@ -43,55 +48,79 @@ chatThread.syncModeStorageIfNeeded();
 
 watch(
   () => store.mockEnabled,
-  () => {
+  (isMock) => {
     mapOverride.value = null;
-    previewView.value = undefined;
+    activePopover.value = null;
     chatThread.syncModeStorageIfNeeded();
-  },
-  { immediate: true },
-);
-
-watch(
-  () => chatThread.activeId,
-  () => {
-    mapOverride.value = null;
-    previewView.value = undefined;
+    if (!isMock) {
+      void chatThread.hydrateFromBackend({ force: true });
+    }
   },
 );
 
-const sessionThread = computed(() => chatThread.tree(chatThread.session));
-const activeNode = computed(() => chatThread.activeNode);
-const shown = computed(() => chatThread.shown);
-const reviewing = computed(
-  () => !chatThread.pending && !activeNode.value && Boolean(chatThread.preview),
+const sessionTurns = computed(() => chatThread.sessionTurns);
+const focusedTurn = computed(() => chatThread.activeTurn);
+const visualTurn = computed(() => chatThread.activeVisualTurn);
+const isFallbackVisual = computed(() => chatThread.isFallbackVisual);
+const sessions = computed(() => chatThread.sessions);
+
+const currentSessionSummary = computed(
+  () => sessions.value.find((s) => s.id === chatThread.session) ?? null,
 );
-const resultTitle = computed(
-  () => activeNode.value?.question || (reviewing.value ? questions[0].text : ''),
+
+const currentSessionTitle = computed(() => {
+  if (currentSessionSummary.value?.title) return currentSessionSummary.value.title;
+  return sessionTurns.value[0]?.question || '新对话';
+});
+
+const turnDate = computed(
+  () => visualTurn.value?.date || focusedTurn.value?.date || chatThread.date,
 );
-const turnDate = computed(() => activeNode.value?.date || chatThread.date);
-const effectiveLink = computed(() => mapOverride.value ?? shown.value?.link ?? null);
 
 const selectedDate = computed({
   get: () => chatThread.date,
   set: (val: string) => chatThread.setDate(val),
 });
 
-const suggestions = computed(() =>
-  activeNode.value?.result.follow_up_questions?.length
-    ? activeNode.value.result.follow_up_questions.slice(0, 3)
-    : questions
-        .filter((item) => item.text !== activeNode.value?.question)
-        .slice(0, 2)
-        .map((item) => item.text),
+const pendingPartial = computed<PendingPartialVisual | null>(() => {
+  const p = chatThread.pending;
+  if (!p?.partial) return null;
+  if (!p.partial.table && !p.partial.chart_spec) return null;
+  return {
+    table: p.partial.table ?? null,
+    chart_spec: p.partial.chart_spec ?? null,
+    answer: p.partial.answer,
+    question: p.question,
+  };
+});
+
+const hasPendingPartialVisual = computed(() => Boolean(pendingPartial.value));
+
+const latestTurn = computed<TurnNode | null>(() =>
+  sessionTurns.value.length ? sessionTurns.value[sessionTurns.value.length - 1] : null,
 );
 
-const historyItems = computed<TurnNode[]>(() => {
-  const ordered = chatThread.order
-    .map((id) => chatThread.nodes[id])
-    .filter((n): n is TurnNode => Boolean(n));
-  const filtered = drawer.value === 'all' ? ordered : ordered.filter((n) => n.favorite);
-  return filtered.reverse();
+const followUpSuggestions = computed<string[]>(() => {
+  const fromFocused = focusedTurn.value?.result.follow_up_questions;
+  if (fromFocused?.length) return fromFocused.slice(0, 3);
+  const fromLatest = latestTurn.value?.result.follow_up_questions;
+  if (fromLatest?.length) return fromLatest.slice(0, 3);
+  return [];
 });
+
+const favoriteItems = computed<TurnNode[]>(() => {
+  return chatThread.order
+    .map((id) => chatThread.nodes[id])
+    .filter((n): n is TurnNode => Boolean(n && n.favorite))
+    .reverse();
+});
+
+watch(
+  [() => chatThread.activeId, () => visualTurn.value?.id],
+  () => {
+    mapOverride.value = null;
+  },
+);
 
 watch(
   turnDate,
@@ -104,7 +133,9 @@ watch(
     overviewError.value = '';
     try {
       const { data } = await request<Overview>('/history/overview', { date: day, slot: 0 });
-      if (!cancelled) summary.value = Object.fromEntries(data.kpis.map((item) => [item.key, item]));
+      if (!cancelled) {
+        summary.value = Object.fromEntries(data.kpis.map((item) => [item.key, item]));
+      }
     } catch {
       if (!cancelled) overviewError.value = '全市指标暂不可用';
     }
@@ -112,73 +143,120 @@ watch(
   { immediate: true },
 );
 
-// Only the explicitly local, CSV-backed demo has a preview. Never submit to the real agent on page load.
-watch(
-  [() => chatThread.date, () => chatThread.activeId, () => chatThread.pending, () => store.mockEnabled],
-  ([day, activeId, pending, mockEnabled]) => {
-    if (!mockEnabled || activeId || pending || route.query.q || chatThread.error) return;
-    void chatThread.loadPreview(questions[0].text, day);
-  },
-  { immediate: true },
-);
-
-function scrollTop() {
+function scrollTimelineToBottom() {
   nextTick(() => {
-    if (messages.value) messages.value.scrollTop = 0;
+    const el = timelineScroll.value;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   });
 }
+
+watch(
+  [
+    () => sessionTurns.value.length,
+    () => chatThread.pending?.steps.length ?? 0,
+    () => Boolean(chatThread.pending),
+    () => Boolean(chatThread.pause),
+  ],
+  () => {
+    scrollTimelineToBottom();
+  },
+  { flush: 'post' },
+);
+
+function togglePopover(kind: Exclude<PopoverKind, null>) {
+  activePopover.value = activePopover.value === kind ? null : kind;
+}
+
+function closeOverlays() {
+  activePopover.value = null;
+  drawerOpen.value = false;
+}
+
+function handleDocumentClick(e: MouseEvent) {
+  if (!activePopover.value) return;
+  const target = e.target as HTMLElement | null;
+  if (!target) return;
+  if (target.closest('[data-popover-root]')) return;
+  activePopover.value = null;
+}
+
+onMounted(() => {
+  document.addEventListener('click', handleDocumentClick);
+  if (!store.mockEnabled) {
+    void chatThread.hydrateFromBackend();
+  }
+});
+
+onUnmounted(() => {
+  disposed = true;
+  document.removeEventListener('click', handleDocumentClick);
+});
 
 function startOver() {
   if (chatThread.pending) return;
   mapOverride.value = null;
-  previewView.value = undefined;
   draft.value = '';
-  drawer.value = null;
+  closeOverlays();
   chatThread.startOver();
+  mobileTab.value = 'timeline';
   nextTick(() => editor.value?.focus());
 }
 
-function openTurn(id: string) {
+function onSelectTurn(turnId: string) {
   if (chatThread.pending) return;
   mapOverride.value = null;
-  drawer.value = null;
-  chatThread.open(id);
-  scrollTop();
+  activePopover.value = null;
+  chatThread.focusTurn(turnId);
+  const picked = chatThread.nodes[turnId];
+  if (picked && chatThread.isVisualTurn(picked)) {
+    mobileTab.value = 'workbench';
+  }
 }
 
-function forkTurn(id: string) {
-  if (chatThread.pending || chatThread.pause) return;
+async function onSwitchSession(sessionId: string) {
+  if (chatThread.pending) return;
   mapOverride.value = null;
-  chatThread.fork(id);
-  nextTick(() => editor.value?.focus());
+  activePopover.value = null;
+  await chatThread.switchSession(sessionId);
+  if (!disposed) scrollTimelineToBottom();
+}
+
+async function onDeleteSession(sessionId: string) {
+  if (chatThread.pending) return;
+  mapOverride.value = null;
+  await chatThread.deleteSession(sessionId);
+}
+
+function openFavoriteTurn(turnId: string) {
+  if (chatThread.pending) return;
+  mapOverride.value = null;
+  drawerOpen.value = false;
+  chatThread.focusTurn(turnId);
+  scrollTimelineToBottom();
 }
 
 async function askQuestion(text: string) {
   const q = text.trim();
   if (!q || chatThread.pending || chatThread.pause) return;
   mapOverride.value = null;
-  drawer.value = null;
+  closeOverlays();
   draft.value = '';
-  scrollTop();
+  scrollTimelineToBottom();
   const res = await chatThread.ask(q);
   if (!disposed && !res && chatThread.error) {
     draft.value = q;
   }
   if (!disposed) {
-    scrollTop();
+    scrollTimelineToBottom();
   }
 }
 
 async function onResume(choice: { choiceId?: string; text?: string }) {
   mapOverride.value = null;
   await chatThread.resume(choice);
-  if (!disposed) scrollTop();
-}
-
-async function reaskInExplore() {
-  mapOverride.value = null;
-  await chatThread.reaskInExplore();
-  if (!disposed) scrollTop();
+  if (!disposed) scrollTimelineToBottom();
 }
 
 async function retryFailed() {
@@ -188,38 +266,50 @@ async function retryFailed() {
   }
 }
 
-function onUpdateView(patch: TurnViewPatch) {
-  if (chatThread.activeId) {
-    chatThread.setView(chatThread.activeId, patch);
-    return;
-  }
-  previewView.value = {
-    ...previewView.value,
-    ...patch,
-    encoding: patch.encoding
-      ? { ...previewView.value?.encoding, ...patch.encoding }
-      : previewView.value?.encoding,
+function onUpdateView(patch: Partial<ChartViewConfig>) {
+  const target = visualTurn.value;
+  if (!target) return;
+  chatThread.updateTurnView(target.id, patch);
+}
+
+function onToggleFavorite(turnId: string) {
+  chatThread.toggleFavorite(turnId);
+}
+
+function onChartPointSelect(payload: DatumClickPayload) {
+  mapOverride.value = {
+    district: payload.district,
+    focus: payload.district,
+    street: payload.street,
+    grid_id: payload.grid_id,
+    slot: payload.slot,
   };
 }
 
-function onDatumClick(payload: DatumClickPayload) {
-  const base: ChatLink = shown.value?.link
-    ? { ...shown.value.link }
-    : { page: 'history', date: turnDate.value, slot: 0, metric: 'energy_kwh' };
-  if (payload.grid_id) {
-    base.grid_id = payload.grid_id;
-  } else {
-    delete base.grid_id;
-  }
-  if (payload.district) {
-    base.focus = payload.district;
-  }
-  if (payload.street) {
-    base.street = payload.street;
-  } else if (payload.district && !payload.grid_id) {
-    delete base.street;
-  }
-  mapOverride.value = base;
+function onJumpDashboard(turn: WorkbenchTurn) {
+  const baseLink = turn.result.link;
+  const ov = mapOverride.value;
+  const hasSpatialOverride = Boolean(ov?.district || ov?.focus || ov?.street || ov?.grid_id);
+  const targetLink: ChatLink = {
+    page: ov?.page ?? baseLink?.page ?? store.lastPage ?? 'history',
+    date: ov?.date ?? baseLink?.date ?? turn.date ?? chatThread.date,
+    slot: ov?.slot !== undefined ? ov.slot : baseLink?.slot,
+    focus: ov?.focus ?? ov?.district ?? baseLink?.focus,
+    street:
+      ov?.street !== undefined
+        ? ov.street
+        : ov?.district || ov?.focus
+          ? undefined
+          : baseLink?.street,
+    grid_id:
+      ov?.grid_id !== undefined
+        ? ov.grid_id
+        : hasSpatialOverride
+          ? undefined
+          : baseLink?.grid_id,
+    metric: ov?.metric ?? baseLink?.metric,
+  };
+  void router.push(destination(targetLink));
 }
 
 function handleKey(e: KeyboardEvent) {
@@ -230,258 +320,442 @@ function handleKey(e: KeyboardEvent) {
 }
 
 watch(
-  () => route.query.q,
-  (q) => {
-    if (typeof q === 'string' && q.trim() && route.name === 'chat') {
-      void askQuestion(q);
+  () => [route.query.date, route.query.q] as const,
+  ([rawDate, rawQ]) => {
+    if (route.name !== 'chat') return;
+    let shouldReplace = false;
+    if (typeof rawDate === 'string' && /^2026-09-0[1-7]$/.test(rawDate.trim())) {
+      chatThread.setDate(rawDate.trim());
+      shouldReplace = true;
+    }
+    if (typeof rawQ === 'string' && rawQ.trim()) {
+      void askQuestion(rawQ);
+      shouldReplace = true;
+    }
+    if (shouldReplace) {
       void router.replace({ path: '/chat' });
     }
   },
   { immediate: true },
 );
-
-onUnmounted(() => {
-  disposed = true;
-});
 </script>
 
 <template>
-  <main class="chat" @keydown.esc="drawer = null">
-    <section aria-label="查询地图" class="map-slot">
-      <QuestionMap :date="turnDate" :link="effectiveLink" />
-    </section>
+  <main
+    class="chat-workspace"
+    aria-label="智能问数工作台"
+    @keydown.esc="closeOverlays"
+  >
+    <!-- Full-Width Sub-header (~48px) -->
+    <header class="chat-subheader">
+      <div class="sub-left">
+        <RouterLink :to="'/' + store.lastPage" class="sub-link" title="返回监控大屏">
+          <Icon name="back" :size="15" />
+          <span>返回大屏</span>
+        </RouterLink>
+        <button
+          type="button"
+          class="sub-btn new-chat-btn"
+          :disabled="!!chatThread.pending"
+          @click="startOver"
+        >
+          <Icon name="new" :size="15" />
+          <span>新对话</span>
+        </button>
+      </div>
 
-    <section class="workbench chat-stage" aria-label="智能问数">
-      <div class="top-tools">
-        <div>
-          <RouterLink :to="'/' + store.lastPage" title="返回大屏">
-            <Icon name="back" :size="16" /><span>返回大屏</span>
-          </RouterLink>
-          <button type="button" class="new" :disabled="!!chatThread.pending" @click="startOver">
-            <Icon name="new" :size="16" />新对话
+      <div class="sub-center">
+        <!-- Session Switcher Popover -->
+        <div class="popover-anchor" data-popover-root>
+          <button
+            type="button"
+            class="sub-pill session-trigger"
+            :class="{ open: activePopover === 'sessions' }"
+            :aria-expanded="activePopover === 'sessions'"
+            data-testid="session-switcher"
+            @click="togglePopover('sessions')"
+          >
+            <Icon name="history" :size="14" />
+            <span class="session-label">{{ currentSessionTitle }}</span>
+            <small v-if="sessionTurns.length" class="pill-count">{{ sessionTurns.length }}</small>
+            <span class="caret" aria-hidden="true">▾</span>
           </button>
+
+          <section
+            v-if="activePopover === 'sessions'"
+            class="popover-panel session-popover"
+            role="dialog"
+            aria-label="历史会话列表"
+          >
+            <div class="popover-head">
+              <strong>历史会话</strong>
+              <button
+                type="button"
+                class="popover-action"
+                :disabled="!!chatThread.pending"
+                @click="startOver"
+              >
+                + 新对话
+              </button>
+            </div>
+            <div v-if="sessions.length" class="session-list">
+              <div
+                v-for="s in sessions"
+                :key="s.id"
+                class="session-row"
+                :class="{ current: s.id === chatThread.session }"
+              >
+                <button
+                  type="button"
+                  class="session-pick"
+                  :disabled="!!chatThread.pending"
+                  @click="onSwitchSession(s.id)"
+                >
+                  <span class="session-pick-title">{{ s.title }}</span>
+                  <small class="session-pick-meta">
+                    {{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
+                  </small>
+                </button>
+                <button
+                  type="button"
+                  class="session-del"
+                  :disabled="!!chatThread.pending"
+                  aria-label="删除会话"
+                  title="删除此会话"
+                  @click.stop="onDeleteSession(s.id)"
+                >
+                  <Icon name="close" :size="13" />
+                </button>
+              </div>
+            </div>
+            <p v-else class="popover-empty">暂无历史会话记录</p>
+          </section>
         </div>
-        <h2>智能问数</h2>
-        <div>
-          <ModeToggle
-            :mode="chatThread.mode"
-            :disabled="!!chatThread.pending || !!chatThread.pause"
-            :is-boundary="shown?.status === 'boundary'"
-            @change="chatThread.setMode($event)"
-            @reask-explore="reaskInExplore"
-          />
-          <button type="button" aria-label="历史记录" @click="drawer = 'all'">
-            <Icon name="history" :size="16" />历史记录
+
+        <!-- Expandable Citywide Overview Pill Popover (0 body height when closed) -->
+        <div class="popover-anchor" data-popover-root>
+          <button
+            type="button"
+            class="sub-pill overview-trigger"
+            :class="{ open: activePopover === 'overview' }"
+            :aria-expanded="activePopover === 'overview'"
+            data-testid="overview-pill"
+            @click="togglePopover('overview')"
+          >
+            <Icon name="city" :size="14" />
+            <span>全市概览</span>
+            <span class="caret" aria-hidden="true">▾</span>
           </button>
-          <button type="button" aria-label="收藏夹" @click="drawer = 'saved'">
-            <Icon name="save" :size="16" />收藏夹
-          </button>
+
+          <section
+            v-if="activePopover === 'overview'"
+            class="popover-panel overview-popover"
+            role="dialog"
+            aria-label="全市概览指标"
+          >
+            <div class="popover-head">
+              <strong>全市运行概览</strong>
+              <small>{{ overviewError || turnDate }}</small>
+            </div>
+            <dl class="overview-kpis">
+              <div v-for="[key, label] in stats" :key="key" :title="summary[key]?.formula">
+                <dt>{{ label }}</dt>
+                <dd>
+                  {{ format(summary[key]?.value, summary[key]?.unit, 0) }}
+                  <small v-if="summary[key]?.unit && summary[key].unit !== 'ratio'">
+                    {{ summary[key].unit }}
+                  </small>
+                </dd>
+              </div>
+            </dl>
+          </section>
         </div>
       </div>
 
-      <div class="messages evidence" ref="messages" aria-live="polite">
-        <div class="city-summary">
-          <div class="row">
-            <span>全市概览</span><small>{{ overviewError || turnDate }}</small>
-          </div>
-          <dl>
-            <div v-for="[key, label] in stats" :key="key" :title="summary[key]?.formula">
-              <dt>{{ label }}</dt>
-              <dd>
-                {{ format(summary[key]?.value, summary[key]?.unit, 0)
-                }}<small v-if="summary[key]?.unit && summary[key].unit !== 'ratio'">{{
-                  summary[key].unit
-                }}</small>
-              </dd>
-            </div>
-          </dl>
-        </div>
+      <div class="sub-right">
+        <label class="sub-date" title="选择历史查询日期">
+          <Icon name="calendar" :size="14" />
+          <select
+            v-model="selectedDate"
+            aria-label="查询日期"
+            :disabled="!!chatThread.pending || !!chatThread.pause"
+          >
+            <option v-for="n in 7" :key="n" :value="'2026-09-0' + (8 - n)">
+              {{ '2026-09-0' + (8 - n) }}
+            </option>
+          </select>
+        </label>
 
-        <div v-if="chatThread.pending || chatThread.previewBusy" class="loading" role="status">
-          <p v-if="chatThread.pending">{{ chatThread.pending.question }}</p>
-          <span>{{ chatThread.pending ? '正在分析与取数…' : '正在读取数据…' }}</span>
+        <button
+          type="button"
+          class="sub-btn fav-drawer-btn"
+          aria-label="收藏夹"
+          @click="drawerOpen = true; activePopover = null"
+        >
+          <Icon name="star" :size="14" />
+          <span>收藏夹</span>
+          <small v-if="favoriteItems.length" class="pill-count">{{ favoriteItems.length }}</small>
+        </button>
+      </div>
+    </header>
+
+    <!-- Compact Mobile Pane Switcher (< 1024px only) -->
+    <div class="mobile-switcher" role="tablist" aria-label="视图切换">
+      <button
+        type="button"
+        role="tab"
+        :class="{ active: mobileTab === 'timeline' }"
+        :aria-selected="mobileTab === 'timeline'"
+        @click="mobileTab = 'timeline'"
+      >
+        对话与链路
+        <small v-if="sessionTurns.length">({{ sessionTurns.length }})</small>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :class="{ active: mobileTab === 'workbench' }"
+        :aria-selected="mobileTab === 'workbench'"
+        @click="mobileTab = 'workbench'"
+      >
+        图表与证据
+      </button>
+    </div>
+
+    <!-- Main Dual-Column Workspace -->
+    <div class="chat-columns" :data-mobile-tab="mobileTab">
+      <!-- Left Column: Conversation & Agent Reasoning Timeline (~38%) -->
+      <section class="timeline-pane" aria-label="对话与推理链路">
+        <div ref="timelineScroll" class="timeline-scroll" aria-live="polite">
+          <div
+            v-if="!sessionTurns.length && !chatThread.pending && !chatThread.pause"
+            class="timeline-empty"
+          >
+            <div class="empty-brand">
+              <Icon name="chat" :size="17" />
+              <span>沪电助手</span>
+            </div>
+            <p class="empty-title">输入自然语言问题，查看每一步意图与取数链路</p>
+            <p class="empty-hint">
+              支持按区、街道、网格或 15 分钟时段提问，并可连续追问；也可直接点击右侧精选示例或专题剧本开始。
+            </p>
+          </div>
+
+          <div v-else class="timeline-feed">
+            <AgentTimelineTurn
+              v-for="(turn, idx) in sessionTurns"
+              :key="turn.id"
+              :turn="turn"
+              :is-active="turn.id === chatThread.activeId"
+              :is-latest="idx === sessionTurns.length - 1 && !chatThread.pending"
+              :disabled="!!chatThread.pending"
+              @select="onSelectTurn"
+              @toggle-favorite="onToggleFavorite"
+            />
+          </div>
+
           <StageProgress
             v-if="chatThread.pending"
             :steps="chatThread.pending.steps"
             :live="true"
-            @abort="chatThread.abortPending()"
+            :has-partial="hasPendingPartialVisual"
+            :question="chatThread.pending.question"
+            :started-at="chatThread.pending.startedAt"
+            @cancel="chatThread.abortPending()"
           />
+
+          <AgentPausePanel
+            v-if="chatThread.pause"
+            :pause="chatThread.pause"
+            :busy="!!chatThread.pending"
+            @resume="onResume"
+            @cancel="chatThread.cancelPause()"
+          />
+
+          <div v-if="chatThread.error" class="timeline-notice" role="alert">
+            <span>{{ chatThread.error }}</span>
+            <button v-if="chatThread.failedQuestion" type="button" @click="retryFailed">
+              重试
+            </button>
+          </div>
         </div>
 
-        <article v-else-if="shown" class="analysis" :key="chatThread.activeId || chatThread.date">
-          <div class="question">
-            <span>{{ resultTitle }}</span>
+        <!-- Fixed Bottom Composer -->
+        <div class="composer-dock">
+          <div
+            v-if="followUpSuggestions.length && !chatThread.pending && !chatThread.pause"
+            class="follow-strip"
+            aria-label="推荐追问"
+          >
+            <button
+              v-for="item in followUpSuggestions"
+              :key="item"
+              type="button"
+              class="follow-chip"
+              :title="item"
+              @click="askQuestion(item)"
+            >
+              {{ item }}
+            </button>
           </div>
-          <div class="speaker">
-            <Icon name="chat" :size="17" />沪电助手
-            <small v-if="reviewing">本地示例</small>
-            <time v-else>{{ activeNode?.time }}</time>
-            <small v-if="shown.mode === 'explore'" class="mode-badge explore">探索模式</small>
-            <small v-if="shown.status === 'boundary'" class="mode-badge boundary">严谨边界</small>
-          </div>
-          <p class="conclusion">{{ shown.answer }}</p>
 
-          <div v-if="shown.status === 'boundary'" class="boundary-bar">
-            <span>严谨模式下未匹配受控语义模板或内置剧本。</span>
+          <form
+            class="composer"
+            :class="{ paused: !!chatThread.pause }"
+            @submit.prevent="askQuestion(draft)"
+          >
+            <textarea
+              ref="editor"
+              v-model="draft"
+              :readonly="!!chatThread.pending"
+              :disabled="!!chatThread.pause"
+              rows="2"
+              maxlength="500"
+              aria-label="输入问题"
+              :placeholder="
+                chatThread.pause
+                  ? '请先完成上方的澄清确认…'
+                  : sessionTurns.length
+                    ? '继续追问或发起新的分析问题…'
+                    : '输入自然语言问题，例如：2026-09-07 浦东新区充电量前5街道？'
+              "
+              @keydown="handleKey"
+            />
+
+            <div class="composer-foot">
+              <div class="popover-anchor" data-popover-root>
+                <button
+                  type="button"
+                  class="prompt-menu-btn"
+                  :class="{ open: activePopover === 'prompts' }"
+                  :disabled="!!chatThread.pending || !!chatThread.pause"
+                  :aria-expanded="activePopover === 'prompts'"
+                  data-testid="prompt-menu-btn"
+                  @click="togglePopover('prompts')"
+                >
+                  <Icon name="help" :size="14" />
+                  <span>常用问法</span>
+                  <span class="caret" aria-hidden="true">▾</span>
+                </button>
+
+                <section
+                  v-if="activePopover === 'prompts'"
+                  class="popover-panel prompt-popover"
+                  role="dialog"
+                  aria-label="常用问法与专题剧本"
+                >
+                  <div class="prompt-group">
+                    <h6>精选示例</h6>
+                    <button
+                      v-for="item in questions"
+                      :key="item.text"
+                      type="button"
+                      class="prompt-item"
+                      @click="askQuestion(item.text)"
+                    >
+                      <Icon :name="item.icon" :size="14" class="prompt-ic teal" />
+                      <span class="prompt-item-copy">
+                        <b>{{ item.label }}</b>
+                        <small>{{ item.text }}</small>
+                      </span>
+                    </button>
+                  </div>
+
+                  <div class="prompt-group">
+                    <h6>专题分析剧本</h6>
+                    <button
+                      v-for="pb in playbooks"
+                      :key="pb.key"
+                      type="button"
+                      class="prompt-item"
+                      @click="askQuestion(pb.text)"
+                    >
+                      <Icon :name="pb.icon" :size="14" class="prompt-ic amber" />
+                      <span class="prompt-item-copy">
+                        <b>{{ pb.label }}</b>
+                        <small>{{ pb.text }}</small>
+                      </span>
+                    </button>
+                  </div>
+                </section>
+              </div>
+
+              <span class="composer-hint">Enter 发送</span>
+
+              <button
+                type="submit"
+                class="send-btn"
+                :disabled="!!chatThread.pending || !!chatThread.pause || !draft.trim()"
+                aria-label="发送问题"
+              >
+                <Icon name="send" :size="16" />
+              </button>
+            </div>
+          </form>
+
+          <small v-if="chatThread.storageWarning" class="storage-warn">
+            {{ chatThread.storageWarning }}
+          </small>
+        </div>
+      </section>
+
+      <!-- Right Column: Visualization & Evidence Workbench (~62%) -->
+      <section class="workbench-pane" aria-label="可视化与证据结果区">
+        <ResultWorkbench
+          :visual-turn="visualTurn"
+          :focused-turn="focusedTurn"
+          :is-fallback-visual="isFallbackVisual"
+          :pending-partial="pendingPartial"
+          :is-streaming="!!chatThread.pending"
+          :overview="summary"
+          :date="turnDate"
+          :mode="chatThread.mode"
+          :is-favorite="Boolean(visualTurn?.favorite)"
+          :map-override="mapOverride"
+          :mock-enabled="store.mockEnabled"
+          @ask="askQuestion"
+          @update-view="onUpdateView"
+          @toggle-favorite="onToggleFavorite"
+          @jump-dashboard="onJumpDashboard"
+          @chart-point-select="onChartPointSelect"
+        />
+      </section>
+    </div>
+
+    <!-- Favorites Drawer -->
+    <div v-if="drawerOpen" class="drawer-overlay" @click.self="drawerOpen = false">
+      <section class="favorites-drawer" role="dialog" aria-label="收藏夹">
+        <div class="drawer-head">
+          <h2>收藏夹</h2>
+          <button type="button" aria-label="关闭收藏夹" @click="drawerOpen = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <p v-if="!favoriteItems.length" class="drawer-empty">
+          收藏的分析结果会显示在这里，点击任意记录即可回到对应图表与证据。
+        </p>
+        <div v-else class="drawer-list">
+          <div v-for="turn in favoriteItems" :key="turn.id" class="fav-record">
             <button
               type="button"
-              class="boundary-reask"
-              :disabled="!!chatThread.pending || !!chatThread.pause"
-              @click="reaskInExplore"
+              class="fav-record-main"
+              :disabled="!!chatThread.pending"
+              @click="openFavoriteTurn(turn.id)"
             >
-              用探索模式重问
+              <small>{{ turn.date }} · {{ turn.time }}</small>
+              <span>{{ turn.question }}</span>
             </button>
-          </div>
-
-          <ResultView
-            :result="shown"
-            :view="activeNode?.view ?? previewView"
-            :favorite="Boolean(activeNode?.favorite)"
-            :can-favorite="Boolean(activeNode)"
-            :date="turnDate"
-            @update-view="onUpdateView"
-            @toggle-favorite="chatThread.toggleFavorite()"
-            @use-sample="askQuestion(questions[0].text)"
-            @datum-click="onDatumClick"
-          />
-
-          <EvidencePanel :result="shown" :mock-enabled="store.mockEnabled" />
-        </article>
-
-        <div v-else class="welcome">
-          <div class="speaker"><Icon name="chat" :size="17" />沪电助手</div>
-          <p>想了解哪个区域的充电情况？</p>
-          <small>{{
-            store.mockEnabled
-              ? '可以查全市趋势、区域排名、充电桩总数和网格负荷。'
-              : '可以指定区、街道、网格和时间，再接着上一轮提问或从历史节点分叉。'
-          }}</small>
-        </div>
-      </div>
-
-      <DataThread
-        :nodes="sessionThread"
-        :active-id="chatThread.activeId"
-        :disabled="!!chatThread.pending"
-        @open="openTurn"
-        @fork="forkTurn"
-      />
-
-      <div class="input-area dialogue">
-        <AgentPausePanel
-          v-if="chatThread.pause"
-          :pause="chatThread.pause"
-          :busy="!!chatThread.pending"
-          @resume="onResume"
-          @cancel="chatThread.cancelPause()"
-        />
-
-        <div v-if="chatThread.error" class="notice" role="alert">
-          {{ chatThread.error }}
-          <button type="button" @click="retryFailed">重试</button>
-        </div>
-
-        <div
-          v-if="sessionThread.length && !chatThread.pending && !chatThread.pause"
-          class="follow"
-          aria-label="继续追问"
-        >
-          <button v-for="item in suggestions" :key="item" type="button" @click="askQuestion(item)">
-            {{ item }}
-          </button>
-        </div>
-
-        <div class="questions">
-          <button
-            v-for="item in questions"
-            :key="item.icon"
-            type="button"
-            :title="item.text"
-            :disabled="!!chatThread.pending || !!chatThread.pause"
-            @click="askQuestion(item.text)"
-          >
-            <Icon :name="item.icon" :size="15" />{{ item.label }}
-          </button>
-        </div>
-
-        <div class="playbook-chips" aria-label="专题分析剧本">
-          <button
-            v-for="pb in playbooks"
-            :key="pb.key"
-            type="button"
-            :title="pb.text"
-            :disabled="!!chatThread.pending || !!chatThread.pause"
-            @click="askQuestion(pb.text)"
-          >
-            <Icon :name="pb.icon" :size="14" />{{ pb.label }}
-          </button>
-        </div>
-
-        <form class="composer" :class="{ paused: !!chatThread.pause }" @submit.prevent="askQuestion(draft)">
-          <textarea
-            ref="editor"
-            v-model="draft"
-            :readonly="!!chatThread.pending"
-            :disabled="!!chatThread.pause"
-            rows="2"
-            maxlength="500"
-            aria-label="输入问题"
-            :placeholder="
-              chatThread.pause
-                ? '请先完成上方的澄清确认…'
-                : activeNode
-                  ? '继续追问或基于当前节点深入分析…'
-                  : '例如，日充电量最高的五个区是哪些？'
-            "
-            @keydown="handleKey"
-          />
-          <div class="row">
-            <label class="date">
-              <Icon name="calendar" :size="15" />
-              <select
-                v-model="selectedDate"
-                aria-label="查询日期"
-                :disabled="!!chatThread.pending || !!chatThread.pause"
-              >
-                <option v-for="n in 7" :key="n">{{ '2026-09-0' + (8 - n) }}</option>
-              </select>
-            </label>
-            <small>Enter 发送 · Shift + Enter 换行</small>
             <button
-              class="send"
-              :disabled="!!chatThread.pending || !!chatThread.pause || !draft.trim()"
-              aria-label="发送问题"
+              type="button"
+              class="fav-unstar"
+              aria-label="取消收藏"
+              title="取消收藏"
+              @click="onToggleFavorite(turn.id)"
             >
-              <Icon name="send" :size="17" />
+              <Icon name="star" :size="14" />
             </button>
           </div>
-        </form>
-        <small v-if="chatThread.storageWarning" class="notice">{{ chatThread.storageWarning }}</small>
-      </div>
-    </section>
-
-    <div v-if="drawer" class="overlay" @click.self="drawer = null">
-      <section role="dialog" aria-label="问答记录">
-        <div class="row">
-          <h2>{{ drawer === 'all' ? '历史记录' : '收藏夹' }}</h2>
-          <button type="button" aria-label="关闭记录" @click="drawer = null">
-            <Icon name="close" />
-          </button>
         </div>
-        <p v-if="!historyItems.length">
-          {{ drawer === 'all' ? '暂无问答记录' : '收藏的回答会显示在这里' }}
-        </p>
-        <button
-          v-for="turn in historyItems"
-          :key="turn.id"
-          type="button"
-          class="record"
-          :disabled="!!chatThread.pending"
-          @click="openTurn(turn.id)"
-        >
-          <small>{{ turn.date }} · {{ turn.time }} {{ turn.favorite ? '· 已收藏' : '' }}</small>
-          <span>{{ turn.question }}</span>
-        </button>
       </section>
     </div>
   </main>

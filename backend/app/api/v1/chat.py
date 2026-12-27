@@ -4,20 +4,107 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
 from app.agents.graph.events import build_error_event
 from app.agents.orchestrator import ChatTurnError, get_default_orchestrator
+from app.agents.storage import get_chat_history_store
 from app.schemas.chat import ChatTurnRequest
 from app.schemas.common import ErrorDetail, ErrorEnvelope, new_request_id, shanghai_now_iso
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+logger = logging.getLogger(__name__)
 
 DEFAULT_HEARTBEAT_SEC = 5.0
+DEFAULT_TURN_DATE = "2026-09-07"
+
+
+class ChatTurnPatchRequest(BaseModel):
+    view: dict[str, Any] | None = None
+    favorite: bool | None = None
+
+
+def _extract_turn_date(
+    payload: ChatTurnRequest,
+    result: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> str:
+    direct_date = getattr(payload, "date", None)
+    if isinstance(direct_date, str) and direct_date.strip():
+        return direct_date.strip()
+
+    ctx = payload.context
+    if isinstance(ctx, dict):
+        ctx_date = ctx.get("date")
+    else:
+        ctx_date = getattr(ctx, "date", None)
+    if isinstance(ctx_date, str) and ctx_date.strip():
+        return ctx_date.strip()
+
+    link = result.get("link")
+    if isinstance(link, dict) and isinstance(link.get("date"), str) and link["date"].strip():
+        return link["date"].strip()
+
+    semantic = result.get("semantic")
+    if isinstance(semantic, dict):
+        filters = semantic.get("filters")
+        if isinstance(filters, dict):
+            fdate = filters.get("data_date") or filters.get("date")
+            if isinstance(fdate, str) and fdate.strip():
+                return fdate.strip()
+
+    if isinstance(meta, dict):
+        dt_val = meta.get("data_time")
+        if isinstance(dt_val, str) and len(dt_val.strip()) >= 10 and dt_val.strip()[4:5] == "-":
+            return dt_val.strip()[:10]
+
+    return DEFAULT_TURN_DATE
+
+
+def _persist_turn_safely(
+    *,
+    payload: ChatTurnRequest,
+    turn_id: str,
+    result: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> None:
+    try:
+        turn_date = _extract_turn_date(payload, result, meta)
+        get_chat_history_store().save_turn(
+            session_id=payload.session_id,
+            turn_id=turn_id,
+            question=payload.message,
+            date=turn_date,
+            result=result,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to persist chat turn %s (session=%s): %s", turn_id, payload.session_id, exc)
+
+
+async def _intercept_final_and_persist(
+    events: AsyncIterator[dict[str, Any]],
+    payload: ChatTurnRequest,
+) -> AsyncIterator[dict[str, Any]]:
+    """Ensure `final` event carries a non-empty `turn_id` and is saved to SQLite before yielding."""
+    async for event in events:
+        if isinstance(event, dict) and event.get("type") == "final":
+            data = event.get("data")
+            if isinstance(data, dict):
+                turn_id = str(data.get("turn_id") or "").strip() or new_request_id()
+                data["turn_id"] = turn_id
+                _persist_turn_safely(
+                    payload=payload,
+                    turn_id=turn_id,
+                    result=data,
+                    meta=event.get("meta") if isinstance(event.get("meta"), dict) else None,
+                )
+        yield event
 
 
 def _dump_ndjson_line(payload: dict[str, Any]) -> str:
@@ -199,8 +286,9 @@ async def post_chat_turn(payload: ChatTurnRequest, request: Request):
     accept = request.headers.get("accept", "").lower()
 
     if "application/x-ndjson" in accept:
+        persisted_stream = _intercept_final_and_persist(orc.stream_turn(payload, rid), payload)
         return StreamingResponse(
-            with_heartbeat(orc.stream_turn(payload, rid), every=DEFAULT_HEARTBEAT_SEC, request_id=rid),
+            with_heartbeat(persisted_stream, every=DEFAULT_HEARTBEAT_SEC, request_id=rid),
             media_type="application/x-ndjson",
             headers={
                 "Cache-Control": "no-cache",
@@ -210,7 +298,18 @@ async def post_chat_turn(payload: ChatTurnRequest, request: Request):
 
     try:
         response = await orc.handle_turn(payload, rid)
-        return response.model_dump()
+        dumped = response.model_dump()
+        data = dumped.get("data")
+        if isinstance(data, dict):
+            turn_id = str(data.get("turn_id") or "").strip() or new_request_id()
+            data["turn_id"] = turn_id
+            _persist_turn_safely(
+                payload=payload,
+                turn_id=turn_id,
+                result=data,
+                meta=dumped.get("meta") if isinstance(dumped.get("meta"), dict) else None,
+            )
+        return dumped
     except ChatTurnError as exc:
         body = ErrorEnvelope(
             error=ErrorDetail(
@@ -221,3 +320,41 @@ async def post_chat_turn(payload: ChatTurnRequest, request: Request):
             )
         )
         return JSONResponse(status_code=exc.status_code, content=body.model_dump())
+
+
+@router.get("/sessions", include_in_schema=False)
+async def list_chat_sessions(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+    """List persisted chat sessions ordered by most recently updated."""
+    sessions = get_chat_history_store().list_sessions(limit=limit)
+    return {"data": {"sessions": sessions}}
+
+
+@router.get("/sessions/{session_id}", include_in_schema=False)
+async def get_chat_session(session_id: str) -> dict[str, Any]:
+    """Fetch a single persisted chat session with all ordered turns."""
+    session = get_chat_history_store().get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}")
+    return {"data": {"session": session}}
+
+
+@router.delete("/sessions/{session_id}", include_in_schema=False)
+async def delete_chat_session(session_id: str) -> dict[str, Any]:
+    """Delete a persisted chat session and cascade-remove its turns."""
+    deleted = get_chat_history_store().delete_session(session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}")
+    return {"data": {"deleted": True, "session_id": session_id}}
+
+
+@router.patch("/turns/{turn_id}", include_in_schema=False)
+async def patch_chat_turn(turn_id: str, payload: ChatTurnPatchRequest) -> dict[str, Any]:
+    """Update persisted chart view config and/or favorite flag for a turn."""
+    updated = get_chat_history_store().patch_turn(
+        turn_id,
+        view=payload.view,
+        favorite=payload.favorite,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"对话轮次不存在：{turn_id}")
+    return {"data": {"turn": updated}}

@@ -5,7 +5,10 @@ pydantic>=2.9.0,<3.0.0
 pydantic-settings>=2.6.0,<3.0.0
 
 # MySQL driver
-pymysql>=1.1.0,<2.0.0
+pymysql[rsa]>=1.1.0,<2.0.0
+
+# P4 load forecasting
+lightgbm>=4.5,<5
 
 # NL2SQL AST guard & OpenAI-compatible client
 sqlglot>=25.0.0,<27.0.0
