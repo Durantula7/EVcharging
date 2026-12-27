@@ -9,7 +9,7 @@ export async function request<T>(
   method: 'GET' | 'POST' | 'PUT' = 'GET',
   body?: unknown,
 ): Promise<ApiEnvelope<T>> {
-  if (canMock && useDashboardStore().mockEnabled) {
+  if (canMock && useDashboardStore().usingMock) {
     const { fixture } = await import('@/mocks');
     return fixture<T>(method, path, params, body);
   }

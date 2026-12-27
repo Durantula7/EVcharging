@@ -1,8 +1,4 @@
-"""Forecast query, evaluation metrics, and 4-slot warning service (Owned by Role C).
-
-3-4 day scope: serves placeholder or existing inference outputs without retraining Swin-MoE,
-explicitly preserving `placeholder=True` when serving placeholder data.
-"""
+"""Prediction and configurable risk rules for piled grids."""
 
 from __future__ import annotations
 
@@ -21,6 +17,8 @@ class WarningThreshold:
 
     overload_ratio: float = 0.9
     queue_ratio: float = 0.8
+    overload_enabled: bool = True
+    queue_enabled: bool = True
 
 
 def evaluate_grid_warning(
@@ -31,19 +29,17 @@ def evaluate_grid_warning(
     thresholds: WarningThreshold | None = None,
 ) -> WarningLevel:
     """Classify a single piled grid forecast cell into overload / queue / normal / missing."""
-    if pred_load_kw is None or not math.isfinite(pred_load_kw):
-        return "missing"
-
     t = thresholds or WarningThreshold()
-    if capacity_kw > 0 and pred_load_kw > capacity_kw * t.overload_ratio:
+    load_known = pred_load_kw is not None and math.isfinite(pred_load_kw) and bool(capacity_kw and capacity_kw > 0)
+    cars_known = pred_chg_veh is not None and math.isfinite(pred_chg_veh) and bool(pile_cnt and pile_cnt > 0)
+    if t.overload_enabled and load_known and pred_load_kw > capacity_kw * t.overload_ratio:
         return "overload"
-    if (
-        pred_chg_veh is not None
-        and math.isfinite(pred_chg_veh)
-        and pile_cnt > 0
-        and pred_chg_veh > pile_cnt * t.queue_ratio
-    ):
+    if t.queue_enabled and cars_known and pred_chg_veh > pile_cnt * t.queue_ratio:
         return "queue"
+    if (t.overload_enabled and not load_known) or (t.queue_enabled and not cars_known):
+        return "missing"
+    if not t.overload_enabled and not t.queue_enabled:
+        return "missing"
     return "normal"
 
 
@@ -54,9 +50,10 @@ class ForecastService:
         self.thresholds = thresholds or WarningThreshold()
 
     def get_overview(self, date: str = "2026-09-07", slot: int | None = None) -> dict:
-        raise NotImplementedError(
-            f"ForecastService.get_overview is owned by Role C (date={date}, slot={slot})."
-        )
+        from .service import ForecastQuery
+
+        with ForecastQuery() as query:
+            return query.overview(date, slot or 72, thresholds=self.thresholds)
 
 
 __all__ = [

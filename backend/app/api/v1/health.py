@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import socket
 import urllib.request
+import pymysql
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Request
@@ -64,6 +65,20 @@ def health(request: Request) -> ApiResponse[HealthData]:
     raw_ok = (data_dir / "dim").is_dir() and (data_dir / "ods").is_dir()
     db_mgr = getattr(request.app.state, "db", None)
     mysql_ok = bool(db_mgr and db_mgr.rw_pool_ready)
+    forecast_mode = "unavailable"
+    if mysql_ok:
+        from app.data_sources.mysql_repo import MySQLRepository
+        from app.services.forecast.model import ROLLING
+        db = MySQLRepository(readonly=True)
+        try:
+            row = db.fetch_one("SELECT placeholder FROM ads_forecast_metrics WHERE date=%s AND model_name=%s",
+                               ("2026-09-07", ROLLING))
+            if row:
+                forecast_mode = "placeholder" if row["placeholder"] else "real"
+        except (OSError, pymysql.MySQLError):
+            pass  # The rest of the dashboard also works before a batch is published.
+        finally:
+            db.close()
     hbase_ok = bool(db_mgr and db_mgr.hbase_ready)
     rid = getattr(request.state, "request_id", None) or new_request_id()
 
@@ -152,7 +167,7 @@ def health(request: Request) -> ApiResponse[HealthData]:
             version="1.2.0",
             run_mode=settings.run_mode,
             realtime_source_mode=settings.realtime_source_mode,
-            forecast_mode=settings.forecast_mode,
+            forecast_mode=forecast_mode,
             llm_enabled=settings.llm_enabled,
             hbase_enabled=settings.hbase_enabled,
             raw_data_available=raw_ok,

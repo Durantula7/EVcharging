@@ -294,10 +294,17 @@ class RealtimeRiskPlaybook(BasePlaybook):
             fc_rows_all.extend(list(res_fc.get("rows") or []))
             fc_warnings_all.extend(list(res_fc.get("warnings") or []))
 
+        threshold_pairs = dict.fromkeys(
+            (r.get("overload_threshold"), r.get("queue_threshold"))
+            for r in fc_results if r.get("status") == "ok"
+        )
+        threshold_detail = " / ".join(
+            f"F-OVERLOAD={load}, F-QUEUE={queue}" for load, queue in threshold_pairs
+        ) or "暂无可用预测阈值"
         plan = [
             {"step": 1, "tool": "realtime_stats", "status": "ok" if res_rt.get("status") == "ok" else "failed", "summary": f"读取 {scope_label} 最新完整实时窗口"},
             {"step": 2, "tool": "hbase_lookup" if use_hbase else "hive_query", "status": "ok" if res_off.get("status") == "ok" else "failed", "summary": f"查询 {off_query_date} slot {off_query_slot} 离线值并校验窗口对齐"},
-            {"step": 3, "tool": "forecast_lookup", "status": "ok" if any(r.get("status") == "ok" for r in fc_results) else ("empty" if valid_windows else "skipped"), "summary": "预判未来 4 个时段过载(F-OVERLOAD=0.9)与排队(F-QUEUE=0.8)风险网格"},
+            {"step": 3, "tool": "forecast_lookup", "status": "ok" if any(r.get("status") == "ok" for r in fc_results) else ("empty" if valid_windows else "skipped"), "summary": f"预判未来四个时段的过载与排队风险（{threshold_detail}）"},
         ]
 
         trace: list[dict[str, Any]] = [
@@ -344,7 +351,9 @@ class RealtimeRiskPlaybook(BasePlaybook):
             },
         ]
 
-        model_name = next((str(r.get("model_name")) for r in fc_results if r.get("model_name") and r.get("model_name") != "unknown"), "grid_slot_mean")
+        model_name = " / ".join(dict.fromkeys(
+            str(r["model_name"]) for r in fc_rows_all if r.get("model_name")
+        )) or "unknown"
         placeholder = any(bool(r.get("placeholder", False)) for r in fc_results)
         baseline_note = next((str(r.get("baseline_note")) for r in fc_results if r.get("baseline_note")), "")
 
@@ -503,7 +512,7 @@ class RealtimeRiskPlaybook(BasePlaybook):
                     f"未来窗口（{win_desc}，{provenance_desc}）检出过载风险 {len(overload_rows)} 格次、排队风险 {len(queue_rows)} 格次，重点网格：{top_risk_desc}。"
                 )
             elif fc_rows_sorted:
-                parts.append(f"未来窗口（{win_desc}，{provenance_desc}）暂未发现触发 F-OVERLOAD(0.9) 或 F-QUEUE(0.8) 阈值的网格。")
+                parts.append(f"未来窗口（{win_desc}，{provenance_desc}）未触发当前预警规则（{threshold_detail}）。")
             else:
                 parts.append(f"未来窗口（{win_desc}）暂无可用预测数据。")
             if truncated_windows:
@@ -518,8 +527,8 @@ class RealtimeRiskPlaybook(BasePlaybook):
             },
             {
                 "name": "forecast_thresholds_evaluated",
-                "passed": True,
-                "detail": "F-OVERLOAD=0.9, F-QUEUE=0.8",
+                "passed": bool(threshold_pairs),
+                "detail": threshold_detail,
             },
         ]
 

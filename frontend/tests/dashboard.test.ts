@@ -203,7 +203,7 @@ it.skipIf(!ready)(
       await vi.waitFor(() =>
         expect(root.querySelector('.window-links button:last-child')?.textContent).toContain('994'),
       );
-      await router.push('/forecast');
+      await router.push('/forecast?source=mock');
       if (existsSync('tmp/demo/2026-09-07/preview.data')) {
         await vi.waitFor(() => expect(root.textContent).toContain('排队风险'));
         expect(root.querySelectorAll('.windows button')).toHaveLength(4);
