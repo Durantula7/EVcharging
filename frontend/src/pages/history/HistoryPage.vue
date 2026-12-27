@@ -65,7 +65,9 @@ const question = '网格 125_120 在 18 点的充电负荷是多少？';
 const explain = ref(''),
   outage = computed(() => date.value === '2026-09-07');
 const frame = computed(() => stream.data?.window);
-const urlDate = computed(() => date.value + '　' + (slot.value ? timeLabel(slot.value) : '全天快照'));
+const urlDate = computed(
+  () => date.value + '　' + (slot.value ? timeLabel(slot.value) : props.live ? '等待窗口' : '全天快照'),
+);
 const state = computed(() =>
   stream.stale
     ? '断流'
@@ -211,6 +213,12 @@ async function findGrid() {
   }
 }
 const slide = ref<number | null>(null);
+const shownSlot = computed(() => slide.value ?? slot.value);
+const sliderValue = computed(() => (slide.value == null && props.live ? Math.max(1, slot.value) : shownSlot.value));
+const sliderText = computed(() => {
+  if (props.live && slide.value == null && !frame.value) return '等待窗口';
+  return timeLabel(shownSlot.value) + '　' + shownSlot.value + '/96';
+});
 function commit() {
   if (slide.value != null) {
     setSlot(slide.value);
@@ -449,19 +457,19 @@ function commit() {
       <button @click="playing = !playing" :aria-label="playing ? '暂停' : '播放'">
         {{ playing ? 'Ⅱ' : '▶' }}
       </button>
-      <button :class="{ active: !slot }" @click="setSlot(0)">全天</button>
+      <button v-if="!live" :class="{ active: !slot }" @click="setSlot(0)">全天</button>
       <time>{{ date }}</time>
       <input
         type="range"
         @pointerdown="playing = false"
-        min="0"
+        :min="live ? 1 : 0"
         max="96"
-        :value="slide ?? slot"
+        :value="sliderValue"
         aria-label="时段"
         @input="slide = +($event.target as HTMLInputElement).value"
         @change="commit"
       />
-      <strong>{{ timeLabel(slide ?? slot) }}　{{ slide ?? slot }}/96</strong>
+      <strong>{{ sliderText }}</strong>
       <button
         v-if="live"
         class="latest"
