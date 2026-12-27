@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     kafka_topic_vehicle: str = "cpw-vehicle"
     kafka_topic_power: str = "cpw-power"
     kafka_topic_pile: str = "cpw-pile"
+    kafka_topic_alert: str = "cpw-alert"
+    # API writes (alert ack / rule change) publish events to cpw-alert when Kafka is reachable;
+    # failures are logged and never fail the HTTP request.
+    realtime_alert_publish_enabled: bool = True
+    realtime_alert_flush_timeout_sec: float = 2.0
     flink_jobmanager_rpc: str = "127.0.0.1:6123"
     flink_rest_url: str = "http://127.0.0.1:8081"
 

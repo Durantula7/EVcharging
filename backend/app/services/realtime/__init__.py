@@ -77,6 +77,41 @@ def _parse_flink_ts(value: str) -> datetime:
     return datetime.fromisoformat(s.replace("T", " "))
 
 
+def _build_alert_event(
+    kind: str, row: dict[str, Any], state: str, published_at: datetime, **extra: Any
+) -> dict[str, Any]:
+    """Build one cpw-alert event (shared by recompute_alerts and API ack_alert)."""
+    event: dict[str, Any] = {
+        "event": kind,
+        "alert_id": row.get("alert_id"),
+        "rule_id": row.get("rule_id"),
+        "level": row.get("level"),
+        "state": state,
+        "grid_id": row.get("grid_id"),
+        "district": row.get("district"),
+        "street": row.get("street"),
+        "window_start": _iso(row.get("window_start")),
+        "window_end": _iso(row.get("window_end")),
+        "value": _num(row.get("value")),
+        "threshold": _num(row.get("threshold")),
+        "unit": row.get("unit"),
+        "title": row.get("title"),
+        "message": row.get("message"),
+        "published_at": _iso(published_at),
+    }
+    event.update(extra)
+    return event
+
+
+def _alert_value_changed(old: Any, new: Any) -> bool:
+    if old is None or new is None:
+        return old is not new
+    try:
+        return abs(float(old) - float(new)) > 1e-12
+    except (TypeError, ValueError):
+        return str(old) != str(new)
+
+
 def _percentile(values: list[float], q: float) -> float:
     if not values:
         return 0.0
@@ -94,9 +129,20 @@ def _percentile(values: list[float], q: float) -> float:
 class RealtimeService:
     """Realtime read/write service shared by FastAPI routes and the Kafka consumer."""
 
-    def __init__(self, repo: MySQLRepository | None = None) -> None:
+    def __init__(self, repo: MySQLRepository | None = None, alert_sink: Any | None = None) -> None:
         self.settings = get_settings()
         self.repo = repo or MySQLRepository(readonly=False)
+        # Optional callback(list[dict]) invoked after alert recomputation with created/updated/deleted
+        # alert events; the realtime consumer uses it to publish to Kafka cpw-alert.
+        self.alert_sink = alert_sink
+
+    def _emit_events(self, events: list[dict[str, Any]]) -> None:
+        """Best-effort publish through alert_sink; Kafka failure never breaks MySQL writes."""
+        if self.alert_sink is not None and events:
+            try:
+                self.alert_sink(events)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[realtime] alert sink failed: {type(exc).__name__}: {exc}", flush=True)
 
     # ---------------------------------------------------------------- state
     def _stream_last_update(self) -> datetime | None:
@@ -560,11 +606,16 @@ class RealtimeService:
         if not row:
             raise HTTPException(status_code=404, detail=f"告警不存在：{alert_id}")
         if row.get("state") != "acknowledged":
+            ack_at = _local_now()
             self.repo.execute(
                 "UPDATE rt_alert SET state='acknowledged', acknowledged_by=%s, acknowledged_at=%s WHERE alert_id=%s",
-                (acknowledged_by, _local_now(), alert_id),
+                (acknowledged_by, ack_at, alert_id),
             )
             row = self.repo.fetch_one("SELECT * FROM rt_alert WHERE alert_id=%s", (alert_id,))
+            self._emit_events([_build_alert_event(
+                "acknowledged", row, "acknowledged", ack_at,
+                acknowledged_by=acknowledged_by, acknowledged_at=_iso(ack_at),
+            )])
         return self._format_alert(row)
 
     # ---------------------------------------------------------------- rules
@@ -600,12 +651,31 @@ class RealtimeService:
             raise HTTPException(status_code=422, detail="R-CITY-PEAK 阈值必须大于 0")
         if normalized == "R-UTIL-LOW" and not (0.0 < threshold <= 1.0):
             raise HTTPException(status_code=422, detail="R-UTIL-LOW 阈值必须位于 (0, 1] 区间")
+        old_threshold = float(row["threshold"])
+        old_enabled = bool(row["enabled"])
         new_enabled = bool(row["enabled"]) if enabled is None else bool(enabled)
+        now = _local_now()
         self.repo.execute(
             "UPDATE rt_rule_config SET threshold=%s, enabled=%s, updated_at=%s WHERE rule_id=%s",
-            (threshold, 1 if new_enabled else 0, _local_now(), normalized),
+            (threshold, 1 if new_enabled else 0, now, normalized),
         )
-        ws, _we, exists = self._resolve_window(date, slot, allow_missing=True)
+        ws, we, exists = self._resolve_window(date, slot, allow_missing=True)
+        changed = threshold != old_threshold or new_enabled != old_enabled
+        if changed:
+            self._emit_events([{
+                "event": "rule_updated",
+                "rule_id": normalized,
+                "level": row.get("level"),
+                "enabled": new_enabled,
+                "threshold": threshold,
+                "previous_enabled": old_enabled,
+                "previous_threshold": old_threshold,
+                "unit": row.get("unit"),
+                "comparison": row.get("comparison"),
+                "window_start": _iso(ws) if ws is not None and exists else None,
+                "window_end": _iso(we) if ws is not None and exists else None,
+                "published_at": _iso(now),
+            }])
         if ws is not None and exists:
             self.recompute_alerts(ws)
         row = self.repo.fetch_one("SELECT * FROM rt_rule_config WHERE rule_id=%s", (normalized,))
@@ -793,15 +863,22 @@ class RealtimeService:
             out_rows, chunk_size=2000,
         )
         # If the window was already materialized by process_window_rows / process_partial_rows, update in place.
-        for gid, total in by_grid.items():
-            self.repo.execute(
-                "UPDATE rt_grid_15min SET online_pile_count=%s, updated_at=%s WHERE grid_id=%s AND window_start=%s",
-                (total, now, gid, window_start),
-            )
-            self.repo.execute(
-                "UPDATE rt_grid_15min_partial SET online_pile_count=%s, updated_at=%s WHERE grid_id=%s AND window_start=%s",
-                (total, now, gid, window_start),
-            )
+        # Single JOIN update against rt_pile_15min (no per-grid roundtrips): looping 4k+ UPDATEs took
+        # ~25-30s per live pile tick and starved heartbeat processing (>8s -> false stale).
+        self.repo.execute(
+            "UPDATE rt_grid_15min r JOIN rt_pile_15min p"
+            " ON p.grid_id=r.grid_id AND p.window_start=r.window_start"
+            " SET r.online_pile_count=p.pile_total, r.updated_at=%s"
+            " WHERE r.window_start=%s",
+            (now, window_start),
+        )
+        self.repo.execute(
+            "UPDATE rt_grid_15min_partial r JOIN rt_pile_15min p"
+            " ON p.grid_id=r.grid_id AND p.window_start=r.window_start"
+            " SET r.online_pile_count=p.pile_total, r.updated_at=%s"
+            " WHERE r.window_start=%s",
+            (now, window_start),
+        )
         return {
             "window_start": _iso(window_start), "window_end": _iso(window_end),
             "pile_grids": len(by_grid), "total": int(sum(by_grid.values())),
@@ -889,15 +966,40 @@ class RealtimeService:
         existing_rows = self.repo.fetch_all("SELECT * FROM rt_alert WHERE window_start=%s", (window_start,))
         existing = {r["alert_id"]: r for r in existing_rows}
         inserted = updated = deleted = 0
+        events: list[dict[str, Any]] = []
+
+        def _alert_event(kind: str, row: dict[str, Any], state: str) -> None:
+            events.append(_build_alert_event(kind, row, state, now))
+
         for aid, a in desired.items():
             if aid in existing:
-                self.repo.execute(
-                    "UPDATE rt_alert SET rule_id=%s, window_end=%s, grid_id=%s, district=%s, street=%s,"
-                    " level=%s, title=%s, message=%s, value=%s, threshold=%s, unit=%s WHERE alert_id=%s",
-                    (a["rule_id"], a["window_end"], a["grid_id"], a["district"], a["street"], a["level"],
-                     a["title"], a["message"], a["value"], a["threshold"], a["unit"], aid),
+                old = existing[aid]
+                row_view = {**a, "alert_id": aid, "window_start": window_start}
+                material_change = (
+                    old.get("rule_id") != a["rule_id"]
+                    or old.get("window_end") != a["window_end"]
+                    or old.get("grid_id") != a["grid_id"]
+                    or old.get("district") != a["district"]
+                    or old.get("street") != a["street"]
+                    or old.get("level") != a["level"]
+                    or old.get("title") != a["title"]
+                    or old.get("message") != a["message"]
+                    or old.get("unit") != a["unit"]
+                    or _alert_value_changed(old.get("value"), a["value"])
+                    or _alert_value_changed(old.get("threshold"), a["threshold"])
                 )
-                updated += 1
+                need_update = material_change or old.get("window_end") is None
+                if need_update:
+                    self.repo.execute(
+                        "UPDATE rt_alert SET rule_id=%s, window_end=%s, grid_id=%s, district=%s, street=%s,"
+                        " level=%s, title=%s, message=%s, value=%s, threshold=%s, unit=%s WHERE alert_id=%s",
+                        (a["rule_id"], a["window_end"], a["grid_id"], a["district"], a["street"], a["level"],
+                         a["title"], a["message"], a["value"], a["threshold"], a["unit"], aid),
+                    )
+                    updated += 1
+                # Acknowledged state is preserved; only emit "updated" when something actually changed.
+                if material_change:
+                    _alert_event("updated", row_view, str(old.get("state") or "open"))
             else:
                 self.repo.execute(
                     "INSERT INTO rt_alert (alert_id,rule_id,window_start,window_end,grid_id,district,street,"
@@ -908,8 +1010,12 @@ class RealtimeService:
                      a["unit"], now),
                 )
                 inserted += 1
+                _alert_event("created", {**a, "alert_id": aid, "window_start": window_start}, "open")
         for aid, r in existing.items():
             if aid not in desired and r.get("state") == "open":
                 self.repo.execute("DELETE FROM rt_alert WHERE alert_id=%s", (aid,))
                 deleted += 1
-        return {"inserted": inserted, "updated": updated, "deleted": deleted, "open_or_kept": len(desired)}
+                _alert_event("deleted", r, str(r.get("state") or "open"))
+        self._emit_events(events)
+        return {"inserted": inserted, "updated": updated, "deleted": deleted,
+                "open_or_kept": len(desired), "alert_events": len(events)}

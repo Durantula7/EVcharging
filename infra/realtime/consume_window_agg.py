@@ -51,6 +51,14 @@ def main() -> None:
     ap.add_argument("--partial-topic", default="cpw-window-partial", help="Flink CUMULATE 未关窗部分聚合 topic")
     ap.add_argument("--no-partial", action="store_true", help="不订阅 provisional 部分聚合主题")
     ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
+    ap.add_argument("--alert-topic", default="cpw-alert", help="告警输出 topic（窗口关闭重算后发布 created/updated/deleted）")
+    ap.add_argument("--no-alert-produce", action="store_true", help="不向 cpw-alert 发布告警事件（仅写 MySQL rt_alert）")
+    ap.add_argument(
+        "--offset-reset",
+        choices=("earliest", "latest"),
+        default="earliest",
+        help="新消费组无已提交 offset 时的起始位置；现场实时演示用 latest 跳过历史积压",
+    )
     ap.add_argument(
         "--idle-exit",
         type=float,
@@ -73,7 +81,7 @@ def main() -> None:
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
         "group.id": args.group_id,
-        "auto.offset.reset": "earliest",
+        "auto.offset.reset": args.offset_reset,
         "enable.auto.commit": False,
         "max.poll.interval.ms": 600000,
         # Kafka EXTERNAL advertised listener is localhost:9092; force IPv4 so Windows
@@ -81,8 +89,17 @@ def main() -> None:
         "broker.address.family": "v4",
     })
     consumer.subscribe(topics)
-    service = RealtimeService()
-    print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}", flush=True)
+    alert_publisher = None
+    publish_alerts = None
+    if not args.no_alert_produce:
+        from app.services.realtime.alert_publisher import AlertPublisher
+
+        alert_publisher = AlertPublisher(args.bootstrap, args.alert_topic, flush_timeout=10.0)
+        publish_alerts = alert_publisher.publish
+
+    service = RealtimeService(alert_sink=publish_alerts)
+    print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}"
+          f" alerts={'off' if args.no_alert_produce else args.alert_topic}", flush=True)
 
     buffer: dict[tuple[datetime, datetime], list[dict]] = {}
     pile_buffer: dict[tuple[datetime, datetime], list[dict]] = {}
@@ -238,6 +255,8 @@ def main() -> None:
         print("[consumer] stopping...", flush=True)
     finally:
         consumer.close()
+        if alert_publisher is not None:
+            alert_publisher.close()
 
 
 if __name__ == "__main__":

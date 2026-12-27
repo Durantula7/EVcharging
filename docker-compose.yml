@@ -49,6 +49,19 @@ services:
       retries: 10
       start_period: 20s
 
+  # One-shot topic bootstrap: creates missing topics and aligns partition counts with the
+  # reference layout (cpw-vehicle/power/window-agg=6, cpw-alert=3, others=1). Safe to re-run.
+  kafka-init:
+    profiles: ["realtime", "all"]
+    image: apache/kafka:4.1.0
+    depends_on:
+      broker:
+        condition: service_healthy
+    volumes:
+      - ./infra/realtime/init_kafka_topics.sh:/opt/kafka-init/init_kafka_topics.sh:ro
+    entrypoint: ["bash", "/opt/kafka-init/init_kafka_topics.sh"]
+    restart: "no"
+
   jobmanager:
     profiles: ["realtime", "all"]
     image: flink:1.20.5-scala_2.12-java17
@@ -65,9 +78,20 @@ services:
       - ./infra/flink/window.sql:/opt/flink/sql/window.sql:ro
       # Flink 1.20 Kafka SQL Connector (single-file mount, never commit JAR; see docs/runbook.md)
       - ./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro
+      - ./tmp/flink-checkpoints:/opt/flink/checkpoints
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
+        execution.checkpointing.interval: 10 s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.min-pause: 5 s
+        execution.checkpointing.timeout: 60 s
+        execution.checkpointing.num-retained: 3
+        state.backend.type: hashmap
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 10
+        restart-strategy.fixed-delay.delay: 10 s
 
   taskmanager:
     profiles: ["realtime", "all"]
@@ -79,10 +103,20 @@ services:
     volumes:
       - ./infra/flink/window.sql:/opt/flink/sql/window.sql:ro
       - ./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro
+      - ./tmp/flink-checkpoints:/opt/flink/checkpoints
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
+        execution.checkpointing.interval: 10 s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.min-pause: 5 s
+        execution.checkpointing.timeout: 60 s
+        state.backend.type: hashmap
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 10
+        restart-strategy.fixed-delay.delay: 10 s
 
   # Local standalone HBase 2.6.6 + Thrift (9090), built from the Apache 2.6.6 tarball
   # (community image; Docker Hub has no official apache/hbase image).

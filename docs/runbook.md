@@ -111,12 +111,11 @@ docker compose --profile all config -q
 # MySQL
 docker compose exec mysql mysql -uroot -pchange_me_dev -e "SHOW DATABASES; SELECT VERSION();"
 
-# Kafka：建 5 个 topic 并查看（容器内用 broker:19092）
-foreach ($topic in 'cpw-vehicle','cpw-power','cpw-pile','cpw-window-agg','cpw-window-partial','cpw-alert','cpw-heartbeat') {
-  docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
-    --create --if-not-exists --topic $topic --partitions 1 --replication-factor 1
-}
+# Kafka：创建/对齐 7 个 topic（参考分区：cpw-vehicle/cpw-power/cpw-window-agg=6，cpw-alert=3，其余=1）
+# docker compose --profile realtime up -d 会自动跑 kafka-init；也可手动同步执行（幂等，只增不减）
+docker compose --profile realtime run --rm -T --no-deps kafka-init
 docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 --list
+docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 --describe | Select-String -Pattern '^Topic:'
 
 # Flink：Web/REST + Connector JAR + SQL 文件
 Invoke-RestMethod http://localhost:8081/overview
@@ -154,12 +153,18 @@ Invoke-RestMethod http://localhost:8081/jobs/overview | ConvertTo-Json -Depth 5
 ## 3.2 实时消费者（Flink 输出 → MySQL）
 
 ```powershell
-# 先创建心跳 topic（若未创建）
-docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 `
-  --create --if-not-exists --topic cpw-heartbeat --partitions 1 --replication-factor 1
+# topics（含 cpw-heartbeat=1 分区）由 compose 的 kafka-init 创建/对齐；可随时重跑：
+docker compose --profile realtime run --rm -T --no-deps kafka-init
 
 # 启动消费者（常驻守护进程，Ctrl+C 停止；默认订阅 cpw-window-agg / cpw-window-partial / cpw-heartbeat / cpw-pile）
-.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092
+# 新消费组做现场实时演示时加 --offset-reset latest，跳过历史积压消息（默认 earliest 用于完整回放）
+# 消费者在 final 窗口重算后把告警事件发布到 cpw-alert（--alert-topic；--no-alert-produce 可关闭）
+# API 的 POST /realtime/alerts/{id}/ack 与 PUT /realtime/rules/{rule_id} 也会发布 acknowledged / rule_updated
+# 及重算产生的告警变化到 cpw-alert（失败只记日志，不影响 MySQL 与 HTTP 200；REALTIME_ALERT_PUBLISH_ENABLED=false 可关闭 API 发布）
+.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-live --offset-reset latest
+
+# 一键启动完整实时链路（推荐现场演示）：Kafka/Flink 容器 + window.sql + 消费者 + 真实节拍回放
+.\start.ps1 -WithRealtime
 
 # 测试 / 一次性回放：消费到无新消息后自动退出（避免 shell 一直挂着）
 .\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-window-agg-test --idle-exit 5
@@ -175,8 +180,22 @@ docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server 
 # metrics quality=partial、comparison.difference=null、comparison_note="窗口未结束"；
 # 同窗口 final 到达后自动切回 phase=final，并清理该窗口 provisional 表；timeseries/alerts 只用 final。
 
-# 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳）
+# 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳；默认结束时向 cpw-vehicle/cpw-power 所有分区发控制哨兵关闭最后窗口）
 .\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092
+# Flink checkpoint：compose 已配 10s 一次 checkpoint（hashmap + file:///opt/flink/checkpoints，挂载到 ./tmp/flink-checkpoints）；
+# 作业提交后可用 docker compose exec -T jobmanager /opt/flink/bin/flink list 查看作业，重启容器后需重新提交 window.sql。
+# 回放可选参数：--no-sentinel 不发哨兵；--sentinel-grace-ms 31000（默认，哨兵 event_ts=最后窗口结束+31s）
+# 分区：cpw-vehicle/cpw-power/cpw-window-agg=6 分区、cpw-alert=3 分区、cpw-pile/cpw-window-partial/cpw-heartbeat=1 分区；
+# window.sql 的 Kafka source 每 30s 发现新分区（运行中的 connector 3.3 对新发现分区按 earliest 读取，在线扩容不丢消息）；
+# 注意：已有消费组在 topic 扩分区后新增分区没有已提交 offset，新现场组 --offset-reset latest 会从末尾开始；
+# 给运行中的 topic 在线扩分区时先停消费者再启动（本次实测：停旧消费者→扩分区→启新消费者，新分区从 0 消费）。
+
+# 保持页面“流处理正常”不显示断流：生成器需持续发送（--realtime 按真实节拍，每 15 分钟一个窗口）
+# 页面“断流”= rt_stream_state 超过 8 秒没有新的真实心跳/窗口落库；停止消费者或生成器后 8 秒会如实标 stale。
+.\.venv\Scripts\python.exe realtime\gen_10s_stream.py --slots 71-96 --only vehicle,power,pile --realtime --bootstrap 127.0.0.1:9092
+
+# 仅补某窗口的在线桩数：桩侧每个 15 分钟窗口发 1 个节拍即可（pile_total 在窗口内不变）
+.\.venv\Scripts\python.exe realtime\gen_10s_stream.py --slots 70 --only pile --limit-ticks 1 --rate 50000 --bootstrap 127.0.0.1:9092
 ```
 
 ## 3.3 可选 HBase 本地点查链路（B，HBase 2.6.6）
@@ -316,7 +335,7 @@ docker compose exec mysql mysql -uroot -pchange_me_dev -e "SELECT date, energy_k
 - **Spark JDBC 回写**：`sync_hive_to_mysql.py` 一次覆盖写 7 张表（`ads_kpi 7 / ads_district_supply 112 / ads_street_daily 1,582 / ads_grid_heatmap 196,770 / ads_grid_gap 196,770 / ads_pile_structure 28 / ads_quality 112`），全量耗时约 **22–25 秒**（表级 0.7–10.4s；`ads_grid_gap` 单表回归 13.5s），`mode=overwrite, truncate=true`。
 - **与本地 Python ETL 逐 cell 对比**：先用 `CREATE TABLE cpw_app_pyref.ads_* AS SELECT * FROM cpw_app.ads_*` 保留 Python 基线，Spark 回写后对比 7 张表：行数/主键集合完全一致，**全部数值列 cell_diffs=0**（相对容差 1e-6；`ads_grid_gap` 最大绝对差 4.0e-13、`ads_grid_heatmap.load_ratio` 最大绝对差 4.4e-16，仅为浮点表示误差）。`ads_grid_gap` 改用精确分位数前曾有 34,663 个 cell 超出 1e-4 容差（见下）。
 - **耗时参考（本机 7.5GB Docker VM，7 天全量）**：`dwd_vehicle_15min` 575–611s、`dwd_pile_long` 191s、`tri_aligned` 149–317s、`dws_panel` 203–296s、ADS 全量约 7–8 分钟（463s）、`ads_grid_gap` 单表精确分位数重跑 84s、Spark 全量 22–25s。离线全量执行前建议停 Kafka/Flink 释放内存。
-- **自动化测试（最终 MySQL 数据）**：`python -m unittest discover -s tests -v` 9/9 通过；`python -m unittest discover -s backend/tests -v` 20/20 通过（含 `test_hive_integration.py` 通过 `LocalDataSourcePorts.select('hive', ...)` 真实查询 `cpw_app.ads_kpi`、`dim_grid` 与 `/api/v1/health` Hive connected=true）。
+- **自动化测试（最终 MySQL 数据）**：`python -m unittest discover -s tests -v` 9/9 通过；`python -m unittest discover -s backend/tests -v` 86/86 通过（共 95）（含 `test_hive_integration.py` 通过 `LocalDataSourcePorts.select('hive', ...)` 真实查询 `cpw_app.ads_kpi`、`dim_grid` 与 `/api/v1/health` Hive connected=true）。
 
 环境备注 / 已知差异：
 - **Hive 4.1 TIMESTAMP 解析**：`CAST('2026-09-07 12:30' AS TIMESTAMP)` 会丢弃时间部分变成 `00:00`，`dwd_vehicle_15min.slot` 改为 `substr` 解析小时/分钟（`CAST(substr(...))`）；不要用 `HOUR(CAST(... AS TIMESTAMP))` 计算 slot。

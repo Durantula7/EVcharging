@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[3]
 for _p in (str(_ROOT), str(_ROOT / "backend")):
@@ -31,12 +33,16 @@ def _ready() -> bool:
 class RealtimeApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        # Do not publish test ack/rule events to the real cpw-alert topic; capture them instead.
+        cls._publish_patch = patch("app.api.v1.realtime.publish_api_events")
+        cls.publish_mock = cls._publish_patch.start()
         cls._ctx = TestClient(create_app())
         cls.client = cls._ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._ctx.__exit__(None, None, None)
+        cls._publish_patch.stop()
 
     def _get(self, path: str, params: dict | None = None):
         r = self.client.get(path, params=params)
@@ -69,16 +75,22 @@ class RealtimeApiTests(unittest.TestCase):
         repo = MySQLRepository(readonly=False)
         try:
             p = repo.fetch_one("SELECT COUNT(*) AS n FROM rt_grid_15min_partial")
+            latest = repo.fetch_one("SELECT MAX(window_start) AS ws FROM rt_grid_15min_partial")
         finally:
             repo.close()
-        if not p or int(p["n"]) == 0:
+        if not p or int(p["n"]) == 0 or not latest or latest.get("ws") is None:
             self.skipTest("no provisional partial rows in rt_grid_15min_partial")
+        ws = latest["ws"]
+        expected_slot = ws.hour * 4 + ws.minute // 15 + 1
+        expected_start = ws.strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        expected_end = (ws + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
         # default overview follows the newest (open/provisional) window
         body = self._get("/api/v1/realtime/overview")
         d = body["data"]
         self.assertEqual(d["window"]["phase"], "provisional")
-        self.assertEqual(d["window"]["slot"], 70)
-        self.assertEqual(d["window"]["end"], "2026-09-07T17:30:00+08:00")
+        self.assertEqual(d["window"]["slot"], expected_slot)
+        self.assertEqual(d["window"]["start"], expected_start)
+        self.assertEqual(d["window"]["end"], expected_end)
         self.assertEqual(d["metrics"]["charge_load_kw"]["quality"], "partial")
         self.assertIsNotNone(d["metrics"]["charge_load_kw"]["value"])
         self.assertTrue(all(c["difference"] is None for c in d["comparison"]))
@@ -87,13 +99,13 @@ class RealtimeApiTests(unittest.TestCase):
         hb = self._get("/api/v1/realtime/heatmap")
         hd = hb["data"]
         self.assertEqual(hd["window"]["phase"], "provisional")
-        self.assertEqual(hd["window"]["slot"], 70)
+        self.assertEqual(hd["window"]["slot"], expected_slot)
         self.assertTrue(hd["points"])
         self.assertTrue(all(p["quality"] == "partial" for p in hd["points"] if p["value"] is not None))
         # completed timeseries only exposes final windows
         ts = self._get("/api/v1/realtime/timeseries", {"limit": 12})
         self.assertTrue(all(p["phase"] == "final" for p in ts["data"]["points"]))
-        self.assertIn(69, [p["slot"] for p in ts["data"]["points"]])
+        self.assertTrue(ts["data"]["points"])
 
     def test_heatmap_and_timeseries(self) -> None:
         body = self._get(
@@ -110,10 +122,28 @@ class RealtimeApiTests(unittest.TestCase):
         ts = self._get("/api/v1/realtime/timeseries", {"metric": "charge_load_kw", "limit": 12})
         points = ts["data"]["points"]
         self.assertGreaterEqual(len(points), 1)
+        # The live generator may advance final windows; compare against the current latest final window in DB.
+        by_slot = {p["slot"]: p for p in points}
+        if 69 in by_slot:
+            self.assertEqual(by_slot[69]["phase"], "final")
+            self.assertAlmostEqual(by_slot[69]["value"], 174246.0, places=1)
+            self.assertEqual(by_slot[69]["quality"], "partial")
+        repo = MySQLRepository(readonly=True)
+        try:
+            latest = repo.fetch_one("SELECT MAX(window_start) AS ws FROM rt_grid_15min")
+            agg = repo.fetch_one(
+                "SELECT SUM(charge_load_kw) AS v, SUM(missing_power) AS miss"
+                " FROM rt_grid_15min WHERE window_start=%s",
+                (latest["ws"],),
+            )
+        finally:
+            repo.close()
         last = points[-1]
+        ws = latest["ws"]
         self.assertEqual(last["phase"], "final")
-        self.assertAlmostEqual(last["value"], 174246.0, places=1)
-        self.assertEqual(last["quality"], "partial")
+        self.assertEqual(last["slot"], ws.hour * 4 + ws.minute // 15 + 1)
+        self.assertAlmostEqual(last["value"], float(agg["v"]), places=1)
+        self.assertEqual(last["quality"], "partial" if int(agg["miss"] or 0) > 0 else "ok")
 
     def test_alerts_ack_idempotent(self) -> None:
         body = self._get("/api/v1/realtime/alerts", {"state": "open", "limit": 200})
@@ -127,6 +157,12 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertEqual(r1.status_code, 200, r1.text)
         self.assertEqual(r1.json()["data"]["state"], "acknowledged")
         self.assertEqual(r1.json()["data"]["acknowledged_by"], "tester")
+        ack_events = [
+            ev for call in self.publish_mock.call_args_list for ev in call.args[0]
+            if ev.get("event") == "acknowledged" and ev.get("alert_id") == aid
+        ]
+        self.assertEqual(len(ack_events), 1)
+        self.assertEqual(ack_events[0]["acknowledged_by"], "tester")
         r2 = self.client.post(f"/api/v1/realtime/alerts/{aid}/ack", json={"acknowledged_by": "tester2"})
         self.assertEqual(r2.status_code, 200, r2.text)
         self.assertEqual(r2.json()["data"]["state"], "acknowledged")
@@ -166,7 +202,10 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertEqual(r.json()["data"]["threshold"], 0.25)
         open_rules = {
             a["rule_id"]
-            for a in self._get("/api/v1/realtime/alerts", {"state": "open", "limit": 200})["data"]["items"]
+            for a in self._get(
+                "/api/v1/realtime/alerts",
+                {"date": "2026-09-07", "slot": 69, "state": "open", "limit": 200},
+            )["data"]["items"]
         }
         self.assertNotIn("R-MISSING", open_rules)
         # restore 0.05 -> R-MISSING open again
@@ -178,7 +217,10 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         open_rules = {
             a["rule_id"]
-            for a in self._get("/api/v1/realtime/alerts", {"state": "open", "limit": 200})["data"]["items"]
+            for a in self._get(
+                "/api/v1/realtime/alerts",
+                {"date": "2026-09-07", "slot": 69, "state": "open", "limit": 200},
+            )["data"]["items"]
         }
         self.assertIn("R-MISSING", open_rules)
         # city peak invalid threshold
