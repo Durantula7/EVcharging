@@ -125,32 +125,36 @@ docker compose up -d mysql
 ```
 
 #### 日常一键启动 / 停止（`start.ps1` / `start.bat`）
-项目根目录提供 Windows 一键启停脚本（自动清理易冲突的系统环境变量 `MYSQL_PASSWORD`、检查 Docker MySQL 端口映射与健康状态、在新窗口分别拉起前后端，就绪后自动打开浏览器）：
+项目根目录提供 Windows 一键启停脚本（自动清理易冲突的系统环境变量 `MYSQL_PASSWORD`、校验 Docker 端口映射与健康状态、在新窗口分别拉起前后端并打开浏览器）。
+**默认启动完整链路（方案 A）**：Docker MySQL + Kafka/Flink 实时栈 + Flink 作业 + 实时消费者 + 契约真实 1x 回放生成器 + FastAPI 后端（:8000）+ Vue 前端（:5173）；前后端就绪后先打开浏览器，再重置并启动实时链路（实时页先显示等待窗口，首窗约 2 分钟后自动出现）。
 
 ```powershell
-# 默认一键启动（Docker MySQL + FastAPI :8000 + Vue :5173，就绪后打开 /chat；也可直接双击 start.bat）
+# 默认一键启动（完整实时链路）：真实 1x 从 2026-09-07 00:00 回放 slots 1-96（10 秒一批、每 15 分钟 90 节拍，全天约 24 小时）
+# 新一轮自动重置：取消旧 Flink 作业/清 checkpoint/删消费组/清 rt_* 表；rt_rule_config 默认保留（-ResetRealtimeRules 恢复种子）
+# 默认打开 /realtime?source=backend；也可直接双击 start.bat（等价于不带参数运行本脚本）
 .\start.ps1
+
+# 只启动 Docker MySQL + 前后端（不启动 Kafka/Flink/消费者/生成器），适合只调问数/历史/预测或跑测试
+.\start.ps1 -NoRealtime
+
+# 快速演示（显式开启压缩回放，演示扩展，不替代契约 1x）：每 15 分钟时段占 10 秒墙钟（×90，全天约 16 分钟），约 1 分钟后出窗口
+.\start.ps1 -RealtimeSlotSeconds 10
+
+# 调整压缩节奏 / 回放范围 / 数据侧；真实 1x 示例收窄到晚间时段（-RealtimeSlotSeconds 0 即真实 1x）
+.\start.ps1 -RealtimeSlots 1-96 -RealtimeSlotSeconds 15
+.\start.ps1 -RealtimeSlots 69-72 -RealtimeSlotSeconds 0 -RealtimeOnly vehicle,power,pile
+
+# 续播（不清空 Flink/消费组/rt_* 表）或显式恢复规则种子默认：
+.\start.ps1 -RealtimeSlots 73-96 -ResumeReplay
+.\start.ps1 -RealtimeSlotSeconds 10 -ResetRealtimeRules
 
 # 启动并运行智能问数只读探针（校验 18 表与 cpw_ro 只读权限）
 .\start.ps1 -CheckDb
 
-# 启动并打开指定页面（支持 chat / history / realtime / forecast）
+# 启动并打开指定页面（支持 chat / history / realtime / forecast；默认 realtime）
 .\start.ps1 -Page history
 
-# 同时拉起完整实时链路：Kafka/Flink 容器 + 实时消费者(cpw-live) + 实时回放生成器
-# 默认契约档：提交 window.sql，真实 1x 节拍（10 秒一批、每 15 分钟 90 节拍），从 2026-09-07 00:00 起回放 slots 1-96（全天约 24 小时）
-# 新一轮自动重置：取消旧 Flink 作业/清 checkpoint/删消费组/清 rt_* 表；rt_rule_config 默认保留（-ResetRealtimeRules 恢复种子）
-.\start.ps1 -WithRealtime -Page realtime
-# 快速演示（显式开启压缩回放）：提交 window-compressed.sql，每时段 10 秒墙钟（×90，全天约 16 分钟；6 事件节拍/时段，仅演示用，契约验收用默认 1x）
-.\start.ps1 -WithRealtime -RealtimeSlots 1-96 -RealtimeSlotSeconds 10 -Page realtime
-# 调整压缩节奏（秒/时段，如 15 更慢、5 更快）与数据侧（默认 vehicle,power,pile）；真实 1x 示例收窄到晚间时段：
-.\start.ps1 -WithRealtime -RealtimeSlots 1-96 -RealtimeSlotSeconds 15
-.\start.ps1 -WithRealtime -RealtimeSlots 69-72 -RealtimeSlotSeconds 0 -RealtimeOnly vehicle,power,pile
-# 续播（不清空 Flink/消费组/rt_* 表）或显式恢复规则种子默认：
-.\start.ps1 -WithRealtime -RealtimeSlots 73-96 -ResumeReplay
-.\start.ps1 -WithRealtime -RealtimeSlots 1-96 -RealtimeSlotSeconds 10 -ResetRealtimeRules
-
-# 跳过 Docker，仅拉起前后端（适合前端「本地演示」Mock 模式）
+# 跳过 Docker，仅拉起前后端（隐含 -NoRealtime；适合本地演示/Mock 模式；显式加 -WithRealtime 才尝试连接已有 Flink）
 .\start.ps1 -SkipDocker
 
 # 不自动打开浏览器

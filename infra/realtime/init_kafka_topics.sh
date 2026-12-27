@@ -35,17 +35,7 @@ for spec in $TOPICS; do
   fi
 done
 
-# Keep Kafka disk growth bounded without deleting topics between replay runs. Replay runs
-# start from latest offsets with fresh Flink jobs / consumer groups, so old segments are
-# never re-read; 7 days is ample for debugging while capping long-lived local brokers.
-RETENTION_MS="${KAFKA_RETENTION_MS:-604800000}"
-for spec in $TOPICS; do
-  topic="${spec%%:*}"
-  if "$KAFKA_BIN/kafka-configs.sh" --bootstrap-server "$BS" --alter \
-      --entity-type topics --entity-name "$topic" \
-      --add-config "retention.ms=$RETENTION_MS" >/dev/null 2>&1; then
-    echo "[kafka-init] $topic retention.ms=$RETENTION_MS"
-  else
-    echo "[kafka-init] WARN failed to set retention.ms on $topic (topic still usable)"
-  fi
-done
+# Topic retention uses the broker default: 7 days (KAFKA_LOG_RETENTION_HOURS=168 in
+# docker-compose.yml). Setting retention.ms per topic here would spawn 7 extra Kafka JVM
+# CLIs (~15s) on every start for no behavioral difference; replay runs start from latest
+# offsets with fresh jobs/groups anyway, so old segments are never re-read.

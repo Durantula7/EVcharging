@@ -59,20 +59,45 @@ class RealtimeReplayAssetsTest(unittest.TestCase):
         compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("/opt/flink/sql/window.sql:ro", compose)
         self.assertIn("/opt/flink/sql/window-compressed.sql:ro", compose)
+        self.assertIn("KAFKA_LOG_RETENTION_HOURS: 168", compose)
 
-    def test_start_ps1_defaults_to_real_1x_replay_with_reset_switches(self) -> None:
+    def test_kafka_fast_topic_layout_matches_init_script(self) -> None:
+        path = REPO_ROOT / "infra" / "realtime" / "kafka_topics_ok.py"
+        spec = importlib.util.spec_from_file_location("kafka_topics_ok_test", path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.TOPIC_LAYOUT, {
+            "cpw-vehicle": 6, "cpw-power": 6, "cpw-window-agg": 6, "cpw-alert": 3,
+            "cpw-pile": 1, "cpw-window-partial": 1, "cpw-heartbeat": 1,
+        })
+        init_sh = (REPO_ROOT / "infra" / "realtime" / "init_kafka_topics.sh").read_text(encoding="utf-8")
+        for topic, parts in module.TOPIC_LAYOUT.items():
+            self.assertIn(f"{topic}:{parts}", init_sh)
+
+    def test_start_ps1_defaults_to_full_realtime_1x_and_reset_switches(self) -> None:
         text = (REPO_ROOT / "start.ps1").read_text(encoding="utf-8-sig")
         self.assertIn('[string]$RealtimeSlots = "1-96"', text)
-        # Plan A: task-book compliant 1x real tick is the default; compressed replay is opt-in.
+        # Plan A: full realtime stack is ON by default; contract 1x real tick is the default mode.
+        self.assertIn("[switch]$WithRealtime", text)
+        self.assertIn("[switch]$NoRealtime", text)
         self.assertIn("[double]$RealtimeSlotSeconds = 0", text)
+        self.assertIn('[string]$Page = "realtime"', text)
+        self.assertIn("$useRealtime = -not $NoRealtime", text)
+        self.assertIn("if ($SkipDocker -and -not $explicitWithRealtime)", text)
+        self.assertIn('if ($useRealtime -and $Page -eq "realtime")', text)
         self.assertIn("[switch]$ResumeReplay", text)
         self.assertIn("[switch]$ResetRealtimeRules", text)
         self.assertNotIn("KeepRealtimeRules", text)
         self.assertIn("/opt/flink/sql/window-compressed.sql", text)
         self.assertIn("/opt/flink/sql/window.sql", text)
         self.assertIn("reset_realtime.py", text)
+        self.assertIn("kafka_topics_ok.py", text)
         self.assertIn("--reset-rules", text)
         self.assertIn("--stop-file", text)
+        # Backend/frontend are started and the browser is opened before the blocking Flink reset/submit step.
+        self.assertLess(text.index("Start-Process $frontendUrl"), text.index("Submit-FlinkWindowSql $flinkWindowSql"))
+        self.assertLess(text.index("if ($useRealtime) {"), text.index("if ($useRealtime -and $realtimeReady) {"))
         # Native stderr warnings from Docker/Java must not abort start.ps1 under PS 5.1 Stop mode.
         self.assertIn("function Invoke-NativeText", text)
         self.assertIn("function Invoke-NativeToFile", text)
