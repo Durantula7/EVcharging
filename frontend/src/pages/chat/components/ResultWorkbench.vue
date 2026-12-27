@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   format,
   timeLabel,
@@ -15,22 +15,24 @@ import {
   type Screen,
 } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
-import QuestionMap from '@/components/map/QuestionMap.vue';
-import {
-  getMarkCompatibility,
-  isAdditiveUnit,
-  isRatioUnit,
-  resolveDefaultMark,
-} from '../charting/compat';
+import { useDismissible } from '@/composables/useDismissible';
+import { humanizeClockText } from '../charting/clockFormat';
+import { getMarkCompatibility, resolveDefaultMark } from '../charting/compat';
 import { exportChartPng, exportTableCsv } from '../charting/export';
+import {
+  computeKpiHighlights,
+  extractBaselineFallbackNote,
+  formatKpiSub,
+  isUncertifiedResult,
+} from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
 import type { ChartViewConfig } from '../charting/transform';
-import { playbooks, questions } from '../questions';
 import ChartCanvas, { type DatumClickPayload } from './ChartCanvas.vue';
 import ChartQuickConfig from './ChartQuickConfig.vue';
 import DataTable from './DataTable.vue';
-import EvidencePanel from './EvidencePanel.vue';
 import KpiCard from './KpiCard.vue';
+import WorkbenchEvidence, { type EvidenceTab } from './WorkbenchEvidence.vue';
+import WorkbenchWelcome, { type WelcomeOverviewItem } from './WorkbenchWelcome.vue';
 
 export type WorkbenchTurn = {
   id: string;
@@ -61,8 +63,6 @@ export type MapOverridePayload = {
   metric?: string;
 };
 
-type EvidenceTab = 'table' | 'evidence' | 'map';
-
 const OVERVIEW_KEYS: ReadonlyArray<readonly [string, string]> = [
   ['grid_count', '网格总数'],
   ['pile_count', '充电桩数'],
@@ -78,6 +78,8 @@ const props = withDefaults(
     pendingPartial?: PendingPartialVisual | null;
     isStreaming?: boolean;
     overview?: Overview | Record<string, Card> | Card[] | null;
+    overviewPending?: boolean;
+    overviewError?: string;
     date?: string;
     mode?: string;
     isFavorite?: boolean;
@@ -90,6 +92,8 @@ const props = withDefaults(
     pendingPartial: null,
     isStreaming: false,
     overview: null,
+    overviewPending: false,
+    overviewError: '',
     date: '2026-09-07',
     mode: 'strict',
     isFavorite: undefined,
@@ -104,59 +108,42 @@ const emit = defineEmits<{
   (e: 'toggleFavorite', turnId: string): void;
   (e: 'jumpDashboard', turn: WorkbenchTurn): void;
   (e: 'chartPointSelect', payload: DatumClickPayload): void;
+  (e: 'retryOverview'): void;
 }>();
 
 const canvasRef = ref<InstanceType<typeof ChartCanvas> | null>(null);
-const configAnchorRef = ref<HTMLElement | null>(null);
-const exportAnchorRef = ref<HTMLElement | null>(null);
+const configAnchorRef = ref<HTMLElement>();
+const configBtnRef = ref<HTMLButtonElement>();
+const exportAnchorRef = ref<HTMLElement>();
+const exportBtnRef = ref<HTMLButtonElement>();
+
 const activeTab = ref<EvidenceTab>('map');
 const configOpen = ref(false);
 const exportMenuOpen = ref(false);
 const partialLocalView = ref<ChartViewConfig | undefined>(undefined);
 
+useDismissible({
+  open: configOpen,
+  container: configAnchorRef,
+  onDismiss: () => {
+    configOpen.value = false;
+  },
+  restoreFocusTo: configBtnRef,
+});
+
+useDismissible({
+  open: exportMenuOpen,
+  container: exportAnchorRef,
+  onDismiss: () => {
+    exportMenuOpen.value = false;
+  },
+  restoreFocusTo: exportBtnRef,
+});
+
 function closePopovers() {
   configOpen.value = false;
   exportMenuOpen.value = false;
 }
-
-function isEventInside(event: Event, container: HTMLElement | null): boolean {
-  if (!container) return false;
-  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-  if (path.includes(container)) return true;
-  const target = event.target as Node | null;
-  return Boolean(target && container.contains(target));
-}
-
-function handleOutsideInteraction(event: Event) {
-  if (configOpen.value && !isEventInside(event, configAnchorRef.value)) {
-    configOpen.value = false;
-  }
-  if (exportMenuOpen.value && !isEventInside(event, exportAnchorRef.value)) {
-    exportMenuOpen.value = false;
-  }
-}
-
-function handleDocumentKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && (configOpen.value || exportMenuOpen.value)) {
-    closePopovers();
-  }
-}
-
-onMounted(() => {
-  if (typeof document !== 'undefined') {
-    document.addEventListener('pointerdown', handleOutsideInteraction);
-    document.addEventListener('click', handleOutsideInteraction);
-    document.addEventListener('keydown', handleDocumentKeydown);
-  }
-});
-
-onUnmounted(() => {
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('pointerdown', handleOutsideInteraction);
-    document.removeEventListener('click', handleOutsideInteraction);
-    document.removeEventListener('keydown', handleDocumentKeydown);
-  }
-});
 
 watch(
   () => props.pendingPartial,
@@ -202,9 +189,7 @@ const activeResult = computed<ChatTurnData | null>(() => {
   return props.visualTurn?.result ?? null;
 });
 
-const effectiveDate = computed(
-  () => props.visualTurn?.date || props.date || '2026-09-07',
-);
+const effectiveDate = computed(() => props.visualTurn?.date || props.date || '2026-09-07');
 
 const effectiveView = computed<ChartViewConfig | undefined>(() =>
   hasPendingVisual.value ? partialLocalView.value : props.visualTurn?.view,
@@ -326,42 +311,15 @@ const displayUnit = computed(() => {
   return u === 'ratio' ? '%' : u;
 });
 
-const isUncertified = computed(() => {
-  const res = activeResult.value;
-  if (!res) return false;
-  if (typeof res.semantic?.certified === 'boolean') {
-    return !res.semantic.certified;
-  }
-  if (res.intent === 'explore' || res.intent === 'open_sql') return true;
-  const hasAiSqlStep = (res.steps ?? []).some((s) =>
-    (s.tags ?? []).some((t) => t.includes('AI 生成 SQL') || t.includes('开放探索 SQL')),
-  );
-  if (hasAiSqlStep) return true;
-  if ((res.trace ?? []).some((t) => t.strategy === 'llm')) return true;
-  return false;
-});
+const isUncertified = computed(() => isUncertifiedResult(activeResult.value));
 
-const baselineFallbackNote = computed(() => {
-  const res = activeResult.value;
-  if (!res) return '';
-  for (const row of res.table?.rows ?? []) {
-    if (typeof row.source_note === 'string' && row.source_note.trim()) {
-      return row.source_note.trim();
-    }
-  }
-  const hasBaselineStep = (res.steps ?? []).some((s) =>
-    (s.tags ?? []).some((t) => t.includes('均值基线')),
-  );
-  const hasBaselineSource = (res.sources ?? []).some(
-    (s) => s.mode === 'placeholder' || /均值基线|grid_slot_mean/.test(s.name || ''),
-  );
-  const hasBaselineTrace = (res.trace ?? []).some((t) =>
-    /均值基线|grid_slot_mean/.test(`${t.source || ''} ${t.summary || ''}`),
-  );
-  if (hasBaselineStep || hasBaselineSource || hasBaselineTrace) {
-    return '预测表暂缺，已自动降级为历史同段均值基线 (grid_slot_mean)';
-  }
-  return '';
+const baselineFallbackNote = computed(() => extractBaselineFallbackNote(activeResult.value));
+
+const conclusionText = computed(() => {
+  const raw = hasPendingVisual.value
+    ? props.pendingPartial?.answer?.trim() || ''
+    : props.visualTurn?.result.answer?.trim() || '';
+  return humanizeClockText(raw);
 });
 
 const showBaselineNoteDetail = computed(() => {
@@ -387,271 +345,16 @@ const rawDetailView = computed<ChartViewConfig | undefined>(() =>
   effectiveView.value?.sort ? { sort: effectiveView.value.sort } : undefined,
 );
 
-function formatKpiMetric(val: number, unit?: string): string {
-  if (!Number.isFinite(val)) return '—';
-  const trimmed = (unit || '').trim();
-  if (isRatioUnit(trimmed)) {
-    const pct = trimmed.toLowerCase() === 'ratio' ? val * 100 : val;
-    return `${pct.toFixed(1)}%`;
-  }
-  const digits = Math.abs(val) >= 10000 ? 0 : 1;
-  const formatted = val.toLocaleString('zh-CN', { maximumFractionDigits: digits });
-  return trimmed ? `${formatted} ${trimmed}` : formatted;
-}
-
-const kpiHighlights = computed<KpiHighlight[]>(() => {
-  const res = activeResult.value;
-  if (!res) return [];
-
-  // Priority 1: Backend-computed highlights
-  if (Array.isArray(res.highlights) && res.highlights.length > 0) {
-    const cleaned = res.highlights
-      .filter((item) => item && typeof item.label === 'string' && typeof item.value === 'string' && item.label.trim() && item.value.trim())
-      .slice(0, 3)
-      .map((item) => ({
-        label: item.label.trim(),
-        value: item.value.trim(),
-        sub: item.sub?.trim() || '',
-      }));
-    if (cleaned.length > 0) return cleaned;
-  }
-
-  // Priority 2: Smart frontend fallback from table + spec
-  if (res.chart_type === 'none' || table.value.rows.length === 0) return [];
-
-  const cols = table.value.columns;
-  const measureCols = cols.filter((c) => c.role === 'measure');
-  if (measureCols.length === 0) return [];
-
-  const targetYKey = effectiveView.value?.encoding?.y ?? spec.value.encoding?.y;
-  const yCol =
-    measureCols.find((c) => c.key === targetYKey) ??
-    measureCols.find((c) => /actual|real/i.test(c.key) || /实际|当日/.test(c.label)) ??
-    measureCols[0];
-  const targetXKey = effectiveView.value?.encoding?.x ?? spec.value.encoding?.x;
-  const xCol =
-    cols.find((c) => c.key === targetXKey) ??
-    cols.find((c) => c.role === 'time') ??
-    cols.find((c) => c.role === 'dimension');
-
-  const yUnit = yCol.unit || spec.value.unit || '';
-
-  // For multi-series long/tidy tables (e.g. actual vs baseline grouped by color/dimension),
-  // isolate the primary/actual series so the 3-KPI strip stays consistent with the main curve & prose.
-  const explicitColorKey = effectiveView.value?.encoding?.color ?? spec.value.encoding?.color ?? null;
-  let seriesCol = explicitColorKey
-    ? cols.find((c) => c.key === explicitColorKey && c.key !== xCol?.key && c.key !== yCol.key)
-    : undefined;
-
-  if (!seriesCol && xCol) {
-    const seenX = new Set<string>();
-    let hasDuplicateX = false;
-    for (const row of table.value.rows) {
-      const k = String(row[xCol.key] ?? '');
-      if (seenX.has(k)) {
-        hasDuplicateX = true;
-        break;
-      }
-      seenX.add(k);
-    }
-    if (hasDuplicateX) {
-      seriesCol = cols.find(
-        (c) => c.role === 'dimension' && c.key !== xCol.key && c.key !== yCol.key,
-      );
-    }
-  }
-
-  let workingRows = table.value.rows;
-  if (seriesCol) {
-    const seriesNames: string[] = [];
-    for (const row of workingRows) {
-      const rawName = row[seriesCol.key];
-      const name = rawName == null ? '' : String(rawName).trim();
-      if (name && !seriesNames.includes(name)) {
-        seriesNames.push(name);
-      }
-    }
-    if (seriesNames.length > 1) {
-      const preferred =
-        seriesNames.find((name) => /实际|actual|real|当日/i.test(name)) ?? seriesNames[0];
-      workingRows = workingRows.filter(
-        (row) => String(row[seriesCol!.key] ?? '').trim() === preferred,
-      );
-    }
-  }
-
-  const validPoints: Array<{ row: Record<string, unknown>; val: number }> = [];
-  for (const row of workingRows) {
-    const raw = row[yCol.key];
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-      validPoints.push({ row, val: raw });
-    }
-  }
-  if (validPoints.length === 0) return [];
-
-  // Single-row multi-measure fallback (skip 1-row 1-measure to avoid duplicating KpiCard)
-  if (validPoints.length === 1) {
-    if (measureCols.length >= 2) {
-      const row = validPoints[0].row;
-      return measureCols
-        .filter((c) => typeof row[c.key] === 'number' && Number.isFinite(row[c.key] as number))
-        .slice(0, 3)
-        .map((c) => ({
-          label: c.label,
-          value: formatKpiMetric(row[c.key] as number, c.unit || ''),
-          sub: '',
-        }));
-    }
-    return [];
-  }
-
-  const isTimeSeries =
-    xCol?.role === 'time' || xCol?.key === 'slot' || xCol?.key === 'time_label';
-
-  if (isTimeSeries) {
-    let peakPoint = validPoints[0];
-    let sum = 0;
-    for (const pt of validPoints) {
-      sum += pt.val;
-      if (pt.val > peakPoint.val) peakPoint = pt;
-    }
-    const avg = sum / validPoints.length;
-    const peakToAvg = avg > 0 ? peakPoint.val / avg : null;
-
-    let peakSub = '';
-    let peakSlot: number | null = null;
-    if (xCol?.key === 'slot' && typeof peakPoint.row.slot === 'number' && Number.isFinite(peakPoint.row.slot)) {
-      peakSlot = peakPoint.row.slot;
-      peakSub = timeLabel(peakSlot);
-    } else if (typeof peakPoint.row.time_label === 'string' && peakPoint.row.time_label) {
-      peakSub = peakPoint.row.time_label;
-    } else if (xCol && peakPoint.row[xCol.key] != null) {
-      peakSub = String(peakPoint.row[xCol.key]);
-    }
-
-    let ratioSub = '日内较平稳';
-    if (peakToAvg !== null) {
-      if (peakSlot !== null && peakSlot >= 69 && peakSlot <= 80 && peakToAvg >= 1.8) {
-        ratioSub = '晚高峰集中';
-      } else if (peakToAvg >= 2.5) {
-        ratioSub = '峰谷分化显著';
-      } else if (peakToAvg >= 1.5) {
-        ratioSub = '波峰较明显';
-      }
-    }
-
-    return [
-      {
-        label: '全天峰值',
-        value: formatKpiMetric(peakPoint.val, yUnit),
-        sub: peakSub,
-      },
-      {
-        label: '全天均值',
-        value: formatKpiMetric(avg, yUnit),
-        sub: '',
-      },
-      peakToAvg !== null
-        ? {
-            label: '峰均比',
-            value: `${peakToAvg.toFixed(1)}×`,
-            sub: ratioSub,
-          }
-        : {
-            label: '覆盖时段',
-            value: `${validPoints.length} 个`,
-            sub: '',
-          },
-    ];
-  }
-
-  // Categorical / Ranking fallback
-  const sorted = [...validPoints].sort((a, b) => b.val - a.val);
-  const top1 = sorted[0];
-  const top2 = sorted[1];
-  const sum = sorted.reduce((acc, item) => acc + item.val, 0);
-  const avg = sum / sorted.length;
-
-  const top1Name = xCol && top1.row[xCol.key] != null ? String(top1.row[xCol.key]) : '榜首';
-  const top2Name = xCol && top2?.row[xCol.key] != null ? String(top2.row[xCol.key]) : '次席';
-  const additive = isAdditiveUnit(yUnit, yCol.key);
-
-  const secondKpi: KpiHighlight =
-    additive && sorted.length >= 3 && sum > 0
-      ? {
-          label: '前 3 占比',
-          value: `${((sorted.slice(0, 3).reduce((acc, item) => acc + item.val, 0) / sum) * 100).toFixed(1)}%`,
-          sub: `共 ${sorted.length} 项`,
-        }
-      : {
-          label: '次席对照',
-          value: formatKpiMetric(top2.val, yUnit),
-          sub: top2Name,
-        };
-
-  return [
-    {
-      label: '榜首对象',
-      value: formatKpiMetric(top1.val, yUnit),
-      sub: top1Name,
-    },
-    secondKpi,
-    {
-      label: '样本均值',
-      value: formatKpiMetric(avg, yUnit),
-      sub: `共 ${sorted.length} 项`,
-    },
-  ];
-});
-
-function formatKpiSub(sub?: string): string {
-  if (!sub) return '';
-  const trimmed = sub.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('(') || trimmed.startsWith('（')) return trimmed;
-  return `(${trimmed})`;
-}
-
-function humanizeSlotText(text: string): string {
-  if (!text) return '';
-  // 1. Strip redundant parenthetical slot tags immediately after a matching HH:MM clock
-  //    e.g. "17:45（第72时段）" or "17:45 (slot 72)" -> "17:45" (never "17:45（17:45）")
-  let out = text.replace(
-    /(?<!\d)(\d{1,2}:\d{2})\s*[（(]\s*(?:第\s*([1-9]|[1-8]\d|9[0-6])\s*时段|slot\s*#?\s*([1-9]|[1-8]\d|9[0-6]))\s*[）)]/gi,
-    (full, clock: string, cnSlot?: string, enSlot?: string) => {
-      const slotNum = Number(cnSlot ?? enSlot);
-      const normalizedClock = clock.length === 4 ? `0${clock}` : clock;
-      if (Number.isFinite(slotNum) && timeLabel(slotNum) === normalizedClock) {
-        return clock;
-      }
-      return full;
-    },
-  );
-  // 2. Deduplicate any pre-existing "17:45（17:45）"
-  out = out.replace(
-    /(?<!\d)(\d{1,2}:\d{2})\s*[（(]\s*(\d{1,2}:\d{2})\s*[）)]/g,
-    (full, left: string, right: string) => {
-      const l = left.length === 4 ? `0${left}` : left;
-      const r = right.length === 4 ? `0${right}` : right;
-      return l === r ? left : full;
-    },
-  );
-  // 3. Humanize remaining standalone slot references
-  return out
-    .replace(/第\s*([1-9]|[1-8]\d|9[0-6])\s*时段/g, (_, num) => timeLabel(Number(num)))
-    .replace(/\bslot\s*#?\s*([1-9]|[1-8]\d|9[0-6])\b/gi, (_, num) => timeLabel(Number(num)));
-}
-
-const conclusionText = computed(() => {
-  const raw = hasPendingVisual.value
-    ? props.pendingPartial?.answer?.trim() || ''
-    : props.visualTurn?.result.answer?.trim() || '';
-  return humanizeSlotText(raw);
-});
-
-const showStreamingSkeleton = computed(
-  () => hasPendingVisual.value && !conclusionText.value,
+const kpiHighlights = computed<KpiHighlight[]>(() =>
+  computeKpiHighlights({
+    result: activeResult.value,
+    table: table.value,
+    spec: spec.value,
+    view: effectiveView.value,
+  }),
 );
+
+const showStreamingSkeleton = computed(() => hasPendingVisual.value && !conclusionText.value);
 
 const resolvedFavorite = computed(() =>
   props.isFavorite !== undefined ? props.isFavorite : Boolean(props.visualTurn?.favorite),
@@ -723,7 +426,7 @@ const overviewMap = computed<Record<string, Card>>(() => {
   return ov as Record<string, Card>;
 });
 
-const overviewItems = computed(() =>
+const overviewItems = computed<WelcomeOverviewItem[]>(() =>
   OVERVIEW_KEYS.map(([key, label]) => {
     const card = overviewMap.value[key];
     return {
@@ -795,87 +498,19 @@ function onJumpDashboard() {
 <template>
   <section class="result-workbench" aria-label="可视化与证据工作台">
     <!-- Empty / Welcome Canvas -->
-    <div v-if="showWelcome" class="welcome-canvas">
-      <section class="overview-strip apple-card" aria-label="全市运行概览">
-        <div class="strip-head">
-          <h3>全市运行概览</h3>
-          <span class="strip-date">{{ effectiveDate }}</span>
-        </div>
-        <dl class="kpi-grid">
-          <div v-for="item in overviewItems" :key="item.key" class="kpi-cell" :title="item.formula">
-            <dt>{{ item.label }}</dt>
-            <dd>
-              <span>{{ item.value }}</span>
-              <small v-if="item.unit">{{ item.unit }}</small>
-            </dd>
-          </div>
-        </dl>
-      </section>
-
-      <div class="welcome-intro">
-        <h4>从指标、区域或异常事件开始探索</h4>
-        <p>在左侧自然语言提问，右侧将实时呈现交互图表、核心指标摘要、数据明细与地理分布。</p>
-      </div>
-
-      <div class="starter-columns">
-        <section class="starter-group apple-card" aria-label="精选分析示例">
-          <div class="group-head">
-            <Icon name="bars" :size="15" />
-            <h5>精选示例</h5>
-            <span>受控语义层直出</span>
-          </div>
-          <div class="starter-list">
-            <button
-              v-for="item in questions"
-              :key="item.text"
-              type="button"
-              class="starter-card"
-              :disabled="isStreaming"
-              @click="emit('ask', item.text)"
-            >
-              <span class="starter-icon teal">
-                <Icon :name="item.icon" :size="15" />
-              </span>
-              <span class="starter-copy">
-                <strong>{{ item.label }}</strong>
-                <span>{{ item.text }}</span>
-              </span>
-              <Icon name="arrow" :size="14" class="starter-arrow" />
-            </button>
-          </div>
-        </section>
-
-        <section class="starter-group apple-card" aria-label="专题分析剧本">
-          <div class="group-head">
-            <Icon name="layers" :size="15" />
-            <h5>专题分析剧本</h5>
-            <span>多步核验诊断</span>
-          </div>
-          <div class="starter-list">
-            <button
-              v-for="pb in playbooks"
-              :key="pb.key"
-              type="button"
-              class="starter-card playbook"
-              :disabled="isStreaming"
-              @click="emit('ask', pb.text)"
-            >
-              <span class="starter-icon amber">
-                <Icon :name="pb.icon" :size="15" />
-              </span>
-              <span class="starter-copy">
-                <strong>{{ pb.label }}</strong>
-                <span>{{ pb.text }}</span>
-              </span>
-              <Icon name="arrow" :size="14" class="starter-arrow" />
-            </button>
-          </div>
-        </section>
-      </div>
-    </div>
+    <WorkbenchWelcome
+      v-if="showWelcome"
+      :effective-date="effectiveDate"
+      :overview-items="overviewItems"
+      :is-streaming="isStreaming"
+      :overview-pending="overviewPending"
+      :overview-error="overviewError"
+      @ask="emit('ask', $event)"
+      @retry-overview="emit('retryOverview')"
+    />
 
     <!-- Active / Streaming Apple Workbench -->
-    <div v-else class="studio-shell">
+    <div v-else class="studio-shell wb-enter">
       <div class="studio-scroll">
         <!-- 1. Hero Full-Width Chart Floating Card -->
         <section class="studio-card apple-card" aria-label="主图表工作室">
@@ -955,6 +590,7 @@ function onJumpDashboard() {
                 class="popover-anchor config-popover-anchor"
               >
                 <button
+                  ref="configBtnRef"
                   type="button"
                   class="tool-btn config-toggle"
                   :class="{ active: configOpen }"
@@ -1004,6 +640,7 @@ function onJumpDashboard() {
                 class="popover-anchor export-popover-anchor"
               >
                 <button
+                  ref="exportBtnRef"
                   type="button"
                   class="tool-btn export-toggle"
                   :class="{ active: exportMenuOpen }"
@@ -1106,7 +743,6 @@ function onJumpDashboard() {
           }"
           aria-label="结论与深度解读"
         >
-          <!-- 3-KPI Highlight Quick Strip -->
           <dl
             v-if="!showStreamingSkeleton && kpiHighlights.length > 0"
             class="kpi-highlight-strip"
@@ -1153,106 +789,23 @@ function onJumpDashboard() {
         </section>
 
         <!-- 3. Bottom 3-Tab Evidence Floating Card -->
-        <section class="evidence-tabs-panel apple-card" aria-label="数据明细与证据区">
-          <div class="evidence-head">
-            <div class="apple-segmented evidence-segmented" role="tablist" aria-label="分析证据切换">
-              <button
-                type="button"
-                role="tab"
-                class="seg-btn tab-btn"
-                :class="{ active: activeTab === 'map' }"
-                :aria-selected="activeTab === 'map'"
-                @click="activeTab = 'map'"
-              >
-                <span>地理分布</span>
-                <span v-if="mapOverride" class="tab-dot" title="已联动图表选点" aria-hidden="true" />
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                class="seg-btn tab-btn"
-                :class="{ active: activeTab === 'table' }"
-                :aria-selected="activeTab === 'table'"
-                @click="activeTab = 'table'"
-              >
-                <span>数据明细</span>
-                <small v-if="table.rows.length" class="tab-count">
-                  {{ table.row_count || table.rows.length }}
-                </small>
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                class="seg-btn tab-btn"
-                :class="{ active: activeTab === 'evidence' }"
-                :aria-selected="activeTab === 'evidence'"
-                @click="activeTab = 'evidence'"
-              >
-                <span>SQL 与口径</span>
-              </button>
-            </div>
-
-            <div class="evidence-actions">
-              <button
-                type="button"
-                class="fav-btn"
-                :class="{ saved: resolvedFavorite }"
-                :disabled="!visualTurn || hasPendingVisual"
-                :aria-pressed="resolvedFavorite"
-                @click="onToggleFavorite"
-              >
-                <Icon name="star" :size="14" />
-                <span>{{ resolvedFavorite ? '已收藏' : '收藏' }}</span>
-              </button>
-
-              <button
-                type="button"
-                class="jump-btn"
-                :disabled="!visualTurn || hasPendingVisual"
-                :title="visualTurn?.result.link ? '携带当前区/街道/网格/时段跳转监控大屏' : '跳转监控大屏'"
-                @click="onJumpDashboard"
-              >
-                <span>定位到大屏 →</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="tab-body" role="tabpanel">
-            <div v-if="activeTab === 'map'" class="lazy-map-shell">
-              <div v-if="mapFocusSummary" class="map-override-bar">
-                <Icon name="pin" :size="13" />
-                <span>已按图表选点联动：{{ mapFocusSummary }}</span>
-              </div>
-              <div class="map-frame">
-                <QuestionMap :date="effectiveDate" :link="effectiveMapLink" />
-              </div>
-            </div>
-
-            <template v-else-if="activeTab === 'table'">
-              <DataTable :table="table" :spec="rawDetailSpec" :view="rawDetailView" :max-height="290" />
-              <div v-if="evidenceFooterText || table.truncated" class="evidence-foot">
-                <span v-if="evidenceFooterText" class="source-meta">{{ evidenceFooterText }}</span>
-                <span v-if="table.truncated" class="truncated-pill">
-                  结果已截断，当前展示前 {{ table.rows.length }} 行
-                </span>
-              </div>
-            </template>
-
-            <template v-else-if="activeTab === 'evidence'">
-              <EvidencePanel
-                v-if="visualTurn && !hasPendingVisual"
-                :result="visualTurn.result"
-                :embedded="true"
-                :mock-enabled="mockEnabled"
-              />
-              <p v-else class="tab-waiting-note">
-                正在完成取数核验与 SQL 审计，终态到达后将展示完整 SQL、指标口径与 6 关 AST 护栏记录…
-              </p>
-            </template>
-          </div>
-        </section>
+        <WorkbenchEvidence
+          v-model:active-tab="activeTab"
+          :visual-turn="visualTurn"
+          :has-pending-visual="hasPendingVisual"
+          :table="table"
+          :raw-detail-spec="rawDetailSpec"
+          :raw-detail-view="rawDetailView"
+          :effective-date="effectiveDate"
+          :effective-map-link="effectiveMapLink"
+          :map-focus-summary="mapFocusSummary"
+          :has-map-override="Boolean(mapOverride)"
+          :evidence-footer-text="evidenceFooterText"
+          :resolved-favorite="resolvedFavorite"
+          :mock-enabled="mockEnabled"
+          @toggle-favorite="onToggleFavorite"
+          @jump-dashboard="onJumpDashboard"
+        />
       </div>
     </div>
   </section>
@@ -1278,228 +831,19 @@ function onJumpDashboard() {
   box-shadow: var(--shadow-card, 0 1px 2px rgba(25, 47, 50, 0.04), 0 6px 20px rgba(25, 47, 50, 0.04));
 }
 
-/* Welcome / Empty Canvas */
-.welcome-canvas {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  padding: clamp(16px, 2vw, 24px);
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+.wb-enter {
+  animation: wb-fade-slide 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.overview-strip {
-  flex-shrink: 0;
-  padding: 16px 20px 18px;
-}
-
-.strip-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.strip-head h3 {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--ink, #192F32);
-  letter-spacing: -0.01em;
-}
-
-.strip-date {
-  font-size: 12px;
-  color: var(--ink-muted, #617575);
-  padding: 2px 9px;
-  border-radius: var(--radius-pill, 999px);
-  background: var(--surface-subtle, #F0EFE9);
-}
-
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0;
-}
-
-.kpi-cell {
-  padding: 2px 16px;
-  border-left: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
-}
-
-.kpi-cell:first-child {
-  padding-left: 0;
-  border-left: none;
-}
-
-.kpi-cell dt {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink-muted, #617575);
-  margin-bottom: 5px;
-}
-
-.kpi-cell dd {
-  font-size: clamp(19px, 1.5vw, 23px);
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--ink, #192F32);
-  letter-spacing: -0.02em;
-}
-
-.kpi-cell dd small {
-  margin-left: 4px;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--ink-muted, #617575);
-}
-
-.welcome-intro {
-  flex-shrink: 0;
-  padding: 2px 2px 0;
-}
-
-.welcome-intro h4 {
-  margin: 0 0 4px;
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--ink, #192F32);
-  letter-spacing: -0.015em;
-}
-
-.welcome-intro p {
-  margin: 0;
-  font-size: 13px;
-  color: var(--ink-muted, #617575);
-  line-height: 1.6;
-}
-
-.starter-columns {
-  flex-shrink: 0;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.starter-group {
-  padding: 15px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.group-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding-bottom: 9px;
-  border-bottom: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
-  color: var(--ink, #192F32);
-}
-
-.group-head h5 {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-.group-head span {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: var(--ink-muted, #617575);
-}
-
-.starter-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.starter-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
-  background: var(--rail-bg, #F7F6F1);
-  color: var(--ink, #192F32);
-  white-space: normal;
-  line-height: 1.45;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-
-.starter-card:not(:disabled):hover {
-  border-color: rgba(8, 124, 120, 0.3);
-  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
-}
-
-.starter-card.playbook:not(:disabled):hover {
-  border-color: rgba(178, 106, 30, 0.3);
-  background: var(--amber-soft, rgba(178, 106, 30, 0.1));
-}
-
-.starter-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.starter-icon.teal {
-  background: rgba(8, 124, 120, 0.1);
-  color: var(--teal, #087C78);
-}
-
-.starter-icon.amber {
-  background: rgba(178, 106, 30, 0.12);
-  color: var(--amber, #B26A1E);
-}
-
-.starter-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.starter-copy strong {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink, #192F32);
-}
-
-.starter-copy span {
-  font-size: 12px;
-  color: var(--ink-muted, #617575);
-}
-
-.starter-arrow {
-  flex-shrink: 0;
-  margin-top: 6px;
-  color: var(--ink-muted, #617575);
-  opacity: 0.6;
-}
-
-.starter-card:not(:disabled):hover .starter-arrow {
-  color: var(--teal, #087C78);
-  opacity: 1;
-}
-
-.starter-card.playbook:not(:disabled):hover .starter-arrow {
-  color: var(--amber, #B26A1E);
-  opacity: 1;
+@keyframes wb-fade-slide {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 /* Active Apple Workbench Shell */
@@ -1949,196 +1293,7 @@ function onJumpDashboard() {
   }
 }
 
-/* 3. Bottom 3-Tab Evidence Floating Card */
-.evidence-tabs-panel {
-  flex-shrink: 0;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.evidence-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 12px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
-}
-
-.tab-count {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 0 6px;
-  border-radius: var(--radius-pill, 999px);
-  background: rgba(25, 47, 50, 0.07);
-  color: var(--ink-muted, #617575);
-  font-variant-numeric: tabular-nums;
-}
-
-.tab-btn.active .tab-count {
-  background: var(--teal-soft, rgba(8, 124, 120, 0.1));
-  color: var(--teal, #087C78);
-}
-
-.tab-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--amber, #B26A1E);
-}
-
-.evidence-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.fav-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 12px;
-  min-height: 32px;
-  border-radius: var(--radius-control, 10px);
-  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
-  background: var(--card-bg, #FFFEFA);
-  color: var(--ink-sub, #3D5250);
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-.fav-btn:not(:disabled):hover {
-  border-color: var(--rule-strong, rgba(25, 47, 50, 0.14));
-  background: var(--rail-bg, #F7F6F1);
-  color: var(--ink, #192F32);
-}
-
-.fav-btn.saved,
-.fav-btn.saved:not(:disabled):hover {
-  border-color: rgba(217, 119, 6, 0.34);
-  background: #FFF9EC;
-  color: var(--amber, #B26A1E);
-}
-
-.fav-btn.saved :deep(svg) {
-  fill: #F5B841;
-  stroke: #B26A1E;
-}
-
-.fav-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.jump-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 15px;
-  min-height: 32px;
-  border-radius: var(--radius-pill, 999px);
-  background: var(--teal, #087C78);
-  border: 1px solid var(--teal, #087C78);
-  color: #FFFEFA;
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-
-.jump-btn:not(:disabled):hover {
-  background: var(--teal-hover, #066360);
-  border-color: var(--teal-hover, #066360);
-}
-
-.jump-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.tab-body {
-  padding: 12px 16px 14px;
-}
-
-.evidence-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
-}
-
-.source-meta {
-  font-size: 11.5px;
-  color: var(--ink-muted, #617575);
-  font-family: var(--font-mono, "SF Mono", "JetBrains Mono", Consolas, monospace);
-}
-
-.truncated-pill {
-  padding: 2px 9px;
-  border-radius: var(--radius-pill, 999px);
-  background: var(--amber-soft, rgba(178, 106, 30, 0.1));
-  color: var(--amber, #B26A1E);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.tab-waiting-note {
-  padding: 18px 4px;
-  font-size: 13px;
-  color: var(--ink-muted, #617575);
-}
-
-.lazy-map-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.map-override-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 7px 11px;
-  border-radius: 10px;
-  background: var(--slate-soft, rgba(91, 107, 130, 0.08));
-  color: var(--slate, #5B6B82);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.map-frame {
-  min-height: 380px;
-  height: clamp(400px, 48vh, 500px);
-  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
-  border-radius: 12px;
-  overflow: hidden;
-  background: var(--card-bg, #FFFEFA);
-}
-
 /* Responsive adjustments */
-@media (max-width: 960px) {
-  .kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    row-gap: 12px;
-  }
-  .kpi-cell:nth-child(3) {
-    padding-left: 0;
-    border-left: none;
-  }
-  .starter-columns {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 @media (max-width: 720px) {
   .kpi-highlight-strip {
     grid-template-columns: minmax(0, 1fr);
@@ -2158,12 +1313,6 @@ function onJumpDashboard() {
   }
   .canvas-stage {
     padding: 4px 12px 12px;
-  }
-  .evidence-head {
-    padding: 10px 12px;
-  }
-  .tab-body {
-    padding: 10px 12px 12px;
   }
 }
 
@@ -2201,18 +1350,6 @@ function onJumpDashboard() {
   .config-popover-anchor {
     position: static;
   }
-  .evidence-segmented {
-    width: 100%;
-  }
-  .evidence-segmented .seg-btn {
-    flex: 1 1 0;
-    padding: 4px 6px;
-    font-size: 12px;
-  }
-  .evidence-actions {
-    width: 100%;
-    justify-content: flex-end;
-  }
 }
 
 @media (max-width: 355px) {
@@ -2225,16 +1362,14 @@ function onJumpDashboard() {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .wb-enter,
   .pulse-dot {
     animation: none;
   }
   .apple-pop-enter-active,
   .apple-pop-leave-active,
   .seg-btn,
-  .tool-btn,
-  .fav-btn,
-  .jump-btn,
-  .starter-card {
+  .tool-btn {
     transition: none;
   }
 }

@@ -1,7 +1,7 @@
-import { ref, reactive, shallowRef, watch, computed, onUnmounted } from 'vue';
+import { ref, reactive, watch, computed, onUnmounted, onActivated, onDeactivated, getCurrentInstance } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { useDashboardStore } from '@/stores/dashboard';
-import { request, type Query } from '@/api/request';
+import { useAsyncResource, type AsyncResourceRequest } from '@/composables/useAsyncResource';
 import { liveMetrics, type LiveKey } from '@/api/live';
 import type {
   Overview,
@@ -17,46 +17,14 @@ import type {
 } from '@/api/models';
 import { useLive } from '../realtime/useLive';
 
-function resource<T>(input: () => [string, Query] | null) {
-  const data = shallowRef<T | null>(null),
-    error = ref(''),
-    pending = ref(false),
-    source = ref('');
-  const retry = ref(0);
-  watch(
-    [input, retry],
-    async ([args], _, onCleanup) => {
-      let obsolete = false;
-      onCleanup(() => {
-        obsolete = true;
-      });
-      error.value = '';
-      pending.value = !!args;
-      if (!args) {
-        data.value = null;
-        return;
-      }
-      try {
-        const response = await request<T>(...args);
-        if (obsolete) return;
-        source.value = response.meta.mode === 'mock' ? '本地 CSV' : response.meta.source;
-        data.value = response.data;
-      } catch (e) {
-        if (obsolete) return;
-        data.value = null;
-        error.value = e instanceof Error ? e.message : '数据暂不可用';
-      } finally {
-        if (!obsolete) pending.value = false;
-      }
-    },
-    { immediate: true },
-  );
-  return { data, pending, error, source, reload: () => retry.value++ };
-}
 export function useHistory(live: boolean) {
   const s = useDashboardStore(),
     router = useRouter(),
     route = useRoute();
+  const active = ref(true);
+  function resource<T>(input: () => AsyncResourceRequest | null, keepPrevious = true) {
+    return useAsyncResource<T>(input, { keepPrevious, enabled: active });
+  }
   const stream = reactive(useLive(!live));
   const playing = ref(false),
     supplyKind = ref<'gap' | 'idle'>('gap');
@@ -87,45 +55,59 @@ export function useHistory(live: boolean) {
       else s.metric = key;
     },
   });
-  const catalog = resource<Catalog>(() => ['/meta/metrics', {}]);
-  const overview = resource<Overview>(() => [
-    '/history/overview',
-    { date: date.value, slot: live ? 0 : slot.value },
-  ]);
-  const districts = resource<{ items: Ranked[] }>(() => [
-    '/history/rankings',
-    { date: date.value, kind: 'district', limit: 16 },
-  ]);
-  const streets = resource<{ items: Ranked[] }>(() => [
-    '/history/rankings',
-    { date: date.value, kind: 'street', district: district.value, limit: 10 },
-  ]);
-  const piles = resource<{ groups: Structure[] }>(() => ['/history/pile-structure', { date: date.value }]);
-  const supply = resource<Supply>(() => [
-    '/history/supply',
-    { date: date.value, kind: supplyKind.value, limit: 50 },
-  ]);
-  const quality = resource<{ items: Card[] }>(() => ['/history/quality', { date: date.value }]);
+  const catalog = resource<Catalog>(() => ({ path: '/meta/metrics', params: {} }));
+  const overview = resource<Overview>(() => ({
+    path: '/history/overview',
+    params: { date: date.value, slot: live ? 0 : slot.value },
+  }));
+  const districts = resource<{ items: Ranked[] }>(() => ({
+    path: '/history/rankings',
+    params: { date: date.value, kind: 'district', limit: 16 },
+  }));
+  const streets = resource<{ items: Ranked[] }>(() => ({
+    path: '/history/rankings',
+    params: { date: date.value, kind: 'street', district: district.value, limit: 10 },
+  }));
+  const piles = resource<{ groups: Structure[] }>(() => ({
+    path: '/history/pile-structure',
+    params: { date: date.value },
+  }));
+  const supply = resource<Supply>(() => ({
+    path: '/history/supply',
+    params: { date: date.value, kind: supplyKind.value, limit: 50 },
+  }));
+  const quality = resource<{ items: Card[] }>(() => ({
+    path: '/history/quality',
+    params: { date: date.value },
+  }));
   const heat = resource<Heat>(() =>
     live
       ? null
-      : ['/history/heatmap', { date: date.value, slot: slot.value, metric: metric.value, mode: mode.value }],
+      : {
+          path: '/history/heatmap',
+          params: { date: date.value, slot: slot.value, metric: metric.value, mode: mode.value },
+        },
   );
-  const detail = resource<Detail>(() =>
-    grid.value
-      ? ['/history/grid/' + encodeURIComponent(grid.value), { date: date.value, slot: slot.value }]
-      : null,
+  const detail = resource<Detail>(
+    () =>
+      grid.value
+        ? {
+            path: '/history/grid/' + encodeURIComponent(grid.value),
+            params: { date: date.value, slot: slot.value },
+          }
+        : null,
+    false,
   );
   function series(key: string) {
-    return resource<Series>(() => [
-      '/history/timeseries',
-      {
+    return resource<Series>(() => ({
+      path: '/history/timeseries',
+      params: {
         date: date.value,
         metric: key,
         scope: street.value ? 'street' : district.value ? 'district' : 'city',
         id: street.value || district.value,
       },
-    ]);
+    }));
   }
   const power = series('charge_load_kw'),
     cars = series('veh_count');
@@ -145,13 +127,18 @@ export function useHistory(live: boolean) {
   const error = computed(() => resources.find((r) => r.error.value)?.error.value);
   function retry() {
     resources.forEach((r) => {
-      if (r.error.value) r.reload();
+      if (r.error.value) r.retry();
     });
     if (stream.error) stream.refresh();
   }
   const details = computed(() =>
     detail.data.value?.grid.grid_id === grid.value && !detail.pending.value ? detail.data.value : null,
   );
+  const source = computed(() => {
+    const meta = overview.meta.value;
+    if (!meta) return '';
+    return meta.mode === 'mock' ? '本地 CSV' : meta.source;
+  });
   function clearGrid() {
     if (live) stream.gridId = '';
     else s.selectGrid('');
@@ -256,6 +243,16 @@ export function useHistory(live: boolean) {
       timer = window.setTimeout(() => jump(slot.value === 96 ? 1 : slot.value + 1), 800);
     },
   );
+  if (getCurrentInstance()) {
+    onActivated(() => {
+      active.value = true;
+    });
+    onDeactivated(() => {
+      active.value = false;
+      playing.value = false;
+      clearTimeout(timer);
+    });
+  }
   onUnmounted(() => clearTimeout(timer));
   return {
     s,
@@ -281,13 +278,24 @@ export function useHistory(live: boolean) {
     pickStreet,
     openSupply,
     overview: overview.data,
-    source: overview.source,
+    overviewPending: overview.pending,
+    source,
     districts: districts.data,
+    districtsPending: districts.pending,
+    districtsError: districts.error,
     streets: streets.data,
+    streetsPending: streets.pending,
+    streetsError: streets.error,
     piles: piles.data,
+    pilesPending: piles.pending,
     supply: supply.data,
+    supplyPending: supply.pending,
+    supplyError: supply.error,
     supplyKind,
     quality: quality.data,
+    heatPending: computed(() => (live ? stream.loading : heat.pending.value)),
+    detailPending: detail.pending,
+    seriesPending: computed(() => power.pending.value || cars.pending.value),
     load: computed(() => power.data.value?.points.map((i) => i.value) || []),
     cars: computed(() => cars.data.value?.points.map((i) => i.value) || []),
   };

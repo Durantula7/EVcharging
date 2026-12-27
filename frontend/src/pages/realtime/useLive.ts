@@ -1,4 +1,4 @@
-import { ref, computed, watch, shallowRef, onUnmounted } from 'vue';
+import { ref, computed, watch, shallowRef, nextTick, onUnmounted, onActivated, onDeactivated, getCurrentInstance } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { request } from '@/api/request';
 import { useDashboardStore } from '@/stores/dashboard';
@@ -13,6 +13,12 @@ import {
 } from '@/api/live';
 import type { Heat } from '@/api/models';
 
+function isAbortError(cause: unknown): boolean {
+  if (!cause || typeof cause !== 'object') return false;
+  const err = cause as { name?: string; code?: string };
+  return err.name === 'AbortError' || err.code === 'ABORT_ERR';
+}
+
 export function useLive(embedded = false) {
   const store = useDashboardStore();
   const route = useRoute(),
@@ -21,7 +27,7 @@ export function useLive(embedded = false) {
     heat = shallowRef<Heat | null>(null),
     series = shallowRef<Reading[]>([]);
   const alerts = shallowRef<AlertList>({ items: [], total: 0 }),
-    rules = ref<Rule[]>([]);
+    rules = shallowRef<Rule[]>([]);
   const metric = ref<LiveKey>('charge_load_kw'),
     mode = ref<Heat['mode']>('grid');
   const district = ref(''),
@@ -41,16 +47,33 @@ export function useLive(embedded = false) {
   const streamLost = ref(false);
   const stale = computed(() => streamLost.value || data.value?.connection.state === 'stale');
   let disposed = false,
+    active = true,
+    syncing = false,
+    lastSyncedPath = '',
     version = 0,
-    timer: number | undefined;
+    timer: number | undefined,
+    activeController: AbortController | null = null;
+
   function syncFromUrl() {
-    const q = embedded ? {} : route.query;
-    slot.value = Number(q.slot) || 0;
-    day.value = String(q.date || '2026-09-07');
-    metric.value = Object.hasOwn(liveMetrics, String(q.metric)) ? (q.metric as LiveKey) : 'charge_load_kw';
-    gridId.value = String(q.grid || '');
-    district.value = String(q.focus || '');
-    if (gridId.value) mode.value = 'grid';
+    syncing = true;
+    const prevMetric = metric.value;
+    const prevMode = mode.value;
+    try {
+      const q = embedded ? {} : route.query;
+      slot.value = Number(q.slot) || 0;
+      day.value = String(q.date || '2026-09-07');
+      metric.value = Object.hasOwn(liveMetrics, String(q.metric)) ? (q.metric as LiveKey) : 'charge_load_kw';
+      gridId.value = String(q.grid || '');
+      district.value = String(q.focus || '');
+      if (gridId.value) mode.value = 'grid';
+      if (metric.value !== prevMetric || mode.value !== prevMode) {
+        heat.value = null;
+      }
+    } finally {
+      nextTick(() => {
+        syncing = false;
+      });
+    }
   }
 
   function selectDistrict(name = '') {
@@ -86,19 +109,42 @@ export function useLive(embedded = false) {
   async function refresh() {
     if (disposed) return;
     clearTimeout(timer);
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
     const task = ++version;
     const params = query.value;
     loading.value = true;
     try {
       const [summary, map, trend, events] = await Promise.allSettled([
-        request<LiveOverview>('/realtime/overview', params),
+        request<LiveOverview>('/realtime/overview', params, 'GET', undefined, {
+          signal: controller.signal,
+        }),
         embedded
           ? Promise.resolve(null)
-          : request<Heat>('/realtime/heatmap', { ...params, metric: metric.value, mode: mode.value }),
-        request<{ points: Reading[] }>('/realtime/timeseries', { metric: 'charge_load_kw', limit: 12 }),
-        request<AlertList>('/realtime/alerts', { ...params, state: status.value, limit: 200 }),
+          : request<Heat>(
+              '/realtime/heatmap',
+              { ...params, metric: metric.value, mode: mode.value },
+              'GET',
+              undefined,
+              { signal: controller.signal },
+            ),
+        request<{ points: Reading[] }>(
+          '/realtime/timeseries',
+          { metric: 'charge_load_kw', limit: 12 },
+          'GET',
+          undefined,
+          { signal: controller.signal },
+        ),
+        request<AlertList>(
+          '/realtime/alerts',
+          { ...params, state: status.value, limit: 200 },
+          'GET',
+          undefined,
+          { signal: controller.signal },
+        ),
       ]);
-      if (task !== version) return;
+      if (task !== version || controller.signal.aborted) return;
       if (summary.status === 'rejected') throw summary.reason;
       data.value = summary.value.data;
       const meta = summary.value.meta;
@@ -131,14 +177,17 @@ export function useLive(embedded = false) {
       }
       if (missing.length) error.value = missing.join('、') + ' 数据暂不可用';
     } catch (e) {
-      if (task === version) {
+      if (task === version && !controller.signal.aborted && !isAbortError(e)) {
         streamLost.value = true;
         error.value = (e as Error).message;
       }
     } finally {
       if (task === version) {
         loading.value = false;
-        if (!store.mockEnabled && !slot.value && !disposed) timer = window.setTimeout(refresh, 3000);
+        if (activeController === controller) activeController = null;
+        if (!store.mockEnabled && !slot.value && !disposed && active) {
+          timer = window.setTimeout(refresh, 3000);
+        }
       }
     }
   }
@@ -184,6 +233,10 @@ export function useLive(embedded = false) {
   watch(
     () => (embedded ? 'summary' : route.fullPath),
     () => {
+      if (!active) return;
+      if (!embedded && route.name !== 'realtime' && route.path !== '/realtime') return;
+      if (!embedded && route.fullPath === lastSyncedPath && data.value) return;
+      if (!embedded) lastSyncedPath = route.fullPath;
       syncFromUrl();
       if (day.value !== data.value?.date || slot.value !== data.value?.window?.slot) {
         data.value = undefined;
@@ -194,13 +247,44 @@ export function useLive(embedded = false) {
     { immediate: true },
   );
   watch([metric, mode, status], ([key, display], [oldKey, oldDisplay]) => {
+    if (syncing || !active) return;
     if (key !== oldKey || display !== oldDisplay) heat.value = null;
     refresh();
   });
+  if (getCurrentInstance()) {
+    onActivated(() => {
+      active = true;
+      if (!embedded && (route.name === 'realtime' || route.path === '/realtime') && route.fullPath !== lastSyncedPath) {
+        lastSyncedPath = route.fullPath;
+        syncFromUrl();
+        if (day.value !== data.value?.date || slot.value !== data.value?.window?.slot) {
+          data.value = undefined;
+          alerts.value = { items: [], total: 0 };
+        }
+        refresh();
+        return;
+      }
+      if (!data.value && !loading.value) {
+        refresh();
+      } else if (!store.mockEnabled && !slot.value && !disposed) {
+        clearTimeout(timer);
+        timer = window.setTimeout(refresh, 3000);
+      }
+    });
+    onDeactivated(() => {
+      active = false;
+      clearTimeout(timer);
+      activeController?.abort();
+      activeController = null;
+    });
+  }
   onUnmounted(() => {
     disposed = true;
+    active = false;
     version++;
     clearTimeout(timer);
+    activeController?.abort();
+    activeController = null;
   });
   return {
     data,

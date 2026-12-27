@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import type { ChatTurnData, StageStep } from '@/api/models';
+import { isUncertifiedResult } from '../charting/highlights';
 import StageProgress from './StageProgress.vue';
 
 type StepWithMeta = StageStep & {
@@ -49,19 +50,7 @@ const guardStep = computed<StepWithMeta | undefined>(() =>
   steps.value.find((s) => s.stage === 'guard'),
 );
 
-const isUncertified = computed(() => {
-  if (typeof semantic.value?.certified === 'boolean') {
-    return !semantic.value.certified;
-  }
-  const intent = props.result.intent;
-  if (intent === 'explore' || intent === 'open_sql') return true;
-  const hasAiSqlStep = steps.value.some((s) =>
-    (s.tags ?? []).some((t) => t.includes('AI 生成 SQL') || t.includes('开放探索 SQL')),
-  );
-  if (hasAiSqlStep) return true;
-  if (traceList.value.some((t) => t.strategy === 'llm')) return true;
-  return false;
-});
+const isUncertified = computed(() => isUncertifiedResult(props.result));
 
 const guardStatusInfo = computed(() => {
   const g = guardStep.value;

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch } from 'vue';
-import { init, use, type ECharts } from 'echarts/core';
+import { ref, watch } from 'vue';
+import { use } from 'echarts/core';
 import { GridComponent, TooltipComponent, MarkLineComponent, MarkAreaComponent } from 'echarts/components';
 import { LineChart } from 'echarts/charts';
 import { CanvasRenderer } from 'echarts/renderers';
 import { timeLabel } from '@/api/models';
+import { useEChart } from '@/composables/useEChart';
 import { predictionOnly, type Sample } from './forecast';
 use([LineChart, GridComponent, TooltipComponent, MarkLineComponent, MarkAreaComponent, CanvasRenderer]);
 const props = defineProps<{
@@ -15,8 +16,20 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ choose: [slot: number] }>();
 const el = ref<HTMLDivElement>();
-let chart: ECharts | undefined;
+const { setOption, getInstance } = useEChart(el, (chart) => {
+  draw();
+  if (props.compact) return;
+  chart.getZr().on('click', ({ offsetX, offsetY }) => {
+    const xy = [offsetX, offsetY];
+    if (!chart.containPixel('grid', xy)) return;
+    const index = chart.convertFromPixel({ xAxisIndex: 0 }, offsetX);
+    const point = props.points[Math.round(index)];
+    if (point) emit('choose', point.slot);
+  });
+});
+
 function draw() {
+  if (!getInstance()) return;
   const values = props.points;
   const compact = props.compact;
   const band = {
@@ -28,7 +41,7 @@ function draw() {
     lineStyle: { opacity: 0 },
     stackStrategy: 'all',
   };
-  chart?.setOption(
+  setOption(
     {
       animation: false,
       grid: compact
@@ -43,7 +56,7 @@ function draw() {
           color: '#607273',
           hideOverlap: true,
           interval: compact ? 23 : 7,
-          fontSize: compact ? 12 : 15,
+          fontSize: compact ? 12 : 14,
         },
       },
       yAxis: {
@@ -52,7 +65,7 @@ function draw() {
         splitNumber: compact ? 2 : 4,
         axisLabel: {
           color: '#607273',
-          fontSize: compact ? 12 : 14,
+          fontSize: compact ? 12 : 13,
           formatter: (v: number) => (v >= 1000 ? v / 1000 + 'k' : v),
         },
         splitLine: { lineStyle: { color: '#dce4df', type: 'dashed' } },
@@ -125,7 +138,7 @@ function draw() {
             label: {
               show: !compact,
               formatter: timeLabel(props.slot),
-              fontSize: 14,
+              fontSize: 13,
               color: 'white',
               backgroundColor: '#255d5d',
               padding: [4, 7],
@@ -140,20 +153,8 @@ function draw() {
     { notMerge: true },
   );
 }
-onMounted(() => {
-  chart = init(el.value!);
-  draw();
-  if (props.compact) return;
-  chart.getZr().on('click', ({ offsetX, offsetY }) => {
-    const xy = [offsetX, offsetY];
-    if (!chart?.containPixel('grid', xy)) return;
-    const index = chart.convertFromPixel({ xAxisIndex: 0 }, offsetX);
-    const point = props.points[Math.round(index)];
-    if (point) emit('choose', point.slot);
-  });
-});
+
 watch(() => [props.points, props.slot, props.showBaseline], draw);
-onUnmounted(() => chart?.dispose());
 </script>
 <template>
   <div

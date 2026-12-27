@@ -5,7 +5,11 @@ import { useLive } from '../realtime/useLive';
 import { liveMetrics, type Rule, type LiveAlert } from '@/api/live';
 import { format } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
+import BaseDialog from '@/components/ui/BaseDialog.vue';
+import SkeletonBlock from '@/components/ui/SkeletonBlock.vue';
+import StateView from '@/components/ui/StateView.vue';
 import LoadChart from '../realtime/LoadChart.vue';
+
 const props = defineProps<{
   stream: UnwrapNestedRefs<ReturnType<typeof useLive>>;
   live: boolean;
@@ -26,6 +30,15 @@ const state = computed(() =>
           : props.stream.source.startsWith('回放')
             ? '链路回放'
             : '运行中',
+);
+const dialogTitle = computed(() =>
+  popup.value === 'alerts'
+    ? '实时告警'
+    : popup.value === 'rules'
+      ? '告警阈值'
+      : popup.value === 'compare'
+        ? '同窗口离线对照'
+        : '',
 );
 function locate(a: LiveAlert) {
   popup.value = null;
@@ -55,91 +68,110 @@ function toggleRead() {
         实时流 <small :class="{ bad: stream.stale }">● {{ state }}</small>
       </h2>
       <div class="window-links">
-        <button @click="popup = 'compare'">同窗对照</button>
-        <button @click="showRules">阈值规则</button>
-        <button @click="popup = 'alerts'">告警 {{ format(stream.alerts.total) }} ›</button>
+        <button type="button" @click="popup = 'compare'">同窗对照</button>
+        <button type="button" @click="showRules">阈值规则</button>
+        <button type="button" @click="popup = 'alerts'">告警 {{ format(stream.alerts.total) }} ›</button>
       </div>
     </div>
-    <div v-if="stream.error" class="error">
-      {{ stream.error }} <button @click="stream.refresh">重试</button>
-    </div>
-    <div v-else class="summary">
-      <div>
-        <small>当前窗口</small
-        ><b>{{ frame ? frame.start.slice(11, 16) + '–' + frame.end.slice(11, 16) : '—' }}</b>
-      </div>
-      <div>
-        <small>负荷 / kW</small><b>{{ format(stream.data?.metrics.charge_load_kw?.value) }}</b>
-      </div>
-      <div>
-        <small>充电车辆 / 辆</small><b>{{ format(stream.data?.metrics.charging_veh_count?.value, '', 0) }}</b>
-      </div>
-      <div>
-        <small>{{ mock ? '数据截至' : '最后更新' }}</small><b>{{
-          stream.data?.connection.last_update?.slice(11, 19) || '—'
-        }}</b>
-      </div>
-    </div>
-    <div class="mini">
-      <div class="ticks"><LoadChart :points="stream.series" :active="frame?.start" @pick="stream.go" /></div>
-      <div class="events">
-        <p v-for="a in stream.alerts.items.slice(0, 3)" :key="a.alert_id">
-          <button class="event" @click="locate(a)" :title="a.message">
-            <i :class="a.level">{{ a.level.toUpperCase() }}</i>
-            <span>{{ a.grid_id ? a.district + ' · ' + a.street : a.title }}</span><b>{{
-              format(a.value, a.unit)
-            }}</b>
-          </button>
-          <button
-            v-if="a.state === 'open'"
-            class="ack"
-            :disabled="stream.mutating"
-            title="确认告警"
-            :aria-label="'确认告警 ' + a.alert_id"
-            @click="stream.ack(a.alert_id)"
-          >
-            <Icon name="check" :size="16" />
-          </button>
-        </p>
-        <small v-if="!stream.alerts.items.length">{{
-          stream.error ? '告警数据不可用' : '当前窗口暂无告警'
-        }}</small>
-      </div>
-    </div>
-    <div v-if="popup" class="shade" @click.self="popup = null" @keydown.esc="popup = null">
-      <div class="dialog" role="dialog" aria-modal="true">
-        <div class="row">
-          <h2>{{ popup === 'alerts' ? '实时告警' : popup === 'rules' ? '告警阈值' : '同窗口离线对照' }}</h2>
-          <button aria-label="关闭" @click="popup = null"><Icon name="close" /></button>
+    <StateView
+      v-if="stream.error && !stream.data"
+      state="error"
+      compact
+      :message="stream.error"
+      @retry="stream.refresh"
+    />
+    <SkeletonBlock v-else-if="stream.loading && !stream.data" variant="line" :lines="2" />
+    <template v-else>
+      <StateView
+        v-if="stream.error"
+        state="error"
+        compact
+        :message="stream.error"
+        @retry="stream.refresh"
+      />
+      <div v-else class="summary">
+        <div>
+          <small>当前窗口</small
+          ><b>{{ frame ? frame.start.slice(11, 16) + '–' + frame.end.slice(11, 16) : '—' }}</b>
         </div>
-        <small>{{ frame?.start.slice(0, 16).replace('T', ' ') }}　{{ stream.source }}</small>
-        <template v-if="popup === 'rules'">
-          <form
-            v-for="rule in stream.rules"
-            :key="rule.rule_id + rule.threshold"
-            @submit.prevent="editRule(rule, $event)"
-          >
-            <span>{{ rule.description }} · {{ rule.level.toUpperCase() }}</span>
-            <input
-              :aria-label="rule.description"
-              name="threshold"
-              type="number"
-              step="any"
-              :min="0"
-              :max="rule.unit === 'ratio' ? 100 : undefined"
-              required
-              :disabled="!rule.adjustable"
-              :value="rule.unit === 'ratio' ? +(rule.threshold * 100).toFixed(5) : rule.threshold"
-            />
-            <b>{{ rule.unit === 'ratio' ? '%' : rule.unit }}</b><button
-              :disabled="!rule.adjustable || stream.mutating"
-            >
-              {{ rule.adjustable ? '保存' : '固定' }}
+        <div>
+          <small>负荷 / kW</small><b>{{ format(stream.data?.metrics.charge_load_kw?.value) }}</b>
+        </div>
+        <div>
+          <small>充电车辆 / 辆</small
+          ><b>{{ format(stream.data?.metrics.charging_veh_count?.value, '', 0) }}</b>
+        </div>
+        <div>
+          <small>{{ mock ? '数据截至' : '最后更新' }}</small
+          ><b>{{ stream.data?.connection.last_update?.slice(11, 19) || '—' }}</b>
+        </div>
+      </div>
+      <div class="mini">
+        <div class="ticks"><LoadChart :points="stream.series" :active="frame?.start" @pick="stream.go" /></div>
+        <div class="events">
+          <p v-for="a in stream.alerts.items.slice(0, 3)" :key="a.alert_id">
+            <button type="button" class="event" @click="locate(a)" :title="a.message">
+              <i :class="a.level">{{ a.level.toUpperCase() }}</i>
+              <span>{{ a.grid_id ? a.district + ' · ' + a.street : a.title }}</span
+              ><b>{{ format(a.value, a.unit) }}</b>
             </button>
-          </form>
-          <small v-if="mock">演示规则仅在本次浏览会话内生效。</small>
-        </template>
-        <template v-else-if="popup === 'compare'">
+            <button
+              v-if="a.state === 'open'"
+              type="button"
+              class="ack"
+              :disabled="stream.mutating"
+              title="确认告警"
+              :aria-label="'确认告警 ' + a.alert_id"
+              @click="stream.ack(a.alert_id)"
+            >
+              <Icon name="check" :size="16" />
+            </button>
+          </p>
+          <StateView
+            v-if="!stream.alerts.items.length"
+            state="empty"
+            compact
+            :message="stream.error ? '告警数据不可用' : '当前窗口暂无告警'"
+          />
+        </div>
+      </div>
+    </template>
+
+    <BaseDialog :open="Boolean(popup)" :title="dialogTitle" @close="popup = null">
+      <template #subtitle>
+        <small class="dialog-subtitle">{{ frame?.start.slice(0, 16).replace('T', ' ') }}　{{ stream.source }}</small>
+      </template>
+
+      <template v-if="popup === 'rules'">
+        <SkeletonBlock v-if="!stream.rules.length && !stream.message" variant="line" :lines="3" />
+        <form
+          v-for="rule in stream.rules"
+          :key="rule.rule_id + rule.threshold"
+          class="rule-form"
+          @submit.prevent="editRule(rule, $event)"
+        >
+          <span>{{ rule.description }} · {{ rule.level.toUpperCase() }}</span>
+          <input
+            :aria-label="rule.description"
+            name="threshold"
+            type="number"
+            step="any"
+            :min="0"
+            :max="rule.unit === 'ratio' ? 100 : undefined"
+            required
+            :disabled="!rule.adjustable"
+            :value="rule.unit === 'ratio' ? +(rule.threshold * 100).toFixed(5) : rule.threshold"
+          />
+          <b>{{ rule.unit === 'ratio' ? '%' : rule.unit }}</b>
+          <button type="submit" :disabled="!rule.adjustable || stream.mutating">
+            {{ rule.adjustable ? '保存' : '固定' }}
+          </button>
+        </form>
+        <small v-if="mock">演示规则仅在本次浏览会话内生效。</small>
+      </template>
+
+      <template v-else-if="popup === 'compare'">
+        <div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -158,68 +190,85 @@ function toggleRead() {
               </tr>
             </tbody>
           </table>
-          <small v-if="mock">本地回放来自课程 CSV，暂无独立的流处理结果可对照。</small>
-        </template>
-        <template v-else>
-          <div class="row">
-            <span>{{ stream.status === 'open' ? '待处理' : '已确认' }} · {{ stream.alerts.total }} 条</span
-            ><button @click="toggleRead">切换到{{ stream.status === 'open' ? '已确认' : '待处理' }}</button>
-          </div>
-          <div class="event-list">
-            <p v-for="a in stream.alerts.items" :key="a.alert_id">
-              <button class="event" @click="locate(a)">
-                <i :class="a.level">{{ a.level.toUpperCase() }}</i>
-                <span>{{ a.grid_id ? a.district + ' · ' + a.street + '　' + a.grid_id : a.title }}</span>
-                {{ a.grid_id ? '负载率' : '' }} {{ format(a.value, a.unit) }}
-                {{ a.unit === 'ratio' ? '' : a.unit }}
-              </button>
-              <button
-                v-if="a.state === 'open'"
-                class="ack"
-                :disabled="stream.mutating"
-                @click="stream.ack(a.alert_id)"
-              >
-                确认
-              </button>
-            </p>
-            <small v-if="stream.alerts.total > stream.alerts.items.length"
-              >显示前 {{ stream.alerts.items.length }} 条</small
+        </div>
+        <StateView
+          v-if="!stream.data?.comparison?.length"
+          state="empty"
+          compact
+          message="暂无可对照指标"
+        />
+        <small v-if="mock">本地回放来自课程 CSV，暂无独立的流处理结果可对照。</small>
+      </template>
+
+      <template v-else-if="popup === 'alerts'">
+        <div class="row">
+          <span>{{ stream.status === 'open' ? '待处理' : '已确认' }} · {{ stream.alerts.total }} 条</span>
+          <button type="button" class="toggle-read" @click="toggleRead">
+            切换到{{ stream.status === 'open' ? '已确认' : '待处理' }}
+          </button>
+        </div>
+        <div v-if="stream.alerts.items.length" class="event-list">
+          <p v-for="a in stream.alerts.items" :key="a.alert_id">
+            <button type="button" class="event" @click="locate(a)">
+              <i :class="a.level">{{ a.level.toUpperCase() }}</i>
+              <span>{{ a.grid_id ? a.district + ' · ' + a.street + '　' + a.grid_id : a.title }}</span>
+              {{ a.grid_id ? '负载率' : '' }} {{ format(a.value, a.unit) }}
+              {{ a.unit === 'ratio' ? '' : a.unit }}
+            </button>
+            <button
+              v-if="a.state === 'open'"
+              type="button"
+              class="ack"
+              :disabled="stream.mutating"
+              @click="stream.ack(a.alert_id)"
             >
-          </div>
-        </template>
-        <p v-if="stream.message">{{ stream.message }}</p>
-      </div>
-    </div>
+              确认
+            </button>
+          </p>
+          <small v-if="stream.alerts.total > stream.alerts.items.length"
+            >显示前 {{ stream.alerts.items.length }} 条</small
+          >
+        </div>
+        <StateView
+          v-else
+          state="empty"
+          compact
+          :message="stream.status === 'open' ? '当前窗口暂无待处理告警' : '当前窗口暂无已确认告警'"
+        />
+      </template>
+
+      <p v-if="stream.message" class="dialog-msg" role="status">{{ stream.message }}</p>
+    </BaseDialog>
   </section>
 </template>
 <style scoped>
 .window-panel {
   display: grid;
-  grid-template-rows: 28px 50px minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   gap: 9px;
 }
 .window-links {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
-.window-links button,
-.dialog button {
+.window-links button {
   color: var(--accent);
   background: transparent;
   padding: 4px 8px;
-  font-size: 15px;
+  font-size: 14px;
 }
 .window-links button:last-child {
-  color: #a63829;
-  background: #faeae4;
+  color: var(--danger, #a63829);
+  background: var(--danger-soft, #faeae4);
 }
 .window-panel h2 small {
   color: var(--accent);
   font-size: 14px;
 }
 .window-panel h2 small.bad {
-  color: #a63829;
+  color: var(--danger, #a63829);
 }
 .stale .summary,
 .stale .mini {
@@ -228,26 +277,32 @@ function toggleRead() {
 }
 .summary {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 .summary div {
-  padding: 0 12px;
+  padding: 0 10px;
   border-left: 1px solid var(--line);
+  min-width: 0;
 }
 .summary div:first-child {
   padding-left: 0;
   border-left: 0;
 }
 .summary small {
-  font-size: 14px;
+  font-size: 13px;
+  display: block;
 }
 .summary b {
   display: block;
-  font: 600 19px/1.5 Arial;
+  font: 600 18px/1.45 var(--font-sans, system-ui, sans-serif);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mini {
   display: grid;
-  grid-template-columns: 44% 1fr;
+  grid-template-columns: 44% minmax(0, 1fr);
   gap: 10px;
   min-height: 0;
 }
@@ -269,11 +324,12 @@ function toggleRead() {
   display: flex;
   flex-direction: column;
   justify-content: space-evenly;
+  gap: 2px;
 }
 .events p,
 .event-list p,
 .event,
-.dialog form {
+.rule-form {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -291,7 +347,7 @@ function toggleRead() {
   flex: 1;
 }
 .event span,
-.dialog form span {
+.rule-form span {
   flex: 1;
   text-align: left;
   overflow: hidden;
@@ -300,94 +356,117 @@ function toggleRead() {
 }
 .event i {
   padding: 0 5px;
-  background: #f9e8e4;
-  color: #aa4032;
-  font: 600 13px/19px Arial;
+  background: var(--danger-soft, #f9e8e4);
+  color: var(--danger, #aa4032);
+  font: 600 12px/19px var(--font-sans, system-ui, sans-serif);
   border-radius: 4px;
+  flex-shrink: 0;
 }
 .event i.p1 {
-  color: #92500e;
-  background: #fbefda;
+  color: var(--warning, #92500e);
+  background: var(--warning-soft, #fbefda);
 }
 button.ack {
   color: var(--accent);
 }
-.shade {
-  position: absolute;
-  inset: 0;
-  background: #162d2f47;
-  display: grid;
-  place-items: center;
-  z-index: 20;
+.dialog-subtitle {
+  color: var(--dim);
+  font-size: 13px;
 }
-.window-panel {
-  position: static !important;
+.dialog-msg {
+  color: var(--accent);
+  font-size: 14px;
 }
-.dialog {
-  width: 685px;
-  padding: 26px;
-  display: grid;
-  gap: 20px;
-  color: #192f32;
-  border-radius: 12px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  box-shadow: 0 18px 56px #192f3226;
+.rule-form {
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.dialog input {
-  width: 140px;
-  padding: 8px;
-  color: #192f32;
-  background: #fff;
+.rule-form input {
+  width: 132px;
+  padding: 7px 9px;
+  color: var(--ink, #192f32);
+  background: #ffffff;
   border: 1px solid #bacac4;
-  border-radius: 5px;
+  border-radius: var(--radius-sm, 5px);
+  font-variant-numeric: tabular-nums;
 }
-.dialog :disabled {
+.rule-form :disabled {
   color: var(--dim);
 }
-.dialog input:disabled {
+.rule-form input:disabled {
   background: #f0f3ef;
 }
-.dialog button[type='submit']:enabled {
-  background: var(--accent);
-  color: white;
+.rule-form b {
+  width: 45px;
 }
-.dialog button[type='submit']:enabled:hover {
-  background: #086961;
+.rule-form button[type='submit']:enabled {
+  background: var(--accent);
+  color: #ffffff;
+}
+.rule-form button[type='submit']:enabled:hover {
+  background: var(--accent-hover, #086961);
+}
+.toggle-read {
+  color: var(--accent);
+  font-size: 14px;
+  padding: 4px 10px;
 }
 .window-links button:hover,
 .events button:not(:disabled):hover,
-.dialog button:not(:disabled):hover {
+.event-list button:not(:disabled):hover,
+.toggle-read:not(:disabled):hover {
   color: #075c59;
   background: #e7f2ef;
 }
-.dialog form {
-  gap: 15px;
+.table-wrap {
+  overflow-x: auto;
 }
-.dialog form b {
-  width: 45px;
+table {
+  width: 100%;
+  border-collapse: collapse;
 }
-.dialog td,
-.dialog th {
-  padding: 14px 0;
+td,
+th {
+  padding: 12px 8px;
   text-align: right;
   border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
 }
-.dialog td:first-child,
-.dialog th:first-child {
+td:first-child,
+th:first-child {
   text-align: left;
+  padding-left: 0;
 }
 .event-list {
   scrollbar-color: #b6c8c2 transparent;
   scrollbar-width: thin;
-  max-height: 540px;
+  max-height: 460px;
   overflow: auto;
 }
 .event-list p {
   border-top: 1px solid var(--line);
-  padding: 10px 0;
+  padding: 9px 0;
 }
 .event-list button {
-  font-size: 17px;
+  font-size: 15px;
+}
+@media (max-width: 767px) {
+  .summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .summary div:nth-child(odd) {
+    border-left: 0;
+    padding-left: 0;
+  }
+  .mini {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ticks {
+    min-height: 120px;
+  }
+  .rule-form input {
+    width: 100px;
+  }
 }
 </style>

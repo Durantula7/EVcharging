@@ -3,10 +3,11 @@ import { computed, ref } from 'vue';
 import type { StageStep } from '@/api/models';
 import { isVisualTurn, type TurnNode } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
+import { humanizeClockText } from '../charting/clockFormat';
+import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
 import MiniChartThumb from './MiniChartThumb.vue';
 import {
-  formatHumanClockText,
   formatStepDuration,
   getTagTone,
   normalizeStageSteps,
@@ -41,22 +42,12 @@ const normalizedSteps = computed(() => normalizeStageSteps(rawSteps.value));
 const visual = computed(() => isVisualTurn(props.turn));
 const normalized = computed(() => normalizeSpec(props.turn.result));
 
-const isUncertified = computed(() => {
-  const res = props.turn.result;
-  if (typeof res.semantic?.certified === 'boolean') {
-    return !res.semantic.certified;
-  }
-  return Boolean(
-    res.intent === 'explore' ||
-      res.intent === 'open_sql' ||
-      res.steps?.some((s) => s.tags?.some((t) => /AI 生成 SQL|开放探索 SQL/.test(t))),
-  );
-});
+const isUncertified = computed(() => isUncertifiedResult(props.turn.result));
 
 const cardTitle = computed(() => {
   const title = normalized.value.spec.title?.trim();
-  if (title) return formatHumanClockText(title);
-  return formatHumanClockText(props.turn.question);
+  if (title) return humanizeClockText(title);
+  return humanizeClockText(props.turn.question);
 });
 
 const totalElapsedMs = computed(() =>
@@ -156,18 +147,18 @@ const cardTakeaway = computed(() => {
           !META_SUB_RE.test(item.sub.trim()),
       )?.sub;
     if (qualitativeSub) {
-      return formatHumanClockText(`${primary}，${qualitativeSub}`);
+      return humanizeClockText(`${primary}，${qualitativeSub}`);
     }
     const second = hl[1];
     if (second && second.value && second.value !== '—') {
-      return formatHumanClockText(
+      return humanizeClockText(
         `${primary} · ${second.label.replace(/^全天/, '')} ${second.value}`,
       );
     }
-    return formatHumanClockText(primary);
+    return humanizeClockText(primary);
   }
 
-  const cleaned = formatHumanClockText(props.turn.result.answer || '')
+  const cleaned = humanizeClockText(props.turn.result.answer || '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
@@ -175,7 +166,7 @@ const cardTakeaway = computed(() => {
   return firstSentence || cleaned;
 });
 
-const cleanDirectAnswer = computed(() => formatHumanClockText(props.turn.result.answer || ''));
+const cleanDirectAnswer = computed(() => humanizeClockText(props.turn.result.answer || ''));
 
 function toggleSteps() {
   manualExpanded.value = !manualExpanded.value;
@@ -544,6 +535,18 @@ function onToggleFavorite() {
 .steps-expanded {
   display: grid;
   gap: 6px;
+  animation: steps-expand-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes steps-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .steps-expanded-bar {
@@ -1011,6 +1014,9 @@ function onToggleFavorite() {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .steps-expanded {
+    animation: none;
+  }
   .prompt-bubble,
   .steps-collapsed-pill,
   .capsule-toggle,

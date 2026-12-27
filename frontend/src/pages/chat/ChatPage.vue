@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { request } from '@/api/request';
 import { format, type Card, type ChatLink, type Overview } from '@/api/models';
+import { useAsyncResource } from '@/composables/useAsyncResource';
+import { useDismissible } from '@/composables/useDismissible';
 import { useChatThreadStore, type TurnNode } from '@/stores/chatThread';
 import { destination, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
+import StateView from '@/components/ui/StateView.vue';
 import type { ChartViewConfig } from './charting/transform';
 import AgentPausePanel from './components/AgentPausePanel.vue';
 import AgentTimelineTurn from './components/AgentTimelineTurn.vue';
@@ -33,8 +35,19 @@ const editor = ref<HTMLTextAreaElement>();
 const timelineScroll = ref<HTMLElement>();
 const mapOverride = ref<MapOverridePayload | null>(null);
 
-const summary = ref<Record<string, Card>>({});
-const overviewError = ref('');
+const sessionAnchorRef = ref<HTMLElement>();
+const sessionTriggerRef = ref<HTMLButtonElement>();
+const overviewAnchorRef = ref<HTMLElement>();
+const overviewTriggerRef = ref<HTMLButtonElement>();
+const promptAnchorRef = ref<HTMLElement>();
+const promptTriggerRef = ref<HTMLButtonElement>();
+const lastPopoverTrigger = ref<HTMLElement>();
+
+const drawerPanelRef = ref<HTMLElement>();
+const drawerCloseBtnRef = ref<HTMLButtonElement>();
+const favDrawerBtnRef = ref<HTMLButtonElement>();
+const mobileTabRefs = ref<Array<HTMLButtonElement | null>>([]);
+
 const stats: ReadonlyArray<readonly [string, string]> = [
   ['grid_count', '网格总数'],
   ['pile_count', '充电桩数'],
@@ -123,26 +136,63 @@ watch(
   },
 );
 
-watch(
-  turnDate,
-  async (day, _, cleanup) => {
-    let cancelled = false;
-    cleanup(() => {
-      cancelled = true;
-    });
-    summary.value = {};
-    overviewError.value = '';
-    try {
-      const { data } = await request<Overview>('/history/overview', { date: day, slot: 0 });
-      if (!cancelled) {
-        summary.value = Object.fromEntries(data.kpis.map((item) => [item.key, item]));
-      }
-    } catch {
-      if (!cancelled) overviewError.value = '全市指标暂不可用';
-    }
-  },
-  { immediate: true },
+const pageActive = ref(true);
+
+const {
+  data: overviewData,
+  pending: overviewPending,
+  error: overviewFetchError,
+  retry: retryOverview,
+} = useAsyncResource<Overview>(
+  () => ({
+    path: '/history/overview',
+    params: { date: turnDate.value, slot: 0 },
+  }),
+  { keepPrevious: false, enabled: pageActive },
 );
+
+const summary = computed<Record<string, Card>>(() => {
+  const kpis = overviewData.value?.kpis;
+  if (!kpis?.length) return {};
+  return Object.fromEntries(kpis.map((item) => [item.key, item]));
+});
+
+const overviewError = computed(() => (overviewFetchError.value ? '全市指标暂不可用' : ''));
+
+const activePopoverOpen = computed(() => activePopover.value !== null);
+const activePopoverContainer = computed(() => {
+  if (activePopover.value === 'sessions') return sessionAnchorRef.value;
+  if (activePopover.value === 'overview') return overviewAnchorRef.value;
+  if (activePopover.value === 'prompts') return promptAnchorRef.value;
+  return undefined;
+});
+
+useDismissible({
+  open: activePopoverOpen,
+  container: activePopoverContainer,
+  ignore: [sessionAnchorRef, overviewAnchorRef, promptAnchorRef],
+  onDismiss: () => {
+    activePopover.value = null;
+  },
+  restoreFocusTo: lastPopoverTrigger,
+});
+
+useDismissible({
+  open: drawerOpen,
+  container: drawerPanelRef,
+  onDismiss: () => {
+    drawerOpen.value = false;
+  },
+  restoreFocusTo: favDrawerBtnRef,
+});
+
+watch(drawerOpen, (open) => {
+  if (open) {
+    nextTick(() => {
+      drawerCloseBtnRef.value?.focus();
+    });
+  }
+});
 
 function scrollTimelineToBottom() {
   nextTick(() => {
@@ -167,7 +217,17 @@ watch(
 );
 
 function togglePopover(kind: Exclude<PopoverKind, null>) {
-  activePopover.value = activePopover.value === kind ? null : kind;
+  if (activePopover.value === kind) {
+    activePopover.value = null;
+    return;
+  }
+  lastPopoverTrigger.value =
+    kind === 'sessions'
+      ? sessionTriggerRef.value
+      : kind === 'overview'
+        ? overviewTriggerRef.value
+        : promptTriggerRef.value;
+  activePopover.value = kind;
 }
 
 function closeOverlays() {
@@ -175,24 +235,37 @@ function closeOverlays() {
   drawerOpen.value = false;
 }
 
-function handleDocumentClick(e: MouseEvent) {
-  if (!activePopover.value) return;
-  const target = e.target as HTMLElement | null;
-  if (!target) return;
-  if (target.closest('[data-popover-root]')) return;
-  activePopover.value = null;
+function setMobileTabRef(index: number, el: unknown) {
+  mobileTabRefs.value[index] = el instanceof HTMLButtonElement ? el : null;
+}
+
+function onMobileTabKeydown(index: number, e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
+    return;
+  }
+  e.preventDefault();
+  const nextIndex = e.key === 'Home' ? 0 : e.key === 'End' ? 1 : (index + 1) % 2;
+  mobileTab.value = nextIndex === 0 ? 'timeline' : 'workbench';
+  mobileTabRefs.value[nextIndex]?.focus();
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleDocumentClick);
   if (!store.mockEnabled) {
     void chatThread.hydrateFromBackend();
   }
 });
 
+onActivated(() => {
+  pageActive.value = true;
+});
+
+onDeactivated(() => {
+  pageActive.value = false;
+  closeOverlays();
+});
+
 onUnmounted(() => {
   disposed = true;
-  document.removeEventListener('click', handleDocumentClick);
 });
 
 function startOver() {
@@ -343,9 +416,10 @@ watch(
 
 <template>
   <main
+    id="main-content"
+    tabindex="-1"
     class="chat-workspace"
     aria-label="智能问数工作台"
-    @keydown.esc="closeOverlays"
   >
     <!-- 42px Translucent Apple Sub-header -->
     <header class="chat-subheader">
@@ -374,8 +448,9 @@ watch(
 
       <div class="sub-center">
         <!-- Session Switcher Popover -->
-        <div class="popover-anchor" data-popover-root>
+        <div ref="sessionAnchorRef" class="popover-anchor" data-popover-root>
           <button
+            ref="sessionTriggerRef"
             type="button"
             class="sub-pill session-trigger"
             :class="{ open: activePopover === 'sessions' }"
@@ -390,60 +465,63 @@ watch(
             <span class="caret" aria-hidden="true">▾</span>
           </button>
 
-          <section
-            v-if="activePopover === 'sessions'"
-            class="popover-panel session-popover"
-            role="dialog"
-            aria-label="历史会话列表"
-          >
-            <div class="popover-head">
-              <strong>历史会话</strong>
-              <button
-                type="button"
-                class="popover-action"
-                :disabled="!!chatThread.pending"
-                @click="startOver"
-              >
-                + 新对话
-              </button>
-            </div>
-            <div v-if="sessions.length" class="session-list">
-              <div
-                v-for="s in sessions"
-                :key="s.id"
-                class="session-row"
-                :class="{ current: s.id === chatThread.session }"
-              >
+          <Transition name="apple-pop">
+            <section
+              v-if="activePopover === 'sessions'"
+              class="popover-panel session-popover"
+              role="dialog"
+              aria-label="历史会话列表"
+            >
+              <div class="popover-head">
+                <strong>历史会话</strong>
                 <button
                   type="button"
-                  class="session-pick"
+                  class="popover-action"
                   :disabled="!!chatThread.pending"
-                  @click="onSwitchSession(s.id)"
+                  @click="startOver"
                 >
-                  <span class="session-pick-title">{{ s.title }}</span>
-                  <small class="session-pick-meta">
-                    {{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
-                  </small>
-                </button>
-                <button
-                  type="button"
-                  class="session-del"
-                  :disabled="!!chatThread.pending"
-                  aria-label="删除会话"
-                  title="删除此会话"
-                  @click.stop="onDeleteSession(s.id)"
-                >
-                  <Icon name="close" :size="13" />
+                  + 新对话
                 </button>
               </div>
-            </div>
-            <p v-else class="popover-empty">暂无历史会话记录</p>
-          </section>
+              <div v-if="sessions.length" class="session-list">
+                <div
+                  v-for="s in sessions"
+                  :key="s.id"
+                  class="session-row"
+                  :class="{ current: s.id === chatThread.session }"
+                >
+                  <button
+                    type="button"
+                    class="session-pick"
+                    :disabled="!!chatThread.pending"
+                    @click="onSwitchSession(s.id)"
+                  >
+                    <span class="session-pick-title">{{ s.title }}</span>
+                    <small class="session-pick-meta">
+                      {{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
+                    </small>
+                  </button>
+                  <button
+                    type="button"
+                    class="session-del"
+                    :disabled="!!chatThread.pending"
+                    aria-label="删除会话"
+                    title="删除此会话"
+                    @click.stop="onDeleteSession(s.id)"
+                  >
+                    <Icon name="close" :size="13" />
+                  </button>
+                </div>
+              </div>
+              <p v-else class="popover-empty">暂无历史会话记录</p>
+            </section>
+          </Transition>
         </div>
 
         <!-- Expandable Citywide Overview Pill Popover -->
-        <div class="popover-anchor" data-popover-root>
+        <div ref="overviewAnchorRef" class="popover-anchor" data-popover-root>
           <button
+            ref="overviewTriggerRef"
             type="button"
             class="sub-pill overview-trigger"
             :class="{ open: activePopover === 'overview' }"
@@ -456,28 +534,38 @@ watch(
             <span class="caret" aria-hidden="true">▾</span>
           </button>
 
-          <section
-            v-if="activePopover === 'overview'"
-            class="popover-panel overview-popover"
-            role="dialog"
-            aria-label="全市概览指标"
-          >
-            <div class="popover-head">
-              <strong>全市运行概览</strong>
-              <small>{{ overviewError || turnDate }}</small>
-            </div>
-            <dl class="overview-kpis">
-              <div v-for="[key, label] in stats" :key="key" :title="summary[key]?.formula">
-                <dt>{{ label }}</dt>
-                <dd>
-                  {{ format(summary[key]?.value, summary[key]?.unit, 0) }}
-                  <small v-if="summary[key]?.unit && summary[key].unit !== 'ratio'">
-                    {{ summary[key].unit }}
-                  </small>
-                </dd>
+          <Transition name="apple-pop">
+            <section
+              v-if="activePopover === 'overview'"
+              class="popover-panel overview-popover"
+              role="dialog"
+              aria-label="全市概览指标"
+            >
+              <div class="popover-head">
+                <strong>全市运行概览</strong>
+                <small>{{ overviewError || (overviewPending ? '加载中…' : turnDate) }}</small>
               </div>
-            </dl>
-          </section>
+              <StateView
+                v-if="overviewError"
+                state="error"
+                compact
+                :message="overviewError"
+                class="overview-state"
+                @retry="retryOverview"
+              />
+              <dl class="overview-kpis" :class="{ loading: overviewPending }">
+                <div v-for="[key, label] in stats" :key="key" :title="summary[key]?.formula">
+                  <dt>{{ label }}</dt>
+                  <dd>
+                    {{ format(summary[key]?.value, summary[key]?.unit, 0) }}
+                    <small v-if="summary[key]?.unit && summary[key].unit !== 'ratio'">
+                      {{ summary[key].unit }}
+                    </small>
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          </Transition>
         </div>
       </div>
 
@@ -496,9 +584,11 @@ watch(
         </label>
 
         <button
+          ref="favDrawerBtnRef"
           type="button"
           class="sub-btn fav-drawer-btn"
           aria-label="收藏夹"
+          :aria-expanded="drawerOpen"
           @click="drawerOpen = true; activePopover = null"
         >
           <Icon name="star" :size="13" class="sub-ic" />
@@ -511,21 +601,27 @@ watch(
     <!-- Compact Mobile Pane Switcher (< 1024px only) -->
     <div class="mobile-switcher" role="tablist" aria-label="视图切换">
       <button
+        :ref="(el) => setMobileTabRef(0, el)"
         type="button"
         role="tab"
         :class="{ active: mobileTab === 'timeline' }"
         :aria-selected="mobileTab === 'timeline'"
+        :tabindex="mobileTab === 'timeline' ? 0 : -1"
         @click="mobileTab = 'timeline'"
+        @keydown="onMobileTabKeydown(0, $event)"
       >
         对话与链路
         <small v-if="sessionTurns.length">({{ sessionTurns.length }})</small>
       </button>
       <button
+        :ref="(el) => setMobileTabRef(1, el)"
         type="button"
         role="tab"
         :class="{ active: mobileTab === 'workbench' }"
         :aria-selected="mobileTab === 'workbench'"
+        :tabindex="mobileTab === 'workbench' ? 0 : -1"
         @click="mobileTab = 'workbench'"
+        @keydown="onMobileTabKeydown(1, $event)"
       >
         图表与证据
       </button>
@@ -632,8 +728,9 @@ watch(
             />
 
             <div class="composer-foot">
-              <div class="popover-anchor" data-popover-root>
+              <div ref="promptAnchorRef" class="popover-anchor" data-popover-root>
                 <button
+                  ref="promptTriggerRef"
                   type="button"
                   class="prompt-menu-btn"
                   :class="{ open: activePopover === 'prompts' }"
@@ -647,46 +744,48 @@ watch(
                   <Icon name="new" :size="15" />
                 </button>
 
-                <section
-                  v-if="activePopover === 'prompts'"
-                  class="popover-panel prompt-popover"
-                  role="dialog"
-                  aria-label="常用问法与专题剧本"
-                >
-                  <div class="prompt-group">
-                    <h6>精选示例</h6>
-                    <button
-                      v-for="item in questions"
-                      :key="item.text"
-                      type="button"
-                      class="prompt-item"
-                      @click="askQuestion(item.text)"
-                    >
-                      <Icon :name="item.icon" :size="14" class="prompt-ic teal" />
-                      <span class="prompt-item-copy">
-                        <b>{{ item.label }}</b>
-                        <small>{{ item.text }}</small>
-                      </span>
-                    </button>
-                  </div>
+                <Transition name="apple-pop">
+                  <section
+                    v-if="activePopover === 'prompts'"
+                    class="popover-panel prompt-popover"
+                    role="dialog"
+                    aria-label="常用问法与专题剧本"
+                  >
+                    <div class="prompt-group">
+                      <h6>精选示例</h6>
+                      <button
+                        v-for="item in questions"
+                        :key="item.text"
+                        type="button"
+                        class="prompt-item"
+                        @click="askQuestion(item.text)"
+                      >
+                        <Icon :name="item.icon" :size="14" class="prompt-ic teal" />
+                        <span class="prompt-item-copy">
+                          <b>{{ item.label }}</b>
+                          <small>{{ item.text }}</small>
+                        </span>
+                      </button>
+                    </div>
 
-                  <div class="prompt-group">
-                    <h6>专题分析剧本</h6>
-                    <button
-                      v-for="pb in playbooks"
-                      :key="pb.key"
-                      type="button"
-                      class="prompt-item"
-                      @click="askQuestion(pb.text)"
-                    >
-                      <Icon :name="pb.icon" :size="14" class="prompt-ic amber" />
-                      <span class="prompt-item-copy">
-                        <b>{{ pb.label }}</b>
-                        <small>{{ pb.text }}</small>
-                      </span>
-                    </button>
-                  </div>
-                </section>
+                    <div class="prompt-group">
+                      <h6>专题分析剧本</h6>
+                      <button
+                        v-for="pb in playbooks"
+                        :key="pb.key"
+                        type="button"
+                        class="prompt-item"
+                        @click="askQuestion(pb.text)"
+                      >
+                        <Icon :name="pb.icon" :size="14" class="prompt-ic amber" />
+                        <span class="prompt-item-copy">
+                          <b>{{ pb.label }}</b>
+                          <small>{{ pb.text }}</small>
+                        </span>
+                      </button>
+                    </div>
+                  </section>
+                </Transition>
               </div>
 
               <span class="composer-hint">Enter 发送</span>
@@ -717,6 +816,8 @@ watch(
           :pending-partial="pendingPartial"
           :is-streaming="!!chatThread.pending"
           :overview="summary"
+          :overview-pending="overviewPending"
+          :overview-error="overviewError"
           :date="turnDate"
           :mode="chatThread.mode"
           :is-favorite="Boolean(visualTurn?.favorite)"
@@ -727,51 +828,61 @@ watch(
           @toggle-favorite="onToggleFavorite"
           @jump-dashboard="onJumpDashboard"
           @chart-point-select="onChartPointSelect"
+          @retry-overview="retryOverview"
         />
       </section>
     </div>
 
     <!-- Favorites Drawer -->
-    <div v-if="drawerOpen" class="drawer-overlay" @click.self="drawerOpen = false">
-      <section class="favorites-drawer" role="dialog" aria-label="收藏夹">
-        <div class="drawer-head">
-          <h2>收藏夹</h2>
-          <button
-            type="button"
-            class="drawer-close"
-            aria-label="关闭收藏夹"
-            @click="drawerOpen = false"
-          >
-            <Icon name="close" :size="15" />
-          </button>
-        </div>
-        <p v-if="!favoriteItems.length" class="drawer-empty">
-          收藏的分析结果会显示在这里，点击任意记录即可回到对应图表与证据。
-        </p>
-        <div v-else class="drawer-list">
-          <div v-for="turn in favoriteItems" :key="turn.id" class="fav-record">
+    <Transition name="drawer-slide">
+      <div v-if="drawerOpen" class="drawer-overlay" @click.self="drawerOpen = false">
+        <section
+          ref="drawerPanelRef"
+          class="favorites-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="收藏夹"
+        >
+          <div class="drawer-head">
+            <h2>收藏夹</h2>
             <button
+              ref="drawerCloseBtnRef"
               type="button"
-              class="fav-record-main"
-              :disabled="!!chatThread.pending"
-              @click="openFavoriteTurn(turn.id)"
+              class="drawer-close"
+              aria-label="关闭收藏夹"
+              @click="drawerOpen = false"
             >
-              <small>{{ turn.date }} · {{ turn.time }}</small>
-              <span>{{ turn.question }}</span>
-            </button>
-            <button
-              type="button"
-              class="fav-unstar"
-              aria-label="取消收藏"
-              title="取消收藏"
-              @click="onToggleFavorite(turn.id)"
-            >
-              <Icon name="star" :size="14" />
+              <Icon name="close" :size="15" />
             </button>
           </div>
-        </div>
-      </section>
-    </div>
+          <p v-if="!favoriteItems.length" class="drawer-empty">
+            收藏的分析结果会显示在这里，点击任意记录即可回到对应图表与证据。
+          </p>
+          <div v-else class="drawer-list">
+            <div v-for="turn in favoriteItems" :key="turn.id" class="fav-record">
+              <button
+                type="button"
+                class="fav-record-main"
+                :disabled="!!chatThread.pending"
+                @click="openFavoriteTurn(turn.id)"
+              >
+                <small>{{ turn.date }} · {{ turn.time }}</small>
+                <span>{{ turn.question }}</span>
+              </button>
+              <button
+                type="button"
+                class="fav-unstar"
+                aria-label="取消收藏"
+                title="取消收藏"
+                @click="onToggleFavorite(turn.id)"
+              >
+                <Icon name="star" :size="14" />
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </Transition>
   </main>
 </template>
 

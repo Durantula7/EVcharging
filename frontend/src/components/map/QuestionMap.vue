@@ -10,7 +10,9 @@ import {
   type Point,
   type Series,
 } from '@/api/models';
+import StateView from '@/components/ui/StateView.vue';
 import ShanghaiMap from './ShanghaiMap.vue';
+
 const props = defineProps<{ date: string; link?: Answer['link'] }>();
 const map = shallowRef<Heat | null>(null);
 const busy = ref(false),
@@ -18,6 +20,7 @@ const busy = ref(false),
   place = ref(''),
   choice = ref(''),
   source = ref('');
+
 const names: Record<string, string> = {
   energy_kwh: '日充电量',
   avg_charge_load_kw: '日均功率',
@@ -35,6 +38,7 @@ const names: Record<string, string> = {
   station_load_kw: '台区负荷',
   pv_gen_kw: '光伏出力',
 };
+
 const selected = computed(() =>
   choice.value ? map.value?.points.find((p) => p.grid_id === choice.value) : undefined,
 );
@@ -61,25 +65,67 @@ const plot = computed(() => {
     })
     .join(' ');
 });
+
+const clampSlot = (slot: number) => Math.min(96, Math.max(1, slot));
+
 function pointerSlot(e: MouseEvent) {
   const box = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
-  return Math.min(96, Math.max(1, 1 + Math.round((95 * (e.clientX - box.left)) / box.width)));
+  return clampSlot(1 + Math.round((95 * (e.clientX - box.left)) / Math.max(1, box.width)));
 }
+
+function scrubberKey(e: KeyboardEvent) {
+  const current = inspecting.value || chosenSlot.value || 1;
+  switch (e.key) {
+    case 'ArrowLeft':
+      inspecting.value = clampSlot(current - 1);
+      break;
+    case 'ArrowRight':
+      inspecting.value = clampSlot(current + 1);
+      break;
+    case 'Home':
+      inspecting.value = 1;
+      break;
+    case 'End':
+      inspecting.value = 96;
+      break;
+    case 'Enter':
+    case ' ':
+      manual.value = clampSlot(current);
+      break;
+    default:
+      return;
+  }
+  e.preventDefault();
+}
+
+function isAbort(cause: unknown): boolean {
+  if (!cause || typeof cause !== 'object') return false;
+  const err = cause as { name?: string; code?: string };
+  return err.name === 'AbortError' || err.code === 'ABORT_ERR';
+}
+
 watch([date, () => props.link], () => {
   manual.value = null;
 });
+
 watch(
   date,
   async (day, _, cleanup) => {
     let old = false;
-    cleanup(() => (old = true));
+    const controller = new AbortController();
+    cleanup(() => {
+      old = true;
+      controller.abort();
+    });
     curve.value = [];
     try {
-      const result = await request<Series>('/history/timeseries', {
-        date: day,
-        scope: 'city',
-        metric: 'charge_load_kw',
-      });
+      const result = await request<Series>(
+        '/history/timeseries',
+        { date: day, scope: 'city', metric: 'charge_load_kw' },
+        'GET',
+        undefined,
+        { signal: controller.signal },
+      );
       if (!old) curve.value = result.data.points;
     } catch {
       /* The link and point map remain usable when only the curve is unavailable. */
@@ -87,19 +133,26 @@ watch(
   },
   { immediate: true },
 );
+
 function select(p: Point) {
   choice.value = p.grid_id;
   place.value = p.district;
 }
+
 function filter(d: string) {
   choice.value = '';
   place.value = place.value === d ? '' : d;
 }
+
 watch(
   [date, () => props.link, reload, manual],
   async (_, __, cleanup) => {
     let old = false;
-    cleanup(() => (old = true));
+    const controller = new AbortController();
+    cleanup(() => {
+      old = true;
+      controller.abort();
+    });
     const link = props.link;
     const page = manual.value == null ? link?.page || 'history' : 'history',
       slot = chosenSlot.value;
@@ -126,8 +179,10 @@ watch(
                     ? 'charge_load_kw'
                     : normalizeMetric(slot, link?.metric || (slot ? 'charge_load_kw' : 'energy_kwh')),
               };
-      const result = await request<Heat>('/' + page + '/heatmap', { ...params, mode: 'grid' });
-      if (old) return;
+      const result = await request<Heat>('/' + page + '/heatmap', { ...params, mode: 'grid' }, 'GET', undefined, {
+        signal: controller.signal,
+      });
+      if (old || controller.signal.aborted) return;
       map.value = result.data;
       source.value = result.meta.placeholder
         ? '占位预测'
@@ -136,7 +191,7 @@ watch(
           : result.meta.source;
       if (selected.value) place.value = selected.value.district;
     } catch (e) {
-      if (!old) {
+      if (!old && !controller.signal.aborted && !isAbort(e)) {
         map.value = null;
         error.value = (e as Error).message;
       }
@@ -150,8 +205,8 @@ watch(
 <template>
   <section class="question-map">
     <div class="map-caption">
-      <strong>{{ place || '上海市' }} · {{ title }}</strong
-      ><span>{{ date }}　{{ timeLabel(map?.slot || 0) }}</span>
+      <strong>{{ place || '上海市' }} · {{ title }}</strong>
+      <span>{{ date }}　{{ timeLabel(map?.slot || 0) }}</span>
     </div>
     <ShanghaiMap
       :heat="map"
@@ -163,45 +218,53 @@ watch(
       @district="filter"
       @grid="select"
     />
-    <div v-if="error" class="map-notice">{{ error }}<button @click="reload++">重试</button></div>
+    <StateView v-if="error" class="map-notice" state="error" :message="error" compact @retry="reload++" />
     <div class="map-note">
       <span v-if="busy">读取地图…</span>
-      <template v-else-if="selected"
-        ><span
-          >{{ selected.street }} · {{ selected.grid_id }}　<b
-            >{{
+      <template v-else-if="selected">
+        <span>
+          {{ selected.street }} · {{ selected.grid_id }}　<b>
+            {{
               selected.value == null
                 ? selected.quality === 'undefined'
                   ? '无定义'
                   : '缺测'
                 : format(selected.value, selected.unit)
             }}
-            {{ selected.unit === 'ratio' ? '' : selected.unit }}</b
-          ></span
-        ></template
-      >
+            {{ selected.unit === 'ratio' ? '' : selected.unit }}
+          </b>
+        </span>
+      </template>
       <span v-else>{{ format(map?.points.length) }} 个网格 · {{ source }}</span>
-      <button v-if="place" @click="filter('')">显示全市</button>
+      <button v-if="place" type="button" @click="filter('')">显示全市</button>
       <span v-else title="按相邻课程网格的街道归属估算，内部细线仅作参考">点选网格 · 街道线示意</span>
     </div>
     <div class="mini-load" v-if="curve.length">
       <div>
-        <strong>全市日内负荷</strong
-        ><span>{{
+        <strong>全市日内负荷</strong>
+        <span>{{
           reading ? timeLabel(reading.slot) + ' · ' + format(reading.value) + ' kW' : '点击曲线切换时段'
         }}</span>
-        <button v-if="manual != null" @click="manual = null">回到查询时段</button>
+        <button v-if="manual != null" type="button" @click="manual = null">回到查询时段</button>
       </div>
       <svg
+        tabindex="0"
+        role="slider"
         viewBox="0 0 475 48"
         preserveAspectRatio="none"
-        aria-label="全市日内负荷时间轴"
+        aria-label="全市日内负荷时间轴，左右方向键调整时段，Enter 或空格确认"
+        :aria-valuemin="1"
+        :aria-valuemax="96"
+        :aria-valuenow="inspecting || chosenSlot || 1"
+        :aria-valuetext="reading ? timeLabel(reading.slot) + '，' + format(reading.value) + ' kW' : '未选择时段'"
         @mousemove="inspecting = pointerSlot($event)"
         @mouseleave="inspecting = 0"
+        @blur="inspecting = 0"
         @click="manual = pointerSlot($event)"
+        @keydown="scrubberKey"
       >
         <path d="M0 46H475" stroke="#cbd6d1" stroke-width="1" />
-        <path :d="plot" fill="none" stroke="#1a847e" stroke-width="1.65" vector-effect="non-scaling-stroke" />
+        <path :d="plot" fill="none" stroke="#087c78" stroke-width="1.65" vector-effect="non-scaling-stroke" />
         <line
           v-if="reading"
           :x1="(reading.slot - 1) * 5"
@@ -222,10 +285,11 @@ watch(
 .question-map {
   height: 100%;
   min-height: 0;
+  min-width: 0;
   display: grid;
   grid-template-rows: 44px minmax(0, 1fr) 40px;
   position: relative;
-  background: var(--panel);
+  background: var(--panel, #fffefa);
   overflow: hidden;
 }
 .map-caption,
@@ -235,32 +299,50 @@ watch(
   justify-content: space-between;
   padding: 0 16px;
   gap: 8px;
+  min-width: 0;
   font-size: 13px;
-  color: var(--dim);
+  color: var(--dim, #617575);
 }
 .map-caption strong {
   font-size: 15px;
-  color: #213b39;
+  color: var(--ink, #192f32);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.map-caption span,
+.map-note > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .map-caption {
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line, #d9e0db);
 }
 .map-note {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line, #d9e0db);
 }
 .map-note b,
 .map-note button {
-  color: var(--accent);
+  color: var(--accent, #087c78);
+}
+.map-note button {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm, 6px);
+  font-size: 12.5px;
 }
 .map-notice {
   position: absolute;
-  top: 44%;
-  left: 10%;
-  width: 80%;
-  background: #fffaf0;
-  color: #9e4b21;
-  font-size: 14px;
-  padding: 12px;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(86%, 360px);
+  z-index: 5;
+  box-shadow: var(--shadow-popover, 0 12px 36px rgba(25, 47, 50, 0.12));
 }
 @media (max-width: 1100px) {
   .map-note,
@@ -281,25 +363,36 @@ watch(
   grid-template-rows: 44px minmax(0, 1fr) 38px 105px;
 }
 .mini-load {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line, #d9e0db);
   padding: 9px 16px 12px;
-  color: var(--dim);
+  color: var(--dim, #617575);
   font-size: 12px;
+  min-width: 0;
 }
 .mini-load > div {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
 .mini-load strong {
-  color: #2d4746;
+  color: var(--ink-sub, #3d5250);
   font-size: 13px;
   font-weight: 500;
+  flex-shrink: 0;
+}
+.mini-load span {
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mini-load button {
   margin-left: auto;
-  padding: 1px 0;
-  color: var(--accent);
+  flex-shrink: 0;
+  padding: 2px 6px;
+  color: var(--accent, #087c78);
+  border-radius: var(--radius-sm, 6px);
 }
 .mini-load svg {
   display: block;
@@ -307,10 +400,16 @@ watch(
   height: 48px;
   cursor: crosshair;
   margin: 4px 0;
+  border-radius: 4px;
+}
+.mini-load svg:focus-visible {
+  outline: 2px solid var(--accent, #087c78);
+  outline-offset: 2px;
 }
 .times {
   justify-content: space-between;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 @media (max-width: 780px), (max-height: 660px) {
   .question-map:has(.mini-load) {

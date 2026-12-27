@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { request } from '@/api/request';
+import SkeletonBlock from '@/components/ui/SkeletonBlock.vue';
+import StateView from '@/components/ui/StateView.vue';
 import { useForecast, type Rule } from './forecast';
 
 const props = defineProps<{ issue: { date: string; slot: number } }>();
 const emit = defineEmits<{ changed: [] }>();
-const { data, error, retry } = useForecast<{ rules: Rule[] }>(() => ({
+const { data, pending, error, retry } = useForecast<{ rules: Rule[] }>(() => ({
   path: 'rules',
 }));
 const active = ref('');
@@ -47,7 +49,8 @@ async function save(rule: Rule) {
 }
 </script>
 <template>
-  <div v-if="error" class="error">规则数据不可用 · {{ error }} <button @click="retry">重试</button></div>
+  <StateView v-if="error" state="error" compact :message="'规则数据不可用 · ' + error" @retry="retry" />
+  <SkeletonBlock v-else-if="pending && !data" :lines="1" />
   <div v-else-if="!data" class="dim">读取规则中…</div>
   <div v-else class="rules">
     <form v-for="rule in data.rules" :key="rule.rule_id" @submit.prevent="save(rule)">
@@ -100,19 +103,21 @@ async function save(rule: Rule) {
 <style scoped>
 .rules {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
   position: relative;
 }
 form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
-  justify-content: center;
-  font-size: 16px;
-}
-form + form {
-  border-left: 1px solid var(--line);
+  gap: 8px 12px;
+  justify-content: space-between;
+  font-size: var(--text-sm, 13px);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-rail);
+  border: 1px solid var(--border-hairline);
 }
 label {
   display: flex;
@@ -123,23 +128,29 @@ input {
   accent-color: var(--accent);
 }
 input[type='number'] {
-  width: 83px;
+  width: 76px;
   border: 1px solid var(--line);
   border-radius: 4px;
-  padding: 4px 5px;
-  background: var(--panel);
+  padding: 4px 6px;
+  background: var(--bg-card);
 }
 button {
   color: var(--accent);
-  background: #edf5f2;
+  background: var(--accent-soft);
   font-weight: 600;
-  padding: 6px 10px;
+  padding: 5px 10px;
+  font-size: var(--text-sm, 13px);
 }
 small.error {
-  position: absolute;
-  bottom: 38px;
-  left: 0;
-  background: #ffeee8;
-  padding: 7px;
+  grid-column: 1 / -1;
+  background: var(--danger-soft);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm, 6px);
+}
+
+@media (max-width: 1023px) {
+  .rules {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

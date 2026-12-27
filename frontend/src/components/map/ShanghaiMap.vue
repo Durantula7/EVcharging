@@ -29,8 +29,12 @@ const flat = ref(true);
     />
     <div class="switches" role="group" aria-label="地图视图">
       <div>
-        <button :aria-pressed="!flat" @click="flat = false">3D</button>
-        <button :aria-pressed="flat" @click="flat = true">2D</button>
+        <button type="button" :aria-pressed="!flat" aria-label="切换至 3D 视图" @click="flat = false">
+          3D
+        </button>
+        <button type="button" :aria-pressed="flat" aria-label="切换至 2D 视图" @click="flat = true">
+          2D
+        </button>
       </div>
     </div>
   </div>
@@ -42,7 +46,7 @@ const flat = ref(true);
   isolation: isolate;
   position: relative;
   overflow: hidden;
-  background: #faf9f5;
+  background: var(--bg-surface, #faf9f5);
   container-type: inline-size;
 }
 .switches {
@@ -54,26 +58,49 @@ const flat = ref(true);
 .switches > div {
   display: flex;
   padding: 3px;
-  border-radius: 6px;
-  border: 1px solid #d7dfdb;
-  background: #fffefaea;
+  gap: 2px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--line, #d9e0db);
+  background: rgba(255, 254, 250, 0.94);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(25, 47, 50, 0.04));
 }
 .switches button {
-  font: 600 16px Arial;
-  color: #566f6d;
-  padding: 7px 12px;
+  font-family: var(--font-sans, inherit);
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-sub, #3d5250);
+  padding: 6px 12px;
+  border-radius: 4px;
+  transition:
+    background-color var(--dur-fast, 140ms) var(--ease-out),
+    color var(--dur-fast, 140ms) var(--ease-out);
+}
+.switches button:not([aria-pressed='true']):hover {
+  background: var(--accent-soft, rgba(8, 124, 120, 0.1));
+  color: var(--accent, #087c78);
 }
 .switches button[aria-pressed='true'] {
-  color: white;
-  background: var(--accent);
-  border-radius: 4px;
+  color: #ffffff;
+  background: var(--accent, #087c78);
 }
 .compact .switches {
   left: 10px;
   top: 10px;
 }
 .compact .switches button {
-  font-size: 13px;
+  font-size: 12.5px;
   padding: 5px 9px;
+}
+@container (max-width: 480px) {
+  .switches {
+    left: 10px;
+    top: 10px;
+  }
+  .switches button {
+    font-size: 12.5px;
+    padding: 5px 9px;
+  }
 }
 </style>

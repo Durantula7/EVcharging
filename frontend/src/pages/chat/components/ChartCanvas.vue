@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { init, type ECharts } from 'echarts/core';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { format, type ChartSpec, type ResultTable } from '@/api/models';
+import { useEChart } from '@/composables/useEChart';
 import { buildEChartsOption } from '../charting/echartsOption';
 import { applyViewTransform, type ChartViewConfig } from '../charting/transform';
 
@@ -30,9 +30,6 @@ const emit = defineEmits<{
 }>();
 
 const plotRef = ref<HTMLDivElement>();
-let instance: ECharts | undefined;
-let observer: ResizeObserver | undefined;
-let rafResizeId: number | null = null;
 
 const transformed = computed(() => applyViewTransform(props.table, props.spec, props.view));
 
@@ -44,19 +41,6 @@ const xLabel = computed(() => {
 function formatSeriesCell(val: number | null | undefined, unit: string): string {
   if (val === null || val === undefined) return '—';
   return format(val, unit, 2);
-}
-
-function scheduleResize() {
-  if (!instance) return;
-  if (typeof requestAnimationFrame === 'function') {
-    if (rafResizeId !== null) cancelAnimationFrame(rafResizeId);
-    rafResizeId = requestAnimationFrame(() => {
-      rafResizeId = null;
-      instance?.resize();
-    });
-    return;
-  }
-  instance.resize();
 }
 
 function handleChartClick(params: unknown) {
@@ -90,57 +74,41 @@ function handleChartClick(params: unknown) {
   }
 }
 
+const { chart, setOption, getInstance, resize } = useEChart(plotRef, (instance) => {
+  instance.on('click', handleChartClick);
+});
+
 function draw() {
-  if (!plotRef.value || transformed.value.rows.length === 0) return;
-  if (!instance) {
-    instance = init(plotRef.value);
-    instance.on('click', handleChartClick);
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => scheduleResize());
-      observer.observe(plotRef.value);
-    }
-  }
+  if (!chart.value || transformed.value.rows.length === 0) return;
   const option = buildEChartsOption({
     table: props.table,
     spec: props.spec,
     view: props.view,
     date: props.date,
   });
-  instance.setOption(option, true);
+  setOption(option, true);
 }
 
-onMounted(draw);
-
 watch(
-  [() => props.table, () => props.spec, () => props.view, () => props.date],
+  [() => props.table, () => props.spec, () => props.view, () => props.date, chart],
   draw,
-  { deep: true, flush: 'post' },
+  { immediate: true, flush: 'post' },
 );
 
 watch(
   () => props.studio,
   () => {
-    scheduleResize();
+    resize();
   },
   { flush: 'post' },
 );
 
 onUnmounted(() => {
-  if (rafResizeId !== null && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(rafResizeId);
-    rafResizeId = null;
-  }
-  observer?.disconnect();
-  observer = undefined;
-  if (instance) {
-    instance.off('click', handleChartClick);
-    instance.dispose();
-    instance = undefined;
-  }
+  chart.value?.off('click', handleChartClick);
 });
 
 defineExpose({
-  getInstance: () => instance ?? null,
+  getInstance,
 });
 </script>
 

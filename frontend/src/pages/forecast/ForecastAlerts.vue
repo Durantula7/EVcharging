@@ -2,6 +2,8 @@
 import { ref, watch } from 'vue';
 import { format, timeLabel } from '@/api/models';
 import { request } from '@/api/request';
+import SkeletonBlock from '@/components/ui/SkeletonBlock.vue';
+import StateView from '@/components/ui/StateView.vue';
 import { useForecast, type ForecastAlert } from './forecast';
 const props = defineProps<{
   date: string;
@@ -16,7 +18,12 @@ const emit = defineEmits<{ locate: [item: ForecastAlert] }>();
 const state = ref('open');
 const pending = ref('');
 const failure = ref('');
-const { data, error, retry } = useForecast<{
+const {
+  data,
+  pending: loading,
+  error,
+  retry,
+} = useForecast<{
   items: ForecastAlert[];
   total: number;
 }>(() => {
@@ -57,7 +64,7 @@ async function acknowledge(item: ForecastAlert) {
 </script>
 <template>
   <section class="panel alerts">
-    <div class="row">
+    <div class="row alerts-head">
       <h2>
         全市告警 {{ target ? timeLabel(target) : '' }}
         <small v-if="data"
@@ -66,7 +73,7 @@ async function acknowledge(item: ForecastAlert) {
           }}</small
         >
       </h2>
-      <div class="filters" v-if="!preview">
+      <div class="filters" v-if="!preview" role="group" aria-label="告警状态筛选">
         <button
           v-for="(name, key) in {
             open: '待确认',
@@ -74,6 +81,7 @@ async function acknowledge(item: ForecastAlert) {
             all: '全部',
           }"
           :key="key"
+          type="button"
           :aria-pressed="state === key"
           @click="state = key"
         >
@@ -82,12 +90,21 @@ async function acknowledge(item: ForecastAlert) {
       </div>
     </div>
     <p v-if="failure" role="alert" class="error">{{ failure }}</p>
-    <div v-if="preview" class="center-state dim">本地基线演示不提供告警处置</div>
-    <div v-else-if="error" class="center-state error">
-      告警数据不可用 · {{ error }}<button @click="retry">重试</button>
+    <StateView v-if="preview" state="empty" message="本地基线演示不提供告警处置" class="alerts-state" />
+    <StateView
+      v-else-if="error"
+      state="error"
+      :message="'告警数据不可用 · ' + error"
+      class="alerts-state"
+      @retry="retry"
+    />
+    <div v-else-if="loading && !data" class="alerts-skeleton">
+      <SkeletonBlock :lines="3" />
     </div>
-    <div v-else-if="!data || !data.items.length" class="center-state dim">
-      {{
+    <StateView
+      v-else-if="!data || !data.items.length"
+      state="empty"
+      :message="
         !data
           ? '读取告警中…'
           : state === 'open'
@@ -95,8 +112,9 @@ async function acknowledge(item: ForecastAlert) {
             : state === 'acknowledged'
               ? '当前窗口没有已确认告警'
               : '当前窗口没有告警'
-      }}
-    </div>
+      "
+      class="alerts-state"
+    />
     <div class="list" v-else>
       <div
         v-for="item in data.items"
@@ -107,6 +125,7 @@ async function acknowledge(item: ForecastAlert) {
         }"
       >
         <button
+          type="button"
           class="locate"
           :title="'定位网格 ' + item.grid_id + ' · ' + item.message"
           @click="emit('locate', item)"
@@ -115,14 +134,19 @@ async function acknowledge(item: ForecastAlert) {
             item.rule_id === 'F-OVERLOAD' ? '过载' : '排队'
           }}</strong>
           <b>{{ timeLabel(item.target_slot) }}</b>
-          <span>{{ item.district }} {{ item.street }}</span>
-          <span>{{ item.grid_id }}</span>
-          <span
+          <span class="place">{{ item.district }} {{ item.street }}</span>
+          <span class="grid-code">{{ item.grid_id }}</span>
+          <span class="metric-val"
             >{{ format(item.predicted_value, '', 2) }} &gt; {{ format(item.threshold, '', 2) }}
             {{ item.unit }}</span
           >
         </button>
-        <button v-if="item.state === 'open'" :disabled="!!pending" @click="acknowledge(item)">
+        <button
+          v-if="item.state === 'open'"
+          type="button"
+          :disabled="!!pending"
+          @click="acknowledge(item)"
+        >
           {{ pending === item.alert_id ? '提交中' : '确认' }}
         </button>
         <small v-else>已确认</small>
@@ -134,42 +158,62 @@ async function acknowledge(item: ForecastAlert) {
 .alerts {
   display: flex;
   flex-direction: column;
-  padding: 12px 22px;
-  gap: 7px;
+  padding: 16px 20px;
+  gap: 10px;
+  min-height: 0;
+  border-radius: var(--radius-md, 10px);
+}
+.alerts-head {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+h2 {
+  font-size: var(--text-lg, 18px);
 }
 h2 small {
   font-weight: 400;
+  font-size: var(--text-sm, 13px);
 }
 .filters {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 .filters button {
-  font-size: 16px;
-  padding: 6px 15px;
+  font-size: var(--text-sm, 13px);
+  padding: 5px 12px;
   color: var(--dim);
 }
 .filters button[aria-pressed='true'] {
-  background: #e2f1ed;
+  background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
 }
 .list {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   scrollbar-color: #bfcec7 transparent;
 }
-.center-state {
+.alerts-state {
   flex: 1;
+}
+.alerts-skeleton {
+  flex: 1;
+  display: grid;
+  align-content: center;
+  padding: 12px 0;
 }
 .event {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px;
+  grid-template-columns: minmax(0, 1fr) 72px;
   align-items: center;
-  border-top: 1px solid #e7ece7;
+  gap: 8px;
+  border-top: 1px solid var(--border-hairline);
   text-align: center;
 }
 .event.located {
-  background: #e7f3ee;
+  background: var(--accent-soft);
 }
 .event button {
   color: var(--accent);
@@ -178,33 +222,57 @@ h2 small {
 .event .locate {
   display: grid;
   align-items: center;
-  grid-template-columns: 72px 82px minmax(0, 1fr) 102px 198px;
+  grid-template-columns: 56px 58px minmax(0, 1fr) 82px auto;
+  gap: 8px;
   text-align: left;
-  font-size: 16px;
-  line-height: 30px;
-  color: #294448;
+  font-size: var(--text-sm, 13px);
+  line-height: 1.5;
+  color: var(--ink-sub);
   font-weight: 400;
-  padding: 6px 0;
+  padding: 8px 4px;
+  min-width: 0;
 }
 .locate span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.locate span:nth-last-child(2) {
+.locate .grid-code {
   color: var(--dim);
-  font-family: monospace;
+  font-family: var(--font-mono);
+}
+.locate .metric-val {
+  font-variant-numeric: tabular-nums;
 }
 .locate strong {
-  color: #975010;
-  background: #fcf0d9;
+  color: var(--warning);
+  background: var(--warning-soft);
   text-align: center;
-  width: 56px;
+  padding: 2px 6px;
   border-radius: 4px;
-  font-size: 15px;
+  font-size: var(--text-xs, 12px);
 }
 .locate strong.overload {
-  color: #ac3d2e;
-  background: #fde9e2;
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+@media (max-width: 1180px) {
+  .alerts {
+    max-height: 440px;
+  }
+  .event {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 4px 0;
+  }
+  .event .locate {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+  }
+  .locate .place {
+    flex: 1 1 140px;
+  }
 }
 </style>

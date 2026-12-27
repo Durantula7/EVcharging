@@ -182,6 +182,10 @@ const palette = Array.from({ length: 256 }, (_, i) => {
     (k) => channel(colors[idx], k) * (idx + 1 - t) + channel(colors[idx + 1], k) * (t - idx),
   );
 });
+let sharedWashCanvas: HTMLCanvasElement | null = null;
+let sharedWashMag: Float32Array | null = null;
+let sharedWashMass: Float32Array | null = null;
+
 function wash(c: C, o: Options, hits: Hit[], step: number) {
   const make =
     o.makeCanvas ?? (typeof document !== 'undefined' ? () => document.createElement('canvas') : null);
@@ -189,17 +193,42 @@ function wash(c: C, o: Options, hits: Hit[], step: number) {
   const ratio = 2;
   const w = Math.ceil(o.width / ratio),
     h = Math.ceil(o.height / ratio);
-  const layer = make(w, h);
-  layer.width = w;
-  layer.height = h;
+  let layer: HTMLCanvasElement;
+  if (o.makeCanvas) {
+    layer = make(w, h);
+    layer.width = w;
+    layer.height = h;
+  } else {
+    if (!sharedWashCanvas) sharedWashCanvas = make(w, h);
+    layer = sharedWashCanvas;
+    if (layer.width !== w || layer.height !== h) {
+      layer.width = w;
+      layer.height = h;
+    }
+  }
   const pen = layer.getContext('2d');
   if (!pen) return;
   const bitmap = pen.createImageData(w, h);
   // Skip the auxiliary raster on test devices without pixel buffers.
   if (!bitmap?.data) return;
   const pixels = bitmap.data;
-  const magnitude = new Float32Array(w * h),
-    mass = new Float32Array(w * h);
+  const total = w * h;
+  let magnitude: Float32Array;
+  let mass: Float32Array;
+  if (o.makeCanvas) {
+    magnitude = new Float32Array(total);
+    mass = new Float32Array(total);
+  } else {
+    if (!sharedWashMag || sharedWashMag.length !== total) {
+      sharedWashMag = new Float32Array(total);
+      sharedWashMass = new Float32Array(total);
+    } else {
+      sharedWashMag.fill(0);
+      sharedWashMass!.fill(0);
+    }
+    magnitude = sharedWashMag;
+    mass = sharedWashMass!;
+  }
   const r = Math.max(2, Math.min(7, step * 1.72));
   const range = Math.ceil(r * 2.5),
     edge = 1 / (2 * r * r);
@@ -361,9 +390,16 @@ function glass(
   rim(altitude, tint + 'b0', bright, 0.92);
   c.restore();
 }
+let cachedAtlasKey = '';
+let cachedAtlasDrawer: ((ctx: C, hit: Hit, idx: number) => void) | undefined;
+
 // Dense views reuse a high-resolution prism for each of the five material
 // colors. Slice only its body so that every cap retains the projected angle.
 function prismAtlas(o: Options, face: Pair[], radius: number, opacity: number) {
+  const cacheKey = `${Math.round(o.camera.angle * 1000)}|${Math.round(o.camera.tilt * 1000)}|${radius.toFixed(2)}|${opacity.toFixed(2)}`;
+  if (!o.makeCanvas && cachedAtlasKey === cacheKey && cachedAtlasDrawer) {
+    return cachedAtlasDrawer;
+  }
   const pad = Math.ceil(radius * 2.6 + 2);
   const segment = Math.ceil(radius + 1);
   const stride = 2 * pad;
@@ -380,7 +416,7 @@ function prismAtlas(o: Options, face: Pair[], radius: number, opacity: number) {
   for (let i = 0; i < colors.length; i++) {
     glass(ctx, { x: pad + stride * i, y: pad + body, top: pad, radius }, face, i, opacity);
   }
-  return (ctx: C, hit: Hit, idx: number) => {
+  const drawer = (ctx: C, hit: Hit, idx: number) => {
     const x = hit.x - pad,
       s = idx * stride * 2,
       h = hit.y - hit.top;
@@ -412,6 +448,11 @@ function prismAtlas(o: Options, face: Pair[], radius: number, opacity: number) {
       pad + segment,
     );
   };
+  if (!o.makeCanvas) {
+    cachedAtlasKey = cacheKey;
+    cachedAtlasDrawer = drawer;
+  }
+  return drawer;
 }
 
 // At city scale keep all centroids on the floor, elevating only actual local

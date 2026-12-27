@@ -123,6 +123,7 @@ function submitFreeText() {
   font-size: 14px;
   font-weight: 600;
   color: #192f32;
+  overflow-wrap: anywhere;
 }
 .pause-options {
   display: flex;
@@ -154,10 +155,11 @@ function submitFreeText() {
 }
 .pause-free {
   display: flex;
+  flex-wrap: wrap;
   gap: 7px;
 }
 .pause-free input {
-  flex: 1;
+  flex: 1 1 160px;
   min-width: 0;
   padding: 6px 10px;
   border-radius: 7px;
@@ -166,8 +168,9 @@ function submitFreeText() {
   font-size: 13px;
   color: #192f32;
 }
-.pause-free input:focus {
-  outline: none;
+.pause-free input:focus-visible {
+  outline: 2px solid #087c78;
+  outline-offset: 1px;
   border-color: #087c78;
 }
 .pause-submit {
@@ -198,5 +201,23 @@ function submitFreeText() {
   padding: 4px 10px;
   border-radius: 6px;
   color: #607270;
+}
+.pause-chip,
+.pause-submit,
+.default-continue,
+.cancel-pause {
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.pause-panel :is(button, input):focus-visible {
+  outline: 2px solid #087c78;
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pause-chip,
+  .pause-submit,
+  .default-continue,
+  .cancel-pause {
+    transition: none;
+  }
 }
 </style>

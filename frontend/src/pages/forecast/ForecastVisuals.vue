@@ -43,68 +43,73 @@ function caption(v: number | null) {
     @focusout="tip = undefined"
     @keydown.esc="tip = undefined"
   >
-    <div
-      v-if="view === 'bars'"
-      class="bar-plot"
-      role="group"
-      aria-label="24 小时配对平均功率柱状图，单位千瓦"
-    >
-      <div v-for="n in 5" :key="n" class="tick" :style="{ bottom: (n - 1) * 25 + '%' }">
-        <span>{{ tick(((n - 1) * chart.max) / 4) }}</span>
-      </div>
-      <button
-        v-for="(hour, i) in chart.hours"
-        :key="hour.hour"
-        :class="['pair', { fault: i >= 17 && i < 20, chosen: selectedHour === i }]"
-        :aria-label="hour.label + '，定位到该小时整点'"
-        :aria-pressed="selectedHour === i"
-        @pointerenter="show(hour.label, i)"
-        @pointerleave="tip = undefined"
-        @focus="show(hour.label, i)"
-        @click="choose(hour.slot)"
+    <div v-if="view === 'bars'" class="visuals-scroll">
+      <div
+        class="bar-plot"
+        role="group"
+        aria-label="24 小时配对平均功率柱状图，单位千瓦"
       >
-        <i
-          v-if="hour.predicted != null"
-          class="predicted"
-          :style="{ height: (hour.predicted / chart.max) * 100 + '%' }"
-        ></i>
-        <i
-          v-if="hour.actual != null"
-          class="measured"
-          :style="{ height: (hour.actual / chart.max) * 100 + '%' }"
-        ></i>
-        <span class="hour">{{ hour.hour }}</span>
-      </button>
+        <div v-for="n in 5" :key="n" class="tick" :style="{ bottom: (n - 1) * 25 + '%' }">
+          <span>{{ tick(((n - 1) * chart.max) / 4) }}</span>
+        </div>
+        <button
+          v-for="(hour, i) in chart.hours"
+          :key="hour.hour"
+          type="button"
+          :class="['pair', { fault: i >= 17 && i < 20, chosen: selectedHour === i }]"
+          :aria-label="hour.label + '，定位到该小时整点'"
+          :aria-pressed="selectedHour === i"
+          @pointerenter="show(hour.label, i)"
+          @pointerleave="tip = undefined"
+          @focus="show(hour.label, i)"
+          @click="choose(hour.slot)"
+        >
+          <i
+            v-if="hour.predicted != null"
+            class="predicted"
+            :style="{ height: (hour.predicted / chart.max) * 100 + '%' }"
+          ></i>
+          <i
+            v-if="hour.actual != null"
+            class="measured"
+            :style="{ height: (hour.actual / chart.max) * 100 + '%' }"
+          ></i>
+          <span class="hour">{{ hour.hour }}</span>
+        </button>
+      </div>
     </div>
     <template v-else>
-      <div class="timeline">
-        <span
-          v-for="hour of chart.hours"
-          :key="hour.hour"
-          :class="{ current: hour.slot <= slot && slot < hour.slot + 4 }"
-          >{{ hour.hour }} 时</span
-        >
-      </div>
-      <div class="matrix" role="group" aria-label="96 时段预测偏差热力图，列为小时，行为分钟">
-        <div v-for="(minute, row) in quarters" :key="minute" class="quarter">
-          <span class="minute">:{{ minute }}</span>
-          <button
-            v-for="(hour, h) in chart.hours"
-            :key="h"
-            :class="['cell', { unavailable: chart.cells[h * 4 + row].delta == null }]"
-            :style="{
-              backgroundColor: errorColor(chart.cells[h * 4 + row].delta, chart.scale),
-              color: Math.abs(chart.cells[h * 4 + row].delta ?? 0) > chart.scale * 0.48 ? 'white' : '#163c42',
-            }"
-            :aria-label="chart.cells[h * 4 + row].label"
-            :aria-pressed="slot === hour.slot + row"
-            @pointerenter="show(chart.cells[h * 4 + row].label, h, row)"
-            @pointerleave="tip = undefined"
-            @focus="show(chart.cells[h * 4 + row].label, h, row)"
-            @click="choose(hour.slot + row)"
+      <div class="visuals-scroll heat-scroll">
+        <div class="timeline">
+          <span
+            v-for="hour of chart.hours"
+            :key="hour.hour"
+            :class="{ current: hour.slot <= slot && slot < hour.slot + 4 }"
+            >{{ hour.hour }} 时</span
           >
-            {{ caption(chart.cells[h * 4 + row].delta) }}
-          </button>
+        </div>
+        <div class="matrix" role="group" aria-label="96 时段预测偏差热力图，列为小时，行为分钟">
+          <div v-for="(minute, row) in quarters" :key="minute" class="quarter">
+            <span class="minute">:{{ minute }}</span>
+            <button
+              v-for="(hour, h) in chart.hours"
+              :key="h"
+              type="button"
+              :class="['cell', { unavailable: chart.cells[h * 4 + row].delta == null }]"
+              :style="{
+                backgroundColor: errorColor(chart.cells[h * 4 + row].delta, chart.scale),
+                color: Math.abs(chart.cells[h * 4 + row].delta ?? 0) > chart.scale * 0.48 ? 'white' : '#163c42',
+              }"
+              :aria-label="chart.cells[h * 4 + row].label"
+              :aria-pressed="slot === hour.slot + row"
+              @pointerenter="show(chart.cells[h * 4 + row].label, h, row)"
+              @pointerleave="tip = undefined"
+              @focus="show(chart.cells[h * 4 + row].label, h, row)"
+              @click="choose(hour.slot + row)"
+            >
+              {{ caption(chart.cells[h * 4 + row].delta) }}
+            </button>
+          </div>
         </div>
       </div>
       <div class="heat-labels">
@@ -119,6 +124,7 @@ function caption(v: number | null) {
         <span class="stripe"><i class="unavailable" />无对比</span>
         <button
           v-if="chart.worst && chart.worst.delta !== 0"
+          type="button"
           class="peak"
           @click="choose(chart.worst.slot)"
           :title="'定位到 ' + timeLabel(chart.worst.slot) + ' 的最大绝对偏差'"
@@ -140,25 +146,45 @@ function caption(v: number | null) {
 
 <style scoped>
 .visuals {
-  --left: 82px;
+  --left: 68px;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
-  gap: 7px;
+  gap: 10px;
   min-height: 0;
+  min-width: 0;
+  height: 100%;
   position: relative;
-  padding-top: 10px;
-  margin-right: 6px;
+  padding-top: 6px;
 }
 .visuals.heat {
-  grid-template-rows: 34px minmax(0, 1fr) 52px;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.visuals-scroll {
+  min-width: 0;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+.heat-scroll {
+  grid-template-rows: 28px minmax(0, 1fr);
+  gap: 6px;
+}
+.heat-scroll .timeline,
+.heat-scroll .quarter,
+.heat-scroll .matrix {
+  min-width: 960px;
 }
 .timeline {
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
+  min-width: 780px;
   margin-left: var(--left);
   text-align: center;
-  font-size: 17px;
+  font-size: var(--text-sm, 13px);
   color: var(--dim);
+  align-items: center;
 }
 .current {
   font-weight: 700;
@@ -168,12 +194,14 @@ function caption(v: number | null) {
 .quarter {
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
+  min-width: 780px;
   margin-left: var(--left);
   position: relative;
 }
 .bar-plot {
-  margin-bottom: 40px;
-  margin-top: 20px;
+  min-height: 240px;
+  margin-bottom: 34px;
+  margin-top: 16px;
   grid-template-rows: minmax(0, 1fr);
   border-bottom: 1px solid #b3c6c0;
 }
@@ -182,15 +210,16 @@ function caption(v: number | null) {
   inset-inline: 0;
   border-top: 1px dashed #dfe6e0;
   pointer-events: none;
-  color: #647573;
+  color: var(--dim);
 }
 .tick span,
 .minute {
   position: absolute;
-  right: calc(100% + 11px);
+  right: calc(100% + 10px);
   top: 50%;
   transform: translateY(-50%);
-  font: 18px Arial;
+  font-size: var(--text-sm, 13px);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .pair {
@@ -204,19 +233,19 @@ function caption(v: number | null) {
   outline-offset: 2px;
 }
 .pair.fault {
-  background: #d8694d12;
+  background: rgba(198, 59, 43, 0.06);
 }
 .pair.chosen,
 .pair:hover,
 .pair.fault.chosen {
-  background: #07857714;
+  background: rgba(8, 124, 120, 0.09);
 }
 .pair.chosen {
   box-shadow: inset 0 2px var(--accent);
 }
 .pair i {
   width: 29%;
-  max-width: 22px;
+  max-width: 20px;
   border-radius: 3px 3px 0 0;
 }
 .predicted {
@@ -233,9 +262,10 @@ function caption(v: number | null) {
 }
 .hour {
   position: absolute;
-  top: calc(100% + 10px);
-  font: 18px Arial;
-  color: #506665;
+  top: calc(100% + 8px);
+  font-size: var(--text-sm, 13px);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-sub);
 }
 .fault .hour {
   color: #a6442c;
@@ -246,15 +276,18 @@ function caption(v: number | null) {
 }
 .matrix {
   display: grid;
-  grid-template-rows: repeat(4, 1fr);
+  grid-template-rows: repeat(4, minmax(38px, 1fr));
   gap: 3px;
+  min-width: 780px;
 }
 .cell {
-  font: 600 16px Arial;
+  font-size: 11px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
   margin-inline: 1.5px;
   border-radius: 3px;
-  padding: 0;
+  padding: 0 1px;
   min-height: 0;
 }
 .cell[aria-pressed='true'],
@@ -277,20 +310,22 @@ function caption(v: number | null) {
   align-items: center;
 }
 .heat-labels {
-  gap: 22px;
-  font-size: 18px;
-  color: #506563;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: var(--text-sm, 13px);
+  color: var(--ink-sub);
+  padding-top: 4px;
 }
 .heat-labels strong {
   font-weight: 600;
-  color: #2a4543;
+  color: var(--ink);
 }
 .ramp,
 .stripe {
   gap: 7px;
 }
 .ramp i {
-  width: 120px;
+  width: 110px;
   height: 10px;
   border-radius: 3px;
   background: linear-gradient(90deg, #3066a6, #edf1ec, #c24b26);
@@ -302,36 +337,48 @@ function caption(v: number | null) {
 }
 .peak {
   margin-left: auto;
-  color: #315d59;
-  background: #edf4f0;
-  padding: 4px 9px;
-  font-size: 18px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 5px 10px;
+  font-size: var(--text-sm, 13px);
   white-space: pre;
   gap: 5px;
 }
 .peak b {
-  font-family: Arial;
+  font-variant-numeric: tabular-nums;
 }
 .hint {
   position: absolute;
   z-index: 5;
   left: calc(var(--left) + 8px);
-  bottom: 132px;
-  padding: 10px 15px;
-  border-radius: 6px;
-  box-shadow: 0 3px 12px #102e3526;
+  bottom: 112px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm, 6px);
+  box-shadow: var(--shadow-popover);
   pointer-events: none;
   background: #173839f2;
   color: white;
-  font-size: 16px;
+  font-size: var(--text-sm, 13px);
   white-space: nowrap;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .hint.upper {
   bottom: auto;
-  top: 9px;
+  top: 8px;
 }
 .hint:not(.right) {
   left: auto;
   right: 6px;
+}
+
+@media (max-width: 767px) {
+  .visuals {
+    --left: 50px;
+  }
+  .peak {
+    margin-left: 0;
+  }
 }
 </style>

@@ -1,0 +1,719 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { createApp, defineComponent, h, nextTick, ref, type Component } from 'vue';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { readFileSync } from 'node:fs';
+import { request } from '@/api/request';
+import { useAsyncResource } from '@/composables/useAsyncResource';
+import { useDismissible } from '@/composables/useDismissible';
+import { clearMapAssetsCache, loadMapAssets } from '@/components/map/mapAssets';
+import StateView from '@/components/ui/StateView.vue';
+import BaseDialog from '@/components/ui/BaseDialog.vue';
+import SegmentedControl, { type SegmentOption } from '@/components/ui/SegmentedControl.vue';
+import { computeKpiHighlights, isUncertifiedResult } from '@/pages/chat/charting/highlights';
+import { humanizeClockText } from '@/pages/chat/charting/clockFormat';
+import LoadChart from '@/pages/realtime/LoadChart.vue';
+import { useLive } from '@/pages/realtime/useLive';
+import QuestionMap from '@/components/map/QuestionMap.vue';
+import type { ChartSpec, ChatTurnData, ResultTable } from '@/api/models';
+import type { Reading } from '@/api/live';
+
+const mockRequest = vi.fn();
+
+vi.mock('@/api/request', () => ({
+  request: (...args: unknown[]) => mockRequest(...args),
+}));
+
+function makeEnvelope<T>(data: T, slot = 73) {
+  return {
+    meta: {
+      request_id: 'req-test',
+      status: 'ok' as const,
+      source: 'test',
+      mode: 'mock' as const,
+      data_time: '2026-09-07T18:00:00+08:00',
+      generated_at: '2026-09-07T18:00:05+08:00',
+      stale: false,
+      placeholder: false,
+    },
+    data: slot ? data : data,
+  };
+}
+
+function mountComp(component: Component, props: Record<string, unknown> = {}, extraPlugins: unknown[] = []) {
+  const root = document.createElement('div');
+  document.body.appendChild(root);
+  const app = createApp(component, props);
+  for (const plugin of extraPlugins) {
+    app.use(plugin as never);
+  }
+  app.mount(root);
+  return {
+    root,
+    app,
+    unmount() {
+      app.unmount();
+      root.remove();
+    },
+  };
+}
+
+function stubCanvasForMap() {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    const gradient = { addColorStop: () => {} };
+    return new Proxy(
+      {
+        canvas: this,
+        createLinearGradient: () => gradient,
+        createRadialGradient: () => gradient,
+        measureText: (v: string) => ({ width: String(v).length * 8 }),
+      },
+      { get: (target, key) => (target as Record<string | symbol, unknown>)[key] ?? (() => {}) },
+    ) as unknown as RenderingContext;
+  });
+}
+
+afterEach(() => {
+  mockRequest.mockReset();
+  clearMapAssetsCache();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  document.body.innerHTML = '';
+  localStorage.clear();
+});
+
+describe('useAsyncResource', () => {
+  it('aborts in-flight request on source change and unmount, and suppresses AbortError', async () => {
+    const signals: AbortSignal[] = [];
+    let resolveFirst!: (val: unknown) => void;
+    let rejectSecond!: (err: unknown) => void;
+
+    mockRequest
+      .mockImplementationOnce((_path: string, _params: unknown, _m: unknown, _b: unknown, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      })
+      .mockImplementationOnce((_path: string, _params: unknown, _m: unknown, _b: unknown, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return new Promise((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      })
+      .mockImplementationOnce((_path: string, _params: unknown, _m: unknown, _b: unknown, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return new Promise(() => {});
+      });
+
+    const slot = ref(1);
+    let state!: ReturnType<typeof useAsyncResource<{ value: number }>>;
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          state = useAsyncResource<{ value: number }>(() => ({
+            path: '/history/overview',
+            params: { slot: slot.value },
+          }));
+          return () => h('div');
+        },
+      }),
+    );
+
+    await nextTick();
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+
+    // Changing reactive source aborts first controller and ignores stale resolution
+    slot.value = 2;
+    await nextTick();
+    expect(signals).toHaveLength(2);
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+
+    resolveFirst(makeEnvelope({ value: 111 }));
+    await nextTick();
+    expect(state.data.value).toBeNull();
+
+    // AbortError must not populate error ref
+    rejectSecond(new DOMException('The operation was aborted.', 'AbortError'));
+    await Promise.resolve();
+    await nextTick();
+    expect(state.error.value).toBe('');
+
+    // Third request aborted on unmount
+    slot.value = 3;
+    await nextTick();
+    expect(signals).toHaveLength(3);
+    expect(signals[2].aborted).toBe(false);
+
+    mounted.unmount();
+    expect(signals[2].aborted).toBe(true);
+  });
+
+  it('calls request with exact 2 args when passSignal is false', async () => {
+    mockRequest.mockResolvedValue(makeEnvelope({ ok: true }));
+    let state!: ReturnType<typeof useAsyncResource<{ ok: boolean }>>;
+
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          state = useAsyncResource<{ ok: boolean }>(
+            () => ({ path: '/forecast/overview', params: { date: '2026-09-07' } }),
+            { passSignal: false },
+          );
+          return () => h('div');
+        },
+      }),
+    );
+
+    await vi.waitFor(() => expect(state.data.value).toEqual({ ok: true }));
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+    expect(mockRequest).toHaveBeenCalledWith('/forecast/overview', { date: '2026-09-07' });
+    mounted.unmount();
+  });
+});
+
+describe('useDismissible', () => {
+  it('dismisses on Escape and outside click, ignores internal/ignored targets, and restores focus', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = '触发按钮';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const outside = document.createElement('div');
+    document.body.appendChild(outside);
+
+    const open = ref(false);
+    const onDismiss = vi.fn(() => {
+      open.value = false;
+    });
+
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          const panelRef = ref<HTMLElement>();
+          const ignoreRef = ref<HTMLElement>();
+          const restoreRef = ref<HTMLElement>(trigger);
+          useDismissible({
+            open,
+            container: panelRef,
+            ignore: [ignoreRef],
+            restoreFocusTo: restoreRef,
+            onDismiss,
+          });
+          return () =>
+            h('div', [
+              h('button', { ref: ignoreRef, type: 'button', class: 'ignored' }, '忽略区域'),
+              open.value
+                ? h('div', { ref: panelRef, class: 'popover' }, [
+                    h('button', { type: 'button', class: 'inside-btn' }, '内部按钮'),
+                  ])
+                : null,
+            ]);
+        },
+      }),
+    );
+
+    open.value = true;
+    await nextTick();
+    mounted.root.querySelector<HTMLButtonElement>('.inside-btn')?.focus();
+
+    // Clicking inside panel or ignored element does not dismiss
+    mounted.root.querySelector<HTMLButtonElement>('.inside-btn')?.click();
+    mounted.root.querySelector<HTMLButtonElement>('.ignored')?.click();
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // Escape closes and restores focus to trigger
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(trigger);
+
+    // Re-open and test outside click dismissal
+    open.value = true;
+    await nextTick();
+    outside.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    await nextTick();
+    expect(onDismiss).toHaveBeenCalledTimes(2);
+
+    mounted.unmount();
+  });
+});
+
+describe('mapAssets singleton cache', () => {
+  it('reuses cached GeoJSON assets across repeated calls and evicts cache on failure for retry', async () => {
+    const geoPayload = {
+      features: [
+        {
+          properties: { name: '黄浦区', centroid: [121.48, 31.23] },
+          geometry: { coordinates: [[[[121.47, 31.22], [121.49, 31.22], [121.49, 31.24]]]] },
+        },
+      ],
+    };
+    const streetPayload = [[[121.47, 31.22], [121.49, 31.24]]];
+
+    const fetchMock = vi
+      .fn()
+      // First attempt fails on shanghai.json
+      .mockResolvedValueOnce(new Response('fail', { status: 500 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(streetPayload), { status: 200 }))
+      // Retry succeeds
+      .mockResolvedValueOnce(new Response(JSON.stringify(geoPayload), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(streetPayload), { status: 200 }));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(loadMapAssets()).rejects.toThrow('HTTP 500');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const [first, second] = await Promise.all([loadMapAssets(), loadMapAssets()]);
+    expect(first).toBe(second);
+    expect(first.areas).toHaveLength(1);
+    expect(first.areas[0].name).toBe('黄浦区');
+    expect(first.streets).toEqual(streetPayload);
+    // Only 2 more fetches (total 4), proving concurrent/subsequent calls shared singleton cache
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    const third = await loadMapAssets();
+    expect(third).toBe(first);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('UI primitives: StateView, BaseDialog, SegmentedControl', () => {
+  it('StateView renders loading, empty, and error states with ARIA roles and retry emission', async () => {
+    const state = ref<'loading' | 'empty' | 'error'>('loading');
+    const message = ref('自定义加载中');
+    const onRetry = vi.fn();
+
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          return () =>
+            h(
+              StateView,
+              { state: state.value, message: message.value, retryLabel: '重新拉取', onRetry },
+              { action: () => h('button', { type: 'button', class: 'empty-act' }, '重置筛选') },
+            );
+        },
+      }),
+    );
+
+    const statusEl = mounted.root.querySelector('.state-view');
+    expect(statusEl?.getAttribute('role')).toBe('status');
+    expect(statusEl?.getAttribute('aria-live')).toBe('polite');
+    expect(mounted.root.textContent).toContain('自定义加载中');
+
+    state.value = 'empty';
+    message.value = '暂无排行记录';
+    await nextTick();
+    expect(mounted.root.querySelector('.state-view')?.getAttribute('role')).toBe('status');
+    expect(mounted.root.querySelector('.empty-act')?.textContent).toBe('重置筛选');
+
+    state.value = 'error';
+    message.value = '网络超时';
+    await nextTick();
+    const alertEl = mounted.root.querySelector('.state-view');
+    expect(alertEl?.getAttribute('role')).toBe('alert');
+    const retryBtn = mounted.root.querySelector<HTMLButtonElement>('.state-retry');
+    expect(retryBtn?.textContent?.trim()).toBe('重新拉取');
+    retryBtn?.click();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    mounted.unmount();
+  });
+
+  it('BaseDialog exposes dialog ARIA attributes, manages focus, and closes via Escape, backdrop, or close button', async () => {
+    const launcher = document.createElement('button');
+    launcher.textContent = '打开弹窗';
+    document.body.appendChild(launcher);
+    launcher.focus();
+
+    const open = ref(false);
+    const onClose = vi.fn(() => {
+      open.value = false;
+    });
+
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          return () =>
+            h(
+              BaseDialog,
+              { open: open.value, title: '规则阈值设置', onClose },
+              { default: () => h('input', { type: 'number', class: 'dialog-input', value: '85' }) },
+            );
+        },
+      }),
+    );
+
+    open.value = true;
+    await nextTick();
+    await nextTick();
+
+    const shade = mounted.root.querySelector<HTMLElement>('.shade');
+    const dialog = mounted.root.querySelector<HTMLElement>('.dialog');
+    const closeBtn = mounted.root.querySelector<HTMLButtonElement>('.dialog button[aria-label="关闭"]');
+    const input = mounted.root.querySelector<HTMLInputElement>('.dialog-input');
+
+    expect(shade).not.toBeNull();
+    expect(dialog?.getAttribute('role')).toBe('dialog');
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    const headingId = dialog?.getAttribute('aria-labelledby');
+    expect(headingId).toBeTruthy();
+    expect(document.getElementById(headingId!)?.textContent).toBe('规则阈值设置');
+    expect(closeBtn).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+
+    // Clicking inside dialog does NOT close
+    dialog?.click();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Backdrop click closes & restores focus
+    shade?.click();
+    await nextTick();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(launcher);
+
+    // Re-open and close via Escape
+    open.value = true;
+    await nextTick();
+    await nextTick();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(launcher);
+
+    // Re-open and close via close button
+    open.value = true;
+    await nextTick();
+    await nextTick();
+    mounted.root.querySelector<HTMLButtonElement>('.dialog button[aria-label="关闭"]')?.click();
+    await nextTick();
+    expect(onClose).toHaveBeenCalledTimes(3);
+
+    mounted.unmount();
+  });
+
+  it('SegmentedControl navigates enabled options via ArrowRight, ArrowLeft, Home, and End', async () => {
+    const options: SegmentOption<'a' | 'b' | 'c' | 'd'>[] = [
+      { value: 'a', label: '选项 A' },
+      { value: 'b', label: '禁用 B', disabled: true },
+      { value: 'c', label: '选项 C' },
+      { value: 'd', label: '选项 D' },
+    ];
+    const current = ref<'a' | 'b' | 'c' | 'd'>('a');
+
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          return () =>
+            h(SegmentedControl<'a' | 'b' | 'c' | 'd'>, {
+              modelValue: current.value,
+              options,
+              role: 'tablist',
+              ariaLabel: '视图切换',
+              'onUpdate:modelValue': (v: 'a' | 'b' | 'c' | 'd') => {
+                current.value = v;
+              },
+            });
+        },
+      }),
+    );
+
+    const tabs = Array.from(mounted.root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs).toHaveLength(4);
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+
+    // ArrowRight skips disabled option B -> selects C
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await nextTick();
+    expect(current.value).toBe('c');
+    expect(document.activeElement).toBe(tabs[2]);
+    expect(tabs[2].getAttribute('aria-selected')).toBe('true');
+
+    // End -> selects D
+    tabs[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await nextTick();
+    expect(current.value).toBe('d');
+    expect(document.activeElement).toBe(tabs[3]);
+
+    // ArrowRight wraps around -> selects A
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await nextTick();
+    expect(current.value).toBe('a');
+    expect(document.activeElement).toBe(tabs[0]);
+
+    // ArrowLeft wraps backward -> selects D
+    tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    await nextTick();
+    expect(current.value).toBe('d');
+
+    // Home -> selects A
+    tabs[3].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    await nextTick();
+    expect(current.value).toBe('a');
+
+    mounted.unmount();
+  });
+});
+
+describe('chat charting helpers: highlights & clockFormat', () => {
+  it.each([
+    ['slot 72', '17:45'],
+    ['第 72 个时段负荷较高', '17:45负荷较高'],
+    ['晚高峰 slot 69-80 负荷突出', '晚高峰 17:00–20:00 负荷突出'],
+    ['17:45（slot 72）与 17:45 (17:45) 均达峰值', '17:45与 17:45 均达峰值'],
+    ['全天 96 时段覆盖率正常，时段 1 负荷较低', '全天 96 时段覆盖率正常，00:00 负荷较低'],
+  ])('humanizeClockText("%s") -> "%s"', (input, expected) => {
+    expect(humanizeClockText(input)).toBe(expected);
+  });
+
+  it('isUncertifiedResult detects certified flags, explore/open_sql intents, AI SQL tags, and LLM trace', () => {
+    const base: ChatTurnData = {
+      turn_id: 't1',
+      session_id: 's1',
+      status: 'answered',
+      mode: 'strict',
+      answer: 'ok',
+    };
+    expect(isUncertifiedResult(null)).toBe(false);
+    expect(isUncertifiedResult({ ...base, semantic: { metrics: [], certified: true } })).toBe(false);
+    expect(isUncertifiedResult({ ...base, semantic: { metrics: [], certified: false } })).toBe(true);
+    expect(isUncertifiedResult({ ...base, intent: 'explore' })).toBe(true);
+    expect(isUncertifiedResult({ ...base, intent: 'open_sql' })).toBe(true);
+    expect(isUncertifiedResult({ ...base, steps: [{ stage: 'query', status: 'ok', tags: ['AI 生成 SQL'] }] })).toBe(
+      true,
+    );
+    expect(isUncertifiedResult({ ...base, trace: [{ strategy: 'llm', summary: 'sql' }] })).toBe(true);
+  });
+
+  it('computeKpiHighlights supports backend priority, multi-series time-series fallback, and categorical fallback', () => {
+    const baseTurn: ChatTurnData = {
+      turn_id: 't1',
+      session_id: 's1',
+      status: 'answered',
+      mode: 'strict',
+      answer: 'ok',
+    };
+
+    // 1. Time-series multi-series table isolates primary/actual series
+    const tsTable: ResultTable = {
+      row_count: 4,
+      columns: [
+        { key: 'slot', label: '时段', role: 'time' },
+        { key: 'series', label: '系列', role: 'dimension' },
+        { key: 'charge_load_kw', label: '充电负荷', unit: 'kW', role: 'measure' },
+      ],
+      rows: [
+        { slot: 1, series: '实际负荷', charge_load_kw: 100 },
+        { slot: 73, series: '实际负荷', charge_load_kw: 300 },
+        { slot: 1, series: '均值基线', charge_load_kw: 900 },
+        { slot: 73, series: '均值基线', charge_load_kw: 900 },
+      ],
+    };
+    const tsSpec: ChartSpec = { mark: 'line', encoding: { x: 'slot', y: 'charge_load_kw', color: 'series' } };
+    const tsKpis = computeKpiHighlights({ result: baseTurn, table: tsTable, spec: tsSpec });
+    expect(tsKpis.map((k) => k.label)).toEqual(['全天峰值', '全天均值', '峰均比']);
+    expect(tsKpis[0]).toEqual({ label: '全天峰值', value: '300 kW', sub: '18:00' });
+    expect(tsKpis[1].value).toBe('200 kW');
+    expect(tsKpis[2]).toEqual({ label: '峰均比', value: '1.5×', sub: '波峰较明显' });
+
+    // 2. Categorical additive ranking computes top-3 share
+    const rankTable: ResultTable = {
+      row_count: 4,
+      columns: [
+        { key: 'district', label: '区县', role: 'dimension' },
+        { key: 'energy_kwh', label: '日充电量', unit: 'kWh', role: 'measure' },
+      ],
+      rows: [
+        { district: '浦东新区', energy_kwh: 400 },
+        { district: '嘉定区', energy_kwh: 300 },
+        { district: '闵行区', energy_kwh: 200 },
+        { district: '黄浦区', energy_kwh: 100 },
+      ],
+    };
+    const rankSpec: ChartSpec = { mark: 'bar_horizontal', encoding: { x: 'district', y: 'energy_kwh' } };
+    const rankKpis = computeKpiHighlights({ result: baseTurn, table: rankTable, spec: rankSpec });
+    expect(rankKpis).toEqual([
+      { label: '榜首对象', value: '400 kWh', sub: '浦东新区' },
+      { label: '前 3 占比', value: '90.0%', sub: '共 4 项' },
+      { label: '样本均值', value: '250 kWh', sub: '共 4 项' },
+    ]);
+
+    // 3. Backend highlights take priority
+    const withBackend = computeKpiHighlights({
+      result: { ...baseTurn, highlights: [{ label: '服务端指标', value: '99.9%', sub: '实测' }] },
+      table: rankTable,
+      spec: rankSpec,
+    });
+    expect(withBackend).toEqual([{ label: '服务端指标', value: '99.9%', sub: '实测' }]);
+  });
+});
+
+describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () => {
+  it('LoadChart emits pick on Enter and Space on .ticks/svg rect elements and shows empty StateView when empty', async () => {
+    const points: Reading[] = [
+      { slot: 71, start: '2026-09-07T17:30:00+08:00', value: 120000, quality: 'ok' },
+      { slot: 72, start: '2026-09-07T17:45:00+08:00', value: 150000, quality: 'ok' },
+      { slot: 73, start: '2026-09-07T18:00:00+08:00', value: 174246, quality: 'ok' },
+    ];
+    const picked: Reading[] = [];
+    const showEmpty = ref(false);
+
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          return () =>
+            h(LoadChart, {
+              points: showEmpty.value ? [] : points,
+              active: points[2].start,
+              onPick: (p: Reading) => picked.push(p),
+            });
+        },
+      }),
+    );
+
+    const rects = Array.from(mounted.root.querySelectorAll<SVGRectElement>('svg rect'));
+    expect(rects).toHaveLength(3);
+    expect(rects[0].getAttribute('tabindex')).toBe('0');
+    expect(rects[0].getAttribute('role')).toBe('button');
+
+    rects[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    rects[1].dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    expect(picked).toHaveLength(2);
+    expect(picked[0]).toMatchObject(points[0]);
+    expect(picked[1]).toMatchObject(points[1]);
+
+    showEmpty.value = true;
+    await nextTick();
+    expect(mounted.root.querySelector('.state-empty')?.textContent).toContain('等待窗口数据');
+
+    mounted.unmount();
+  });
+
+  it('QuestionMap mini-load slider handles ArrowRight, End, Home, and Enter keyboard controls', async () => {
+    stubCanvasForMap();
+    const shanghaiGeo = readFileSync('public/assets/shanghai.json', 'utf8');
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (String(url).includes('shanghai.json')) return new Response(shanghaiGeo, { status: 200 });
+      return new Response('[]', { status: 200 });
+    });
+
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path === '/history/timeseries') {
+        return makeEnvelope({
+          points: Array.from({ length: 96 }, (_, idx) => ({
+            slot: idx + 1,
+            value: 10000 + idx * 100,
+          })),
+        });
+      }
+      return makeEnvelope({
+        points: [],
+        color_domain: { max: 200 },
+        unit: 'kW',
+        metric: 'charge_load_kw',
+        mode: 'grid',
+        slot: 73,
+      });
+    });
+
+    const mounted = mountComp(QuestionMap, {
+      date: '2026-09-07',
+      link: { page: 'history', date: '2026-09-07', slot: 73, metric: 'charge_load_kw' },
+    });
+
+    await vi.waitFor(() => expect(mounted.root.querySelector('.mini-load svg[role="slider"]')).not.toBeNull());
+    const slider = mounted.root.querySelector<SVGSVGElement>('.mini-load svg[role="slider"]')!;
+    expect(slider.getAttribute('aria-valuenow')).toBe('73');
+
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await nextTick();
+    expect(slider.getAttribute('aria-valuenow')).toBe('74');
+
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await nextTick();
+    expect(slider.getAttribute('aria-valuenow')).toBe('96');
+
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    await nextTick();
+    expect(slider.getAttribute('aria-valuenow')).toBe('1');
+
+    const callsBeforeEnter = mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap').length;
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => {
+      const heatmapCalls = mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap');
+      expect(heatmapCalls.length).toBe(callsBeforeEnter + 1);
+      expect(heatmapCalls.at(-1)?.[1]).toMatchObject({ slot: 1 });
+    });
+
+    mounted.unmount();
+  });
+
+  it('useLive URL sync does not double-trigger duplicate refresh() calls', async () => {
+    setActivePinia(createPinia());
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/realtime', component: { template: '<div />' } }],
+    });
+    await router.push('/realtime?metric=charge_load_kw&slot=73');
+    await router.isReady();
+
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path === '/realtime/overview') {
+        return makeEnvelope({
+          date: '2026-09-07',
+          window: { slot: 73, start: '2026-09-07T18:00:00+08:00', end: '2026-09-07T18:15:00+08:00' },
+          connection: { state: 'ok', last_tick: null },
+          kpis: [],
+          alarms_summary: { open_count: 0, critical_count: 0 },
+        });
+      }
+      if (path === '/realtime/heatmap') {
+        return makeEnvelope({ points: [], color_domain: { max: 100 }, unit: 'kW', metric: 'charge_load_kw', mode: 'grid', slot: 73 });
+      }
+      if (path === '/realtime/timeseries') {
+        return makeEnvelope({ points: [] });
+      }
+      return makeEnvelope({ items: [], total: 0 });
+    });
+
+    let live!: ReturnType<typeof useLive>;
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          live = useLive(false);
+          return () => h('div');
+        },
+      }),
+      {},
+      [createPinia(), router],
+    );
+
+    const overviewCount = () => mockRequest.mock.calls.filter((c) => c[0] === '/realtime/overview').length;
+    await vi.waitFor(() => expect(overviewCount()).toBe(1));
+    await nextTick();
+    await Promise.resolve();
+    expect(overviewCount()).toBe(1);
+
+    // Changing URL query (including metric & focus) syncs state without firing a duplicate second refresh
+    await router.push('/realtime?metric=load_ratio&focus=%E6%B5%A6%E4%B8%9C%E6%96%B0%E5%8C%BA&slot=73');
+    await vi.waitFor(() => expect(overviewCount()).toBe(2));
+    await nextTick();
+    await Promise.resolve();
+    expect(live.metric.value).toBe('load_ratio');
+    expect(overviewCount()).toBe(2);
+
+    // Subsequent explicit metric change triggers exactly one refresh
+    live.metric.value = 'charging_veh_count';
+    await vi.waitFor(() => expect(overviewCount()).toBe(3));
+
+    mounted.unmount();
+  });
+});

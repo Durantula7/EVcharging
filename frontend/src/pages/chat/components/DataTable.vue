@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { format, timeLabel, type ChartSpec, type ResultTable, type TableColumn } from '@/api/models';
+import StateView from '@/components/ui/StateView.vue';
 import { isRatioUnit } from '../charting/compat';
 import { applyViewTransform, type ChartViewConfig } from '../charting/transform';
 
@@ -78,7 +79,7 @@ function headerUnit(col: TableColumn): string {
         </tbody>
       </table>
     </div>
-    <p v-else class="empty-table">暂无可展示的数据行</p>
+    <StateView v-else state="empty" message="暂无可展示的数据行" compact />
     <p v-if="table.truncated || transformed.truncatedToOther" class="table-note">
       {{
         transformed.truncatedToOther

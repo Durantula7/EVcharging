@@ -34,6 +34,13 @@ export interface ApiErrorEnvelope {
   error: ApiErrorDetail;
 }
 
+export type ApiRequestOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export type ApiPostOptions = ApiRequestOptions;
+
 export const API_V1_BASE = '/api/v1';
 
 export function buildApiPath(path: string): string {
@@ -52,9 +59,37 @@ export async function parseErrorMessage(resp: Response, fullPath: string): Promi
   return `HTTP ${resp.status} for ${fullPath}`;
 }
 
+function toAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function createAbortHandle(timeoutMs: number, externalSignal?: AbortSignal) {
+  if (externalSignal?.aborted) {
+    throw toAbortError(externalSignal.reason);
+  }
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 export async function apiGet<T>(
   path: string,
   params?: Record<string, string | number | undefined | null>,
+  options?: ApiRequestOptions,
 ): Promise<ApiEnvelope<T>> {
   const fullPath = buildApiPath(path);
   const url = new URL(fullPath, window.location.origin);
@@ -65,17 +100,17 @@ export async function apiGet<T>(
       }
     }
   }
-  const resp = await fetch(url.toString(), { method: 'GET', signal: AbortSignal.timeout(15000) });
-  if (!resp.ok) {
-    throw new Error(await parseErrorMessage(resp, fullPath));
+  const handle = createAbortHandle(options?.timeoutMs ?? 15000, options?.signal);
+  try {
+    const resp = await fetch(url.toString(), { method: 'GET', signal: handle.signal });
+    if (!resp.ok) {
+      throw new Error(await parseErrorMessage(resp, fullPath));
+    }
+    return (await resp.json()) as ApiEnvelope<T>;
+  } finally {
+    handle.cleanup();
   }
-  return (await resp.json()) as ApiEnvelope<T>;
 }
-
-export type ApiPostOptions = {
-  timeoutMs?: number;
-  signal?: AbortSignal;
-};
 
 export async function apiPost<T>(
   path: string,
@@ -83,37 +118,21 @@ export async function apiPost<T>(
   options?: ApiPostOptions,
 ): Promise<ApiEnvelope<T>> {
   const fullPath = buildApiPath(path);
-  const timeoutMs = options?.timeoutMs ?? 20000;
-  const controller = new AbortController();
-  const externalSignal = options?.signal;
-  const onExternalAbort = () => controller.abort(externalSignal?.reason);
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort(externalSignal.reason);
-    } else {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  }
-
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
-  }, timeoutMs);
+  const handle = createAbortHandle(options?.timeoutMs ?? 20000, options?.signal);
 
   try {
     const resp = await fetch(fullPath, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: handle.signal,
     });
     if (!resp.ok) {
       throw new Error(await parseErrorMessage(resp, fullPath));
     }
     return (await resp.json()) as ApiEnvelope<T>;
   } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
+    handle.cleanup();
   }
 }
 
@@ -121,6 +140,7 @@ export async function apiPut<T>(
   path: string,
   body: unknown,
   params?: Record<string, string | number | undefined | null>,
+  options?: ApiRequestOptions,
 ): Promise<ApiEnvelope<T>> {
   const fullPath = buildApiPath(path);
   const url = new URL(fullPath, window.location.origin);
@@ -131,14 +151,19 @@ export async function apiPut<T>(
       }
     }
   }
-  const resp = await fetch(url.toString(), {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!resp.ok) {
-    throw new Error(await parseErrorMessage(resp, fullPath));
+  const handle = createAbortHandle(options?.timeoutMs ?? 20000, options?.signal);
+  try {
+    const resp = await fetch(url.toString(), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: handle.signal,
+    });
+    if (!resp.ok) {
+      throw new Error(await parseErrorMessage(resp, fullPath));
+    }
+    return (await resp.json()) as ApiEnvelope<T>;
+  } finally {
+    handle.cleanup();
   }
-  return (await resp.json()) as ApiEnvelope<T>;
 }
