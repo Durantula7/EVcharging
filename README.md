@@ -137,8 +137,12 @@ docker compose up -d mysql
 # 启动并打开指定页面（支持 chat / history / realtime / forecast）
 .\start.ps1 -Page history
 
-# 同时拉起 Kafka + Flink 实时栈（--profile realtime）
+# 同时拉起完整实时链路：Kafka/Flink 容器 + 提交 window.sql + 实时消费者(cpw-live) + --realtime 回放生成器
+# 生成器默认以真实节拍回放 slots 71-96（每 15 分钟一个窗口，持续发心跳，页面不会显示“断流”；Ctrl+C/关闭窗口或 -Stop 停止）
 .\start.ps1 -WithRealtime
+# 可指定回放窗口与数据侧（默认 vehicle,power,pile）：
+.\start.ps1 -WithRealtime -RealtimeSlots 71-76
+.\start.ps1 -WithRealtime -RealtimeSlots 69-72 -RealtimeOnly vehicle,power,pile
 
 # 跳过 Docker，仅拉起前后端（适合前端「本地演示」Mock 模式）
 .\start.ps1 -SkipDocker
@@ -149,7 +153,7 @@ docker compose up -d mysql
 
 **停止服务**：
 ```powershell
-# 仅停止前后端进程（保留 Docker 容器后台运行）
+# 仅停止前后端/实时消费者/回放生成器进程（保留 Docker 容器后台运行）
 .\start.ps1 -Stop
 
 # 停止前后端 + 停止 Docker 容器（保留数据卷，下次启动秒起）

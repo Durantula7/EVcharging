@@ -58,6 +58,8 @@ python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --b
 ```
 
 常用参数：`--dt`（默认 20260907；all 为 7 天）、`--slots`（默认 69；支持 69,70 / 69-72 / all）、`--interval`（默认 10）、`--only`（默认 vehicle,power；可加 pile 或 all）、`--rate`（默认 10000 条/秒，0 不限速）、`--all-grids`、`--pile-include-zero`、`--realtime`、`--limit-ticks`（实际发送时每时段节拍上限，0=全部；调试可设 1）、`--max-ticks`（dry-run 每时段展开节拍数）、`--dry-run`。
+
+> 现场演示保持实时页不显示“断流”：用 `..\start.ps1 -WithRealtime` 一键启动完整链路（自动提交 Flink 作业、以 `--offset-reset latest` 启动消费者、并以 `--realtime` 回放生成器持续发送心跳/事件）；只停生成器后 8 秒页面会如实回到断流状态。
 依赖：写 Kafka 需 `confluent-kafka` 或 `kafka-python`；`--dry-run` 仅需 Python 标准库。
 
 ## 规模参考（10 秒粒度，5,000 个有桩网格）

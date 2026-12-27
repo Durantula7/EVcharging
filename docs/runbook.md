@@ -159,7 +159,11 @@ docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server 
   --create --if-not-exists --topic cpw-heartbeat --partitions 1 --replication-factor 1
 
 # 启动消费者（常驻守护进程，Ctrl+C 停止；默认订阅 cpw-window-agg / cpw-window-partial / cpw-heartbeat / cpw-pile）
-.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092
+# 新消费组做现场实时演示时加 --offset-reset latest，跳过历史积压消息（默认 earliest 用于完整回放）
+.\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-live --offset-reset latest
+
+# 一键启动完整实时链路（推荐现场演示）：Kafka/Flink 容器 + window.sql + 消费者 + 真实节拍回放
+.\start.ps1 -WithRealtime
 
 # 测试 / 一次性回放：消费到无新消息后自动退出（避免 shell 一直挂着）
 .\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-window-agg-test --idle-exit 5
@@ -177,6 +181,13 @@ docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server 
 
 # 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳）
 .\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092
+
+# 保持页面“流处理正常”不显示断流：生成器需持续发送（--realtime 按真实节拍，每 15 分钟一个窗口）
+# 页面“断流”= rt_stream_state 超过 8 秒没有新的真实心跳/窗口落库；停止消费者或生成器后 8 秒会如实标 stale。
+.\.venv\Scripts\python.exe realtime\gen_10s_stream.py --slots 71-96 --only vehicle,power,pile --realtime --bootstrap 127.0.0.1:9092
+
+# 仅补某窗口的在线桩数：桩侧每个 15 分钟窗口发 1 个节拍即可（pile_total 在窗口内不变）
+.\.venv\Scripts\python.exe realtime\gen_10s_stream.py --slots 70 --only pile --limit-ticks 1 --rate 50000 --bootstrap 127.0.0.1:9092
 ```
 
 ## 3.3 可选 HBase 本地点查链路（B，HBase 2.6.6）

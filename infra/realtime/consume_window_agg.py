@@ -52,6 +52,12 @@ def main() -> None:
     ap.add_argument("--no-partial", action="store_true", help="不订阅 provisional 部分聚合主题")
     ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
     ap.add_argument(
+        "--offset-reset",
+        choices=("earliest", "latest"),
+        default="earliest",
+        help="新消费组无已提交 offset 时的起始位置；现场实时演示用 latest 跳过历史积压",
+    )
+    ap.add_argument(
         "--idle-exit",
         type=float,
         default=0.0,
@@ -73,7 +79,7 @@ def main() -> None:
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
         "group.id": args.group_id,
-        "auto.offset.reset": "earliest",
+        "auto.offset.reset": args.offset_reset,
         "enable.auto.commit": False,
         "max.poll.interval.ms": 600000,
         # Kafka EXTERNAL advertised listener is localhost:9092; force IPv4 so Windows

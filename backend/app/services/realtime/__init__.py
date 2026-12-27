@@ -793,15 +793,22 @@ class RealtimeService:
             out_rows, chunk_size=2000,
         )
         # If the window was already materialized by process_window_rows / process_partial_rows, update in place.
-        for gid, total in by_grid.items():
-            self.repo.execute(
-                "UPDATE rt_grid_15min SET online_pile_count=%s, updated_at=%s WHERE grid_id=%s AND window_start=%s",
-                (total, now, gid, window_start),
-            )
-            self.repo.execute(
-                "UPDATE rt_grid_15min_partial SET online_pile_count=%s, updated_at=%s WHERE grid_id=%s AND window_start=%s",
-                (total, now, gid, window_start),
-            )
+        # Single JOIN update against rt_pile_15min (no per-grid roundtrips): looping 4k+ UPDATEs took
+        # ~25-30s per live pile tick and starved heartbeat processing (>8s -> false stale).
+        self.repo.execute(
+            "UPDATE rt_grid_15min r JOIN rt_pile_15min p"
+            " ON p.grid_id=r.grid_id AND p.window_start=r.window_start"
+            " SET r.online_pile_count=p.pile_total, r.updated_at=%s"
+            " WHERE r.window_start=%s",
+            (now, window_start),
+        )
+        self.repo.execute(
+            "UPDATE rt_grid_15min_partial r JOIN rt_pile_15min p"
+            " ON p.grid_id=r.grid_id AND p.window_start=r.window_start"
+            " SET r.online_pile_count=p.pile_total, r.updated_at=%s"
+            " WHERE r.window_start=%s",
+            (now, window_start),
+        )
         return {
             "window_start": _iso(window_start), "window_end": _iso(window_end),
             "pile_grids": len(by_grid), "total": int(sum(by_grid.values())),
