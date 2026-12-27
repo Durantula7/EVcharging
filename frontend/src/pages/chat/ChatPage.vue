@@ -100,11 +100,12 @@ const latestTurn = computed<TurnNode | null>(() =>
   sessionTurns.value.length ? sessionTurns.value[sessionTurns.value.length - 1] : null,
 );
 
+// Display at most 2 concise follow-up suggestions above the composer without ellipsis truncation.
 const followUpSuggestions = computed<string[]>(() => {
   const fromFocused = focusedTurn.value?.result.follow_up_questions;
-  if (fromFocused?.length) return fromFocused.slice(0, 3);
+  if (fromFocused?.length) return fromFocused.slice(0, 2);
   const fromLatest = latestTurn.value?.result.follow_up_questions;
-  if (fromLatest?.length) return fromLatest.slice(0, 3);
+  if (fromLatest?.length) return fromLatest.slice(0, 2);
   return [];
 });
 
@@ -346,20 +347,27 @@ watch(
     aria-label="智能问数工作台"
     @keydown.esc="closeOverlays"
   >
-    <!-- Full-Width Sub-header (~48px) -->
+    <!-- 42px Translucent Apple Sub-header -->
     <header class="chat-subheader">
       <div class="sub-left">
-        <RouterLink :to="'/' + store.lastPage" class="sub-link" title="返回监控大屏">
-          <Icon name="back" :size="15" />
+        <RouterLink
+          :to="'/' + store.lastPage"
+          class="sub-link"
+          title="返回监控大屏"
+          aria-label="返回大屏"
+        >
+          <Icon name="back" :size="14" class="sub-ic" />
           <span>返回大屏</span>
         </RouterLink>
         <button
           type="button"
           class="sub-btn new-chat-btn"
+          title="新对话"
+          aria-label="新对话"
           :disabled="!!chatThread.pending"
           @click="startOver"
         >
-          <Icon name="new" :size="15" />
+          <Icon name="new" :size="14" class="sub-ic" />
           <span>新对话</span>
         </button>
       </div>
@@ -375,7 +383,8 @@ watch(
             data-testid="session-switcher"
             @click="togglePopover('sessions')"
           >
-            <Icon name="history" :size="14" />
+            <Icon name="history" :size="13" class="sub-ic" />
+            <span class="session-prefix">会话:</span>
             <span class="session-label">{{ currentSessionTitle }}</span>
             <small v-if="sessionTurns.length" class="pill-count">{{ sessionTurns.length }}</small>
             <span class="caret" aria-hidden="true">▾</span>
@@ -432,7 +441,7 @@ watch(
           </section>
         </div>
 
-        <!-- Expandable Citywide Overview Pill Popover (0 body height when closed) -->
+        <!-- Expandable Citywide Overview Pill Popover -->
         <div class="popover-anchor" data-popover-root>
           <button
             type="button"
@@ -442,7 +451,7 @@ watch(
             data-testid="overview-pill"
             @click="togglePopover('overview')"
           >
-            <Icon name="city" :size="14" />
+            <Icon name="city" :size="13" class="sub-ic" />
             <span>全市概览</span>
             <span class="caret" aria-hidden="true">▾</span>
           </button>
@@ -474,7 +483,7 @@ watch(
 
       <div class="sub-right">
         <label class="sub-date" title="选择历史查询日期">
-          <Icon name="calendar" :size="14" />
+          <Icon name="calendar" :size="13" class="sub-ic" />
           <select
             v-model="selectedDate"
             aria-label="查询日期"
@@ -492,7 +501,7 @@ watch(
           aria-label="收藏夹"
           @click="drawerOpen = true; activePopover = null"
         >
-          <Icon name="star" :size="14" />
+          <Icon name="star" :size="13" class="sub-ic" />
           <span>收藏夹</span>
           <small v-if="favoriteItems.length" class="pill-count">{{ favoriteItems.length }}</small>
         </button>
@@ -522,9 +531,9 @@ watch(
       </button>
     </div>
 
-    <!-- Main Dual-Column Workspace -->
+    <!-- Main Dual-Column Workspace (34% Left Rail / 66% Right Workbench) -->
     <div class="chat-columns" :data-mobile-tab="mobileTab">
-      <!-- Left Column: Conversation & Agent Reasoning Timeline (~38%) -->
+      <!-- Left Column: Conversation & Agent Reasoning Timeline -->
       <section class="timeline-pane" aria-label="对话与推理链路">
         <div ref="timelineScroll" class="timeline-scroll" aria-live="polite">
           <div
@@ -532,12 +541,12 @@ watch(
             class="timeline-empty"
           >
             <div class="empty-brand">
-              <Icon name="chat" :size="17" />
+              <Icon name="chat" :size="16" />
               <span>沪电助手</span>
             </div>
-            <p class="empty-title">输入自然语言问题，查看每一步意图与取数链路</p>
+            <p class="empty-title">用自然语言提问，按步骤核验取数与口径</p>
             <p class="empty-hint">
-              支持按区、街道、网格或 15 分钟时段提问，并可连续追问；也可直接点击右侧精选示例或专题剧本开始。
+              支持按区、街道、网格与 15 分钟时段连续追问；也可从左下角 + 菜单或右侧示例开始分析。
             </p>
           </div>
 
@@ -580,7 +589,7 @@ watch(
           </div>
         </div>
 
-        <!-- Fixed Bottom Composer -->
+        <!-- Floating Bottom Composer Dock -->
         <div class="composer-dock">
           <div
             v-if="followUpSuggestions.length && !chatThread.pending && !chatThread.pause"
@@ -617,7 +626,7 @@ watch(
                   ? '请先完成上方的澄清确认…'
                   : sessionTurns.length
                     ? '继续追问或发起新的分析问题…'
-                    : '输入自然语言问题，例如：2026-09-07 浦东新区充电量前5街道？'
+                    : '输入分析问题，例如：浦东新区充电量前 5 街道？'
               "
               @keydown="handleKey"
             />
@@ -630,12 +639,12 @@ watch(
                   :class="{ open: activePopover === 'prompts' }"
                   :disabled="!!chatThread.pending || !!chatThread.pause"
                   :aria-expanded="activePopover === 'prompts'"
+                  aria-label="常用问法与专题剧本"
+                  title="常用问法与专题剧本"
                   data-testid="prompt-menu-btn"
                   @click="togglePopover('prompts')"
                 >
-                  <Icon name="help" :size="14" />
-                  <span>常用问法</span>
-                  <span class="caret" aria-hidden="true">▾</span>
+                  <Icon name="new" :size="15" />
                 </button>
 
                 <section
@@ -688,7 +697,7 @@ watch(
                 :disabled="!!chatThread.pending || !!chatThread.pause || !draft.trim()"
                 aria-label="发送问题"
               >
-                <Icon name="send" :size="16" />
+                <Icon name="send" :size="15" />
               </button>
             </div>
           </form>
@@ -699,7 +708,7 @@ watch(
         </div>
       </section>
 
-      <!-- Right Column: Visualization & Evidence Workbench (~62%) -->
+      <!-- Right Column: Visualization & Evidence Workbench -->
       <section class="workbench-pane" aria-label="可视化与证据结果区">
         <ResultWorkbench
           :visual-turn="visualTurn"
@@ -727,8 +736,13 @@ watch(
       <section class="favorites-drawer" role="dialog" aria-label="收藏夹">
         <div class="drawer-head">
           <h2>收藏夹</h2>
-          <button type="button" aria-label="关闭收藏夹" @click="drawerOpen = false">
-            <Icon name="close" :size="16" />
+          <button
+            type="button"
+            class="drawer-close"
+            aria-label="关闭收藏夹"
+            @click="drawerOpen = false"
+          >
+            <Icon name="close" :size="15" />
           </button>
         </div>
         <p v-if="!favoriteItems.length" class="drawer-empty">

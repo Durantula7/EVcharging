@@ -780,6 +780,31 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertIn("不可用", res.data.answer)
         _assert_no_nan_or_inf(res.model_dump())
 
+    def test_sql_execution_error_reports_query_error_not_datasource_unavailable(self) -> None:
+        from app.agents.hive.mysql_ro import SqlExecutionError
+
+        bad_sql_ports = GraphFakePorts(
+            fail_select=SqlExecutionError("MySQL SQL 执行错误（errno=1055）: ONLY_FULL_GROUP_BY"),
+        )
+        orc = AgentOrchestrator(ports=bad_sql_ports, settings=AgentSettings(llm_enabled=False))
+
+        res = asyncio.run(
+            orc.handle_turn(ChatTurnRequest(session_id="sqlerr-s1", message="18点全市充电负荷是多少？"))
+        )
+        self.assertEqual(res.meta.status, "ok")
+        self.assertEqual(res.data.status, "answered")
+        self.assertEqual(res.data.table.rows, [])
+        self.assertEqual(res.data.table.row_count, 0)
+        self.assertNotIn("数据源当前不可用", res.data.answer)
+        self.assertIn("1055", res.data.answer)
+        by_stage = {s.stage: s for s in res.data.steps}
+        self.assertEqual(by_stage["query"].status, "failed")
+        self.assertIn("SQL 执行错误", by_stage["query"].tags)
+        self.assertNotIn("数据源不可用", by_stage["query"].tags)
+        self.assertEqual(by_stage["verify"].status, "failed")
+        self.assertIn("SQL 执行失败", by_stage["verify"].tags)
+        _assert_no_nan_or_inf(res.model_dump())
+
     def test_timeout_emits_single_query_timeout_error_event_and_raises_504(self) -> None:
         slow_ports = GraphFakePorts(delay_sec=0.3)
         orc = AgentOrchestrator(

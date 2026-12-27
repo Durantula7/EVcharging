@@ -32,6 +32,7 @@ const emit = defineEmits<{
 const plotRef = ref<HTMLDivElement>();
 let instance: ECharts | undefined;
 let observer: ResizeObserver | undefined;
+let rafResizeId: number | null = null;
 
 const transformed = computed(() => applyViewTransform(props.table, props.spec, props.view));
 
@@ -43,6 +44,19 @@ const xLabel = computed(() => {
 function formatSeriesCell(val: number | null | undefined, unit: string): string {
   if (val === null || val === undefined) return '—';
   return format(val, unit, 2);
+}
+
+function scheduleResize() {
+  if (!instance) return;
+  if (typeof requestAnimationFrame === 'function') {
+    if (rafResizeId !== null) cancelAnimationFrame(rafResizeId);
+    rafResizeId = requestAnimationFrame(() => {
+      rafResizeId = null;
+      instance?.resize();
+    });
+    return;
+  }
+  instance.resize();
 }
 
 function handleChartClick(params: unknown) {
@@ -82,7 +96,7 @@ function draw() {
     instance = init(plotRef.value);
     instance.on('click', handleChartClick);
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => instance?.resize());
+      observer = new ResizeObserver(() => scheduleResize());
       observer.observe(plotRef.value);
     }
   }
@@ -106,12 +120,16 @@ watch(
 watch(
   () => props.studio,
   () => {
-    instance?.resize();
+    scheduleResize();
   },
   { flush: 'post' },
 );
 
 onUnmounted(() => {
+  if (rafResizeId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(rafResizeId);
+    rafResizeId = null;
+  }
   observer?.disconnect();
   observer = undefined;
   if (instance) {
@@ -160,24 +178,30 @@ defineExpose({
 .chart-canvas-wrap {
   position: relative;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 .plot {
   width: 100%;
-  height: clamp(180px, 27vh, 330px);
+  height: clamp(180px, 27vh, 320px);
   margin-top: 6px;
 }
 .plot.plot-studio {
-  height: clamp(300px, 44vh, 460px);
+  height: clamp(248px, 34vh, 356px);
   margin-top: 0;
 }
 .sr-table {
   position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
   width: 1px;
   height: 1px;
   padding: 0;
   margin: -1px;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }
@@ -186,7 +210,7 @@ defineExpose({
     height: clamp(140px, 22vh, 210px);
   }
   .plot.plot-studio {
-    height: clamp(260px, 40vh, 380px);
+    height: clamp(220px, 31vh, 300px);
   }
 }
 @media (max-width: 780px) {
@@ -194,7 +218,7 @@ defineExpose({
     height: 200px;
   }
   .plot.plot-studio {
-    height: clamp(260px, 38vh, 340px);
+    height: clamp(230px, 35vh, 300px);
   }
 }
 </style>

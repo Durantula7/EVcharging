@@ -168,6 +168,12 @@ export type VerifyCheck = {
   detail?: string;
 };
 
+export type KpiHighlight = {
+  label: string;
+  value: string;
+  sub?: string;
+};
+
 export type ChatTurnContext = {
   date?: string;
   page?: Screen;
@@ -244,6 +250,7 @@ export type ChatTurnData = {
   semantic?: SemanticSummary | null;
   steps?: StageStep[];
   checks?: VerifyCheck[];
+  highlights?: KpiHighlight[];
 };
 
 export type Answer = ChatTurnData;

@@ -210,6 +210,7 @@ class HiveQueryTool(BaseAgentTool):
         from app.agents.hive.mysql_ro import (
             DataSourceTimeoutError,
             DataSourceUnavailableError,
+            SqlExecutionError,
         )
 
         try:
@@ -231,6 +232,19 @@ class HiveQueryTool(BaseAgentTool):
                 "sql": rewritten_sql,
                 "tables": tables,
                 "status": "timeout",
+                "error": str(exc),
+            }
+        except SqlExecutionError as exc:
+            return {
+                "rows": [],
+                "row_count": 0,
+                "source": default_source,
+                "mode": "real",
+                "data_time": None,
+                "elapsed_ms": 0.0,
+                "sql": rewritten_sql,
+                "tables": tables,
+                "status": "query_error",
                 "error": str(exc),
             }
         except DataSourceUnavailableError as exc:

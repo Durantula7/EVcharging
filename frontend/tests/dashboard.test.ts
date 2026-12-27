@@ -109,20 +109,35 @@ it.skipIf(!ready)(
       });
       expect(root.querySelector('.timeline-pane')).not.toBeNull();
       expect(root.querySelector('.workbench-pane')).not.toBeNull();
+      // NavBar skyline & 4 route tabs remain completely intact on /chat
+      expect(root.querySelectorAll('header.mast .skyline')).toHaveLength(2);
+      expect(root.querySelectorAll('header.mast .sidebar a')).toHaveLength(4);
+      expect(root.querySelector('header.mast .chat-link.router-link-active')?.textContent).toBe('智能问数');
+      // Completed turn defaults to collapsed 1-line Apple capsule & config popover closed
+      expect(root.querySelector('article.timeline-turn .steps-collapsed-pill')?.getAttribute('aria-expanded')).toBe('false');
+      expect(root.querySelector('[data-testid="chart-config-popover"]')).toBeNull();
       expect(root.querySelector('.map-slot')).toBeNull();
-      expect(root.querySelector('.lazy-map-shell')).toBeNull();
-      const findTab = (label: string) =>
-        Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn')).find((b) =>
-          b.textContent?.includes(label),
-        )!;
-      findTab('地理分布').click();
-      await nextTick();
+      // Bottom evidence tab order: 地理分布 FIRST & active by default when visual turn loads
+      const evidenceBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn'));
+      expect(evidenceBtns[0]?.textContent).toContain('地理分布');
+      expect(evidenceBtns[0]?.getAttribute('aria-selected')).toBe('true');
+      expect(evidenceBtns[1]?.textContent).toContain('数据明细');
+      expect(evidenceBtns[2]?.textContent).toContain('SQL 与口径');
       await vi.waitFor(() =>
         expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('125_120'),
       );
       expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:00');
       expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('138.8');
-      root.querySelector<HTMLButtonElement>('.action-bar button.jump-btn')!.click();
+      // Switching to 数据明细 and back to 地理分布 works cleanly
+      evidenceBtns[1].click();
+      await nextTick();
+      expect(root.querySelector('.evidence-tabs-panel .data-table')).not.toBeNull();
+      evidenceBtns[0].click();
+      await nextTick();
+      await vi.waitFor(() =>
+        expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('125_120'),
+      );
+      root.querySelector<HTMLButtonElement>('.evidence-actions button.jump-btn')!.click();
       await vi.waitFor(() => expect(root.querySelector('.detail')?.textContent).toContain('138.8'));
       expect(root.querySelectorAll('.left .rank')).toHaveLength(16);
       expect(root.querySelectorAll('header')).toHaveLength(1);
@@ -225,16 +240,17 @@ it.skipIf(!ready)(
       await router.push('/chat');
       await vi.waitFor(() => expect(root.querySelector('.single')?.textContent).toContain('138.8'));
       expect(root.querySelectorAll('.sidebar a')).toHaveLength(4);
+      expect(root.querySelectorAll('header.mast .skyline')).toHaveLength(2);
       expect(root.querySelector('.timeline-pane .composer')).not.toBeNull();
       expect(root.querySelector('.workbench-pane .evidence-tabs-panel')).not.toBeNull();
-      expect(root.querySelector('.action-bar button.jump-btn')).not.toBeNull();
+      expect(root.querySelector('.evidence-actions button.jump-btn')).not.toBeNull();
       expect(root.querySelector('.map-slot')).toBeNull();
       expect(root.querySelector('.mode-toggle')).toBeNull();
       expect(root.querySelector('.boundary-inline')).toBeNull();
       expect(root.querySelector('.mast .chat-link.router-link-active')?.textContent).toBe('智能问数');
-      root.querySelector<HTMLButtonElement>('.action-bar button.fav-btn')!.click();
+      root.querySelector<HTMLButtonElement>('.evidence-actions button.fav-btn')!.click();
       await nextTick();
-      expect(root.querySelector('.action-bar button.fav-btn.saved')?.textContent).toContain('已收藏');
+      expect(root.querySelector('.evidence-actions button.fav-btn.saved')?.textContent).toContain('已收藏');
       root.querySelector<HTMLButtonElement>('.new-chat-btn')!.click();
       await nextTick();
       expect(root.querySelectorAll('[aria-label="精选分析示例"] .starter-card')).toHaveLength(4);
@@ -255,8 +271,7 @@ it.skipIf(!ready)(
         expect(root.querySelectorAll('article.timeline-turn')).toHaveLength(2);
         expect(root.querySelector('.stage-progress.live')).toBeNull();
       });
-      findTab('地理分布').click();
-      await nextTick();
+      // Follow-up turn resets default bottom tab to 地理分布 automatically
       await vi.waitFor(() =>
         expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'),
       );

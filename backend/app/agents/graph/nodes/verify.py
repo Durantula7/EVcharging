@@ -90,8 +90,10 @@ async def verify_node(state: TurnState, config: RunnableConfig) -> dict[str, Any
         }
     )
 
-    # 3. Empty / unavailable handling (zero fabricated rows)
+    # 3. Empty / unavailable / SQL execution error handling (zero fabricated rows)
     meta_status = str(state.get("meta_status") or "ok")
+    err_code = str((state.get("error") or {}).get("code") or "")
+    is_sql_error = err_code == "SQL_EXECUTION_ERROR"
     if meta_status == "unavailable":
         clean_results = []
         if isinstance(clean_table, dict):
@@ -102,6 +104,18 @@ async def verify_node(state: TurnState, config: RunnableConfig) -> dict[str, Any
                 "name": "non_empty_or_honest",
                 "passed": False,
                 "detail": "数据源不可用，未伪造任何结果行",
+            }
+        )
+    elif is_sql_error:
+        clean_results = []
+        if isinstance(clean_table, dict):
+            clean_table["rows"] = []
+            clean_table["row_count"] = 0
+        checks.append(
+            {
+                "name": "non_empty_or_honest",
+                "passed": False,
+                "detail": "查询 SQL 执行失败，未伪造任何结果行",
             }
         )
     elif not clean_results:
@@ -141,6 +155,8 @@ async def verify_node(state: TurnState, config: RunnableConfig) -> dict[str, Any
     total_cnt = len(checks)
     if meta_status == "unavailable":
         verify_tags = ["数据源不可用", "0 伪造行"]
+    elif is_sql_error:
+        verify_tags = ["SQL 执行失败", "0 伪造行"]
     elif not clean_results:
         verify_tags = ["无匹配数据", f"{passed_cnt}/{total_cnt} 项通过"]
     elif no_nan_passed and slot_valid and facts_ok:
@@ -151,7 +167,7 @@ async def verify_node(state: TurnState, config: RunnableConfig) -> dict[str, Any
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     step_rec = emit_step(
         "verify",
-        "ok" if (meta_status != "unavailable" and no_nan_passed and slot_valid) else "failed",
+        "ok" if (meta_status != "unavailable" and not is_sql_error and no_nan_passed and slot_valid) else "failed",
         elapsed_ms=elapsed_ms,
         detail=f"完成 {len(checks)} 项一致性与口径核验",
         title="结果核验",

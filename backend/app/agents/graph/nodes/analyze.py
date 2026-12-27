@@ -274,10 +274,21 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         mark_hint = "line" if query == "series" and len(rows) > 1 else "table"
     else:
         title = f"{title_scope} {label}"
-        mark_hint = None
+        is_slot_ranking = (
+            state.get("intent") == "ranking"
+            and len(rows) > 1
+            and "slot" in rows[0]
+        )
+        mark_hint = "bar_horizontal" if is_slot_ranking else None
 
     highlights: list[dict[str, Any]] = []
-    if rows and target_date == "2026-09-07" and any("slot" in r for r in rows) and len(rows) > 1:
+    if (
+        rows
+        and target_date == "2026-09-07"
+        and any("slot" in r for r in rows)
+        and len(rows) > 1
+        and mark_hint != "bar_horizontal"
+    ):
         highlights.append({"field": "slot", "from": 69, "to": 80, "label": "故障窗口 17:00-20:00"})
 
     preferred_x = _select_preferred_x_field(rows, query_specs)

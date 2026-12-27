@@ -44,6 +44,9 @@ _RANKING_CUES: tuple[str, ...] = (
     "最低",
     "最少",
     "最小",
+    "谷值",
+    "低谷",
+    "波谷",
     "排名",
     "排行",
     "榜单",
@@ -56,7 +59,43 @@ _RANKING_CUES: tuple[str, ...] = (
     "哪些区",
     "哪个街道",
     "哪些街道",
+    "哪些时段",
+    "哪个时段",
+    "哪一时段",
+    "哪几个时段",
+    "什么时段",
+    "哪些时刻",
+    "哪个时刻",
 )
+
+_SLOT_GROUP_CUES: tuple[str, ...] = (
+    "哪些时段",
+    "哪个时段",
+    "哪一时段",
+    "哪几个时段",
+    "什么时段",
+    "个时段",
+    "哪些时刻",
+    "哪个时刻",
+    "按时段",
+    "分时段",
+)
+
+_SPATIAL_RANK_TARGET_CUES: tuple[str, ...] = (
+    "哪些区",
+    "哪个区",
+    "个区",
+    "哪些街道",
+    "哪个街道",
+    "个街道",
+    "哪些网格",
+    "哪个网格",
+    "个网格",
+    "哪一天",
+    "哪天",
+)
+
+_ASC_CUES: tuple[str, ...] = ("最低", "最少", "最小", "谷值", "低谷", "波谷")
 
 
 @dataclass(frozen=True)
@@ -152,10 +191,21 @@ def parse_rule_based(
         )
         return spec, 0.93
 
-    # 4. Ranking intent (TopN districts/streets/dates)
+    # 4. Ranking intent (TopN districts/streets/dates/slots)
     is_ranking = slots.top_n is not None or any(cue in q for cue in _RANKING_CUES)
     if is_ranking and slots.metric:
-        if "街道" in q or slots.street:
+        has_spatial_rank_target = any(k in q for k in _SPATIAL_RANK_TARGET_CUES)
+        asks_slot_group = slots.slot is None and not has_spatial_rank_target and (
+            any(k in q for k in _SLOT_GROUP_CUES)
+            or (
+                any(k in q for k in ("谷值", "低谷", "波谷"))
+                and "时段" in q
+            )
+            or ("时段" in q and any(k in q for k in ("集中", "最低", "最高", "最多", "最少", "最大", "最小")))
+        )
+        if asks_slot_group:
+            group_by = ["slot"]
+        elif "街道" in q or slots.street:
             group_by = ["district", "street"]
         elif any(k in q for k in ("哪一天", "哪天", "每天", "分日")):
             group_by = ["date"]
@@ -166,9 +216,20 @@ def parse_rule_based(
         else:
             group_by = ["district"]
 
-        direction = "ASC" if any(k in q for k in ("最低", "最少", "最小")) else "DESC"
-        limit = slots.top_n or (1 if any(k in q for k in ("哪一天", "哪天", "哪个")) else 10)
-        filters = _build_spatial_filters(slots) if "街道" in q or "网格" in q else []
+        direction = "ASC" if any(k in q for k in _ASC_CUES) else "DESC"
+        if slots.top_n:
+            limit = slots.top_n
+        elif group_by == ["slot"] and any(k in q for k in ("哪些时段", "哪几个时段", "哪些时刻", "集中")):
+            limit = 10
+        elif any(k in q for k in ("哪一天", "哪天", "哪个", "哪一时段")):
+            limit = 1
+        else:
+            limit = 10
+        filters = (
+            _build_spatial_filters(slots)
+            if ("街道" in q or "网格" in q or group_by == ["slot"])
+            else []
+        )
         date_val = None if group_by == ["date"] else (slots.data_date or default_date)
 
         spec = QuerySpec(
@@ -184,7 +245,10 @@ def parse_rule_based(
         return spec, 0.93
 
     # 5. Time-slotted intent ("18点全市充电负荷是多少？")
-    if slots.slot is not None or (slots.time_explicit and slots.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "load_ratio")):
+    if slots.slot is not None or (
+        slots.time_explicit
+        and slots.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "load_ratio", "missing_rate")
+    ):
         metric = slots.metric or "charge_load_kw"
         group_by: list[str] = []
         if slots.slot is None:

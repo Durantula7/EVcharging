@@ -1068,8 +1068,23 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
     expect(openSql.intent).toBe('open_sql');
     expect(openSql.semantic?.certified).toBe(false);
     expect(openSql.table?.rows.length).toBeGreaterThan(0);
-    expect(openSql.steps?.some((s) => s.stage === 'guard' && s.tags?.includes('已通过'))).toBe(true);
+    expect(openSql.steps?.some((s) => s.stage === 'guard' && s.tags?.includes('全部通过'))).toBe(true);
     expect(openSql.steps?.some((s) => s.tags?.includes('⊞ dim_pile_info'))).toBe(true);
+    expect(openSql.highlights).toHaveLength(3);
+
+    const gridCurve = await streamMockChatTurn(
+      { session_id: 'm1', message: '网格 125_120 在 2026-09-07 全天各时段的充电负荷曲线是怎样的？' },
+      { stepDelayMs: 0 },
+    );
+    expect(gridCurve.chart_type).toBe('line');
+    expect(gridCurve.table?.rows).toHaveLength(96);
+    expect(gridCurve.highlights).toHaveLength(3);
+    expect(gridCurve.highlights?.[0]?.value).toContain('278.4');
+    expect(gridCurve.highlights?.[0]?.sub).toBe('17:45');
+    expect(gridCurve.answer).toContain('17:45');
+    expect(gridCurve.answer).not.toMatch(/第\s*\d+\s*时段|\bslot\s*\d+/i);
+    expect(gridCurve.steps?.every((s) => (s.tags ?? []).every((t) => !/\bslot\s*\d+|第\s*\d+\s*时段/i.test(t)))).toBe(true);
+    expect(gridCurve.follow_up_questions?.length).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -1852,9 +1867,35 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
 
       const turn1El = root.querySelector<HTMLElement>('article.timeline-turn[data-turn-id="t-pudong"]')!;
       expect(turn1El).not.toBeNull();
+
+      // Completed turn defaults to a collapsed 1-line Apple capsule (aria-expanded="false")
+      const turn1Capsule = turn1El.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!;
+      expect(turn1Capsule).not.toBeNull();
+      expect(turn1Capsule.getAttribute('aria-expanded')).toBe('false');
+      expect(turn1Capsule.textContent).toContain('推理与工具链路');
+      expect(turn1Capsule.textContent).toContain('4 步');
+      expect(turn1Capsule.textContent).toContain('⊞ ads_street_supply');
+      expect(turn1El.querySelector('.steps-expanded')).toBeNull();
+
+      // Clicking "展开" reveals compact Apple-polished step cards with icon badges, titles, tag pills & durations
+      turn1Capsule.click();
+      await nextTick();
       expect(turn1El.querySelector('.steps-expanded')).not.toBeNull();
-      expect(turn1El.textContent).toContain('意图识别与规划');
+      const turn1CollapseBtn = turn1El.querySelector<HTMLButtonElement>('.steps-collapse-btn')!;
+      expect(turn1CollapseBtn.getAttribute('aria-expanded')).toBe('true');
+      const turn1StepItems = turn1El.querySelectorAll('.steps-expanded .step-item');
+      expect(turn1StepItems).toHaveLength(4);
+      expect(turn1StepItems[0].querySelector('.step-icon svg')).not.toBeNull();
+      expect(turn1StepItems[0].querySelector('.step-title')?.textContent?.trim()).toBe('意图识别与规划');
+      expect(turn1StepItems[0].querySelector('.step-ms')?.textContent?.trim()).toBe('412ms');
       expect(turn1El.querySelector('.step-tag.tag-table')?.textContent?.trim()).toBe('⊞ ads_street_supply');
+
+      // Clicking "收起" collapses back to the 1-line Apple capsule
+      turn1CollapseBtn.click();
+      await nextTick();
+      expect(turn1El.querySelector('.steps-expanded')).toBeNull();
+      expect(turn1El.querySelector('.steps-collapsed-pill')?.getAttribute('aria-expanded')).toBe('false');
+
       expect(turn1El.querySelector('svg.mini-chart-thumb')?.getAttribute('data-mark')).toBe('bar_horizontal');
       expect(turn1El.querySelector('.result-card.selected')).not.toBeNull();
 
@@ -1862,59 +1903,109 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(turn1El.querySelector('.trust-badge.certified')?.textContent?.trim()).toBe('认证口径');
       expect(root.querySelector('.studio-header .badge-teal')?.textContent?.trim()).toBe('认证口径');
 
-      // Right encoding shelf open at >= 1440px, collapsible & instant redraw without re-querying
-      expect(root.querySelector('.quick-config.shelf')).not.toBeNull();
-      const barTile = Array.from(root.querySelectorAll<HTMLButtonElement>('.quick-config.shelf .mark-tile')).find(
-        (b) => b.textContent?.trim() === '柱状图',
-      )!;
+      // Hero chart card is full-width with configOpen defaulting to false (no permanent sidebar, popover closed)
+      expect(root.querySelector('.quick-config.shelf')).toBeNull();
+      expect(root.querySelector('[data-testid="chart-config-popover"]')).toBeNull();
+      const configToggleBtn = root.querySelector<HTMLButtonElement>('[data-testid="config-popover-btn"]')!;
+      expect(configToggleBtn).not.toBeNull();
+      expect(configToggleBtn.getAttribute('aria-expanded')).toBe('false');
+
+      // Apple Segmented Control switches marks instantly without re-querying & disables incompatible marks
+      const segGroup = root.querySelector('[data-testid="quick-mark-segmented"]')!;
+      expect(segGroup).not.toBeNull();
+      const segLine = segGroup.querySelector<HTMLButtonElement>('[data-mark-quick="line"]')!;
+      const segBar = segGroup.querySelector<HTMLButtonElement>('[data-mark-quick="bar"]')!;
+      const segTable = segGroup.querySelector<HTMLButtonElement>('[data-mark-quick="table"]')!;
+      expect(segLine.disabled).toBe(true);
+      expect(segBar.getAttribute('aria-pressed')).toBe('true');
+
       const callsBeforeSwitch = chatTurnCalls;
+      segTable.click();
+      await nextTick();
+      expect(store.nodes['t-pudong'].view?.mark).toBe('table');
+      expect(chatTurnCalls).toBe(callsBeforeSwitch);
+      segBar.click();
+      await nextTick();
+
+      // Clicking "配置" opens frosted-glass Popover with 2×4 mark grid; switching mark redraws without re-querying
+      configToggleBtn.click();
+      await nextTick();
+      expect(configToggleBtn.getAttribute('aria-expanded')).toBe('true');
+      const popover = root.querySelector<HTMLElement>('[data-testid="chart-config-popover"]')!;
+      expect(popover).not.toBeNull();
+      expect(popover.getAttribute('role')).toBe('dialog');
+      expect(popover.querySelectorAll('.mark-grid-4 .mark-tile')).toHaveLength(8);
+
+      const barTile = popover.querySelector<HTMLButtonElement>('.mark-tile[data-mark="bar"]')!;
       barTile.click();
       await nextTick();
       expect(store.nodes['t-pudong'].view?.mark).toBe('bar');
       expect(chatTurnCalls).toBe(callsBeforeSwitch);
 
-      root.querySelector<HTMLButtonElement>('.config-toggle')!.click();
+      // Pressing Escape closes the Popover
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       await nextTick();
-      expect(root.querySelector('.quick-config.shelf')).toBeNull();
-      root.querySelector<HTMLButtonElement>('.config-toggle')!.click();
-      await nextTick();
-      expect(root.querySelector('.quick-config.shelf')).not.toBeNull();
+      expect(configToggleBtn.getAttribute('aria-expanded')).toBe('false');
+      await vi.waitFor(() => expect(root.querySelector('[data-testid="chart-config-popover"]')).toBeNull());
 
-      // Narrower desktop (< 1440px) switches encoding config from side shelf to compact horizontal bar
-      vi.stubGlobal('innerWidth', 1200);
-      vi.stubGlobal(
-        'matchMedia',
-        vi.fn((query: string) => ({
-          matches: false,
-          media: query,
-          onchange: null,
-          addEventListener: vi.fn(),
-          removeEventListener: vi.fn(),
-          addListener: vi.fn(),
-          removeListener: vi.fn(),
-          dispatchEvent: vi.fn(),
-        })),
+      // Re-opening Popover and clicking outside closes it
+      configToggleBtn.click();
+      await nextTick();
+      expect(root.querySelector('[data-testid="chart-config-popover"]')).not.toBeNull();
+      root.querySelector<HTMLElement>('.studio-title')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await nextTick();
+      expect(configToggleBtn.getAttribute('aria-expanded')).toBe('false');
+      await vi.waitFor(() => expect(root.querySelector('[data-testid="chart-config-popover"]')).toBeNull());
+
+      // Export dropdown menu offers PNG & CSV and closes on Escape
+      const exportBtn = root.querySelector<HTMLButtonElement>('[data-testid="export-menu-btn"]')!;
+      exportBtn.click();
+      await nextTick();
+      expect(root.querySelector('[data-testid="export-png-btn"]')).not.toBeNull();
+      expect(root.querySelector('[data-testid="export-csv-btn"]')).not.toBeNull();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await nextTick();
+      expect(exportBtn.getAttribute('aria-expanded')).toBe('false');
+      await vi.waitFor(() => expect(root.querySelector('[data-testid="export-png-btn"]')).toBeNull());
+
+      // 3-KPI highlight strip renders via frontend fallback when result.highlights is omitted
+      const kpiStrip = root.querySelector('[data-testid="kpi-highlight-strip"]')!;
+      expect(kpiStrip).not.toBeNull();
+      const kpiItems = kpiStrip.querySelectorAll('.kpi-highlight-item');
+      expect(kpiItems).toHaveLength(3);
+      expect(kpiItems[0].textContent).toContain('榜首对象');
+      expect(kpiItems[0].textContent).toContain('康桥镇');
+      expect(kpiItems[1].textContent).toContain('前 3 占比');
+      expect(kpiItems[2].textContent).toContain('样本均值');
+
+      // Bottom evidence card: Apple segmented 3 tabs in order (地理分布 FIRST & active by default -> 数据明细 -> SQL 与口径)
+      expect(root.querySelector('.evidence-tabs-panel .evidence-actions .fav-btn')).not.toBeNull();
+      expect(root.querySelector('.evidence-tabs-panel .evidence-actions .jump-btn')?.textContent).toContain('定位到大屏');
+
+      const evidenceTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn'));
+      expect(evidenceTabs.map((b) => b.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
+        '地理分布',
+        '数据明细5',
+        'SQL 与口径',
+      ]);
+      expect(evidenceTabs[0].getAttribute('aria-selected')).toBe('true');
+
+      // Default "地理分布" tab immediately mounts QuestionMap inside .map-frame and fires map requests
+      expect(root.querySelector('.lazy-map-shell .map-frame')).not.toBeNull();
+      await vi.waitFor(() =>
+        expect(requestedUrls.some((u) => u.includes('/history/heatmap') || u.includes('shanghai.json'))).toBe(true),
       );
-      window.dispatchEvent(new Event('resize'));
-      await nextTick();
-      expect(root.querySelector('.quick-config.shelf')).toBeNull();
-      expect(root.querySelector('.quick-config.bar')).not.toBeNull();
 
-      // Restore >= 1440px
-      vi.stubGlobal('innerWidth', 1440);
-      window.dispatchEvent(new Event('resize'));
-      await nextTick();
-      expect(root.querySelector('.quick-config.shelf')).not.toBeNull();
-
-      // Evidence tabs: Data Table default, zero map requests yet
-      expect(root.querySelectorAll('.evidence-tabs-panel .data-table tbody tr')).toHaveLength(5);
-      expect(requestedUrls.some((u) => u.includes('/history/heatmap') || u.includes('shanghai.json'))).toBe(false);
-
-      // Switch to "SQL 与口径" tab -> flat embedded EvidencePanel (no <details>)
+      // Switch to "数据明细" tab -> shows 5-row data table
       const findEvidenceTab = (label: string) =>
         Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn')).find((b) =>
           b.textContent?.includes(label),
         )!;
+      findEvidenceTab('数据明细').click();
+      await nextTick();
+      expect(root.querySelectorAll('.evidence-tabs-panel .data-table tbody tr')).toHaveLength(5);
+
+      // Switch to "SQL 与口径" tab -> flat embedded EvidencePanel (no <details>)
       findEvidenceTab('SQL 与口径').click();
       await nextTick();
       expect(root.querySelector('.evidence-embedded')).not.toBeNull();
@@ -1922,26 +2013,23 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(root.querySelector('.evidence-embedded .sql-code')?.textContent).toContain('ads_street_supply');
       expect(root.querySelector('.evidence-embedded .banner-pill')?.textContent?.trim()).toBe('认证语义口径');
 
-      // Switch to "地理分布" tab -> lazy-mounts QuestionMap & fires map requests ONLY now
-      findEvidenceTab('地理分布').click();
-      await nextTick();
-      expect(root.querySelector('.lazy-map-shell .map-frame')).not.toBeNull();
-      await vi.waitFor(() =>
-        expect(requestedUrls.some((u) => u.includes('/history/heatmap') || u.includes('shanghai.json'))).toBe(true),
-      );
-
-      // 3. Ask Turn 2 (uncertified AI SQL) -> Turn 1 auto-collapses into expandable pill
+      // 3. Ask Turn 2 (uncertified AI SQL) -> active evidence tab automatically resets to default "地理分布"
       await store.ask('哪个建成年份总功率最大？');
       await nextTick();
+      expect(findEvidenceTab('地理分布').getAttribute('aria-selected')).toBe('true');
+      expect(root.querySelector('.lazy-map-shell .map-frame')).not.toBeNull();
       const collapsedPill = turn1El.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!;
       expect(collapsedPill).not.toBeNull();
-      expect(collapsedPill.textContent).toContain('已完成 4 步');
+      expect(collapsedPill.getAttribute('aria-expanded')).toBe('false');
+      expect(collapsedPill.textContent).toContain('4 步');
       expect(collapsedPill.textContent).toContain('⊞ ads_street_supply');
       collapsedPill.click();
       await nextTick();
       expect(turn1El.querySelector('.steps-expanded')).not.toBeNull();
 
       const turn2El = root.querySelector<HTMLElement>('article.timeline-turn[data-turn-id="t-explore-sql"]')!;
+      expect(turn2El.querySelector('.steps-collapsed-pill')?.getAttribute('aria-expanded')).toBe('false');
+      expect(turn2El.querySelector('.steps-expanded')).toBeNull();
       expect(turn2El.querySelector('.trust-badge.ai-sql')?.textContent?.trim()).toBe('AI 生成 SQL');
       expect(root.querySelector('.studio-header .badge-amber')?.textContent?.trim()).toBe('AI 生成 SQL');
 
@@ -2040,9 +2128,12 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
 
     try {
       expect(host.querySelector('.live-prompt-text')?.textContent).toContain('浦东新区前 5 街道');
+      expect(host.querySelectorAll('.stage-node')).toHaveLength(3);
+      expect(host.querySelector('.stage-node .node-icon svg')).not.toBeNull();
+      expect(host.querySelector('.stage-node.status-running .node-running-label')?.textContent).toContain('执行中');
       expect(host.querySelector('.node-tag.tag-table')?.textContent?.trim()).toBe('⊞ ads_street_supply');
       expect(host.querySelector('.partial-hint')?.textContent).toContain('图表已生成，正在撰写深度解读');
-      expect(host.querySelector('.working-bar')?.textContent).toContain('working...');
+      expect(host.querySelector('.working-bar')?.textContent).toContain('推理与工具链路');
 
       vi.advanceTimersByTime(1200);
       await nextTick();
@@ -2054,6 +2145,317 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       app.unmount();
       host.remove();
       vi.useRealTimers();
+    }
+  });
+
+  it('renders 3-KPI strip from explicit highlights and time-series fallback, Apple fault-window Switch in Popover, and human-clock step tag polish', async () => {
+    stubCanvasForChatPage();
+    const curveRows = Array.from({ length: 96 }, (_, i) => {
+      const slot = i + 1;
+      return {
+        slot,
+        time_label: `${String(Math.floor((slot - 1) / 4)).padStart(2, '0')}:${String(((slot - 1) % 4) * 15).padStart(2, '0')}`,
+        charge_load_kw: slot === 72 ? 278.4 : slot >= 69 && slot <= 80 ? 185.0 : 52.0,
+      };
+    });
+
+    const explicitTurn: ChatTurnData = makeAnsweredTurn('t-curve-explicit', {
+      mode: 'explore',
+      answer: '网格 125_120 全天峰值 278.4 kW 出现在 17:45，17:00–20:00 故障窗口波动显著。',
+      chart_type: 'line',
+      table: {
+        columns: [
+          { key: 'slot', label: '时段', role: 'time' },
+          { key: 'charge_load_kw', label: '充电负荷', unit: 'kW', role: 'measure' },
+        ],
+        rows: curveRows,
+        row_count: 96,
+      },
+      chart_spec: {
+        mark: 'line',
+        encoding: { x: 'slot', y: 'charge_load_kw', color: null },
+        unit: 'kW',
+        title: '125_120 · 全天充电负荷曲线',
+        highlights: [{ field: 'slot', from: 69, to: 80, label: '故障窗口 17:00–20:00' }],
+      },
+      highlights: [
+        { label: '全天峰值', value: '278.4 kW', sub: '17:45' },
+        { label: '全天均值', value: '73.1 kW', sub: '96 时段' },
+        { label: '峰均比', value: '3.8×', sub: '晚高峰集中' },
+      ],
+      semantic: {
+        metrics: [{ key: 'charge_load_kw', label: '充电负荷', formula: 'charge_load_kw', unit: 'kW' }],
+        filters: { date: '2026-09-07', grid_id: '125_120' },
+        grain: 'grid_slot',
+        tables: ['dws_panel'],
+        certified: true,
+      },
+      steps: [
+        {
+          stage: 'understand',
+          status: 'ok',
+          elapsed_ms: 140,
+          title: '意图识别与规划',
+          tags: ['分时趋势', '独立新问', '2026-09-07', '网格 125_120'],
+        },
+        {
+          stage: 'route',
+          status: 'ok',
+          elapsed_ms: 8,
+          title: '路由与数据源',
+          tags: ['受控语义层', '分时趋势', '⊞ dws_panel'],
+        },
+        {
+          stage: 'query',
+          status: 'ok',
+          elapsed_ms: 88,
+          title: '只读查询执行',
+          tags: ['MySQL cpw_ro', '96 行'],
+        },
+        {
+          stage: 'analyze',
+          status: 'ok',
+          elapsed_ms: 3,
+          title: '特征提取与自动选图',
+          tags: ['折线图', '96 行', '故障窗口标注'],
+        },
+        {
+          stage: 'verify',
+          status: 'ok',
+          elapsed_ms: 2,
+          title: '结果核验',
+          tags: ['4/4 项通过', '峰值 slot 72 校验一致'],
+        },
+      ],
+    });
+
+    const fallbackCurveTurn: ChatTurnData = makeAnsweredTurn('t-curve-fallback', {
+      mode: 'explore',
+      answer: '当日峰值出现在 17:45（第72时段），故障窗口 17:00–20:00（slot 69-80），18:00 (slot 73) 仍有波动，另见第 74 时段变化。',
+      chart_type: 'line',
+      table: explicitTurn.table,
+      chart_spec: explicitTurn.chart_spec,
+      highlights: undefined,
+      semantic: explicitTurn.semantic,
+      steps: [
+        ...explicitTurn.steps!.slice(0, 4),
+        {
+          stage: 'verify',
+          status: 'ok',
+          elapsed_ms: 2,
+          title: '结果核验',
+          tags: ['4/4 项通过', '峰值 17:45（第72时段）校验一致'],
+        },
+      ],
+    });
+
+    // Multi-series 192-row table: actual peaks at 204,550.6 kW (17:45), baseline peaks higher at 224,898 kW (18:15)
+    const multiSeriesRows: Array<Record<string, unknown>> = [];
+    for (let slot = 1; slot <= 96; slot++) {
+      multiSeriesRows.push({
+        slot,
+        series: '实际负荷',
+        charge_load_kw: slot === 72 ? 204550.6 : 95000,
+      });
+      multiSeriesRows.push({
+        slot,
+        series: '09-02~09-06 基线负荷',
+        charge_load_kw: slot === 74 ? 224898.0 : 120000,
+      });
+    }
+    const multiSeriesTurn: ChatTurnData = makeAnsweredTurn('t-curve-multiseries', {
+      mode: 'explore',
+      answer: '2026-09-07 实际充电负荷峰值 204,550.6 kW 出现在 17:45（第72时段）。',
+      chart_type: 'line',
+      table: {
+        columns: [
+          { key: 'slot', label: '时段', role: 'time' },
+          { key: 'series', label: '曲线', role: 'dimension' },
+          { key: 'charge_load_kw', label: '充电负荷', unit: 'kW', role: 'measure' },
+        ],
+        rows: multiSeriesRows,
+        row_count: 192,
+      },
+      chart_spec: {
+        mark: 'line',
+        encoding: { x: 'slot', y: 'charge_load_kw', color: 'series' },
+        unit: 'kW',
+        title: '2026-09-07 全市充电负荷 vs 基线',
+        highlights: [{ field: 'slot', from: 69, to: 80, label: '故障窗口 17:00–20:00' }],
+      },
+      highlights: undefined,
+      semantic: explicitTurn.semantic,
+      steps: explicitTurn.steps,
+    });
+
+    let callCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.startsWith('/assets/')) {
+          return new Response(readFileSync('public' + u, 'utf8'), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.includes('/chat/sessions')) {
+          return new Response(JSON.stringify({ data: { sessions: [] } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.includes('/chat/turns/')) {
+          return new Response(JSON.stringify({ data: { turn: null } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.includes('/history/overview')) {
+          return new Response(
+            JSON.stringify({
+              meta: { request_id: 'ov', status: 'ok', mode: 'real', source: 'm', data_time: null, generated_at: '', stale: false, placeholder: false },
+              data: { kpis: [], slot_metrics: {}, grids_with_pile: 0 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.includes('/history/timeseries')) {
+          return new Response(
+            JSON.stringify({
+              meta: { request_id: 'ts', status: 'ok', mode: 'real', source: 'm', data_time: null, generated_at: '', stale: false, placeholder: false },
+              data: { points: [] },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.includes('/history/heatmap')) {
+          return new Response(
+            JSON.stringify({
+              meta: { request_id: 'hm', status: 'ok', mode: 'real', source: 'm', data_time: null, generated_at: '', stale: false, placeholder: false },
+              data: { points: [], color_domain: { max: 0 }, unit: 'kW', metric: 'charge_load_kw', mode: 'grid', slot: 0 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        callCount += 1;
+        const data = callCount === 1 ? explicitTurn : callCount === 2 ? fallbackCurveTurn : multiSeriesTurn;
+        return new Response(
+          JSON.stringify({
+            meta: { request_id: `r-${callCount}`, status: 'ok', mode: 'real', source: 'mysql', data_time: null, generated_at: '', stale: false, placeholder: false },
+            data,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useDashboardStore(pinia).mockEnabled = false;
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'realtime', component: { template: '<div />' } },
+        { path: '/realtime', redirect: '/' },
+        { path: '/history', name: 'history', component: { template: '<div />' } },
+        { path: '/chat', name: 'chat', component: ChatPage },
+      ],
+    });
+    await router.push('/chat');
+    await router.isReady();
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const app = createApp(ChatPage).use(pinia).use(router);
+    app.mount(root);
+
+    try {
+      const store = useChatThreadStore(pinia);
+
+      // 1. Explicit result.highlights -> 3-KPI strip renders verbatim
+      await store.ask('网格 125_120 在 2026-09-07 全天各时段的充电负荷曲线是怎样的？');
+      await nextTick();
+
+      const explicitStrip = root.querySelectorAll('[data-testid="kpi-highlight-strip"] .kpi-highlight-item');
+      expect(explicitStrip).toHaveLength(3);
+      expect(explicitStrip[0].textContent).toContain('全天峰值');
+      expect(explicitStrip[0].textContent).toContain('278.4 kW');
+      expect(explicitStrip[0].textContent).toContain('17:45');
+      expect(explicitStrip[1].textContent).toContain('73.1 kW');
+      expect(explicitStrip[2].textContent).toContain('3.8×');
+      expect(explicitStrip[2].textContent).toContain('晚高峰集中');
+
+      // Expand reasoning chain -> verify human clock normalization (slot 72 -> 17:45) and cross-step deduplication
+      const turnEl = root.querySelector<HTMLElement>('article.timeline-turn[data-turn-id="t-curve-explicit"]')!;
+      turnEl.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!.click();
+      await nextTick();
+      const expandedText = turnEl.querySelector('.steps-expanded')?.textContent ?? '';
+      expect(expandedText).toContain('17:45');
+      expect(expandedText).toContain('故障窗口 17:00–20:00');
+      expect(expandedText).not.toMatch(/\bslot\s*72\b/i);
+      const stepCards = turnEl.querySelectorAll('.steps-expanded .step-item');
+      // Analyze step suppresses duplicate "96 行" already shown in query step
+      expect(stepCards[2].textContent).toContain('96 行');
+      expect(stepCards[3].textContent).not.toContain('96 行');
+
+      // Open frosted-glass Popover -> verify Apple green pill Switch for fault window toggles cleanly
+      root.querySelector<HTMLButtonElement>('[data-testid="config-popover-btn"]')!.click();
+      await nextTick();
+      const faultSwitch = root.querySelector<HTMLButtonElement>('[data-testid="fault-window-switch"]')!;
+      expect(faultSwitch).not.toBeNull();
+      expect(faultSwitch.getAttribute('role')).toBe('switch');
+      expect(faultSwitch.getAttribute('aria-checked')).toBe('true');
+
+      faultSwitch.click();
+      await nextTick();
+      expect(faultSwitch.getAttribute('aria-checked')).toBe('false');
+      expect(store.nodes['t-curve-explicit'].view?.fault).toBe(false);
+
+      // 2. Ask Turn 2 with omitted highlights -> frontend fallback computes 3-KPI strip & deduplicates "17:45（第72时段）" -> "17:45"
+      await store.ask('再看一次同网格曲线');
+      await nextTick();
+      const fallbackStrip = root.querySelectorAll('[data-testid="kpi-highlight-strip"] .kpi-highlight-item');
+      expect(fallbackStrip).toHaveLength(3);
+      expect(fallbackStrip[0].textContent).toContain('全天峰值');
+      expect(fallbackStrip[0].textContent).toContain('278.4 kW');
+      expect(fallbackStrip[0].textContent).toContain('17:45');
+      expect(fallbackStrip[1].textContent).toContain('全天均值');
+      expect(fallbackStrip[2].textContent).toContain('峰均比');
+      expect(fallbackStrip[2].textContent).toContain('晚高峰集中');
+
+      const conclusionText = root.querySelector('.conclusion-text')?.textContent ?? '';
+      expect(conclusionText).toContain('17:45');
+      expect(conclusionText).toContain('18:00');
+      expect(conclusionText).toContain('18:15');
+      expect(conclusionText).not.toContain('17:45（17:45）');
+      expect(conclusionText).not.toContain('18:00 (18:00)');
+      expect(conclusionText).not.toMatch(/第\s*\d+\s*时段|\bslot\s*\d+/i);
+
+      // Step tag deduplication: "峰值 17:45（第72时段）校验一致" -> "峰值 17:45 校验一致" (never 17:45（17:45）)
+      const turn2El = root.querySelector<HTMLElement>('article.timeline-turn[data-turn-id="t-curve-fallback"]')!;
+      turn2El.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!.click();
+      await nextTick();
+      const turn2StepsText = turn2El.querySelector('.steps-expanded')?.textContent ?? '';
+      expect(turn2StepsText).toContain('17:45');
+      expect(turn2StepsText).not.toContain('17:45（17:45）');
+      expect(turn2StepsText).not.toContain('第72时段');
+
+      // 3. Multi-series 192-row turn -> fallback 3-KPI selects primary "实际负荷" series (204,551 kW @ 17:45), NOT baseline (224,898 kW @ 18:15)
+      await store.ask('9月7日全市负荷与基线对比');
+      await nextTick();
+      const multiStrip = root.querySelectorAll('[data-testid="kpi-highlight-strip"] .kpi-highlight-item');
+      expect(multiStrip).toHaveLength(3);
+      expect(multiStrip[0].textContent).toContain('全天峰值');
+      expect(multiStrip[0].textContent).toContain('204,551');
+      expect(multiStrip[0].textContent).toContain('17:45');
+      expect(multiStrip[0].textContent).not.toContain('224,898');
+      expect(multiStrip[0].textContent).not.toContain('18:15');
+      expect(root.querySelector('.conclusion-text')?.textContent).not.toContain('17:45（17:45）');
+    } finally {
+      app.unmount();
+      root.remove();
     }
   });
 });

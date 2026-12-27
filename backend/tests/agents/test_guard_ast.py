@@ -438,6 +438,30 @@ class AgentPortsAndProbeTests(unittest.TestCase):
                 with self.assertRaises(DataSourceTimeoutError):
                     await ports.select("mysql", "SELECT grid_id FROM dim_grid")
 
+            # SQL execution errors (e.g. errno=1055 ONLY_FULL_GROUP_BY, 1054 unknown column) must NOT be misclassified as unavailable
+            from app.agents.hive.mysql_ro import SqlExecutionError
+
+            with patch(
+                "app.agents.hive.mysql_ro.pymysql.connect",
+                side_effect=pymysql.err.OperationalError(
+                    1055,
+                    "Expression #1 of ORDER BY clause is not in GROUP BY clause",
+                ),
+            ):
+                with self.assertRaises(SqlExecutionError) as ctx_1055:
+                    await ports.select("mysql", "SELECT grid_id FROM dim_grid")
+                self.assertNotIsInstance(ctx_1055.exception, DataSourceUnavailableError)
+                self.assertIn("1055", str(ctx_1055.exception))
+
+            with patch(
+                "app.agents.hive.mysql_ro.pymysql.connect",
+                side_effect=pymysql.err.ProgrammingError(1054, "Unknown column 'bad' in 'field list'"),
+            ):
+                with self.assertRaises(SqlExecutionError) as ctx_1054:
+                    await ports.select("mysql", "SELECT grid_id FROM dim_grid")
+                self.assertNotIsInstance(ctx_1054.exception, DataSourceUnavailableError)
+                self.assertIn("1054", str(ctx_1054.exception))
+
         asyncio.run(run())
 
     def test_forecast_read_falls_back_to_grid_slot_mean_when_placeholder_0_empty(self) -> None:
