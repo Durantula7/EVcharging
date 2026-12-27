@@ -51,6 +51,8 @@ def main() -> None:
     ap.add_argument("--partial-topic", default="cpw-window-partial", help="Flink CUMULATE 未关窗部分聚合 topic")
     ap.add_argument("--no-partial", action="store_true", help="不订阅 provisional 部分聚合主题")
     ap.add_argument("--no-heartbeat", action="store_true", help="不订阅心跳主题")
+    ap.add_argument("--alert-topic", default="cpw-alert", help="告警输出 topic（窗口关闭重算后发布 created/updated/deleted）")
+    ap.add_argument("--no-alert-produce", action="store_true", help="不向 cpw-alert 发布告警事件（仅写 MySQL rt_alert）")
     ap.add_argument(
         "--offset-reset",
         choices=("earliest", "latest"),
@@ -66,7 +68,7 @@ def main() -> None:
     args = ap.parse_args()
 
     try:
-        from confluent_kafka import Consumer, KafkaError
+        from confluent_kafka import Consumer, Producer, KafkaError
     except Exception as exc:  # noqa: BLE001
         raise SystemExit("需要 confluent-kafka：pip install confluent-kafka") from exc
 
@@ -87,8 +89,31 @@ def main() -> None:
         "broker.address.family": "v4",
     })
     consumer.subscribe(topics)
-    service = RealtimeService()
-    print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}", flush=True)
+    alert_producer = None
+    publish_alerts = None
+    if not args.no_alert_produce:
+        alert_producer = Producer({
+            "bootstrap.servers": args.bootstrap,
+            "linger.ms": 20,
+            "compression.type": "lz4",
+            "broker.address.family": "v4",
+        })
+
+        def publish_alerts(events):
+            for ev in events:
+                alert_producer.produce(
+                    args.alert_topic,
+                    key=str(ev.get("alert_id") or "").encode("utf-8"),
+                    value=json.dumps(ev, ensure_ascii=False, default=str).encode("utf-8"),
+                )
+                alert_producer.poll(0)
+            remaining = alert_producer.flush(10)
+            if remaining:
+                print(f"[consumer] alert topic flush timeout remaining={remaining}", flush=True)
+
+    service = RealtimeService(alert_sink=publish_alerts)
+    print(f"[consumer] subscribed={topics} bootstrap={args.bootstrap} group={args.group_id}"
+          f" alerts={'off' if args.no_alert_produce else args.alert_topic}", flush=True)
 
     buffer: dict[tuple[datetime, datetime], list[dict]] = {}
     pile_buffer: dict[tuple[datetime, datetime], list[dict]] = {}
@@ -244,6 +269,8 @@ def main() -> None:
         print("[consumer] stopping...", flush=True)
     finally:
         consumer.close()
+        if alert_producer is not None:
+            alert_producer.flush(10)
 
 
 if __name__ == "__main__":

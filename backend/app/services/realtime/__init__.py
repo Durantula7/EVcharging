@@ -94,9 +94,12 @@ def _percentile(values: list[float], q: float) -> float:
 class RealtimeService:
     """Realtime read/write service shared by FastAPI routes and the Kafka consumer."""
 
-    def __init__(self, repo: MySQLRepository | None = None) -> None:
+    def __init__(self, repo: MySQLRepository | None = None, alert_sink: Any | None = None) -> None:
         self.settings = get_settings()
         self.repo = repo or MySQLRepository(readonly=False)
+        # Optional callback(list[dict]) invoked after alert recomputation with created/updated/deleted
+        # alert events; the realtime consumer uses it to publish to Kafka cpw-alert.
+        self.alert_sink = alert_sink
 
     # ---------------------------------------------------------------- state
     def _stream_last_update(self) -> datetime | None:
@@ -896,6 +899,28 @@ class RealtimeService:
         existing_rows = self.repo.fetch_all("SELECT * FROM rt_alert WHERE window_start=%s", (window_start,))
         existing = {r["alert_id"]: r for r in existing_rows}
         inserted = updated = deleted = 0
+        events: list[dict[str, Any]] = []
+
+        def _alert_event(kind: str, row: dict[str, Any], state: str) -> None:
+            events.append({
+                "event": kind,
+                "alert_id": row.get("alert_id"),
+                "rule_id": row.get("rule_id"),
+                "level": row.get("level"),
+                "state": state,
+                "grid_id": row.get("grid_id"),
+                "district": row.get("district"),
+                "street": row.get("street"),
+                "window_start": _iso(row.get("window_start")),
+                "window_end": _iso(row.get("window_end")),
+                "value": _num(row.get("value")),
+                "threshold": _num(row.get("threshold")),
+                "unit": row.get("unit"),
+                "title": row.get("title"),
+                "message": row.get("message"),
+                "published_at": _iso(now),
+            })
+
         for aid, a in desired.items():
             if aid in existing:
                 self.repo.execute(
@@ -905,6 +930,8 @@ class RealtimeService:
                      a["title"], a["message"], a["value"], a["threshold"], a["unit"], aid),
                 )
                 updated += 1
+                _alert_event("updated", {**a, "alert_id": aid, "window_start": window_start},
+                             str(existing[aid].get("state") or "open"))
             else:
                 self.repo.execute(
                     "INSERT INTO rt_alert (alert_id,rule_id,window_start,window_end,grid_id,district,street,"
@@ -915,8 +942,16 @@ class RealtimeService:
                      a["unit"], now),
                 )
                 inserted += 1
+                _alert_event("created", {**a, "alert_id": aid, "window_start": window_start}, "open")
         for aid, r in existing.items():
             if aid not in desired and r.get("state") == "open":
                 self.repo.execute("DELETE FROM rt_alert WHERE alert_id=%s", (aid,))
                 deleted += 1
-        return {"inserted": inserted, "updated": updated, "deleted": deleted, "open_or_kept": len(desired)}
+                _alert_event("deleted", r, str(r.get("state") or "open"))
+        if self.alert_sink is not None and events:
+            try:
+                self.alert_sink(events)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[realtime] alert sink failed: {type(exc).__name__}: {exc}", flush=True)
+        return {"inserted": inserted, "updated": updated, "deleted": deleted,
+                "open_or_kept": len(desired), "alert_events": len(events)}

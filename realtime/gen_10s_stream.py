@@ -77,6 +77,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="不写 Kafka，只打印样例与计数")
     ap.add_argument("--max-ticks", type=int, default=1, help="dry-run 时每个时段最多展开的节拍数")
     ap.add_argument("--limit-ticks", type=int, default=0, help="实际发送时每个时段最多发送的节拍数（0=全部；调试/验证可设 1）")
+    ap.add_argument("--no-sentinel", action="store_true", help="回放结束时不发送控制哨兵（默认发送；用于推进水位线关闭最后一个窗口）")
+    ap.add_argument("--sentinel-grace-ms", type=int, default=31000, help="哨兵 event_ts = 最后窗口结束 + 该毫秒数（默认 31000，超过 30s 水位线宽限）")
     a = ap.parse_args()
 
     if 900 % a.interval:
@@ -107,6 +109,7 @@ def main():
 
     prod = None
     kind = None
+    sleep_drain = time.sleep
     if not a.dry_run:
         try:
             from confluent_kafka import Producer
@@ -118,26 +121,77 @@ def main():
             except Exception:
                 raise SystemExit("写 Kafka 需安装 confluent-kafka 或 kafka-python；离线自检请加 --dry-run")
         if kind == "confluent":
-            prod = Producer({"bootstrap.servers": a.bootstrap, "linger.ms": 20, "compression.type": "lz4",
-                             "broker.address.family": "v4"})
-            def send(topic, key, val): prod.produce(topic, key=key.encode(), value=val); prod.poll(0)
+            prod = Producer({
+                "bootstrap.servers": a.bootstrap, "linger.ms": 20, "compression.type": "lz4",
+                "broker.address.family": "v4",
+                # A 10s tick can carry ~28k events (vehicle+power+pile); the 100k default message queue
+                # overflowed with BufferError when the broker lagged. Use a large queue + back-pressure poll.
+                "queue.buffering.max.messages": 1000000,
+                "queue.buffering.max.kbytes": 1048576,
+                "message.timeout.ms": 120000,
+            })
+            def _produce(topic, key, val, partition=None):
+                while True:
+                    try:
+                        if partition is None:
+                            prod.produce(topic, key=key.encode(), value=val)
+                        else:
+                            prod.produce(topic, partition=partition, key=key.encode(), value=val)
+                        return
+                    except BufferError:
+                        prod.poll(0.2)
+            def send(topic, key, val): _produce(topic, key, val); prod.poll(0)
+            def send_part(topic, partition, key, val):
+                _produce(topic, key, val, partition=partition); prod.poll(0)
+            def sleep_drain(seconds):
+                deadline = time.time() + max(0.0, seconds)
+                while True:
+                    rem = deadline - time.time()
+                    if rem <= 0:
+                        break
+                    prod.poll(min(0.05, rem))
+            def topic_partitions(topic):
+                try:
+                    md = prod.list_topics(topic, timeout=5)
+                    tp = md.topics.get(topic)
+                    if tp and tp.partitions:
+                        return sorted(tp.partitions.keys())
+                except Exception:
+                    pass
+                return [0]
             def flush(): prod.flush(30)
         else:
             from kafka import KafkaProducer
             prod = KafkaProducer(bootstrap_servers=a.bootstrap, acks=1, compression_type="gzip", linger_ms=20)
             def send(topic, key, val): prod.send(topic, key=key.encode(), value=val)
+            def send_part(topic, partition, key, val):
+                prod.send(topic, key=key.encode(), value=val, partition=partition)
+            def topic_partitions(topic):
+                try:
+                    ps = prod.partitions_for(topic)
+                    if ps:
+                        return sorted(ps)
+                except Exception:
+                    pass
+                return [0]
             def flush(): prod.flush()
 
     sample = {"vehicle": [], "power": [], "pile": []}
     total = {"vehicle": 0, "power": 0, "pile": 0}
     sent = 0
     tick_g = 0
+    max_window_end_ms = 0
     t0 = time.time()
     hb_last = [0.0]
     hb_enabled = (not a.no_heartbeat) and bool(a.heartbeat_topic) and a.heartbeat_interval > 0
 
     for dt in dts:
         day = datetime.strptime(dt, "%Y%m%d").replace(tzinfo=TZ)
+        if slots:
+            max_window_end_ms = max(
+                max_window_end_ms,
+                int((day + timedelta(minutes=15 * max(slots))).timestamp() * 1000),
+            )
         # ---------- load one day ----------
         power = {}   # grid -> suffix (without event_ts)
         vehicle = {} # grid -> suffix
@@ -228,11 +282,11 @@ def main():
                                     hb_last[0] = now_hb
                             if a.rate > 0:
                                 wait = t0 + sent / a.rate - time.time()
-                                if wait > 0: time.sleep(wait)
+                                if wait > 0: sleep_drain(wait)
                 if a.realtime and not a.dry_run:
                     tick_g += 1
                     wait = t0 + tick_g * a.interval - time.time()
-                    if wait > 0: time.sleep(wait)
+                    if wait > 0: sleep_drain(wait)
             if not a.dry_run:
                 flush()
         print("dt=%s done, sent=%d (%.0f msg/s) elapsed=%.1fs" % (dt, sent, sent / max(1e-6, time.time() - t0), time.time() - t0), flush=True)
@@ -242,6 +296,33 @@ def main():
             print("== %s total(selected scope)=%d msgs ==" % (s, total[s]))
             for x in sample[s]: print("   ", x)
     else:
+        sentinels = 0
+        if not a.no_sentinel and max_window_end_ms > 0 and ({"vehicle", "power"} & only):
+            # Control sentinel: event time = last window end + grace (default 31s > 30s watermark),
+            # broadcast to every partition so Flink's min-watermark advances and closes the last
+            # window. Flink SQL filters is_control=true before window aggregation (never counted).
+            sentinel_ts = max_window_end_ms + max(0, int(a.sentinel_grace_ms))
+            for sname, topic in (("vehicle", a.topic_vehicle), ("power", a.topic_power)):
+                if sname not in only:
+                    continue
+                if sname == "vehicle":
+                    spayload = {
+                        "event_ts": sentinel_ts, "grid_id": "__sentinel__",
+                        "vehicle_type": "__control__", "num_vehicle": 0.0, "num_vehicle_c": 0.0,
+                        "avg_soc": 0.0, "is_control": True,
+                    }
+                else:
+                    spayload = {
+                        "event_ts": sentinel_ts, "grid_id": "__sentinel__",
+                        "charge_load": 0.0, "station_load": 0.0, "pv_gen": 0.0, "is_control": True,
+                    }
+                sval = json.dumps(spayload, separators=(",", ":")).encode("utf-8")
+                parts = topic_partitions(topic)
+                for p in parts:
+                    send_part(topic, p, "__sentinel__", sval)
+                    sentinels += 1
+                print("sentinel -> %s partitions=%s event_ts=%d (last window end + %dms)" % (
+                    topic, parts, sentinel_ts, int(a.sentinel_grace_ms)), flush=True)
         if hb_enabled:
             try:
                 hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(time.time() * 1000)).encode("utf-8")
@@ -249,7 +330,7 @@ def main():
             except Exception:
                 pass
         flush()
-        print("DONE sent=%d elapsed=%.1fs" % (sent, time.time() - t0))
+        print("DONE sent=%d sentinels=%d elapsed=%.1fs" % (sent, sentinels, time.time() - t0))
 
 
 if __name__ == "__main__":

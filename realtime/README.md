@@ -57,10 +57,10 @@ python gen_10s_stream.py --interval 5 --slots 69 --only vehicle,power
 python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --bootstrap localhost:9092
 ```
 
-常用参数：`--dt`（默认 20260907；all 为 7 天）、`--slots`（默认 69；支持 69,70 / 69-72 / all）、`--interval`（默认 10）、`--only`（默认 vehicle,power；可加 pile 或 all）、`--rate`（默认 10000 条/秒，0 不限速）、`--all-grids`、`--pile-include-zero`、`--realtime`、`--limit-ticks`（实际发送时每时段节拍上限，0=全部；调试可设 1）、`--max-ticks`（dry-run 每时段展开节拍数）、`--dry-run`。
+常用参数：`--dt`（默认 20260907；all 为 7 天）、`--slots`（默认 69；支持 69,70 / 69-72 / all）、`--interval`（默认 10）、`--only`（默认 vehicle,power；可加 pile 或 all）、`--rate`（默认 10000 条/秒，0 不限速）、`--all-grids`、`--pile-include-zero`、`--realtime`、`--limit-ticks`（实际发送时每时段节拍上限，0=全部；调试可设 1）、`--max-ticks`（dry-run 每时段展开节拍数）、`--no-sentinel`（不发结束哨兵）、`--sentinel-grace-ms`（默认 31000，哨兵 event_ts=最后窗口结束+该值）、`--dry-run`。
 
 > 现场演示保持实时页不显示“断流”：用 `..\start.ps1 -WithRealtime` 一键启动完整链路（自动提交 Flink 作业、以 `--offset-reset latest` 启动消费者、并以 `--realtime` 回放生成器持续发送心跳/事件）；只停生成器后 8 秒页面会如实回到断流状态。
-依赖：写 Kafka 需 `confluent-kafka` 或 `kafka-python`；`--dry-run` 仅需 Python 标准库。
+依赖：写 Kafka 需 `confluent-kafka` 或 `kafka-python`；`--dry-run` 仅需 Python 标准库。生成器已配置大 producer 队列与背压重试（每拍 ~2.86 万条），rate/realtime 等待期间会持续 poll 消费回执。
 
 ## 规模参考（10 秒粒度，5,000 个有桩网格）
 
@@ -77,7 +77,7 @@ python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --b
 - `cpw-vehicle`、`cpw-power`：进入 15 分钟滚动窗口（`TUMBLE`，事件时间 + 30 s 水位线）——`charge_load = AVG(10 秒采样)`（kW），`veh = SUM(num_vehicle)`，`chg_veh = SUM(num_vehicle_c)`；参考 `flink_10s_aggregation.sql`；
 - `cpw-pile`：15 分钟窗口内按 `grid_id, pile_type` 取窗口末值或均值（`pile_total / pile_occupied / pile_free / pile_power`），用于桩型结构与桩状态展示，不参与三条告警规则；
 - 聚合结果写入 `rt_grid_15min` / `rt_alert`，与离线时间汇总（DWD 步骤 02 的 AVG / SUM）同一口径；
-- 回放结束时向各分区发送哨兵事件（如 `event_ts` = 窗口结束 + 30 s）以推进水位线、关闭最后一个窗口。
+- 回放结束时（默认，`--no-sentinel` 可关）向 `cpw-vehicle` / `cpw-power` 的**每个分区**发送 `is_control=true` 的哨兵事件：`event_ts = 最后选中窗口结束 + 31000ms`，只推进水位线、关闭最后一个 final 窗口，不进 AVG/SUM；Flink `window.sql` 用 `is_control` 过滤哨兵。
 
 ## 与 01-数据 的关系
 

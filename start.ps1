@@ -233,6 +233,8 @@ if (-not $SkipDocker) {
     Push-Location $RepoRoot
     try {
         if ($WithRealtime) {
+            # Checkpoint storage is a shared host bind mount (Flink container runs as user flink).
+            New-Item -ItemType Directory -Path (Join-Path $TmpDir "flink-checkpoints") -Force | Out-Null
             Write-Host "  正在启动 MySQL + Kafka + Flink (--profile realtime)..." -ForegroundColor Gray
             & docker compose --profile realtime up -d
         } else {

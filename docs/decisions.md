@@ -112,3 +112,21 @@
   - `backend/app/api/v1/health.py`：Kafka/Flink 可达时 `connected=true, mode=replay`（`detail` 含 `pipeline=...; data=course replay`），不可达时 `connected=false, mode=mock`；`MYSQL/HIVE/HBASE/LLM` 语义不变。`REALTIME_SOURCE_MODE=kafka_flink` 仍决定是否把 Kafka/Flink 计入 health 必需源。
 - **遗留/如实记录**：`backend/app/cache.py` 的 TTL 缓存工具与 `CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 目前**未接入任何读接口**（`health.cache_entries` 恒为 0），不宣称已缓存；`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未读取（脚本/C 侧配置）。ADS 7 张表总行数修正为 **395,381**（7+112+1,582+196,770+196,770+28+112），此前文档误写 394,371。
 - **验证**：根 9/9、后端 20/20 通过；TestClient 实测 health 为 `mysql/hive/hbase connected=true mode=real`、`kafka/flink connected=true mode=replay`、`data.status=ok`；realtime overview/timeseries/alerts 为 `mode=replay, status=stale, stale=true`，rules 为 `mode=real, status=ok`，history overview 为 `mode=real, status=ok`。
+
+## ADR-15：补齐实时链路待办（cpw-alert / Flink checkpoint / 回放哨兵）（B）
+
+- **背景**：对齐任务书 4.2 与参考图，此前有 3 项差距：告警只写 MySQL `rt_alert` 未发布到 `cpw-alert`；Flink 未配置 checkpoint/自动重启；回放生成器结束时不发控制哨兵导致最后一个窗口停在 provisional。另外 `cpw-vehicle`/`cpw-power` 作业用 `earliest-offset`，新作业重启会重放全部历史 Kafka 积压。
+- **cpw-alert**：
+  - `RealtimeService.recompute_alerts` 在每条 `created/updated/deleted` 告警变更时生成事件（`event, alert_id, rule_id, level, state, grid_id, district, street, window_start, window_end, value, threshold, unit, title, message, published_at`），通过可选的 `alert_sink` 回调交给消费者；`process_window_rows` 返回的 `alerts` 统计新增 `alert_events`。
+  - `consume_window_agg.py` 新增 `--alert-topic`（默认 `cpw-alert`）与 `--no-alert-produce`，用 confluent-kafka Producer（linger 20ms、lz4、key=`alert_id`）发布并在每次重算后 flush 10s；发布失败只记日志不影响落库与 offset 提交。API 的 `ack`/规则修改仍只写 MySQL `rt_alert`。
+- **checkpoint / restart**：
+  - `docker-compose.yml` 的 `FLINK_PROPERTIES`（jobmanager 与 taskmanager）增加：`execution.checkpointing.interval: 10 s`、`mode: EXACTLY_ONCE`、`min-pause: 5 s`、`timeout: 60 s`、`num-retained: 3`、`state.backend.type: hashmap`、`state.checkpoints.dir: file:///opt/flink/checkpoints`、`restart-strategy.type: fixed-delay`（attempts 10、delay 10 s）。
+  - Flink 容器进程以 `flink` 用户运行；命名卷根目录为 root 不可写，改用 host bind `./tmp/flink-checkpoints:/opt/flink/checkpoints`（`start.ps1 -WithRealtime` 会先创建目录）；实测提交后 10 秒产出 `chk-1` 于 `file:/opt/flink/checkpoints/<jid>/chk-1`，`state_backend=hashmap`。
+- **回放哨兵**：
+  - `realtime/gen_10s_stream.py` 新增 `--no-sentinel`、`--sentinel-grace-ms`（默认 31000）；同时修复生产者背压：队列调至 100 万条/1GB、`BufferError` poll 重试、rate 等待期间持续 `poll` 消化回执（此前按节拍突发 2.86 万条时会在约 5 拍后 `BufferError: Local: Queue full` 退出）。回放结束时（`--only` 含 vehicle/power 时）向两个 topic 的每个分区发送 `is_control=true` 的哨兵 JSON：`event_ts = 最后选中窗口结束 + 31000ms`；`cpw-pile` 不发哨兵。dry-run 不发；`DONE` 行打印 `sentinels` 数。
+  - `infra/flink/window.sql`：source 表增加 `is_control BOOLEAN`，新增 `CREATE TEMPORARY VIEW cpw_vehicle_events / cpw_power_events` 过滤 `is_control=true`（保留 rowtime 属性），TUMBLE/CUMULATE 改读视图；哨兵只推进水位线、不参与 AVG/SUM/partial。`scan.startup.mode` 改为 `latest-offset`（新作业从最新位点起，避免重放历史积压；作业先于生成器启动；故障/重启由 checkpoint 恢复位点）。
+- **实测（2026-12-27）**：
+  - 新 `window.sql` 提交成功（Job RUNNING，1/2 slots），10s 间隔 checkpoint `chk-1..4` 完成，`tmp/flink-checkpoints/<jid>/chk-1/_metadata` 存在。
+  - 哨兵关窗：请求 `gen_10s_stream.py --slots 80 --only vehicle,power --limit-ticks 1 --rate 50000` 仅发 9,089 条业务事件 + 2 条哨兵（event_ts=最后窗口结束+31s）；Flink 自动把 19:45–20:00 关成 final，`cpw-window-agg` 增 9,089 行；消费者写 `rt_grid_15min` 5,000 行（partial 19:45 被清理）、`rt_alert` 897 条（896 R-OVERLOAD + 1 R-MISSING），`cpw-alert` 同步收到 897 条 `created` 事件（offset 0→897）；`rt_grid_15min`/`rt_grid_15min_partial`/`rt_alert` 中 `__sentinel__` 均为 0 行。
+  - 测试后清理 19:45 测试窗口与旧消费组，从 slot 79（19:30）恢复 `--realtime` 回放；`pytest tests backend/tests -q` 92 passed。
+- **未改**：Kafka topic 分区数仍为本地单分区（参考图 6/6/6/3 是分布式部署参考；`cpw-alert` 3 分区可在多节点部署时扩分区）；API ack/规则修改不重发 cpw-alert，如需统一可复用 `RealtimeService.alert_sink`。

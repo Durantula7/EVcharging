@@ -160,6 +160,7 @@ docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server 
 
 # 启动消费者（常驻守护进程，Ctrl+C 停止；默认订阅 cpw-window-agg / cpw-window-partial / cpw-heartbeat / cpw-pile）
 # 新消费组做现场实时演示时加 --offset-reset latest，跳过历史积压消息（默认 earliest 用于完整回放）
+# 消费者在 final 窗口重算后把告警事件发布到 cpw-alert（--alert-topic；--no-alert-produce 可关闭）
 .\.venv\Scripts\python.exe infra\realtime\consume_window_agg.py --bootstrap 127.0.0.1:9092 --group-id cpw-live --offset-reset latest
 
 # 一键启动完整实时链路（推荐现场演示）：Kafka/Flink 容器 + window.sql + 消费者 + 真实节拍回放
@@ -179,8 +180,11 @@ docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server 
 # metrics quality=partial、comparison.difference=null、comparison_note="窗口未结束"；
 # 同窗口 final 到达后自动切回 phase=final，并清理该窗口 provisional 表；timeseries/alerts 只用 final。
 
-# 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳）
+# 生成器发送 slot 69-70（同时每 2s 发 cpw-heartbeat 心跳；默认结束时向 cpw-vehicle/cpw-power 所有分区发控制哨兵关闭最后窗口）
 .\.venv\Scripts\python.exe realtime\gen_10s_stream.py --dt 20260907 --slots 69-70 --only vehicle,power --rate 20000 --bootstrap 127.0.0.1:9092
+# Flink checkpoint：compose 已配 10s 一次 checkpoint（hashmap + file:///opt/flink/checkpoints，挂载到 ./tmp/flink-checkpoints）；
+# 作业提交后可用 docker compose exec -T jobmanager /opt/flink/bin/flink list 查看作业，重启容器后需重新提交 window.sql。
+# 回放可选参数：--no-sentinel 不发哨兵；--sentinel-grace-ms 31000（默认，哨兵 event_ts=最后窗口结束+31s）
 
 # 保持页面“流处理正常”不显示断流：生成器需持续发送（--realtime 按真实节拍，每 15 分钟一个窗口）
 # 页面“断流”= rt_stream_state 超过 8 秒没有新的真实心跳/窗口落库；停止消费者或生成器后 8 秒会如实标 stale。
