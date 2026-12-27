@@ -146,12 +146,18 @@ def cached_json_mode_capability(client: LLMClient | None = None) -> LLMCapabilit
     return _CAPABILITY_CACHE.get(_capability_cache_key(eff_client))
 
 
+def last_json_probe() -> LLMCapability | None:
+    """Compatibility helper: cached probe for current settings (session/user-agent aware)."""
+    return cached_json_mode_capability()
+
+
 async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
     """Probe `response_format={'type': 'json_object'}` once and cache; never raises."""
     eff_client = client or LLMClient.from_settings()
     cache_key = _capability_cache_key(eff_client)
-    if cache_key in _CAPABILITY_CACHE:
-        return _CAPABILITY_CACHE[cache_key]
+    cached = _CAPABILITY_CACHE.get(cache_key)
+    if cached and cached.json_mode_supported:
+        return cached
 
     if not eff_client.enabled:
         cap = LLMCapability(
@@ -173,12 +179,15 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
         _CAPABILITY_CACHE[cache_key] = cap
         return cap
 
-    probe_timeout = min(float(eff_client.timeout_sec or 15), 15.0)
+    # Allow a cold local model to load on CPU without delaying a remote probe.
+    local = eff_client.base_url.startswith(("http://127.0.0.1:", "http://localhost:"))
+    probe_timeout = min(float(eff_client.timeout_sec or 15), 25.0 if local else 15.0)
     async_client = AsyncOpenAI(
         api_key=eff_client.api_key,
         base_url=eff_client.base_url,
         timeout=probe_timeout,
         default_headers=eff_client.default_headers(),
+        max_retries=0,
     )
     should_cache = False
     try:
@@ -272,6 +281,7 @@ async def generate_json(
         base_url=eff_client.base_url,
         timeout=eff_timeout,
         default_headers=eff_client.default_headers(),
+        max_retries=0,
     )
     try:
         req_kwargs: dict[str, Any] = {
@@ -306,6 +316,7 @@ __all__ = [
     "LLMClient",
     "cached_json_mode_capability",
     "generate_json",
+    "last_json_probe",
     "probe_json_mode",
     "reset_llm_capability_cache",
 ]

@@ -42,7 +42,9 @@ def check_scope(scope, key):
 def _grids(batch):
     db = MySQLRepository(readonly=True)
     try:
-        return {r["grid_id"]: r for r in profiles(db)}
+        rows = db.fetch_all("SELECT * FROM forecast_grid") if db.fetch_one(
+            "SHOW TABLES LIKE %s", ("forecast_grid",)) else []
+        return {r["grid_id"]: r for r in (rows or profiles(db))}
     finally:
         db.close()
 
@@ -128,6 +130,9 @@ class ForecastQuery:
                 (date, self.model, start, end))
         else:
             column = "blind_kw" if self.blind else "charge_load"
+            dimension = "forecast_grid" if self.db.fetch_one(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='forecast_grid'"
+            ) else "dim_grid"
             records = self.db.fetch_all(
                 f"""SELECT slot,SUM(IF(valid,actual_kw,NULL)) actual_kw,SUM(IF(valid,pred,NULL)) predicted_kw,
                     IF(COUNT(IF(valid,baseline_kw,NULL))=SUM(valid),SUM(IF(valid,baseline_kw,NULL)),NULL)
@@ -135,7 +140,7 @@ class ForecastQuery:
                     CAST(SUM(valid) AS UNSIGNED) valid_count,COUNT(*) expected_count FROM
                     (SELECT f.slot,f.actual_kw,f.{column} pred,f.baseline_kw,
                       f.actual_kw IS NOT NULL valid
-                     FROM ads_forecast f JOIN dim_grid d ON d.grid_id=f.grid_id
+                     FROM ads_forecast f JOIN {dimension} d ON d.grid_id=f.grid_id
                      WHERE f.data_date=%s AND d.{SCOPES[scope]}=%s AND f.slot BETWEEN %s AND %s) paired
                     GROUP BY slot ORDER BY slot""", (date, key, start, end))
         points = [point(**row, lo=band["lo"], hi=band["hi"]) for row in records]

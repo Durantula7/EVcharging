@@ -5,7 +5,7 @@
 .DESCRIPTION
     自动清理易冲突的系统环境变量（MYSQL_PASSWORD），默认启动完整链路：
     Docker MySQL + Kafka + Flink 实时栈（--profile realtime）、Flink SQL 作业、实时消费者、
-    契约真实 1x 回放生成器、FastAPI 后端（:8000）和 Vue 前端（:5173）；前后端就绪后先打开浏览器，
+    契约真实 1x 回放生成器、FastAPI 后端（:8000）和 Vue 前端（:5173，默认后台运行，日志写入 tmp/api.*.log、tmp/web.*.log）；前后端就绪后先打开浏览器，
     再完成实时链路重置与启动（实时页会先显示等待窗口，首窗约 2 分钟后自动出现：启动流程约 45-50 秒
     + 生成器加载约 15 秒 + 首个 partial 需约 60 秒）。
 
@@ -96,7 +96,7 @@ function Read-DotEnvPublic([string]$Path) {
     }
     $publicKeys = @(
         "MYSQL_HOST", "MYSQL_PORT", "MYSQL_HOST_PORT", "MYSQL_DATABASE",
-        "API_PORT", "VITE_API_BASE_URL", "LLM_ENABLED", "LLM_MODEL"
+        "API_PORT", "VITE_API_BASE_URL", "LLM_ENABLED", "LLM_MODEL", "LLM_BASE_URL"
     )
     foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
         if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$') {
@@ -280,7 +280,7 @@ function Wait-HttpReady([string]$Url, [int]$TimeoutSec = 30) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
         try {
-            $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 12 -ErrorAction Stop
             if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 500) {
                 return $resp
             }
@@ -425,7 +425,23 @@ if ($useRealtime -and -not $ResumeReplay) {
 # --- 2. 启动 Docker MySQL（及可选实时栈） ---
 if (-not $SkipDocker) {
     Write-Step "2/5 启动 Docker 数据库服务"
-    $dockerInfo = Invoke-NativeText -FilePath "docker" -Arguments @("info")
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        Write-ErrMsg "未找到 Docker CLI，请先安装并打开 Docker Desktop 后再重试（或使用 -SkipDocker 仅跑演示模式）。"
+        exit 1
+    }
+    $dockerInfo = Invoke-NativeText -FilePath "docker" -Arguments @("info", "--format", "{{.ServerVersion}}")
+    if ($dockerInfo.ExitCode -ne 0) {
+        $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+        if (Test-Path -LiteralPath $desktop) {
+            Write-Host "  正在启动 Docker Desktop，等待引擎就绪..." -ForegroundColor Gray
+            Start-Process -FilePath $desktop -ArgumentList '--minimized' -WindowStyle Hidden
+            for ($i = 0; $i -lt 45; $i++) {
+                Start-Sleep -Seconds 2
+                $dockerInfo = Invoke-NativeText -FilePath "docker" -Arguments @("info", "--format", "{{.ServerVersion}}")
+                if ($dockerInfo.ExitCode -eq 0) { break }
+            }
+        }
+    }
     if ($dockerInfo.ExitCode -ne 0) {
         Write-ErrMsg "Docker 引擎未运行，请先打开 Docker Desktop 等待就绪后再重试（或使用 -SkipDocker 仅跑演示模式）。"
         exit 1
@@ -479,6 +495,17 @@ if (-not $SkipDocker) {
         }
         Write-Ok "evcharging-mysql 已就绪 (127.0.0.1:$MysqlPort)"
 
+        Write-Host "  正在检查随仓库提供的 P4 预测结果，首次导入需要一些时间..." -ForegroundColor Gray
+        $importRes = Invoke-NativeText -FilePath $VenvPython -Arguments @(
+            "-B", (Join-Path $RepoRoot "scripts\forecast\import_bundle.py")
+        )
+        if ($importRes.ExitCode -ne 0) {
+            throw ("预测结果导入失败，请检查数据库连接与 backend/requirements.txt：" + $importRes.Output.Trim())
+        }
+        if ($importRes.Output.Trim()) {
+            Write-Host ("  " + $importRes.Output.Trim()) -ForegroundColor DarkGray
+        }
+
         if ($CheckDb) {
             Write-Host "  正在运行只读探针 (app.agents.hive.probe)..." -ForegroundColor Gray
             if (-not (Test-Path -LiteralPath $TmpDir)) {
@@ -498,25 +525,47 @@ if (-not $SkipDocker) {
     Write-Step "2/5 跳过 Docker 启动 (-SkipDocker)"
 }
 
+# Only start local inference for the explicit loopback configuration.
+if ($cfg["LLM_ENABLED"] -eq "true" -and $cfg["LLM_BASE_URL"] -eq "http://127.0.0.1:11434/v1") {
+    if (-not (Test-PortListening -Port 11434)) {
+        $ollama = Get-Command ollama.exe -ErrorAction SilentlyContinue
+        if ($ollama) {
+            $env:OLLAMA_HOST = "127.0.0.1:11434"
+            Start-Process -FilePath $ollama.Source -ArgumentList "serve" -WindowStyle Hidden
+            for ($i = 0; $i -lt 15; $i++) {
+                if (Test-PortListening -Port 11434) { break }
+                Start-Sleep -Seconds 1
+            }
+        }
+    }
+    if (Test-PortListening -Port 11434) {
+        Write-Ok ("本机 Ollama 已启动，配置模型 " + $cfg["LLM_MODEL"])
+    } else {
+        Write-WarnMsg "Ollama 暂未就绪，问数可使用规则模板。"
+    }
+}
+
 # --- 3. 启动 FastAPI 后端 ---
 Write-Step "3/5 启动 FastAPI 后端 (:$ApiPort)"
 $backendPid = $null
 if (Test-PortListening -Port $ApiPort) {
     Write-WarnMsg "端口 $ApiPort 已在监听，跳过重复启动后端。"
 } else {
+    New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
     $backendCmd = @"
 `$Host.UI.RawUI.WindowTitle = 'EVcharging Backend (:$ApiPort)'
 Remove-Item Env:MYSQL_PASSWORD -ErrorAction SilentlyContinue
 Set-Location -LiteralPath '$RepoRoot'
 Write-Host 'Starting FastAPI backend on http://127.0.0.1:$ApiPort ...' -ForegroundColor Cyan
-& '$VenvUvicorn' app.main:app --app-dir backend --reload --host 127.0.0.1 --port $ApiPort
+& '$VenvUvicorn' app.main:app --app-dir backend --reload --reload-dir backend --host 127.0.0.1 --port $ApiPort
 "@
     $backendProc = Start-Process -FilePath "powershell.exe" `
         -ArgumentList @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $backendCmd) `
-        -WorkingDirectory $RepoRoot `
+        -WorkingDirectory $RepoRoot -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $TmpDir "api.out.log") -RedirectStandardError (Join-Path $TmpDir "api.err.log") `
         -PassThru
     $backendPid = $backendProc.Id
-    Write-Ok "已在新窗口拉起后端 (PID: $backendPid)"
+    Write-Ok "已在后台拉起后端 (PID: $backendPid, 日志 tmp/api.*.log)"
 }
 
 # --- 4. 启动 Vue 前端 ---
@@ -525,6 +574,7 @@ $frontendPid = $null
 if (Test-PortListening -Port $FrontendPort) {
     Write-WarnMsg "端口 $FrontendPort 已在监听，跳过重复启动前端。"
 } else {
+    New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
     $frontendCmd = @"
 `$Host.UI.RawUI.WindowTitle = 'EVcharging Frontend (:$FrontendPort)'
 Set-Location -LiteralPath '$FrontendDir'
@@ -533,10 +583,11 @@ npm.cmd run dev -- --host 127.0.0.1 --port $FrontendPort
 "@
     $frontendProc = Start-Process -FilePath "powershell.exe" `
         -ArgumentList @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $frontendCmd) `
-        -WorkingDirectory $FrontendDir `
+        -WorkingDirectory $FrontendDir -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $TmpDir "web.out.log") -RedirectStandardError (Join-Path $TmpDir "web.err.log") `
         -PassThru
     $frontendPid = $frontendProc.Id
-    Write-Ok "已在新窗口拉起前端 (PID: $frontendPid)"
+    Write-Ok "已在后台拉起前端 (PID: $frontendPid, 日志 tmp/web.*.log)"
 }
 
 # --- 5. 等待就绪并打开浏览器 ---
@@ -554,19 +605,22 @@ if ($null -ne $healthResp) {
         Write-Ok "后端已就绪：$healthUrl"
     }
 } else {
-    Write-WarnMsg "后端 30 秒内未响应 $healthUrl，请查看后端窗口日志。"
+    Write-WarnMsg "后端 30 秒内未响应 $healthUrl，请查看 tmp/api.err.log。"
 }
 
 $frontendUrl = "http://127.0.0.1:$FrontendPort/$Page"
-if ($useRealtime -and $Page -eq "realtime") {
-    # Realtime page defaults to frontend Mock in dev mode; an explicit source=backend opens the live chain.
+$wantBackendSource = ($useRealtime -and $Page -eq "realtime") -or (
+    -not $SkipDocker -and $Page -in @("chat", "history", "realtime") -and $mysqlConn -eq $true
+)
+if ($wantBackendSource) {
+    # Frontend dev defaults to Mock; explicit source=backend opens real DB / live chain.
     $frontendUrl += "?source=backend"
 }
 $feResp = Wait-HttpReady -Url "http://127.0.0.1:$FrontendPort" -TimeoutSec 30
 if ($null -ne $feResp) {
     Write-Ok "前端已就绪：http://127.0.0.1:$FrontendPort"
 } else {
-    Write-WarnMsg "前端 30 秒内未响应，请查看前端窗口日志。"
+    Write-WarnMsg "前端 30 秒内未响应，请查看 tmp/web.err.log。"
 }
 
 # --- 先打开浏览器；实时链路尚未完成时页面会自动轮询，首窗出现后自动显示 ---
@@ -781,7 +835,7 @@ if ($useRealtime -and $realtimeReady) {
     $summaryReset = if ($ResumeReplay) { "续播（未重置）" } else { "新一轮（已重置 Flink/消费组/rt_*）" }
     Write-Host "  实时回放：$summaryMode | slots=$RealtimeSlots | group=$RealtimeActiveGroup | $summaryReset" -ForegroundColor Gray
 }
-Write-Host "  提示：页面顶栏默认可能是「本地演示」，点一下即可切换到「后端」查真库。" -ForegroundColor Yellow
+Write-Host "  当前入口：$frontendUrl" -ForegroundColor Yellow
 Write-Host "  停止服务：.\start.ps1 -Stop（加 -StopDocker 一并停容器）" -ForegroundColor Gray
 Write-Host "============================================================" -ForegroundColor Green
 

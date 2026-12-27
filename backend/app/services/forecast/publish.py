@@ -49,6 +49,9 @@ def publish(db, grids, data):
     with db._connect() as conn, conn.cursor() as cur:
         conn.begin()
         try:
+            cur.executemany("""REPLACE INTO forecast_grid
+                (grid_id,district,street,lng,lat,capacity_kw,pile_count)
+                VALUES (%(grid_id)s,%(district)s,%(street)s,%(lng)s,%(lat)s,%(capacity_kw)s,%(pile_count)s)""", grids)
             for table, field in [("ads_forecast", "data_date"), ("ads_forecast_series", "date"),
                                  ("ads_forecast_metrics", "date"), ("forecast_calibration", "date"),
                                  ("forecast_evaluation", "date")]:
