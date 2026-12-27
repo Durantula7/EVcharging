@@ -233,9 +233,11 @@ def compile_queryspec(
             order_target: exp.Expression = exp.column(order_field)
         else:
             order_target = _col_expr(order_field, primary, secondary)
+        is_desc = spec.order.direction.upper() == "DESC"
         ordered_node = exp.Ordered(
             this=order_target,
-            desc=(spec.order.direction.upper() == "DESC"),
+            desc=is_desc,
+            nulls_first=not is_desc,
         )
         select_ast = select_ast.order_by(ordered_node, copy=False)
 

@@ -309,6 +309,11 @@ def _build_template_answer(state: TurnState) -> str:
         err_msg = (state.get("error") or {}).get("message") or "只读数据源当前不可用"
         return f"数据源当前不可用（{err_msg}），未返回任何结果行（请检查数据库或服务连接后重试）。"
 
+    err_obj = state.get("error") or {}
+    if err_obj.get("code") == "SQL_EXECUTION_ERROR":
+        err_msg = err_obj.get("message") or "SQL 执行未通过数据库校验"
+        return f"本次查询的 SQL 未能执行成功（{err_msg}），未返回任何结果行（数据库连接正常，可尝试换一种问法或简化筛选条件后重试）。"
+
     if route == "playbook" and state.get("answer"):
         return str(state["answer"])
 
@@ -584,7 +589,13 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
     follow_ups = default_follow_ups
     used_llm_synthesis = False
 
-    if route != "boundary" and state.get("meta_status") != "unavailable" and list(table.get("rows") or []):
+    err_code = str((state.get("error") or {}).get("code") or "")
+    if (
+        route != "boundary"
+        and state.get("meta_status") != "unavailable"
+        and err_code != "SQL_EXECUTION_ERROR"
+        and list(table.get("rows") or [])
+    ):
         synth = await _synthesize_with_llm(
             state,
             table=table,
@@ -611,6 +622,9 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
     elif state.get("meta_status") == "unavailable":
         present_tags = ["降级诚实说明"]
         detail = "已生成数据源不可用诚实说明"
+    elif err_code == "SQL_EXECUTION_ERROR":
+        present_tags = ["查询失败说明"]
+        detail = "已生成 SQL 执行失败说明"
     elif used_llm_synthesis:
         present_tags = ["DeepSeek 解读", "AI 生成 SQL" if route == "explore_sql" else "认证口径"]
         detail = "已基于核验事实生成 DeepSeek 深度解读与追问"

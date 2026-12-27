@@ -53,7 +53,13 @@ class DataSourceTimeoutError(TimeoutError):
     """Raised when query execution exceeds the configured timeout."""
 
 
+class SqlExecutionError(RuntimeError):
+    """Raised when MySQL is reachable but rejects the SQL (syntax, grouping, unknown column)."""
+
+
 _MYSQL_TIMEOUT_ERRNOS = frozenset({1317, 2013, 3024})
+_MYSQL_SQL_EXECUTION_ERRNOS = frozenset({1052, 1054, 1055, 1056, 1064, 1111, 1140, 1241, 1242, 1525})
+_MYSQL_ACCESS_ERRNOS = frozenset({1044, 1045, 1049, 1142, 1143})
 _QUOTE_OR_PARAM_RE = re.compile(
     r"('(?:\\.|''|[^'])*'|\"(?:\\.|\"\"|[^\"])*\"|`(?:``|[^`])*`|:([A-Za-z_][A-Za-z0-9_]*))"
 )
@@ -229,6 +235,11 @@ class AgentPorts:
             errno = exc.args[0] if exc.args else None
             if errno in _MYSQL_TIMEOUT_ERRNOS or "timeout" in str(exc).lower():
                 raise DataSourceTimeoutError(f"MySQL 查询执行超时（errno={errno}）") from exc
+            if errno in _MYSQL_SQL_EXECUTION_ERRNOS:
+                detail = exc.args[1] if len(exc.args) > 1 else str(exc)
+                raise SqlExecutionError(
+                    f"MySQL SQL 执行错误（errno={errno}）: {detail}"
+                ) from exc
             raise DataSourceUnavailableError(
                 f"MySQL 只读数据源不可用（{self.settings.mysql_host}:{self.settings.mysql_port}, errno={errno}）"
             ) from exc
@@ -238,8 +249,13 @@ class AgentPorts:
                 raise MissingTableError(
                     f"MySQL 数据表不存在（errno={errno or 1146}）: {exc}"
                 ) from exc
+            if errno in _MYSQL_SQL_EXECUTION_ERRNOS or errno not in _MYSQL_ACCESS_ERRNOS:
+                detail = exc.args[1] if len(exc.args) > 1 else str(exc)
+                raise SqlExecutionError(
+                    f"MySQL SQL 执行错误（errno={errno}）: {detail}"
+                ) from exc
             raise DataSourceUnavailableError(
-                f"MySQL 只读数据源查询失败（ProgrammingError, errno={errno}）: {exc}"
+                f"MySQL 只读数据源不可用（{self.settings.mysql_host}:{self.settings.mysql_port}, errno={errno}）"
             ) from exc
         except (pymysql.err.InterfaceError, pymysql.MySQLError, OSError) as exc:
             raise DataSourceUnavailableError(
@@ -801,5 +817,6 @@ __all__ = [
     "DataSourceTimeoutError",
     "DataSourceUnavailableError",
     "MissingTableError",
+    "SqlExecutionError",
     "_bind_sql_params",
 ]

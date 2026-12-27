@@ -159,6 +159,77 @@ class RouterTests(unittest.TestCase):
         self.assertIn("NULLIF", miss_compiled.sql.upper())
         self.assertEqual(miss_compiled.tables, ["dws_panel", "dim_grid"])
 
+    def test_asc_ranking_avoids_mysql_only_full_group_by_case_when(self) -> None:
+        """Ascending aggregated ranking must emit native ORDER BY col ASC without CASE WHEN (prevents MySQL errno=1055)."""
+        from app.agents.semantic.dsl import OrderSpec
+
+        spec = QuerySpec(
+            intent="ranking",
+            metrics=["charge_load_kw"],
+            group_by=["grid_id"],
+            filters=[FilterSpec(field="grid_id", op="=", value="125_120")],
+            date="2026-09-07",
+            order=OrderSpec(field="charge_load_kw", direction="ASC"),
+            limit=10,
+        )
+        compiled = compile_queryspec(spec)
+        self.assertNotIn("CASE WHEN", compiled.sql.upper())
+        self.assertNotIn("CASE WHEN", compiled.display_sql.upper())
+        self.assertIn("ORDER BY `charge_load_kw` ASC", compiled.sql)
+        guard = validate_sql_ast(compiled.sql)
+        self.assertTrue(guard.allowed, guard.reason)
+        self.assertNotIn("CASE WHEN", (guard.rewritten_sql or "").upper())
+
+    def test_slot_valley_and_missing_slot_distribution_parse_and_compile(self) -> None:
+        """'哪些时段' / '谷值' questions must group by slot instead of collapsing to daily aggregate."""
+        q_valley = "网格 125_120 在 2026-09-07 的负荷谷值出现在哪些时段？"
+        slots_v = extract_slots(q_valley)
+        self.assertTrue(slots_v.time_explicit)
+        self.assertFalse(slots_v.metric_ambiguous)
+        res_v = asyncio.run(parse_to_queryspec(q_valley, slots_v, llm_client=LLMClient(enabled=False)))
+        self.assertEqual(res_v.strategy, "template")
+        self.assertIsNotNone(res_v.spec)
+        assert res_v.spec is not None
+        self.assertEqual(res_v.spec.group_by, ["slot"])
+        self.assertEqual(res_v.spec.order.direction if res_v.spec.order else None, "ASC")
+        comp_v = compile_queryspec(res_v.spec)
+        self.assertIn("GROUP BY `slot`", comp_v.sql)
+        self.assertIn("ORDER BY `charge_load_kw` ASC", comp_v.sql)
+        self.assertNotIn("CASE WHEN", comp_v.sql.upper())
+        self.assertTrue(validate_sql_ast(comp_v.sql).allowed)
+
+        q_missing = "9月7日浦东新区3,400条缺测主要集中在哪些时段？"
+        slots_m = extract_slots(q_missing)
+        self.assertTrue(slots_m.time_explicit)
+        res_m = asyncio.run(parse_to_queryspec(q_missing, slots_m, llm_client=LLMClient(enabled=False)))
+        self.assertEqual(res_m.strategy, "template")
+        self.assertIsNotNone(res_m.spec)
+        assert res_m.spec is not None
+        self.assertEqual(res_m.spec.group_by, ["slot"])
+        self.assertEqual(res_m.spec.order.direction if res_m.spec.order else None, "DESC")
+        comp_m = compile_queryspec(res_m.spec)
+        self.assertEqual(comp_m.tables, ["dws_panel", "dim_grid"])
+        self.assertIn("GROUP BY `dws_panel`.`slot`", comp_m.sql)
+        self.assertIn("ORDER BY `missing_rate` DESC", comp_m.sql)
+        self.assertTrue(validate_sql_ast(comp_m.sql).allowed)
+
+        # Ensure whole-day curve remains full 96-slot time intent (no LIMIT 10)
+        q_curve = "网格 125_120 在 2026-09-07 全天各时段的充电负荷曲线是怎样的？"
+        res_c = asyncio.run(parse_to_queryspec(q_curve, extract_slots(q_curve), llm_client=LLMClient(enabled=False)))
+        self.assertIsNotNone(res_c.spec)
+        assert res_c.spec is not None
+        self.assertEqual(res_c.spec.intent, "time")
+        self.assertEqual(res_c.spec.group_by, ["slot"])
+        self.assertIsNone(res_c.spec.limit)
+
+        # Ensure spatial ranking mentioning "时段" still groups by district
+        q_dist = "晚高峰时段充电负荷最高的5个区"
+        res_d = asyncio.run(parse_to_queryspec(q_dist, extract_slots(q_dist), llm_client=LLMClient(enabled=False)))
+        self.assertIsNotNone(res_d.spec)
+        assert res_d.spec is not None
+        self.assertEqual(res_d.spec.group_by, ["district"])
+        self.assertEqual(res_d.spec.limit, 5)
+
 
 class GoldenT07CompilerTests(unittest.TestCase):
     def _compile_question(self, question: str) -> CompiledQuery:

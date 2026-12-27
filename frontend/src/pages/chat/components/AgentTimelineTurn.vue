@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref } from 'vue';
 import type { StageStep } from '@/api/models';
 import { isVisualTurn, type TurnNode } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { normalizeSpec } from '../charting/spec';
 import MiniChartThumb from './MiniChartThumb.vue';
+import {
+  formatHumanClockText,
+  formatStepDuration,
+  getTagTone,
+  normalizeStageSteps,
+  STAGE_ICON_PATHS,
+} from './StageProgress.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -25,32 +32,12 @@ const emit = defineEmits<{
   (e: 'toggleFavorite', turnId: string): void;
 }>();
 
-const STAGE_META: Record<string, { icon: string; label: string; tone: string }> = {
-  understand: { icon: '🧭', label: '意图识别与规划', tone: 'teal' },
-  clarify: { icon: '🧭', label: '口径歧义确认', tone: 'amber' },
-  clarify_gate: { icon: '🧭', label: '歧义检查', tone: 'amber' },
-  route: { icon: '⊞', label: '路由与数据源', tone: 'slate' },
-  compile: { icon: '⊞', label: '数据源与语义编译', tone: 'slate' },
-  playbook: { icon: '⊞', label: '路由与剧本编排', tone: 'amber' },
-  guard: { icon: '🛡️', label: '6 关 AST 安全护栏', tone: 'slate' },
-  query: { icon: '⚡', label: '只读查询执行', tone: 'teal' },
-  execute_tools: { icon: '⚡', label: '工具执行', tone: 'teal' },
-  analyze: { icon: '📊', label: '特征提取与自动选图', tone: 'slate' },
-  verify: { icon: '✓', label: '结果核验', tone: 'teal' },
-  present: { icon: '✨', label: '深度解读生成', tone: 'amber' },
-};
+// Completed turns default to collapsed 1-line Apple capsule; independent per turn.
+const manualExpanded = ref(false);
+const isStepsExpanded = computed(() => manualExpanded.value);
 
-const manualExpanded = ref<boolean | null>(null);
-
-watch(
-  () => [props.isActive, props.isLatest] as const,
-  () => {
-    manualExpanded.value = null;
-  },
-);
-
-const steps = computed<StageStep[]>(() => props.turn.result.steps ?? []);
-const isStepsExpanded = computed(() => manualExpanded.value ?? (props.isActive || props.isLatest));
+const rawSteps = computed<StageStep[]>(() => props.turn.result.steps ?? []);
+const normalizedSteps = computed(() => normalizeStageSteps(rawSteps.value));
 const visual = computed(() => isVisualTurn(props.turn));
 const normalized = computed(() => normalizeSpec(props.turn.result));
 
@@ -68,63 +55,38 @@ const isUncertified = computed(() => {
 
 const cardTitle = computed(() => {
   const title = normalized.value.spec.title?.trim();
-  if (title) return title;
-  return props.turn.question;
+  if (title) return formatHumanClockText(title);
+  return formatHumanClockText(props.turn.question);
 });
 
 const totalElapsedMs = computed(() =>
-  steps.value.reduce((sum, s) => sum + (typeof s.elapsed_ms === 'number' ? s.elapsed_ms : 0), 0),
+  rawSteps.value.reduce((sum, s) => sum + (typeof s.elapsed_ms === 'number' ? s.elapsed_ms : 0), 0),
 );
 
-const formattedTotalMs = computed(() => formatDuration(totalElapsedMs.value));
-
-const collapsedSummary = computed(() => {
-  const parts: string[] = [];
-  const understandStep = steps.value.find((s) => s.stage === 'understand');
-  const firstIntentTag = understandStep?.tags?.find((t) => !t.startsWith('⊞'));
-  if (firstIntentTag) {
-    parts.push(firstIntentTag);
-  } else if (props.turn.result.status === 'boundary' || props.turn.result.intent === 'boundary') {
-    parts.push('边界说明');
-  } else if (props.turn.result.intent === 'chat' || props.turn.result.intent === 'chitchat') {
-    parts.push('闲聊直答');
-  } else if (props.turn.result.intent === 'concept') {
-    parts.push('概念口径');
-  }
-
-  let tableTag = '';
-  for (const s of steps.value) {
-    const found = s.tags?.find((t) => t.startsWith('⊞'));
-    if (found) {
-      tableTag = found;
-      break;
-    }
-  }
-  if (!tableTag && props.turn.result.semantic?.tables?.length) {
-    tableTag = `⊞ ${props.turn.result.semantic.tables[0]}`;
-  }
-  if (tableTag) {
-    parts.push(tableTag);
-  } else if (!visual.value && steps.value.some((s) => s.tags?.some((t) => t.includes('0 查库')))) {
-    parts.push('0 查库');
-  }
-
-  return parts;
-});
+const formattedTotalMs = computed(() =>
+  totalElapsedMs.value > 0 ? formatStepDuration(totalElapsedMs.value) : '',
+);
 
 const primaryTableTag = computed(() => {
   const tables = props.turn.result.semantic?.tables;
   if (tables?.length) return `⊞ ${tables[0]}`;
-  for (const s of steps.value) {
+  for (const s of rawSteps.value) {
     const found = s.tags?.find((t) => t.startsWith('⊞'));
     if (found) return found;
   }
   return '';
 });
 
-const rowCountText = computed(() => {
-  const count = normalized.value.table.row_count || normalized.value.table.rows.length;
-  return count > 0 ? `${count} 行` : '';
+const rowCount = computed(() => {
+  const fromTable = normalized.value.table.row_count || normalized.value.table.rows.length;
+  if (fromTable > 0) return fromTable;
+  for (const s of rawSteps.value) {
+    for (const tag of s.tags ?? []) {
+      const m = tag.match(/^(\d+)\s*行$/);
+      if (m) return Number(m[1]);
+    }
+  }
+  return 0;
 });
 
 const directBadge = computed<{ text: string; tone: 'teal' | 'slate' | 'amber' } | null>(() => {
@@ -137,6 +99,9 @@ const directBadge = computed<{ text: string; tone: 'teal' | 'slate' | 'amber' } 
     allTags.some((t) => /边界/.test(t))
   ) {
     return { text: '边界说明', tone: 'amber' };
+  }
+  if (res.status === 'clarify' || res.intent === 'clarify') {
+    return { text: '口径确认', tone: 'amber' };
   }
   if (res.intent === 'concept' || allTags.some((t) => /概念口径/.test(t))) {
     return { text: '概念口径', tone: 'slate' };
@@ -151,29 +116,69 @@ const directBadge = computed<{ text: string; tone: 'teal' | 'slate' | 'amber' } 
   return null;
 });
 
-function stageMeta(stage: string) {
-  return STAGE_META[stage] ?? { icon: '•', label: stage, tone: 'slate' };
-}
+const capsuleSource = computed<{ text: string; isTable: boolean } | null>(() => {
+  if (primaryTableTag.value) {
+    const suffix = rowCount.value > 0 ? ` (${rowCount.value}行)` : '';
+    return { text: `${primaryTableTag.value}${suffix}`, isTable: true };
+  }
+  if (directBadge.value) {
+    return { text: directBadge.value.text, isTable: false };
+  }
+  const understandStep = normalizedSteps.value.find((s) => s.stage === 'understand');
+  const firstTag = understandStep?.tags?.find((t) => !t.startsWith('⊞'));
+  if (firstTag) {
+    return { text: firstTag, isTable: false };
+  }
+  if (!visual.value && rawSteps.value.some((s) => s.tags?.some((t) => t.includes('0 查库')))) {
+    return { text: '0 查库', isTable: false };
+  }
+  return null;
+});
 
-function stepTitle(step: StageStep): string {
-  return step.title?.trim() || stageMeta(step.stage).label;
-}
+const META_SUB_RE = /^(?:\d+\s*(?:时段|行|项|个|天|日)|共\s*\d+|前\s*\d+)|·|\d{2}-\d{2}/;
 
-function formatDuration(ms?: number): string {
-  if (ms == null || !Number.isFinite(ms)) return '';
-  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${Math.round(ms)}ms`;
-}
+const cardTakeaway = computed(() => {
+  const hl = props.turn.result.highlights;
+  if (Array.isArray(hl) && hl.length > 0 && hl[0]?.value && hl[0].value !== '—') {
+    const first = hl[0];
+    const cleanLabel = first.label.replace(/^全天/, '');
+    const subSuffix = first.sub && !first.value.includes(first.sub) ? ` (${first.sub})` : '';
+    const primary =
+      cleanLabel.startsWith('榜首') && !first.value.includes('领跑')
+        ? `${first.value}领跑${subSuffix}`
+        : `${cleanLabel} ${first.value}${subSuffix}`;
+    const qualitativeSub = hl
+      .slice(1)
+      .find(
+        (item) =>
+          item.sub &&
+          /[\u4e00-\u9fa5]/.test(item.sub) &&
+          !META_SUB_RE.test(item.sub.trim()),
+      )?.sub;
+    if (qualitativeSub) {
+      return formatHumanClockText(`${primary}，${qualitativeSub}`);
+    }
+    const second = hl[1];
+    if (second && second.value && second.value !== '—') {
+      return formatHumanClockText(
+        `${primary} · ${second.label.replace(/^全天/, '')} ${second.value}`,
+      );
+    }
+    return formatHumanClockText(primary);
+  }
 
-function tagTone(tag: string): 'table' | 'amber' | 'teal' | 'slot' {
-  if (tag.startsWith('⊞')) return 'table';
-  if (/AI|探索|剧本|故障|拦截|失败|告警|降级|自动修正|边界/.test(tag)) return 'amber';
-  if (/认证|受控语义|承接上轮|已通过|只读|核验通过|DeepSeek/.test(tag)) return 'teal';
-  return 'slot';
-}
+  const cleaned = formatHumanClockText(props.turn.result.answer || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const firstSentence = cleaned.split(/[。；;\n]/)[0]?.trim();
+  return firstSentence || cleaned;
+});
+
+const cleanDirectAnswer = computed(() => formatHumanClockText(props.turn.result.answer || ''));
 
 function toggleSteps() {
-  manualExpanded.value = !isStepsExpanded.value;
+  manualExpanded.value = !manualExpanded.value;
 }
 
 function onSelectTurn() {
@@ -192,42 +197,55 @@ function onToggleFavorite() {
     :class="{ active: isActive, latest: isLatest, visual }"
     :data-turn-id="turn.id"
   >
-    <!-- Stage 1: Prompt Node -->
-    <div class="rail-row prompt-row">
-      <span class="rail-node prompt-dot" aria-hidden="true" />
-      <div class="prompt-card">
-        <div class="prompt-meta">
-          <span class="prompt-role">提问</span>
-          <time v-if="turn.time" class="prompt-time">{{ turn.time }}</time>
-        </div>
+    <!-- Stage 1: Right-aligned Apple conversational question bubble -->
+    <div class="prompt-row">
+      <div class="prompt-bubble" :title="turn.time ? `提问时间 ${turn.time}` : undefined">
         <p class="prompt-text">{{ turn.question }}</p>
       </div>
     </div>
 
-    <!-- Stage 2: Reasoning & Tool Steps -->
-    <div v-if="steps.length" class="rail-row steps-row">
-      <template v-if="!isStepsExpanded">
-        <span class="rail-node summary-dot" aria-hidden="true" />
-        <button
-          type="button"
-          class="steps-collapsed-pill"
-          :aria-expanded="false"
-          @click="toggleSteps"
-        >
-          <span class="pill-count">已完成 {{ steps.length }} 步</span>
-          <template v-for="(part, idx) in collapsedSummary" :key="idx">
-            <span class="pill-sep">·</span>
-            <span :class="{ 'pill-table': part.startsWith('⊞') }">{{ part }}</span>
+    <!-- Stage 2: Reasoning & Tool Steps (Default 1-line Apple capsule -> Expanded compact step cards) -->
+    <div v-if="normalizedSteps.length" class="steps-row">
+      <button
+        v-if="!isStepsExpanded"
+        type="button"
+        class="steps-collapsed-pill"
+        :aria-expanded="false"
+        :aria-label="`展开推理与工具链路，共 ${normalizedSteps.length} 步`"
+        @click="toggleSteps"
+      >
+        <span class="capsule-main">
+          <span class="capsule-spark" aria-hidden="true">✦</span>
+          <span class="capsule-title">推理与工具链路</span>
+          <span class="pill-sep" aria-hidden="true">·</span>
+          <span class="pill-count">{{ normalizedSteps.length }} 步</span>
+          <template v-if="capsuleSource">
+            <span class="pill-sep" aria-hidden="true">·</span>
+            <span
+              class="capsule-source"
+              :class="{ 'pill-table': capsuleSource.isTable }"
+              :title="capsuleSource.text"
+            >
+              {{ capsuleSource.text }}
+            </span>
           </template>
-          <span v-if="formattedTotalMs" class="pill-sep">·</span>
-          <span v-if="formattedTotalMs" class="pill-ms">{{ formattedTotalMs }}</span>
+          <template v-if="formattedTotalMs">
+            <span class="pill-sep" aria-hidden="true">·</span>
+            <span class="pill-ms">{{ formattedTotalMs }}</span>
+          </template>
+        </span>
+        <span class="capsule-toggle">
+          <span>展开</span>
           <span class="pill-caret" aria-hidden="true">▾</span>
-        </button>
-      </template>
+        </span>
+      </button>
 
       <div v-else class="steps-expanded">
         <div class="steps-expanded-bar">
-          <span class="steps-bar-label">推理与工具链路 · {{ steps.length }} 步</span>
+          <span class="steps-bar-label">
+            <span class="capsule-spark" aria-hidden="true">✦</span>
+            <span>推理与工具链路 · {{ normalizedSteps.length }} 步</span>
+          </span>
           <button
             type="button"
             class="steps-collapse-btn"
@@ -235,40 +253,55 @@ function onToggleFavorite() {
             @click="toggleSteps"
           >
             <span v-if="formattedTotalMs" class="pill-ms">{{ formattedTotalMs }}</span>
-            <span>收起 ▴</span>
+            <span>收起</span>
+            <span class="pill-caret" aria-hidden="true">▴</span>
           </button>
         </div>
 
         <ol class="step-list">
           <li
-            v-for="(step, idx) in steps"
-            :key="`${step.stage}-${idx}`"
+            v-for="step in normalizedSteps"
+            :key="step.key"
             class="step-item"
-            :class="[`status-${step.status}`, `tone-${stageMeta(step.stage).tone}`]"
+            :class="[`status-${step.status}`, `tone-${step.meta.tone}`]"
             :title="step.detail || undefined"
           >
-            <span class="step-icon" aria-hidden="true">{{ stageMeta(step.stage).icon }}</span>
+            <span class="step-icon" aria-hidden="true">
+              <svg
+                width="13.5"
+                height="13.5"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path v-for="(d, pIdx) in STAGE_ICON_PATHS[step.meta.iconName]" :key="pIdx" :d="d" />
+              </svg>
+            </span>
+
             <div class="step-body">
               <div class="step-head">
-                <span class="step-title">{{ stepTitle(step) }}</span>
+                <span class="step-title">{{ step.title }}</span>
                 <span v-if="step.status === 'failed'" class="step-status-badge failed">失败</span>
                 <span v-else-if="step.status === 'skipped'" class="step-status-badge skipped">跳过</span>
                 <span v-if="step.elapsed_ms != null" class="step-ms">
-                  {{ formatDuration(step.elapsed_ms) }}
+                  {{ formatStepDuration(step.elapsed_ms) }}
                 </span>
               </div>
-              <div v-if="step.tags?.length" class="step-tags">
+              <div v-if="step.tags.length" class="step-tags">
                 <span
                   v-for="(tag, tIdx) in step.tags"
                   :key="tIdx"
                   class="step-tag"
-                  :class="`tag-${tagTone(tag)}`"
+                  :class="`tag-${getTagTone(tag)}`"
                 >
                   {{ tag }}
                 </span>
               </div>
               <p v-else-if="step.detail" class="step-detail">{{ step.detail }}</p>
-              <p v-if="step.status === 'failed' && step.tags?.length && step.detail" class="step-detail failed">
+              <p v-if="step.status === 'failed' && step.tags.length && step.detail" class="step-detail failed">
                 {{ step.detail }}
               </p>
             </div>
@@ -277,10 +310,8 @@ function onToggleFavorite() {
       </div>
     </div>
 
-    <!-- Stage 3: Output Node -->
-    <div class="rail-row output-row">
-      <span class="rail-node output-dot" :class="{ active: isActive, visual }" aria-hidden="true" />
-
+    <!-- Stage 3: Output Card -->
+    <div class="output-row">
       <!-- Visual Result Card -->
       <div
         v-if="visual"
@@ -293,44 +324,43 @@ function onToggleFavorite() {
         @keydown.enter.prevent="onSelectTurn"
         @keydown.space.prevent="onSelectTurn"
       >
-        <div class="card-head">
-          <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
-          <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
-            {{ isUncertified ? 'AI 生成 SQL' : '认证口径' }}
-          </span>
-          <button
-            type="button"
-            class="fav-btn"
-            :class="{ saved: turn.favorite }"
-            :aria-label="turn.favorite ? '取消收藏' : '收藏'"
-            :aria-pressed="turn.favorite"
-            :title="turn.favorite ? '取消收藏' : '收藏此分析'"
-            @click.stop="onToggleFavorite"
-            @keydown.stop
-          >
-            <Icon name="star" :size="14" />
-          </button>
-        </div>
-
         <div class="card-body">
           <MiniChartThumb
             :table="normalized.table"
             :spec="normalized.spec"
             :view="turn.view"
             :kind="turn.result.chart_type"
+            :width="84"
+            :height="50"
           />
+
           <div class="card-summary">
-            <p class="card-excerpt">{{ turn.result.answer }}</p>
-            <div class="card-foot">
-              <span v-if="primaryTableTag" class="card-table-tag">{{ primaryTableTag }}</span>
-              <span v-if="rowCountText" class="card-rows">{{ rowCountText }}</span>
-              <span v-if="isActive" class="card-active-hint">当前展示</span>
+            <div class="card-head">
+              <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
+              <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
+                <span class="trust-dot" aria-hidden="true" />
+                <span>{{ isUncertified ? 'AI 生成 SQL' : '认证口径' }}</span>
+              </span>
+              <button
+                type="button"
+                class="fav-btn"
+                :class="{ saved: turn.favorite }"
+                :aria-label="turn.favorite ? '取消收藏' : '收藏'"
+                :aria-pressed="turn.favorite"
+                :title="turn.favorite ? '取消收藏' : '收藏此分析'"
+                @click.stop="onToggleFavorite"
+                @keydown.stop
+              >
+                <Icon name="star" :size="13" />
+              </button>
             </div>
+
+            <p class="card-excerpt" :title="cardTakeaway">{{ cardTakeaway }}</p>
           </div>
         </div>
       </div>
 
-      <!-- Direct Reply / Concept / Boundary Bubble -->
+      <!-- Non-Visual: Direct Reply / Concept / Boundary / Clarify Card -->
       <div
         v-else
         role="button"
@@ -351,7 +381,7 @@ function onToggleFavorite() {
             {{ directBadge.text }}
           </span>
         </div>
-        <p class="direct-answer">{{ turn.result.answer }}</p>
+        <p class="direct-answer">{{ cleanDirectAnswer }}</p>
       </div>
     </div>
   </article>
@@ -359,184 +389,158 @@ function onToggleFavorite() {
 
 <style scoped>
 .timeline-turn {
-  position: relative;
   display: grid;
   gap: 8px;
   padding: 2px 0 14px;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif);
   font-variant-numeric: tabular-nums;
 }
 
-/* Vertical 2px left spine connecting Prompt -> Steps -> Output */
-.timeline-turn::before {
-  content: '';
-  position: absolute;
-  left: 9px;
-  top: 14px;
-  bottom: 24px;
-  width: 2px;
-  background: #d9e0db;
-  border-radius: 1px;
-  transition: background-color 0.16s ease;
-}
-
-.timeline-turn.active::before {
-  background: #93c7bf;
-}
-
-.rail-row {
-  position: relative;
-  padding-left: 26px;
+.prompt-row,
+.steps-row,
+.output-row {
   min-width: 0;
 }
 
-.rail-node {
-  position: absolute;
-  left: 4px;
-  top: 10px;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: #f6f8f6;
-  border: 2px solid #96ada9;
-  z-index: 1;
-}
-
-.prompt-dot {
-  background: #6c8783;
-  border-color: #f6f8f6;
-  box-shadow: 0 0 0 1.5px #9db5b0;
-}
-
-.timeline-turn.active .prompt-dot {
-  background: #087c78;
-  box-shadow: 0 0 0 1.5px #087c78;
-}
-
-.summary-dot {
-  top: 9px;
-  left: 6px;
-  width: 8px;
-  height: 8px;
-  background: #fffefa;
-  border-color: #637baa;
-}
-
-.output-dot {
-  top: 14px;
-  left: 5px;
-  width: 10px;
-  height: 10px;
-  background: #fffefa;
-  border-color: #7d9b97;
-}
-
-.output-dot.visual {
-  border-color: #087c78;
-}
-
-.output-dot.active {
-  background: #087c78;
-  border-color: #087c78;
-}
-
-/* Stage 1: Prompt Card */
-.prompt-card {
-  background: #eef4f2;
-  border: 1px solid #d9e0db;
-  border-radius: 10px;
-  padding: 8px 11px;
-}
-
-.timeline-turn.active .prompt-card {
-  background: #e7f3f0;
-  border-color: #bedad4;
-}
-
-.prompt-meta {
+/* Stage 1: Right-aligned Apple conversational question bubble */
+.prompt-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 3px;
+  justify-content: flex-end;
 }
 
-.prompt-role {
-  font-size: 11px;
-  font-weight: 600;
-  color: #486360;
-  letter-spacing: 0.02em;
+.prompt-bubble {
+  max-width: 88%;
+  padding: 8px 13px;
+  border-radius: 16px 16px 4px 16px;
+  background: #eae9e2;
+  color: var(--ink, #192f32);
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.prompt-time {
-  font-size: 11px;
-  color: #687b79;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.timeline-turn.active .prompt-bubble {
+  background: var(--teal, #087c78);
+  color: #fffefa;
+  box-shadow: 0 2px 10px rgba(8, 124, 120, 0.18);
 }
 
 .prompt-text {
   margin: 0;
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: #192f32;
+  font-size: 13px;
+  line-height: 1.48;
   font-weight: 500;
+  color: inherit;
   overflow-wrap: anywhere;
 }
 
-/* Stage 2: Collapsed Steps Pill */
+/* Stage 2A: Default collapsed 1-line Apple capsule */
 .steps-collapsed-pill {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  max-width: 100%;
-  padding: 4px 10px;
-  min-height: 26px;
-  border-radius: 999px;
-  border: 1px solid #d9e0db;
-  background: #fffefa;
-  color: #465d5b;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
+  background: var(--card-bg, #fffefa);
+  color: var(--ink-muted, #617575);
   font-size: 11.5px;
-  line-height: 1.35;
+  line-height: 1.3;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  box-shadow: 0 1px 2px rgba(25, 47, 50, 0.03);
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .steps-collapsed-pill:hover {
-  border-color: #79b8ac;
-  background: #f2f9f7;
-  color: #087c78;
+  border-color: rgba(8, 124, 120, 0.32);
+  background: #f8fbf9;
+  box-shadow: 0 2px 6px rgba(8, 124, 120, 0.07);
 }
 
-.pill-count {
+.steps-collapsed-pill:hover .capsule-toggle {
+  color: var(--teal, #087c78);
+}
+
+.steps-collapsed-pill:focus-visible {
+  outline: 2px solid var(--teal, #087c78);
+  outline-offset: 2px;
+}
+
+.capsule-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.capsule-spark {
+  color: var(--teal, #087c78);
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.capsule-title {
   font-weight: 600;
-  color: #2c4a47;
+  color: var(--ink-sub, #3d5250);
+  flex-shrink: 0;
 }
 
 .pill-sep {
-  color: #9bb0ac;
+  color: rgba(25, 47, 50, 0.24);
+  flex-shrink: 0;
+}
+
+.pill-count {
+  color: var(--ink-sub, #3d5250);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.capsule-source {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-muted, #617575);
 }
 
 .pill-table {
-  color: #4a6291;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #42597a;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 11px;
   font-weight: 600;
 }
 
 .pill-ms {
-  color: #677b79;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink-muted, #617575);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 11px;
+  flex-shrink: 0;
+}
+
+.capsule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted, #617575);
+  transition: color 0.15s ease;
 }
 
 .pill-caret {
-  color: #6a7f7d;
   font-size: 10px;
-  margin-left: 1px;
+  line-height: 1;
 }
 
-/* Stage 2: Expanded Steps List */
+/* Stage 2B: Expanded Apple-polished step cards */
 .steps-expanded {
   display: grid;
   gap: 6px;
@@ -547,30 +551,42 @@ function onToggleFavorite() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 2px 3px 0;
 }
 
 .steps-bar-label {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: #5b716f;
-  letter-spacing: 0.02em;
+  color: var(--ink-sub, #3d5250);
 }
 
 .steps-collapse-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 1px 6px;
-  min-height: 20px;
-  border-radius: 5px;
-  font-size: 11px;
-  color: #5c7270;
+  gap: 5px;
+  padding: 2px 8px;
+  min-height: 22px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid transparent;
   background: transparent;
+  color: var(--ink-muted, #617575);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .steps-collapse-btn:hover {
-  background: #eaf2ef;
-  color: #087c78;
+  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
+  color: var(--teal, #087c78);
+}
+
+.steps-collapse-btn:focus-visible {
+  outline: 2px solid var(--teal, #087c78);
+  outline-offset: 2px;
 }
 
 .step-list {
@@ -582,55 +598,65 @@ function onToggleFavorite() {
 }
 
 .step-item {
-  position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 7px;
-  padding: 6px 9px;
-  border-radius: 8px;
-  border: 1px solid #e2e8e4;
-  background: #fffefa;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
+  background: var(--card-bg, #fffefa);
+  box-shadow: 0 1px 2px rgba(25, 47, 50, 0.03);
 }
 
 .step-item.status-failed {
-  border-color: #e6bfb2;
-  background: #fdf6f3;
+  border-color: rgba(217, 56, 41, 0.28);
+  background: #fff9f6;
 }
 
 .step-item.status-skipped {
-  opacity: 0.78;
+  opacity: 0.76;
 }
 
 .step-icon {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
-  line-height: 1;
   flex-shrink: 0;
-  background: #f1f5f3;
-  color: #294a47;
-  margin-top: 1px;
-}
-
-.step-item.tone-slate .step-icon {
-  background: #edf1f8;
-  color: #637baa;
-  font-weight: 700;
+  background: var(--surface-subtle, #f0efe9);
+  color: var(--ink-sub, #3d5250);
 }
 
 .step-item.tone-teal .step-icon {
-  background: #e8f5f2;
-  color: #087c78;
-  font-weight: 700;
+  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
+  color: var(--teal, #087c78);
+}
+
+.step-item.tone-slate .step-icon {
+  background: var(--slate-soft, rgba(91, 107, 130, 0.10));
+  color: var(--slate, #5b6b82);
+}
+
+.step-item.tone-blue .step-icon {
+  background: rgba(59, 114, 196, 0.10);
+  color: #3567b3;
+}
+
+.step-item.tone-green .step-icon {
+  background: rgba(52, 199, 89, 0.12);
+  color: #1f8a42;
 }
 
 .step-item.tone-amber .step-icon {
-  background: #fdf3ea;
-  color: #ba6429;
+  background: var(--amber-soft, rgba(178, 106, 30, 0.10));
+  color: var(--amber, #b26a1e);
+}
+
+.step-item.status-failed .step-icon {
+  background: var(--fault-bg, rgba(255, 59, 48, 0.10));
+  color: var(--fault-ink, #d93829);
 }
 
 .step-body {
@@ -648,34 +674,40 @@ function onToggleFavorite() {
 }
 
 .step-title {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
-  color: #243f3e;
-  line-height: 1.35;
+  color: var(--ink, #192f32);
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+}
+
+.step-item.status-failed .step-title {
+  color: var(--fault-ink, #d93829);
 }
 
 .step-status-badge {
   font-size: 10px;
-  padding: 0 5px;
-  border-radius: 999px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill, 999px);
   font-weight: 600;
+  line-height: 1.35;
 }
 
 .step-status-badge.failed {
-  background: #fbe8e2;
-  color: #a7492f;
+  background: var(--fault-bg, rgba(255, 59, 48, 0.10));
+  color: var(--fault-ink, #d93829);
 }
 
 .step-status-badge.skipped {
-  background: #eef2ef;
-  color: #667b79;
+  background: var(--surface-subtle, #f0efe9);
+  color: var(--ink-muted, #617575);
 }
 
 .step-ms {
   margin-left: auto;
   font-size: 11px;
-  color: #687c7a;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink-muted, #617575);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   flex-shrink: 0;
 }
 
@@ -688,80 +720,82 @@ function onToggleFavorite() {
 .step-tag {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill, 999px);
   font-size: 11px;
-  line-height: 1.4;
+  line-height: 1.35;
   border: 1px solid transparent;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
 
 .step-tag.tag-table {
-  color: #465f8f;
-  background: #edf2fa;
-  border-color: #cdd8ec;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #42597a;
+  background: var(--slate-soft, rgba(91, 107, 130, 0.09));
+  border-color: rgba(91, 107, 130, 0.18);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-weight: 600;
 }
 
 .step-tag.tag-slot {
-  color: #4a6382;
-  background: #f2f5f9;
-  border-color: #dae2ec;
+  color: var(--ink-sub, #3d5250);
+  background: var(--surface-subtle, #f0efe9);
+  border-color: var(--rule-soft, rgba(25, 47, 50, 0.07));
 }
 
 .step-tag.tag-teal {
-  color: #087c78;
-  background: #e9f6f3;
-  border-color: #c2e1da;
+  color: #076c68;
+  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
+  border-color: rgba(8, 124, 120, 0.18);
 }
 
 .step-tag.tag-amber {
-  color: #a3521e;
-  background: #fdf3ea;
-  border-color: #eccaa6;
+  color: var(--amber, #b26a1e);
+  background: var(--amber-soft, rgba(178, 106, 30, 0.09));
+  border-color: rgba(178, 106, 30, 0.20);
   font-weight: 500;
 }
 
 .step-detail {
   margin: 0;
   font-size: 11.5px;
-  line-height: 1.45;
-  color: #5d7270;
+  line-height: 1.42;
+  color: var(--ink-muted, #617575);
   overflow-wrap: anywhere;
 }
 
 .step-detail.failed {
-  color: #a7492f;
+  color: var(--fault-ink, #d93829);
 }
 
 /* Stage 3A: Visual Result Card */
 .result-card {
-  display: grid;
-  gap: 8px;
-  padding: 10px 11px;
-  border-radius: 10px;
-  border: 1px solid #d9e0db;
-  background: #fffefa;
+  padding: 10px 12px;
+  border-radius: var(--radius-subcard, 14px);
+  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
+  background: var(--card-bg, #fffefa);
+  box-shadow: var(--shadow-card, 0 1px 2px rgba(25, 47, 50, 0.04), 0 6px 20px rgba(25, 47, 50, 0.04));
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
 
-.result-card:hover:not(.disabled) {
-  border-color: #6eb3a8;
-  background: #fbfdfc;
+.result-card:hover:not(.disabled):not(.selected) {
+  border-color: rgba(8, 124, 120, 0.34);
+  box-shadow: 0 2px 6px rgba(25, 47, 50, 0.05), 0 8px 22px rgba(25, 47, 50, 0.05);
 }
 
 .result-card:focus-visible {
-  outline: 2px solid #087c78;
-  outline-offset: 1px;
+  outline: 2px solid var(--teal, #087c78);
+  outline-offset: 2px;
 }
 
 .result-card.selected {
-  border: 2px solid #087c78;
-  background: #eff8f6;
-  padding: 9px 10px;
+  border: 2px solid var(--teal, #087c78);
+  padding: 9px 11px;
+  background: var(--card-bg, #fffefa);
+  box-shadow:
+    0 0 0 3px var(--teal-ring, rgba(8, 124, 120, 0.16)),
+    0 4px 14px rgba(8, 124, 120, 0.08);
 }
 
 .result-card.disabled {
@@ -769,74 +803,9 @@ function onToggleFavorite() {
   opacity: 0.85;
 }
 
-.card-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.card-title {
-  flex: 1;
-  min-width: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: #1c3638;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.trust-badge {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  line-height: 1.45;
-  border: 1px solid transparent;
-}
-
-.trust-badge.certified {
-  color: #087c78;
-  background: #e6f4f0;
-  border-color: #bee0d8;
-}
-
-.trust-badge.ai-sql {
-  color: #ba6429;
-  background: #fdf3ea;
-  border-color: #eccaa6;
-}
-
-.fav-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border-radius: 6px;
-  color: #7c918e;
-  flex-shrink: 0;
-}
-
-.fav-btn:hover {
-  background: #eef5f2;
-  color: #ba6429;
-}
-
-.fav-btn.saved {
-  color: #c5822a;
-}
-
-.fav-btn.saved :deep(svg) {
-  fill: #f0c975;
-}
-
 .card-body {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
   min-width: 0;
 }
@@ -845,75 +814,153 @@ function onToggleFavorite() {
   flex: 1;
   min-width: 0;
   display: grid;
+  gap: 4px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
   gap: 5px;
+  min-width: 0;
+}
+
+.card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #192f32);
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trust-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1.5px 7px;
+  border-radius: var(--radius-pill, 999px);
+  line-height: 1.35;
+}
+
+.trust-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.trust-badge.certified {
+  color: #076c68;
+  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
+}
+
+.trust-badge.certified .trust-dot {
+  background: var(--apple-green, #34c759);
+}
+
+.trust-badge.ai-sql {
+  color: var(--amber, #b26a1e);
+  background: var(--amber-soft, rgba(178, 106, 30, 0.10));
+}
+
+.trust-badge.ai-sql .trust-dot {
+  background: #e5851a;
+}
+
+.fav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted, #617575);
+  opacity: 0.65;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.result-card:hover .fav-btn,
+.result-card.selected .fav-btn,
+.fav-btn.saved,
+.fav-btn:focus-visible {
+  opacity: 1;
+}
+
+.fav-btn:hover {
+  background: var(--surface-subtle, #f0efe9);
+  color: var(--amber, #b26a1e);
+}
+
+.fav-btn:focus-visible {
+  outline: 2px solid var(--teal, #087c78);
+  outline-offset: 1px;
+}
+
+.fav-btn.saved {
+  color: #d4891c;
+}
+
+.fav-btn.saved :deep(svg) {
+  fill: #f4c65d;
 }
 
 .card-excerpt {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.48;
-  color: #354c4a;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted, #617575);
+  white-space: nowrap;
   overflow: hidden;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
 }
 
-.card-foot {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11px;
-  color: #647977;
-}
-
-.card-table-tag {
-  color: #536b99;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10.5px;
-}
-
-.card-rows {
-  color: #667b79;
-}
-
-.card-active-hint {
-  margin-left: auto;
-  color: #087c78;
-  font-weight: 600;
-}
-
-/* Stage 3B: Direct Reply / Concept / Boundary Bubble */
+/* Stage 3B: Direct Reply / Concept / Boundary Card */
 .direct-bubble {
   display: grid;
-  gap: 5px;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid #dfe6e1;
-  background: #fffefa;
+  gap: 6px;
+  padding: 10px 13px;
+  border-radius: var(--radius-subcard, 14px);
+  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
+  background: var(--card-bg, #fffefa);
+  box-shadow: var(--shadow-card, 0 1px 2px rgba(25, 47, 50, 0.04), 0 6px 20px rgba(25, 47, 50, 0.04));
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
 
-.direct-bubble:hover:not(.disabled) {
-  border-color: #93c4bc;
+.direct-bubble:hover:not(.disabled):not(.selected) {
+  border-color: rgba(8, 124, 120, 0.32);
 }
 
 .direct-bubble:focus-visible {
-  outline: 2px solid #087c78;
-  outline-offset: 1px;
+  outline: 2px solid var(--teal, #087c78);
+  outline-offset: 2px;
 }
 
 .direct-bubble.selected {
-  border-color: #087c78;
-  background: #f3faf8;
+  border: 2px solid var(--teal, #087c78);
+  padding: 9px 12px;
+  box-shadow: 0 0 0 3px var(--teal-ring, rgba(8, 124, 120, 0.16));
 }
 
 .direct-bubble.boundary {
-  border-color: #e6cca8;
-  background: #fffaf2;
+  border-color: rgba(178, 106, 30, 0.25);
+  background: #fffbf2;
+}
+
+.direct-bubble.disabled {
+  cursor: default;
+  opacity: 0.85;
 }
 
 .direct-head {
@@ -925,43 +972,53 @@ function onToggleFavorite() {
 .direct-speaker {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
+  gap: 5px;
+  font-size: 12px;
   font-weight: 600;
-  color: #087c78;
+  color: var(--teal, #087c78);
 }
 
 .direct-badge {
   font-size: 10.5px;
-  padding: 0 6px;
-  border-radius: 999px;
+  padding: 1.5px 7px;
+  border-radius: var(--radius-pill, 999px);
   font-weight: 500;
+  line-height: 1.35;
 }
 
 .direct-badge.tone-teal {
-  color: #087c78;
-  background: #e9f6f3;
-  border: 1px solid #c2e1da;
+  color: #076c68;
+  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
 }
 
 .direct-badge.tone-amber {
-  color: #a3521e;
-  background: #fdf3ea;
-  border: 1px solid #eccaa6;
+  color: var(--amber, #b26a1e);
+  background: var(--amber-soft, rgba(178, 106, 30, 0.10));
 }
 
 .direct-badge.tone-slate {
-  color: #465f8f;
-  background: #edf2fa;
-  border: 1px solid #cdd8ec;
+  color: #42597a;
+  background: var(--slate-soft, rgba(91, 107, 130, 0.10));
 }
 
 .direct-answer {
   margin: 0;
   font-size: 13px;
-  line-height: 1.62;
-  color: #21393b;
+  line-height: 1.58;
+  color: var(--ink, #192f32);
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prompt-bubble,
+  .steps-collapsed-pill,
+  .capsule-toggle,
+  .steps-collapse-btn,
+  .result-card,
+  .fav-btn,
+  .direct-bubble {
+    transition: none;
+  }
 }
 </style>

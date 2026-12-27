@@ -177,16 +177,22 @@ async def _run_explore_sql(
         "sql": res.get("sql") or rewritten_sql,
     }
     emit_trace(trace_item)
-    if res_status in ("unavailable", "timeout", "rejected"):
+    if res_status in ("unavailable", "timeout", "rejected", "query_error"):
         explore_query_tags = [
             "MySQL cpw_ro",
-            "超时" if res_status == "timeout" else ("数据源不可用" if res_status == "unavailable" else "已拒绝"),
+            "超时"
+            if res_status == "timeout"
+            else (
+                "数据源不可用"
+                if res_status == "unavailable"
+                else ("SQL 执行错误" if res_status == "query_error" else "已拒绝")
+            ),
         ]
     else:
         explore_query_tags = ["MySQL cpw_ro", *(f"⊞ {t}" for t in tables[:2]), f"{row_count} 行"]
     step_query = emit_step(
         "query",
-        "failed" if res_status in ("unavailable", "timeout", "rejected") else "ok",
+        "failed" if res_status in ("unavailable", "timeout", "rejected", "query_error") else "ok",
         elapsed_ms=q_ms,
         detail=res.get("error") or f"返回 {row_count} 行",
         title="只读查询执行",
@@ -210,6 +216,12 @@ async def _run_explore_sql(
         "certified": False,
     }
     meta_status = "unavailable" if res_status in ("unavailable", "timeout") else "ok"
+    if meta_status == "unavailable":
+        err_payload: dict[str, Any] | None = {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")}
+    elif res_status == "query_error":
+        err_payload = {"code": "SQL_EXECUTION_ERROR", "message": res.get("error")}
+    else:
+        err_payload = None
 
     return {
         "results": list(res.get("rows") or []),
@@ -222,7 +234,7 @@ async def _run_explore_sql(
         "meta_status": meta_status,
         "meta_mode": str(res.get("mode") or "real"),
         "data_time": res.get("data_time"),
-        "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if meta_status == "unavailable" else None,
+        "error": err_payload,
         "steps": steps,
     }
 
@@ -374,16 +386,22 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "sql": compiled.get("display_sql") or res.get("sql"),
         }
         emit_trace(trace_item)
-        if res_status in ("unavailable", "timeout", "rejected"):
+        if res_status in ("unavailable", "timeout", "rejected", "query_error"):
             sem_query_tags = [
                 "MySQL cpw_ro",
-                "超时" if res_status == "timeout" else ("数据源不可用" if res_status == "unavailable" else "已拒绝"),
+                "超时"
+                if res_status == "timeout"
+                else (
+                    "数据源不可用"
+                    if res_status == "unavailable"
+                    else ("SQL 执行错误" if res_status == "query_error" else "已拒绝")
+                ),
             ]
         else:
             sem_query_tags = ["MySQL cpw_ro", f"{row_count} 行"]
         step_query = emit_step(
             "query",
-            "failed" if res_status in ("unavailable", "timeout", "rejected") else "ok",
+            "failed" if res_status in ("unavailable", "timeout", "rejected", "query_error") else "ok",
             elapsed_ms=q_ms,
             detail=res.get("error") or f"返回 {row_count} 行",
             title="只读查询执行",
@@ -392,6 +410,12 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
         steps = upsert_step(steps, step_query)
 
         meta_status = "unavailable" if res_status in ("unavailable", "timeout") else "ok"
+        if meta_status == "unavailable":
+            sem_err: dict[str, Any] | None = {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")}
+        elif res_status == "query_error":
+            sem_err = {"code": "SQL_EXECUTION_ERROR", "message": res.get("error")}
+        else:
+            sem_err = None
         sources = [
             {
                 "name": str(res.get("source") or ", ".join(f"cpw_app.{t}" for t in (compiled.get("tables") or []))),
@@ -408,7 +432,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "meta_status": meta_status,
             "meta_mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time") or (state.get("slots") or {}).get("data_date"),
-            "error": {"code": "DATA_SOURCE_UNAVAILABLE", "message": res.get("error")} if meta_status == "unavailable" else None,
+            "error": sem_err,
             "steps": steps,
         }
 
