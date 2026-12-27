@@ -86,11 +86,14 @@ function stat(key: string, label: string, icon: string, extra: string, formula =
       ? stream.data?.metrics[key]
       : undefined;
   const daily = kpis.value[key] as Card | undefined;
+  // Live page mixes realtime KPIs with whole-day offline KPI cards: label the latter explicitly
+  // so an early replay window (e.g. 00:15) never looks like it already produced a full day.
+  const offline = props.live && !actual && ['energy_kwh', 'load_ratio'].includes(key);
   return {
     key,
     label,
     icon,
-    extra,
+    extra: offline ? '离线全天基线 · ' + extra : extra,
     value: actual ? actual.value : daily?.value,
     unit: actual?.unit || daily?.unit || '',
     formula: formula || daily?.formula,
@@ -246,7 +249,7 @@ function commit() {
         <section class="panel box ranking">
           <div class="panel-title">
             <h2>行政区日充电量</h2>
-            <small>kWh</small>
+            <small>{{ live ? '离线全天 · ' : '' }}kWh</small>
           </div>
           <button
             v-for="(d, i) in districts?.items"
@@ -265,7 +268,7 @@ function commit() {
         <section class="panel box structure">
           <div class="panel-title">
             <h2>桩型结构</h2>
-            <small>全市占比</small>
+            <small>{{ live ? '离线全天 · ' : '' }}全市占比</small>
           </div>
           <div class="row legend">
             <span v-for="(group, i) in piles?.groups" :key="group.group_key"
@@ -379,7 +382,7 @@ function commit() {
         <section class="panel box ranking streets">
           <div class="panel-title">
             <h2>街道日充电量 TOP 10</h2>
-            <small>{{ district || '全市' }} · kWh</small>
+            <small>{{ live ? '离线 · ' : '' }}{{ district || '全市' }} · kWh</small>
           </div>
           <button
             class="rank"
@@ -397,7 +400,7 @@ function commit() {
         </section>
         <section class="panel box match">
           <div class="panel-title">
-            <h2>供需匹配 <small>TOP 50</small></h2>
+            <h2>供需匹配 <small>TOP 50{{ live ? ' · 离线全天' : '' }}</small></h2>
             <div class="segment">
               <button :class="{ active: supplyKind === 'gap' }" @click="supplyKind = 'gap'">缺口</button
               ><button :class="{ active: supplyKind === 'idle' }" @click="supplyKind = 'idle'">闲置</button>
@@ -427,7 +430,9 @@ function commit() {
         <section class="panel box quality">
           <div class="panel-title">
             <h2>数据质量与口径</h2>
-            <small :class="{ warn: outage }">{{ outage ? '17:00–20:00 故障' : '全天监测' }}</small>
+            <small :class="{ warn: outage }"
+              >{{ live ? '离线 · ' : '' }}{{ outage ? '17:00–20:00 故障' : '全天监测' }}</small
+            >
           </div>
           <div class="row">
             <span>故障窗口全量缺测率</span><b>{{ number('outage_missing_rate_all_observed') }}</b>
@@ -479,7 +484,7 @@ function commit() {
       <section class="panel day-curve">
         <div class="panel-title">
           <h2>
-            日内曲线 <small>{{ scope }}</small>
+            日内曲线 <small>{{ scope }}{{ live ? ' · 离线全天基线' : '' }}</small>
           </h2>
           <div class="legend">
             <i style="color: var(--accent)" /> 负荷　<i style="color: var(--blue)" /> 车流　<span

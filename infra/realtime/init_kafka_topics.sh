@@ -34,3 +34,18 @@ for spec in $TOPICS; do
     echo "[kafka-init] $topic ok partitions=$have"
   fi
 done
+
+# Keep Kafka disk growth bounded without deleting topics between replay runs. Replay runs
+# start from latest offsets with fresh Flink jobs / consumer groups, so old segments are
+# never re-read; 7 days is ample for debugging while capping long-lived local brokers.
+RETENTION_MS="${KAFKA_RETENTION_MS:-604800000}"
+for spec in $TOPICS; do
+  topic="${spec%%:*}"
+  if "$KAFKA_BIN/kafka-configs.sh" --bootstrap-server "$BS" --alter \
+      --entity-type topics --entity-name "$topic" \
+      --add-config "retention.ms=$RETENTION_MS" >/dev/null 2>&1; then
+    echo "[kafka-init] $topic retention.ms=$RETENTION_MS"
+  else
+    echo "[kafka-init] WARN failed to set retention.ms on $topic (topic still usable)"
+  fi
+done

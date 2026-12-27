@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,11 @@ def main() -> None:
         type=float,
         default=0.0,
         help="测试用：连续 N 秒没有任何消息（且无待落库窗口）后自动退出；0 表示常驻运行（默认）",
+    )
+    ap.add_argument(
+        "--stop-file",
+        default="",
+        help="优雅停止标记文件路径：start.ps1 重置回放前创建该文件，消费者退出循环并 close() 离开消费组；空=不启用",
     )
     args = ap.parse_args()
 
@@ -115,6 +121,9 @@ def main() -> None:
     processed_partials = 0
     try:
         while True:
+            if args.stop_file and os.path.exists(args.stop_file):
+                print(f"[consumer] stop file detected ({args.stop_file}); leaving group and exiting gracefully", flush=True)
+                break
             msg = consumer.poll(0.5)
             now = time.time()
             if msg is not None:

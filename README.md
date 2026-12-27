@@ -137,12 +137,17 @@ docker compose up -d mysql
 # 启动并打开指定页面（支持 chat / history / realtime / forecast）
 .\start.ps1 -Page history
 
-# 同时拉起完整实时链路：Kafka/Flink 容器 + 提交 window.sql + 实时消费者(cpw-live) + --realtime 回放生成器
-# 生成器默认以真实节拍回放 slots 71-96（每 15 分钟一个窗口，持续发心跳，页面不会显示“断流”；Ctrl+C/关闭窗口或 -Stop 停止）
-.\start.ps1 -WithRealtime
-# 可指定回放窗口与数据侧（默认 vehicle,power,pile）：
-.\start.ps1 -WithRealtime -RealtimeSlots 71-76
+# 同时拉起完整实时链路：Kafka/Flink 容器 + 实时消费者(cpw-live) + 压缩回放生成器
+# 默认自动重置上一轮状态（取消旧 Flink 作业/清 checkpoint/删消费组/清 rt_* 表并恢复规则种子），
+# 提交 window-compressed.sql，从 2026-09-07 00:00 起回放 slots 1-96，每时段 10 秒墙钟（×90，全天约 16 分钟）
+.\start.ps1 -WithRealtime -Page realtime
+# 真实 1x 节拍（每 15 分钟业务窗口 = 15 分钟墙钟，提交 window.sql；长跑建议收窄时段）：
+.\start.ps1 -WithRealtime -RealtimeSlots 69-72 -RealtimeSlotSeconds 0
+# 调整压缩节奏（秒/时段，如 15 更慢、5 更快）与数据侧（默认 vehicle,power,pile）：
+.\start.ps1 -WithRealtime -RealtimeSlots 1-96 -RealtimeSlotSeconds 15
 .\start.ps1 -WithRealtime -RealtimeSlots 69-72 -RealtimeOnly vehicle,power,pile
+# 续播（不清空 Flink/消费组/rt_* 表）或保留当前规则配置：
+.\start.ps1 -WithRealtime -RealtimeSlots 73-96 -ResumeReplay -KeepRealtimeRules
 
 # 跳过 Docker，仅拉起前后端（适合前端「本地演示」Mock 模式）
 .\start.ps1 -SkipDocker
