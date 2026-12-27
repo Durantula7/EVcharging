@@ -1,3 +1,6 @@
 # Shell scripts are mounted into Linux containers (e.g. infra/realtime/init_kafka_topics.sh);
 # keep LF line endings in the working tree even on Windows with core.autocrlf=true.
 *.sh text eol=lf
+*.bat text eol=crlf
+artifacts/forecast/*.npz binary
+artifacts/forecast/lightgbm.txt text eol=lf
