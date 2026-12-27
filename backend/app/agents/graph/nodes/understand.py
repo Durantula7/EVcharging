@@ -233,8 +233,8 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
 
     has_compare_cue = any(cue in message for cue in ("对比", "比较", "相比"))
     compare_too_few = bool(has_compare_cue and len(merged.get("compare_districts") or []) < 2 and len(cur_dict["compare_districts"]) < 2)
-    # Exclude cross-source realtime-vs-offline comparison ("差多少")
-    if "差多少" in message or "实时" in message or "最新窗口" in message:
+    # Comparing forecasts against observations does not require two districts.
+    if any(k in message.casefold() for k in ("差多少", "实时", "最新窗口", "预测", "回测", "wape", "mae", "rmse")):
         compare_too_few = False
 
     blocking_reasons: list[str] = []

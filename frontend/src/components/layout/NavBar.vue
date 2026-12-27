@@ -58,12 +58,12 @@ function toggleFull() {
       </label>
       <button
         class="source"
-        :class="{ demo: store.mockEnabled }"
+        :class="{ demo: store.usingMock }"
         :disabled="!canMock"
         @click="store.toggleMock"
         :title="canMock ? '切换数据源' : '后端接口'"
       >
-        <i />{{ store.mockEnabled ? '本地演示 · Mock' : '后端接口'
+        <i />{{ store.usingMock ? '本地演示 · Mock' : '后端接口'
         }}<Icon v-if="canMock" name="swap" :size="15" />
       </button>
       <button v-if="supported" class="full" :aria-label="full ? '退出全屏' : '全屏'" @click="toggleFull">
