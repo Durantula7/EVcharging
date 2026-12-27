@@ -119,6 +119,47 @@ export type StageStep = {
   status: 'running' | 'ok' | 'failed' | 'skipped';
   elapsed_ms?: number;
   detail?: string;
+  title?: string;
+  tags?: string[];
+};
+
+export type PersistedTurnView = {
+  mark?: ChartMark;
+  encoding?: Partial<ChartEncoding>;
+  sort?: 'asc' | 'desc' | 'none';
+  topN?: number;
+  fault?: boolean;
+};
+
+export type PersistedSessionSummary = {
+  session_id: string;
+  title: string;
+  turn_count: number;
+  created_at: string;
+  updated_at: string;
+  last_question?: string;
+};
+
+export type PersistedTurnRecord = {
+  turn_id: string;
+  session_id: string;
+  turn_index: number;
+  question: string;
+  date: string;
+  status: string;
+  result: ChatTurnData;
+  view?: PersistedTurnView | null;
+  favorite: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PersistedSessionDetail = {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  turns: PersistedTurnRecord[];
 };
 
 export type VerifyCheck = {

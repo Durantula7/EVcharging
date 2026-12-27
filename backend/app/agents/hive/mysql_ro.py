@@ -26,6 +26,11 @@ from sqlglot import exp
 
 from app.agents.guard import validate_sql_ast
 from app.agents.settings import AgentSettings, get_agent_settings
+from app.data_sources.mysql_repo import (
+    FORECAST_MISSING_TABLE_NOTE,
+    FORECAST_MISSING_TABLE_SOURCE,
+    is_mysql_missing_table_error,
+)
 from app.data_sources.ports import (
     ForecastReadKind,
     PortQueryResult,
@@ -33,10 +38,15 @@ from app.data_sources.ports import (
     SqlEngine,
 )
 from app.schemas.common import SHANGHAI_TZ
+from app.services.forecast.metrics import compute_metrics
 
 
 class DataSourceUnavailableError(RuntimeError):
     """Raised when MySQL / Hive / HBase is unreachable or refuses credentials."""
+
+
+class MissingTableError(DataSourceUnavailableError):
+    """Raised when MySQL reports Error 1146 (Table '...' doesn't exist)."""
 
 
 class DataSourceTimeoutError(TimeoutError):
@@ -221,6 +231,15 @@ class AgentPorts:
                 raise DataSourceTimeoutError(f"MySQL 查询执行超时（errno={errno}）") from exc
             raise DataSourceUnavailableError(
                 f"MySQL 只读数据源不可用（{self.settings.mysql_host}:{self.settings.mysql_port}, errno={errno}）"
+            ) from exc
+        except pymysql.err.ProgrammingError as exc:
+            errno = exc.args[0] if exc.args else None
+            if is_mysql_missing_table_error(exc):
+                raise MissingTableError(
+                    f"MySQL 数据表不存在（errno={errno or 1146}）: {exc}"
+                ) from exc
+            raise DataSourceUnavailableError(
+                f"MySQL 只读数据源查询失败（ProgrammingError, errno={errno}）: {exc}"
             ) from exc
         except (pymysql.err.InterfaceError, pymysql.MySQLError, OSError) as exc:
             raise DataSourceUnavailableError(
@@ -502,14 +521,29 @@ class AgentPorts:
             else:
                 flt.update(slot=start, horizon=1)
 
-        # Only fall back when the entire test day lacks a real forecast batch.
+        # Only fall back when the entire test day lacks a real forecast batch or tables are missing (MySQL 1146).
         # An empty region or zero alarms within a real batch is not missing inference.
-        if kind in ("series", "grid", "heatmap", "alerts") and target_date == "2026-09-07":
-            available, _, _ = await self._run_guarded_sql(
-                "SELECT grid_id FROM ads_forecast WHERE data_date = :p1 AND placeholder = 0 LIMIT 1",
-                {"p1": target_date},
-                limit=1,
+        if kind in ("overview", "series", "grid", "heatmap", "alerts") and target_date == "2026-09-07":
+            probe_sql = (
+                "SELECT date FROM ads_forecast_metrics WHERE date = :p1 AND placeholder = 0 LIMIT 1"
+                if kind == "overview"
+                else "SELECT grid_id FROM ads_forecast WHERE data_date = :p1 AND placeholder = 0 LIMIT 1"
             )
+            try:
+                available, _, _ = await self._run_guarded_sql(
+                    probe_sql,
+                    {"p1": target_date},
+                    limit=1,
+                )
+            except Exception as exc:
+                if is_mysql_missing_table_error(exc):
+                    return await self._compute_grid_slot_mean_baseline(
+                        kind,
+                        target_date,
+                        flt,
+                        missing_table_fallback=True,
+                    )
+                raise
             if not available:
                 return await self._compute_grid_slot_mean_baseline(kind, target_date, flt)
 
@@ -523,6 +557,13 @@ class AgentPorts:
         except TimeoutError as exc:
             raise DataSourceTimeoutError("预测数据源查询超时") from exc
         except (pymysql.MySQLError, OSError) as exc:
+            if kind != "rules" and is_mysql_missing_table_error(exc):
+                return await self._compute_grid_slot_mean_baseline(
+                    kind,
+                    target_date,
+                    flt,
+                    missing_table_fallback=True,
+                )
             if exc.args and exc.args[0] in _MYSQL_TIMEOUT_ERRNOS:
                 raise DataSourceTimeoutError("预测数据源查询超时") from exc
             raise DataSourceUnavailableError("预测数据源不可用，请检查服务表和只读连接") from exc
@@ -547,15 +588,110 @@ class AgentPorts:
         kind: ForecastReadKind,
         target_date: str,
         flt: dict[str, Any],
+        *,
+        missing_table_fallback: bool = False,
     ) -> PortQueryResult:
         baseline_start = "2026-09-02"
         baseline_end = "2026-09-04"
         if target_date <= baseline_end:
             raise ValueError("同段均值基线的训练日期必须早于预测日期")
+        placeholder_flag = bool(missing_table_fallback)
+        source_label = (
+            FORECAST_MISSING_TABLE_SOURCE
+            if missing_table_fallback
+            else "cpw_app.dws_panel (grid_slot_mean 历史同段均值基线)"
+        )
+        source_note = FORECAST_MISSING_TABLE_NOTE if missing_table_fallback else "历史同段均值基线"
+        result_mode = "placeholder" if missing_table_fallback else "real"
+
+        if kind == "overview":
+            clauses = ["(p.date BETWEEN :p1 AND :p2 OR p.date = :p3)", "p.missing_power = 0"]
+            params: dict[str, Any] = {
+                "p1": baseline_start,
+                "p2": baseline_end,
+                "p3": target_date,
+            }
+            idx = 4
+            scope_parts: list[str] = []
+            for col_expr, key in (
+                ("g.district", "district"),
+                ("g.street", "street"),
+                ("p.grid_id", "grid_id"),
+            ):
+                if flt.get(key):
+                    clauses.append(f"{col_expr} = :p{idx}")
+                    params[f"p{idx}"] = flt[key]
+                    scope_parts.append(str(flt[key]))
+                    idx += 1
+            scope_label = "/".join(scope_parts) if scope_parts else str(flt.get("scope") or "city")
+            sql_overview = (
+                "SELECT sub.slot, "
+                "AVG(CASE WHEN sub.date BETWEEN :p1 AND :p2 THEN sub.slot_load_kw END) AS predicted_kw, "
+                "MAX(CASE WHEN sub.date = :p3 THEN sub.slot_load_kw END) AS actual_kw "
+                "FROM ("
+                "  SELECT p.date, p.slot, SUM(p.charge_load_kw) AS slot_load_kw "
+                "  FROM dws_panel AS p "
+                "  JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+                f"  WHERE {' AND '.join(clauses)} "
+                "  GROUP BY p.date, p.slot"
+                ") AS sub "
+                "GROUP BY sub.slot "
+                "ORDER BY sub.slot ASC LIMIT 96"
+            )
+            slot_rows, elapsed_ms, _ = await self._run_guarded_sql(sql_overview, params, limit=96)
+            paired = [
+                (float(r["actual_kw"]), float(r["predicted_kw"]))
+                for r in slot_rows
+                if r.get("actual_kw") is not None and r.get("predicted_kw") is not None
+            ]
+            if paired:
+                metrics = compute_metrics([a for a, _ in paired], [p for _, p in paired])
+                overview_rows = [
+                    {
+                        "date": target_date,
+                        "model_name": "grid_slot_mean",
+                        "evaluation_scope": scope_label,
+                        "wape": round(metrics["wape"], 6),
+                        "mae_kw": round(metrics["mae"], 2),
+                        "rmse_kw": round(metrics["rmse"], 2),
+                        "baseline_wape": round(metrics["wape"], 6),
+                        "valid_count": len(paired),
+                        "placeholder": placeholder_flag,
+                        "source_note": source_note,
+                    }
+                ]
+            else:
+                pred_vals = [float(r["predicted_kw"]) for r in slot_rows if r.get("predicted_kw") is not None]
+                overview_rows = (
+                    [
+                        {
+                            "date": target_date,
+                            "model_name": "grid_slot_mean",
+                            "evaluation_scope": scope_label,
+                            "wape": None,
+                            "mae_kw": None,
+                            "rmse_kw": None,
+                            "baseline_wape": None,
+                            "avg_predicted_kw": round(sum(pred_vals) / len(pred_vals), 2) if pred_vals else None,
+                            "valid_count": len(pred_vals),
+                            "placeholder": placeholder_flag,
+                            "source_note": source_note,
+                        }
+                    ]
+                    if slot_rows
+                    else []
+                )
+            return PortQueryResult(
+                rows=overview_rows,
+                source=source_label,
+                data_time=target_date,
+                mode=result_mode,
+                elapsed_ms=elapsed_ms,
+            )
 
         if kind == "series":
             clauses = ["p.date BETWEEN :p1 AND :p2", "p.missing_power = 0"]
-            params: dict[str, Any] = {"p1": baseline_start, "p2": baseline_end}
+            params = {"p1": baseline_start, "p2": baseline_end}
             idx = 3
             for col_expr, key in (
                 ("g.district", "district"),
@@ -582,17 +718,17 @@ class AgentPorts:
             for row in rows:
                 row["date"] = target_date
                 row["model_name"] = "grid_slot_mean"
-                row["placeholder"] = False
-                row["source_note"] = "历史同段均值基线"
+                row["placeholder"] = placeholder_flag
+                row["source_note"] = source_note
             return PortQueryResult(
                 rows=rows,
-                source="cpw_app.dws_panel (grid_slot_mean 历史同段均值基线)",
+                source=source_label,
                 data_time=target_date,
-                mode="real",
+                mode=result_mode,
                 elapsed_ms=elapsed_ms,
             )
 
-        # Heatmap / grid / alerts use the same historical training dates.
+        # Heatmap / grid / alerts use the same historical training dates joined with dim_grid + dim_pile_info.
         target_slots = _resolve_target_slots(flt)
         clauses = ["p.date BETWEEN :p1 AND :p2"]
         params = {"p1": baseline_start, "p2": baseline_end}
@@ -637,13 +773,13 @@ class AgentPorts:
             row["target_date"] = target_date
             row["date"] = target_date
             row["model_name"] = "grid_slot_mean"
-            row["placeholder"] = False
-            row["source_note"] = "历史同段均值基线"
+            row["placeholder"] = placeholder_flag
+            row["source_note"] = source_note
         return PortQueryResult(
             rows=rows,
-            source="cpw_app.dws_panel (grid_slot_mean 历史同段均值基线)",
+            source=source_label,
             data_time=target_date,
-            mode="real",
+            mode=result_mode,
             elapsed_ms=elapsed_ms,
         )
 
@@ -664,5 +800,6 @@ __all__ = [
     "AgentPorts",
     "DataSourceTimeoutError",
     "DataSourceUnavailableError",
+    "MissingTableError",
     "_bind_sql_params",
 ]

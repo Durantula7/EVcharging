@@ -9,14 +9,21 @@ export type DatumClickPayload = {
   grid_id?: string;
   district?: string;
   street?: string;
+  slot?: number;
 };
 
-const props = defineProps<{
-  table: ResultTable;
-  spec: ChartSpec;
-  view?: ChartViewConfig;
-  date?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    table: ResultTable;
+    spec: ChartSpec;
+    view?: ChartViewConfig;
+    date?: string;
+    studio?: boolean;
+  }>(),
+  {
+    studio: false,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'datum-click', payload: DatumClickPayload): void;
@@ -48,6 +55,10 @@ function handleChartClick(params: unknown) {
   const grid_id = typeof rawRow.grid_id === 'string' && rawRow.grid_id ? rawRow.grid_id : undefined;
   const street = typeof rawRow.street === 'string' && rawRow.street ? rawRow.street : undefined;
   let district = typeof rawRow.district === 'string' && rawRow.district ? rawRow.district : undefined;
+  const slot =
+    typeof rawRow.slot === 'number' && Number.isFinite(rawRow.slot) && rawRow.slot >= 0 && rawRow.slot <= 96
+      ? rawRow.slot
+      : undefined;
   if (
     !district &&
     typeof rawRow.label === 'string' &&
@@ -58,8 +69,10 @@ function handleChartClick(params: unknown) {
     district = rawRow.label;
   }
 
-  if (grid_id || district || street) {
-    emit('datum-click', { grid_id, district, street });
+  if (grid_id || district || street || slot !== undefined) {
+    const payload: DatumClickPayload = { grid_id, district, street };
+    if (slot !== undefined) payload.slot = slot;
+    emit('datum-click', payload);
   }
 }
 
@@ -90,6 +103,14 @@ watch(
   { deep: true, flush: 'post' },
 );
 
+watch(
+  () => props.studio,
+  () => {
+    instance?.resize();
+  },
+  { flush: 'post' },
+);
+
 onUnmounted(() => {
   observer?.disconnect();
   observer = undefined;
@@ -106,10 +127,11 @@ defineExpose({
 </script>
 
 <template>
-  <div class="chart-canvas-wrap">
+  <div class="chart-canvas-wrap" :class="{ studio }">
     <div
       ref="plotRef"
       class="plot"
+      :class="{ 'plot-studio': studio }"
       role="img"
       :aria-label="spec.title || '统计图表'"
     />
@@ -144,6 +166,10 @@ defineExpose({
   height: clamp(180px, 27vh, 330px);
   margin-top: 6px;
 }
+.plot.plot-studio {
+  height: clamp(300px, 44vh, 460px);
+  margin-top: 0;
+}
 .sr-table {
   position: absolute;
   width: 1px;
@@ -156,13 +182,19 @@ defineExpose({
   border: 0;
 }
 @media (max-height: 780px) {
-  .plot {
+  .plot:not(.plot-studio) {
     height: clamp(140px, 22vh, 210px);
+  }
+  .plot.plot-studio {
+    height: clamp(260px, 40vh, 380px);
   }
 }
 @media (max-width: 780px) {
-  .plot {
+  .plot:not(.plot-studio) {
     height: 200px;
+  }
+  .plot.plot-studio {
+    height: clamp(260px, 38vh, 340px);
   }
 }
 </style>

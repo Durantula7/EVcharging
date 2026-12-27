@@ -39,12 +39,27 @@ def build_start_event(
     }
 
 
+def _normalize_tags(tags: list[str] | None) -> list[str]:
+    if not tags:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        val = str(raw or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 def build_step_event(
     stage: str,
     status: str,
     *,
     elapsed_ms: float = 0.0,
     detail: str = "",
+    title: str = "",
+    tags: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "type": "step",
@@ -52,6 +67,8 @@ def build_step_event(
         "status": status,
         "elapsed_ms": round(float(elapsed_ms), 2),
         "detail": detail,
+        "title": title,
+        "tags": _normalize_tags(tags),
     }
 
 
@@ -118,14 +135,26 @@ def emit_step(
     *,
     elapsed_ms: float = 0.0,
     detail: str = "",
+    title: str = "",
+    tags: list[str] | None = None,
 ) -> dict[str, Any]:
-    ev = build_step_event(stage, status, elapsed_ms=elapsed_ms, detail=detail)
+    clean_tags = _normalize_tags(tags)
+    ev = build_step_event(
+        stage,
+        status,
+        elapsed_ms=elapsed_ms,
+        detail=detail,
+        title=title,
+        tags=clean_tags,
+    )
     _safe_stream_write(ev)
     return {
         "stage": stage,
         "status": status,
         "elapsed_ms": round(float(elapsed_ms), 2),
         "detail": detail,
+        "title": title,
+        "tags": clean_tags,
     }
 
 
@@ -153,13 +182,21 @@ def emit_partial(
 
 
 def upsert_step(steps: list[dict[str, Any]] | None, step: dict[str, Any]) -> list[dict[str, Any]]:
-    out = [dict(s) for s in (steps or [])]
-    stage = step.get("stage")
+    out = [
+        {**s, "tags": list(s["tags"])} if isinstance(s.get("tags"), list) else dict(s)
+        for s in (steps or [])
+    ]
+    new_step = (
+        {**step, "tags": list(step["tags"])}
+        if isinstance(step.get("tags"), list)
+        else dict(step)
+    )
+    stage = new_step.get("stage")
     for idx, existing in enumerate(out):
         if existing.get("stage") == stage:
-            out[idx] = dict(step)
+            out[idx] = new_step
             return out
-    out.append(dict(step))
+    out.append(new_step)
     return out
 
 

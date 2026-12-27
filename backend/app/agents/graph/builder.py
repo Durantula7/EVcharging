@@ -18,7 +18,7 @@ from app.agents.graph.state import TurnState
 
 
 def build_chat_graph(checkpointer: Any | None = None):
-    """Compile the 7-stage LangGraph supervisor with conditional clarify/boundary/retry edges."""
+    """Compile the 7-stage Route-2 LangGraph supervisor with conditional clarify/direct/boundary/retry edges."""
     builder = StateGraph(TurnState)
 
     builder.add_node("understand", understand_node)

@@ -1,5 +1,11 @@
 import { defineStore } from 'pinia';
-import { streamChatTurn } from '@/api/chat';
+import {
+  deleteChatSession,
+  getChatSession,
+  listChatSessions,
+  patchChatTurn,
+  streamChatTurn,
+} from '@/api/chat';
 import { canMock } from '@/api/mode';
 import type {
   ChartEncoding,
@@ -9,6 +15,9 @@ import type {
   ChatTurnData,
   ChatTurnRequest,
   ClarifyPayload,
+  PersistedSessionDetail,
+  PersistedSessionSummary,
+  PersistedTurnView,
   StageStep,
 } from '@/api/models';
 import { useDashboardStore } from './dashboard';
@@ -34,11 +43,23 @@ export type TurnNode = {
   view?: TurnViewPatch;
 };
 
+export type ChatTurn = TurnNode;
+
+export type SessionSummary = {
+  id: string;
+  title: string;
+  turnCount: number;
+  date: string;
+  lastTime: string;
+  hasFavorite: boolean;
+};
+
 export type PendingTurn = {
   question: string;
   parentId: string | null;
   steps: StageStep[];
   partial?: Partial<ChatTurnData>;
+  startedAt?: number;
 };
 
 export type PauseState = {
@@ -94,9 +115,110 @@ type ChatThreadState = {
   previewBusy: boolean;
   storageWarning: string;
   loadedDemo: boolean;
+  backendSessions: PersistedSessionSummary[];
+  hydratedFromBackend: boolean;
+  hydrating: boolean;
 };
 
 const MAX_RECENT_TURNS = 30;
+
+export function isVisualResult(result: ChatTurnData | null | undefined): boolean {
+  if (!result) return false;
+  if (result.status === 'clarify' || result.status === 'boundary') return false;
+
+  const hasTableRows = Boolean(
+    result.table && Array.isArray(result.table.rows) && result.table.rows.length > 0,
+  );
+  if (hasTableRows) return true;
+
+  const hasLegacyChartData = Boolean(
+    result.chart &&
+      ((Array.isArray(result.chart.rows) && result.chart.rows.length > 0) ||
+        (Array.isArray(result.chart.points) && result.chart.points.length > 0)),
+  );
+  if (hasLegacyChartData) return true;
+
+  if (result.chart_type === 'none') return false;
+
+  const hasSchemaWithSpec = Boolean(
+    result.table &&
+      Array.isArray(result.table.columns) &&
+      result.table.columns.length > 0 &&
+      result.chart_spec?.mark,
+  );
+  if (hasSchemaWithSpec) return true;
+
+  if (result.chart_spec?.mark === 'kpi' && Boolean(result.chart)) return true;
+
+  return false;
+}
+
+export function isVisualTurn(turn: TurnNode | ChatTurnData | null | undefined): boolean {
+  if (!turn) return false;
+  const result = 'result' in turn ? turn.result : turn;
+  return isVisualResult(result);
+}
+
+function getOrderedSessionTurns(
+  state: Pick<ChatThreadState, 'nodes' | 'order' | 'session'>,
+  sessionId?: string,
+): TurnNode[] {
+  const targetSession = sessionId ?? state.session;
+  const seen = new Set<string>();
+  const out: TurnNode[] = [];
+
+  for (const id of state.order) {
+    const node = state.nodes[id];
+    if (node && node.session === targetSession) {
+      seen.add(id);
+      out.push(node);
+    }
+  }
+  for (const node of Object.values(state.nodes)) {
+    if (node.session === targetSession && !seen.has(node.id)) {
+      out.push(node);
+    }
+  }
+  return out;
+}
+
+function resolveActiveVisualTurn(state: ChatThreadState): TurnNode | null {
+  const active = state.activeId ? (state.nodes[state.activeId] ?? null) : null;
+  if (active && isVisualTurn(active)) {
+    return active;
+  }
+
+  const targetSession = active?.session ?? state.session;
+  const sessionList = getOrderedSessionTurns(state, targetSession);
+
+  if (active) {
+    const activeIdx = sessionList.findIndex((n) => n.id === active.id);
+    for (let i = activeIdx - 1; i >= 0; i--) {
+      if (isVisualTurn(sessionList[i])) {
+        return sessionList[i];
+      }
+    }
+  }
+
+  for (let i = sessionList.length - 1; i >= 0; i--) {
+    if (isVisualTurn(sessionList[i])) {
+      return sessionList[i];
+    }
+  }
+
+  return null;
+}
+
+function cloneStep(step: StageStep): StageStep {
+  return {
+    stage: step.stage,
+    status: step.status,
+    ...(step.elapsed_ms !== undefined ? { elapsed_ms: step.elapsed_ms } : {}),
+    ...(step.detail !== undefined ? { detail: step.detail } : {}),
+    ...(step.title ? { title: step.title } : {}),
+    ...(step.tags?.length ? { tags: [...step.tags] } : {}),
+  };
+}
 
 function newId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -107,6 +229,30 @@ function newId(): string {
 
 function formatNowTime(): string {
   return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatIsoTime(iso?: string): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+}
+
+function sanitizeViewForPatch(view?: TurnViewPatch): PersistedTurnView {
+  if (!view) return {};
+  const out: PersistedTurnView = {};
+  if (view.mark !== undefined) out.mark = view.mark;
+  if (view.sort !== undefined) out.sort = view.sort;
+  if (view.topN !== undefined) out.topN = view.topN;
+  if (view.fault !== undefined) out.fault = view.fault;
+  if (view.encoding) {
+    const enc: Partial<ChartEncoding> = {};
+    if (view.encoding.x !== undefined) enc.x = view.encoding.x;
+    if (view.encoding.y !== undefined) enc.y = view.encoding.y;
+    if (view.encoding.color !== undefined) enc.color = view.encoding.color;
+    if (Object.keys(enc).length > 0) out.encoding = enc;
+  }
+  return out;
 }
 
 function isDemoStorage(): boolean {
@@ -166,7 +312,7 @@ function loadStateFromStorage(): ChatThreadState {
   let order: string[] = [];
   let session = fallbackSession;
   let activeId = '';
-  let mode: ChatMode = 'strict';
+  const mode: ChatMode = 'explore';
   let date = fallbackDate;
 
   try {
@@ -179,7 +325,6 @@ function loadStateFromStorage(): ChatThreadState {
         order = cleaned.order;
         session = parsed.session || fallbackSession;
         activeId = parsed.activeId && nodes[parsed.activeId] ? parsed.activeId : '';
-        mode = parsed.mode === 'explore' ? 'explore' : 'strict';
         date = parsed.date || fallbackDate;
       }
     } else {
@@ -248,6 +393,9 @@ function loadStateFromStorage(): ChatThreadState {
     previewBusy: false,
     storageWarning: '',
     loadedDemo: isDemoStorage(),
+    backendSessions: [],
+    hydratedFromBackend: false,
+    hydrating: false,
   };
 }
 
@@ -256,6 +404,7 @@ let activeController: AbortController | null = null;
 let userAborted = false;
 let pauseContext: PauseContext | null = null;
 let previewSeq = 0;
+let switchSeq = 0;
 
 export const useChatThreadStore = defineStore('chatThread', {
   state: (): ChatThreadState => loadStateFromStorage(),
@@ -263,6 +412,103 @@ export const useChatThreadStore = defineStore('chatThread', {
   getters: {
     activeNode(state): TurnNode | null {
       return state.activeId ? (state.nodes[state.activeId] ?? null) : null;
+    },
+
+    activeTurn(state): TurnNode | null {
+      return state.activeId ? (state.nodes[state.activeId] ?? null) : null;
+    },
+
+    sessionTurns(state): TurnNode[] {
+      return getOrderedSessionTurns(state, state.session);
+    },
+
+    isVisualTurn(): (turn: TurnNode | ChatTurnData | null | undefined) => boolean {
+      return (turn) => isVisualTurn(turn);
+    },
+
+    activeVisualTurn(state): TurnNode | null {
+      return resolveActiveVisualTurn(state);
+    },
+
+    isFallbackVisual(state): boolean {
+      const active = state.activeId ? (state.nodes[state.activeId] ?? null) : null;
+      const visual = resolveActiveVisualTurn(state);
+      return Boolean(active && visual && active.id !== visual.id);
+    },
+
+    sessions(state): SessionSummary[] {
+      const orderedNodes: TurnNode[] = [];
+      const seen = new Set<string>();
+      for (const id of state.order) {
+        const node = state.nodes[id];
+        if (node) {
+          seen.add(id);
+          orderedNodes.push(node);
+        }
+      }
+      for (const node of Object.values(state.nodes)) {
+        if (!seen.has(node.id)) orderedNodes.push(node);
+      }
+
+      const bySession = new Map<string, TurnNode[]>();
+      for (const node of orderedNodes) {
+        const bucket = bySession.get(node.session) ?? [];
+        bucket.push(node);
+        bySession.delete(node.session);
+        bySession.set(node.session, bucket);
+      }
+
+      const localById = new Map<string, SessionSummary>();
+      const localNewestFirst: SessionSummary[] = [];
+      for (const [id, list] of bySession.entries()) {
+        const first = list[0];
+        const last = list[list.length - 1];
+        const item: SessionSummary = {
+          id,
+          title: first?.question || '未命名会话',
+          turnCount: list.length,
+          date: last?.date || state.date,
+          lastTime: last?.time || '',
+          hasFavorite: list.some((n) => n.favorite),
+        };
+        localById.set(id, item);
+        localNewestFirst.unshift(item);
+      }
+
+      if (!state.backendSessions.length) {
+        return localNewestFirst;
+      }
+
+      const merged: SessionSummary[] = [];
+      const included = new Set<string>();
+
+      // Include any local-only sessions (e.g. unsynced or newly created) first
+      const backendIds = new Set(state.backendSessions.map((s) => s.session_id));
+      for (const local of localNewestFirst) {
+        if (!backendIds.has(local.id)) {
+          included.add(local.id);
+          merged.push(local);
+        }
+      }
+
+      // Include backend sessions in server updated_at DESC order, enriched with local hydration info
+      for (const remote of state.backendSessions) {
+        if (included.has(remote.session_id)) continue;
+        included.add(remote.session_id);
+        const local = localById.get(remote.session_id);
+        const remoteDate = remote.updated_at?.slice(0, 10);
+        const validRemoteDate = remoteDate && /^\d{4}-\d{2}-\d{2}$/.test(remoteDate) ? remoteDate : state.date;
+        merged.push({
+          id: remote.session_id,
+          title: remote.title || local?.title || '未命名会话',
+          turnCount: local ? Math.max(local.turnCount, remote.turn_count) : remote.turn_count,
+          date: local?.date || validRemoteDate,
+          lastTime: local?.lastTime || formatIsoTime(remote.updated_at),
+          hasFavorite: local?.hasFavorite ?? false,
+        });
+      }
+
+      return merged;
     },
 
     shown(state): ChatTurnData | null {
@@ -369,6 +615,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     },
 
     syncModeStorage() {
+      ++switchSeq;
       this.abortPending();
       pauseContext = null;
       const loaded = loadStateFromStorage();
@@ -386,6 +633,133 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.previewBusy = false;
       this.storageWarning = '';
       this.loadedDemo = loaded.loadedDemo;
+      this.backendSessions = [];
+      this.hydratedFromBackend = false;
+      this.hydrating = false;
+    },
+
+    applyPersistedSession(detail: PersistedSessionDetail, options?: { activate?: boolean }) {
+      const sortedTurns = [...(detail.turns ?? [])].sort((a, b) => a.turn_index - b.turn_index);
+      const sessionId = detail.session_id;
+
+      // Remove stale nodes belonging to this session before inserting authoritative SQLite rows
+      const keptOrder: string[] = [];
+      for (const id of this.order) {
+        const node = this.nodes[id];
+        if (!node || node.session === sessionId) {
+          delete this.nodes[id];
+        } else {
+          keptOrder.push(id);
+        }
+      }
+      for (const id of Object.keys(this.nodes)) {
+        if (this.nodes[id]?.session === sessionId) {
+          delete this.nodes[id];
+        }
+      }
+      this.order = keptOrder;
+
+      let prevId: string | null = null;
+      let lastNode: TurnNode | null = null;
+      for (const rec of sortedTurns) {
+        if (!rec?.turn_id || !rec.result) continue;
+        const steps = Array.isArray(rec.result.steps) ? rec.result.steps.map(cloneStep) : [];
+        const parentId = rec.result.parent_turn_id ?? prevId;
+        const cleanView =
+          rec.view && typeof rec.view === 'object' && Object.keys(rec.view).length > 0
+            ? { ...rec.view }
+            : undefined;
+        const node: TurnNode = {
+          id: rec.turn_id,
+          session: sessionId,
+          parentId,
+          question: rec.question || '',
+          result: {
+            ...rec.result,
+            turn_id: rec.turn_id,
+            session_id: sessionId,
+            parent_turn_id: parentId,
+            steps,
+          },
+          date: rec.date || this.date,
+          mode: rec.result.mode === 'strict' ? 'strict' : 'explore',
+          favorite: Boolean(rec.favorite),
+          time: formatIsoTime(rec.created_at) || formatIsoTime(rec.updated_at),
+          ...(cleanView ? { view: cleanView } : {}),
+        };
+        this.nodes[node.id] = node;
+        this.order.push(node.id);
+        prevId = node.id;
+        lastNode = node;
+      }
+
+      // Sync summary entry in backendSessions
+      const existingIdx = this.backendSessions.findIndex((s) => s.session_id === sessionId);
+      const nextSummary: PersistedSessionSummary = {
+        session_id: sessionId,
+        title: detail.title || sortedTurns[0]?.question || '未命名会话',
+        turn_count: sortedTurns.length,
+        created_at: detail.created_at,
+        updated_at: detail.updated_at,
+        last_question: sortedTurns[sortedTurns.length - 1]?.question,
+      };
+      if (existingIdx >= 0) {
+        this.backendSessions[existingIdx] = nextSummary;
+      } else {
+        this.backendSessions.unshift(nextSummary);
+      }
+
+      if (options?.activate && lastNode) {
+        this.session = sessionId;
+        if (!this.activeId || !this.nodes[this.activeId] || this.nodes[this.activeId].session !== sessionId) {
+          this.activeId = lastNode.id;
+        }
+        this.date = this.nodes[this.activeId]?.date || lastNode.date || this.date;
+        useDashboardStore().lastQuestion = this.nodes[this.activeId]?.question || lastNode.question;
+      }
+      this.persist();
+    },
+
+    async hydrateFromBackend(options?: { force?: boolean }): Promise<void> {
+      if (isDemoStorage()) return;
+      if (this.hydrating) return;
+      if (this.hydratedFromBackend && !options?.force) return;
+
+      const sessionBefore = this.session;
+      const hadLocalTurns =
+        getOrderedSessionTurns(
+          { nodes: this.nodes, order: this.order, session: sessionBefore },
+          sessionBefore,
+        ).length > 0;
+
+      this.hydrating = true;
+      try {
+        const list = await listChatSessions(50);
+        this.backendSessions = list;
+        this.hydratedFromBackend = true;
+        if (!list.length) return;
+        if (this.pending || this.session !== sessionBefore) return;
+
+        const currentInBackend = list.find((s) => s.session_id === this.session);
+        const targetSessionId = currentInBackend
+          ? currentInBackend.session_id
+          : !hadLocalTurns
+            ? list[0].session_id
+            : null;
+        if (!targetSessionId) return;
+
+        const detail = await getChatSession(targetSessionId);
+        if (!detail || !detail.turns?.length) return;
+        if (this.pending || this.session !== sessionBefore) return;
+
+        this.applyPersistedSession(detail, {
+          activate: !hadLocalTurns || this.session === detail.session_id,
+        });
+      } catch {
+        // Gracefully fall back to localStorage when backend session API is unavailable.
+      } finally {
+        this.hydrating = false;
+      }
     },
 
     syncModeStorageIfNeeded() {
@@ -436,6 +810,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         question: displayQuestion,
         parentId: effectiveParentId,
         steps: [],
+        startedAt: Date.now(),
       };
 
       try {
@@ -448,13 +823,21 @@ export const useChatThreadStore = defineStore('chatThread', {
               return;
             }
             if (ev.type === 'step') {
+              const idx = this.pending.steps.findIndex((s) => s.stage === ev.stage);
+              const prev = idx >= 0 ? this.pending.steps[idx] : undefined;
+              const mergedTags = ev.tags?.length
+                ? [...ev.tags]
+                : prev?.tags?.length
+                  ? [...prev.tags]
+                  : undefined;
               const stepObj: StageStep = {
                 stage: ev.stage,
                 status: ev.status,
-                elapsed_ms: ev.elapsed_ms,
-                detail: ev.detail,
+                elapsed_ms: ev.elapsed_ms ?? prev?.elapsed_ms,
+                detail: ev.detail !== undefined ? ev.detail : prev?.detail,
+                ...(ev.title || prev?.title ? { title: ev.title || prev?.title } : {}),
+                ...(mergedTags ? { tags: mergedTags } : {}),
               };
-              const idx = this.pending.steps.findIndex((s) => s.stage === ev.stage);
               if (idx >= 0) {
                 this.pending.steps[idx] = stepObj;
               } else {
@@ -489,7 +872,23 @@ export const useChatThreadStore = defineStore('chatThread', {
           return result;
         }
 
-        const mergedSteps = result.steps?.length ? result.steps : [...(this.pending?.steps ?? [])];
+        const liveSteps = this.pending?.steps ?? [];
+        const mergedSteps: StageStep[] = result.steps?.length
+          ? result.steps.map((step) => {
+              const live = liveSteps.find((s) => s.stage === step.stage);
+              const title = step.title || live?.title;
+              const tags = step.tags?.length
+                ? [...step.tags]
+                : live?.tags?.length
+                  ? [...live.tags]
+                  : undefined;
+              return cloneStep({
+                ...step,
+                ...(title ? { title } : {}),
+                ...(tags ? { tags } : {}),
+              });
+            })
+          : liveSteps.map(cloneStep);
         const finalResult: ChatTurnData = {
           ...result,
           turn_id: resolvedId,
@@ -515,6 +914,28 @@ export const useChatThreadStore = defineStore('chatThread', {
         this.activeId = resolvedId;
         this.preview = null;
         useDashboardStore().lastQuestion = displayQuestion;
+
+        if (!isDemoStorage()) {
+          const nowIso = new Date().toISOString();
+          const currentTurns = getOrderedSessionTurns(
+            { nodes: this.nodes, order: this.order, session: this.session },
+            this.session,
+          );
+          const existing = this.backendSessions.find((s) => s.session_id === this.session);
+          const summary: PersistedSessionSummary = {
+            session_id: this.session,
+            title: existing?.title || currentTurns[0]?.question || displayQuestion,
+            turn_count: Math.max(currentTurns.length, (existing?.turn_count ?? 0) + 1),
+            created_at: existing?.created_at || nowIso,
+            updated_at: nowIso,
+            last_question: displayQuestion,
+          };
+          this.backendSessions = [
+            summary,
+            ...this.backendSessions.filter((s) => s.session_id !== this.session),
+          ];
+        }
+
         this.persist();
         return finalResult;
       } catch (err) {
@@ -596,6 +1017,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (this.pending || this.pause) return;
       const node = this.nodes[id];
       if (!node) return;
+      ++switchSeq;
       this.session = node.session;
       this.activeId = node.id;
       this.date = node.date;
@@ -607,6 +1029,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (this.pending) return;
       const node = this.nodes[id];
       if (!node) return;
+      ++switchSeq;
       this.pause = null;
       pauseContext = null;
       this.session = node.session;
@@ -616,16 +1039,114 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.persist();
     },
 
+    focusTurn(id: string) {
+      this.open(id);
+    },
+
+    async switchSession(sessionId: string): Promise<void> {
+      if (this.pending || !sessionId) return;
+      const seq = ++switchSeq;
+      const localList = getOrderedSessionTurns(
+        { nodes: this.nodes, order: this.order, session: this.session },
+        sessionId,
+      );
+      const remoteMeta = this.backendSessions.find((s) => s.session_id === sessionId);
+      const needsHydrate =
+        !isDemoStorage() &&
+        Boolean(remoteMeta) &&
+        (localList.length === 0 || (remoteMeta?.turn_count ?? 0) > localList.length);
+
+      if (localList.length > 0) {
+        const latest = localList[localList.length - 1];
+        this.pause = null;
+        pauseContext = null;
+        this.session = sessionId;
+        this.activeId = latest.id;
+        this.date = latest.date;
+        this.error = '';
+        this.persist();
+        if (!needsHydrate) return;
+      }
+
+      if (!isDemoStorage()) {
+        this.hydrating = true;
+        try {
+          const detail = await getChatSession(sessionId);
+          if (seq !== switchSeq || this.pending) return;
+          if (detail && detail.turns?.length) {
+            this.pause = null;
+            pauseContext = null;
+            this.error = '';
+            this.applyPersistedSession(detail, { activate: true });
+          }
+        } catch {
+          // Keep local state if backend fetch fails.
+        } finally {
+          if (seq === switchSeq) {
+            this.hydrating = false;
+          }
+        }
+      }
+    },
+
+    async deleteSession(sessionId: string): Promise<void> {
+      if (this.pending || !sessionId) return;
+      ++switchSeq;
+      const remainingOrder: string[] = [];
+      for (const id of this.order) {
+        const node = this.nodes[id];
+        if (!node || node.session === sessionId) {
+          delete this.nodes[id];
+        } else {
+          remainingOrder.push(id);
+        }
+      }
+      for (const id of Object.keys(this.nodes)) {
+        if (this.nodes[id]?.session === sessionId) {
+          delete this.nodes[id];
+        }
+      }
+      this.order = remainingOrder;
+      this.backendSessions = this.backendSessions.filter((s) => s.session_id !== sessionId);
+
+      if (this.session === sessionId) {
+        this.pause = null;
+        pauseContext = null;
+        const lastId = this.order[this.order.length - 1];
+        if (lastId && this.nodes[lastId]) {
+          this.session = this.nodes[lastId].session;
+          this.activeId = lastId;
+          this.date = this.nodes[lastId].date;
+        } else {
+          this.session = newId();
+          this.activeId = '';
+        }
+      }
+      this.persist();
+
+      if (!isDemoStorage()) {
+        try {
+          await deleteChatSession(sessionId);
+        } catch {
+          // Best-effort backend deletion; local state is already cleaned.
+        }
+      }
+    },
+
     toggleFavorite(id?: string) {
       const targetId = id ?? this.activeId;
       const node = targetId ? this.nodes[targetId] : undefined;
       if (!node) return;
       node.favorite = !node.favorite;
       this.persist();
+      if (!isDemoStorage()) {
+        void patchChatTurn(node.id, { favorite: node.favorite }).catch(() => {});
+      }
     },
 
     startOver() {
       if (this.pending) return;
+      ++switchSeq;
       this.pause = null;
       pauseContext = null;
       this.session = newId();
@@ -645,6 +1166,13 @@ export const useChatThreadStore = defineStore('chatThread', {
         encoding: patch.encoding ? { ...node.view?.encoding, ...patch.encoding } : node.view?.encoding,
       };
       this.persist();
+      if (!isDemoStorage()) {
+        void patchChatTurn(node.id, { view: sanitizeViewForPatch(node.view) }).catch(() => {});
+      }
+    },
+
+    updateTurnView(id: string, patch: TurnViewPatch) {
+      this.setView(id, patch);
     },
 
     async reaskInExplore(): Promise<ChatTurnData | null> {
