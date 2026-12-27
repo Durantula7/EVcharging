@@ -24,7 +24,10 @@ class LLMCapability:
     detail: str
 
 
-_CAPABILITY_CACHE: dict[tuple[bool, str, str, str], LLMCapability] = {}
+DEFAULT_USER_AGENT = "EVcharging-smart-qa/1.2"
+DEFAULT_OPENCODE_SESSION_ID = "evcharging-smart-qa"
+
+_CAPABILITY_CACHE: dict[tuple[bool, str, str, str, str, str], LLMCapability] = {}
 
 
 def reset_llm_capability_cache() -> None:
@@ -36,6 +39,15 @@ def _strip_code_fence(text: str) -> str:
     stripped = text.strip()
     match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", stripped, re.DOTALL | re.IGNORECASE)
     return match.group(1).strip() if match else stripped
+
+
+def _clean_setting(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.upper() == "CHANGE_ME":
+        return None
+    return cleaned
 
 
 def _is_valid_key(api_key: str | None) -> bool:
@@ -54,21 +66,40 @@ class LLMClient:
     model: str = "gpt-4o-mini"
     timeout_sec: int = 15
     api_key: str = ""
+    session_id: str = ""
+    user_agent: str = DEFAULT_USER_AGENT
 
     @classmethod
     def from_settings(cls, settings: AgentSettings | None = None) -> "LLMClient":
         cfg = settings or get_agent_settings()
+        base_url = cfg.llm_base_url or "https://api.openai.com/v1"
+        # OpenCode Go (opencode.ai/inference/go/...) rejects chat requests without a stable
+        # x-opencode-session header (HTTP 400 MissingSessionID). Default it for that gateway;
+        # other OpenAI-compatible endpoints only receive the header when LLM_SESSION_ID is set.
+        session_id = _clean_setting(cfg.llm_session_id) or ""
+        if not session_id and "opencode.ai" in base_url.lower():
+            session_id = DEFAULT_OPENCODE_SESSION_ID
         return cls(
             enabled=cfg.llm_enabled,
-            base_url=cfg.llm_base_url or "https://api.openai.com/v1",
+            base_url=base_url,
             model=cfg.llm_model or "gpt-4o-mini",
             timeout_sec=cfg.llm_timeout_sec,
             api_key=cfg.llm_api_key or "",
+            session_id=session_id,
+            user_agent=_clean_setting(cfg.llm_user_agent) or DEFAULT_USER_AGENT,
         )
 
     @property
     def is_configured(self) -> bool:
         return bool(self.enabled and _is_valid_key(self.api_key))
+
+    def default_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.user_agent:
+            headers["User-Agent"] = self.user_agent
+        if self.session_id:
+            headers["x-opencode-session"] = self.session_id
+        return headers
 
     def generate_sql(self, prompt: str) -> str:
         """Synchronous SQL completion helper; raises RuntimeError when LLM is disabled/unconfigured."""
@@ -78,6 +109,7 @@ class LLMClient:
             api_key=self.api_key,
             base_url=self.base_url,
             timeout=float(self.timeout_sec),
+            default_headers=self.default_headers(),
         )
         try:
             resp = client.chat.completions.create(
@@ -97,20 +129,32 @@ class LLMClient:
             client.close()
 
 
+def _capability_cache_key(client: LLMClient) -> tuple[bool, str, str, str, str, str]:
+    return (
+        client.enabled,
+        client.base_url,
+        client.model,
+        client.api_key,
+        client.session_id,
+        client.user_agent,
+    )
+
+
+def cached_json_mode_capability(client: LLMClient | None = None) -> LLMCapability | None:
+    """Return the last JSON-mode probe result for this client without network I/O."""
+    eff_client = client or LLMClient.from_settings()
+    return _CAPABILITY_CACHE.get(_capability_cache_key(eff_client))
+
+
 def last_json_probe() -> LLMCapability | None:
-    client = LLMClient.from_settings()
-    return _CAPABILITY_CACHE.get((client.enabled, client.base_url, client.model, client.api_key))
+    """Compatibility helper: cached probe for current settings (session/user-agent aware)."""
+    return cached_json_mode_capability()
 
 
 async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
     """Probe `response_format={'type': 'json_object'}` once and cache; never raises."""
     eff_client = client or LLMClient.from_settings()
-    cache_key = (
-        eff_client.enabled,
-        eff_client.base_url,
-        eff_client.model,
-        eff_client.api_key,
-    )
+    cache_key = _capability_cache_key(eff_client)
     cached = _CAPABILITY_CACHE.get(cache_key)
     if cached and cached.json_mode_supported:
         return cached
@@ -142,6 +186,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
         api_key=eff_client.api_key,
         base_url=eff_client.base_url,
         timeout=probe_timeout,
+        default_headers=eff_client.default_headers(),
         max_retries=0,
     )
     should_cache = False
@@ -235,6 +280,7 @@ async def generate_json(
         api_key=eff_client.api_key,
         base_url=eff_client.base_url,
         timeout=eff_timeout,
+        default_headers=eff_client.default_headers(),
         max_retries=0,
     )
     try:
@@ -268,7 +314,9 @@ __all__ = [
     "FALLBACK_NOTICE",
     "LLMCapability",
     "LLMClient",
+    "cached_json_mode_capability",
     "generate_json",
+    "last_json_probe",
     "probe_json_mode",
     "reset_llm_capability_cache",
 ]

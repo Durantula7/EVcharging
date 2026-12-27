@@ -34,3 +34,8 @@ for spec in $TOPICS; do
     echo "[kafka-init] $topic ok partitions=$have"
   fi
 done
+
+# Topic retention uses the broker default: 7 days (KAFKA_LOG_RETENTION_HOURS=168 in
+# docker-compose.yml). Setting retention.ms per topic here would spawn 7 extra Kafka JVM
+# CLIs (~15s) on every start for no behavioral difference; replay runs start from latest
+# offsets with fresh jobs/groups anyway, so old segments are never re-read.

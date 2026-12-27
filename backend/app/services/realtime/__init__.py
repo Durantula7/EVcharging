@@ -324,6 +324,17 @@ class RealtimeService:
             "online_pile_count": {"value": online_val, "unit": "根", "quality": online_quality},
             "alert_count": {"value": alert_count, "unit": "条", "quality": alert_quality},
         }
+        # 充电比例 = chg_veh ÷ veh（§6.2 聚合口径；veh=0 时无定义）
+        veh_val = metrics["veh_count"]["value"]
+        chg_val = metrics["charging_veh_count"]["value"]
+        if veh_val is None or chg_val is None:
+            ratio_val, ratio_q = None, "missing"
+        elif float(veh_val) <= 0:
+            ratio_val, ratio_q = None, "undefined"
+        else:
+            ratio_val = _num(float(chg_val) / float(veh_val))
+            ratio_q = "partial" if (provisional or v_q != "ok" or c_q != "ok") else "ok"
+        metrics["charge_ratio"] = {"value": ratio_val, "unit": "ratio", "quality": ratio_q}
 
         # offline same window (all-grid dws_panel; scoped)
         off = self.repo.fetch_one(

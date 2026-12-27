@@ -82,6 +82,26 @@ def health(request: Request) -> ApiResponse[HealthData]:
     hbase_ok = bool(db_mgr and db_mgr.hbase_ready)
     rid = getattr(request.state, "request_id", None) or new_request_id()
 
+    # LLM connectivity: use the cached JSON-mode probe result (populated by chat turns) so health
+    # stays fast and never performs extra network I/O. Before the first probe, report "尚未探测".
+    llm_connected = False
+    llm_detail = "未启用（走规则模板主路径）"
+    if settings.llm_enabled:
+        llm_detail = "已启用 OpenAI 兼容端点（尚未探测）"
+        try:
+            from app.agents.llm import LLMClient, cached_json_mode_capability
+
+            llm_client = LLMClient.from_settings()
+            if not llm_client.is_configured:
+                llm_detail = "LLM_ENABLED=true 但未配置有效 API Key"
+            else:
+                cap = cached_json_mode_capability(llm_client)
+                if cap is not None:
+                    llm_connected = bool(cap.available and cap.json_mode_supported)
+                    llm_detail = cap.detail if llm_connected else f"LLM 已配置但不可用：{cap.detail}"
+        except Exception as exc:  # noqa: BLE001
+            llm_detail = f"LLM 探测状态不可用（{type(exc).__name__}）"
+
     hive_connected = bool(settings.hive_enabled) and _tcp_probe(settings.hive_host, settings.hive_port)
     kafka_connected = _probe_kafka(settings)
     flink_connected = _probe_flink(settings)
@@ -99,8 +119,6 @@ def health(request: Request) -> ApiResponse[HealthData]:
         f" pipeline={settings.realtime_source_mode}; data=course replay"
     )
 
-    from app.agents.llm import last_json_probe
-    probe = last_json_probe() if settings.llm_enabled else None
     sources: list[SourceProbe] = [
         SourceProbe(
             name="mysql",
@@ -138,11 +156,9 @@ def health(request: Request) -> ApiResponse[HealthData]:
         ),
         SourceProbe(
             name="llm",
-            connected=bool(probe and probe.json_mode_supported),
+            connected=llm_connected,
             mode="real" if settings.llm_enabled else "mock",
-            detail=("最近一次模型探测：" + probe.detail) if probe else (
-                "已启用，首次问数时探测" if settings.llm_enabled else "未启用（走规则模板主路径）"
-            ),
+            detail=llm_detail,
         ),
     ]
 

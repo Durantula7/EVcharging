@@ -65,7 +65,9 @@ const question = '网格 125_120 在 18 点的充电负荷是多少？';
 const explain = ref(''),
   outage = computed(() => date.value === '2026-09-07');
 const frame = computed(() => stream.data?.window);
-const urlDate = computed(() => date.value + '　' + (slot.value ? timeLabel(slot.value) : '全天快照'));
+const urlDate = computed(
+  () => date.value + '　' + (slot.value ? timeLabel(slot.value) : props.live ? '等待窗口' : '全天快照'),
+);
 const state = computed(() =>
   stream.stale
     ? '断流'
@@ -86,11 +88,14 @@ function stat(key: string, label: string, icon: string, extra: string, formula =
       ? stream.data?.metrics[key]
       : undefined;
   const daily = kpis.value[key] as Card | undefined;
+  // Live page mixes realtime KPIs with whole-day offline KPI cards: label the latter explicitly
+  // so an early replay window (e.g. 00:15) never looks like it already produced a full day.
+  const offline = props.live && !actual && ['energy_kwh', 'load_ratio'].includes(key);
   return {
     key,
     label,
     icon,
-    extra,
+    extra: offline ? '离线全天基线 · ' + extra : extra,
     value: actual ? actual.value : daily?.value,
     unit: actual?.unit || daily?.unit || '',
     formula: formula || daily?.formula,
@@ -102,6 +107,10 @@ function number(key: string) {
   const k = kpis.value[key];
   return format(k?.value, k?.unit, 0);
 }
+const chargingExtra = computed(() => {
+  const ratio = stream.data?.metrics.charge_ratio?.value;
+  return (ratio == null ? '' : '充电比例 ' + format(ratio, 'ratio') + ' · ') + '有桩网格 · 当前窗口';
+});
 const cards = computed(() => {
   const common = [
     stat('grid_count', '网格总数', 'grid', '有桩网格 ' + number('grid_with_pile_count')),
@@ -149,7 +158,7 @@ const cards = computed(() => {
       '各网格窗口平均功率求和',
     ),
     stat('online_pile_count', '在线桩数', 'plug', '按上报桩型估算', '按上报网格及桩型的总桩数末值求和'),
-    stat('charging_veh_count', '充电车辆', 'bolt', '有桩网格 · 当前窗口', '当前窗口充电车辆数求和'),
+    stat('charging_veh_count', '充电车辆', 'bolt', chargingExtra.value, '当前窗口充电车辆数合计；充电比例 = 充电车辆 ÷ 车流量'),
     stat('veh_count', '车流量', 'car', '有桩网格 · 当前窗口', '当前窗口各车型车辆数去重后求和'),
     common[3],
     common[4],
@@ -204,6 +213,12 @@ async function findGrid() {
   }
 }
 const slide = ref<number | null>(null);
+const shownSlot = computed(() => slide.value ?? slot.value);
+const sliderValue = computed(() => (slide.value == null && props.live ? Math.max(1, slot.value) : shownSlot.value));
+const sliderText = computed(() => {
+  if (props.live && slide.value == null && !frame.value) return '等待窗口';
+  return timeLabel(shownSlot.value) + '　' + shownSlot.value + '/96';
+});
 function commit() {
   if (slide.value != null) {
     setSlot(slide.value);
@@ -246,7 +261,7 @@ function commit() {
         <section class="panel box ranking">
           <div class="panel-title">
             <h2>行政区日充电量</h2>
-            <small>kWh</small>
+            <small>{{ live ? '离线全天 · ' : '' }}kWh</small>
           </div>
           <button
             v-for="(d, i) in districts?.items"
@@ -265,7 +280,7 @@ function commit() {
         <section class="panel box structure">
           <div class="panel-title">
             <h2>桩型结构</h2>
-            <small>全市占比</small>
+            <small>{{ live ? '离线全天 · ' : '' }}全市占比</small>
           </div>
           <div class="row legend">
             <span v-for="(group, i) in piles?.groups" :key="group.group_key"
@@ -379,7 +394,7 @@ function commit() {
         <section class="panel box ranking streets">
           <div class="panel-title">
             <h2>街道日充电量 TOP 10</h2>
-            <small>{{ district || '全市' }} · kWh</small>
+            <small>{{ live ? '离线 · ' : '' }}{{ district || '全市' }} · kWh</small>
           </div>
           <button
             class="rank"
@@ -397,7 +412,7 @@ function commit() {
         </section>
         <section class="panel box match">
           <div class="panel-title">
-            <h2>供需匹配 <small>TOP 50</small></h2>
+            <h2>供需匹配 <small>TOP 50{{ live ? ' · 离线全天' : '' }}</small></h2>
             <div class="segment">
               <button :class="{ active: supplyKind === 'gap' }" @click="supplyKind = 'gap'">缺口</button
               ><button :class="{ active: supplyKind === 'idle' }" @click="supplyKind = 'idle'">闲置</button>
@@ -427,7 +442,9 @@ function commit() {
         <section class="panel box quality">
           <div class="panel-title">
             <h2>数据质量与口径</h2>
-            <small :class="{ warn: outage }">{{ outage ? '17:00–20:00 故障' : '全天监测' }}</small>
+            <small :class="{ warn: outage }"
+              >{{ live ? '离线 · ' : '' }}{{ outage ? '17:00–20:00 故障' : '全天监测' }}</small
+            >
           </div>
           <div class="row">
             <span>故障窗口全量缺测率</span><b>{{ number('outage_missing_rate_all_observed') }}</b>
@@ -440,19 +457,19 @@ function commit() {
       <button @click="playing = !playing" :aria-label="playing ? '暂停' : '播放'">
         {{ playing ? 'Ⅱ' : '▶' }}
       </button>
-      <button :class="{ active: !slot }" @click="setSlot(0)">全天</button>
+      <button v-if="!live" :class="{ active: !slot }" @click="setSlot(0)">全天</button>
       <time>{{ date }}</time>
       <input
         type="range"
         @pointerdown="playing = false"
-        min="0"
+        :min="live ? 1 : 0"
         max="96"
-        :value="slide ?? slot"
+        :value="sliderValue"
         aria-label="时段"
         @input="slide = +($event.target as HTMLInputElement).value"
         @change="commit"
       />
-      <strong>{{ timeLabel(slide ?? slot) }}　{{ slide ?? slot }}/96</strong>
+      <strong>{{ sliderText }}</strong>
       <button
         v-if="live"
         class="latest"
@@ -479,7 +496,7 @@ function commit() {
       <section class="panel day-curve">
         <div class="panel-title">
           <h2>
-            日内曲线 <small>{{ scope }}</small>
+            日内曲线 <small>{{ scope }}{{ live ? ' · 离线全天基线' : '' }}</small>
           </h2>
           <div class="legend">
             <i style="color: var(--accent)" /> 负荷　<i style="color: var(--blue)" /> 车流　<span

@@ -22,7 +22,11 @@ from app.main import create_app  # noqa: E402
 def _ready() -> bool:
     try:
         repo = MySQLRepository(readonly=False)
-        row = repo.fetch_one("SELECT COUNT(*) AS n FROM rt_grid_15min")
+        # These contract tests assert on slot 69's final window; a default real-1x replay
+        # starting at 00:00 may only have early windows for hours, so skip until slot 69 exists.
+        row = repo.fetch_one(
+            "SELECT COUNT(*) AS n FROM rt_grid_15min WHERE window_start='2026-09-07 17:00:00'"
+        )
         repo.close()
         return bool(row and row["n"] >= 5000)
     except Exception:  # noqa: BLE001
@@ -58,6 +62,9 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertAlmostEqual(m["charge_load_kw"]["value"], 174246.0, places=1)
         self.assertAlmostEqual(m["veh_count"]["value"], 362296.0, places=1)
         self.assertAlmostEqual(m["charging_veh_count"]["value"], 14495.0, places=1)
+        # §6.2 aggregation metric: charge_ratio = chg_veh / veh
+        self.assertEqual(m["charge_ratio"]["unit"], "ratio")
+        self.assertAlmostEqual(m["charge_ratio"]["value"], 14495.0 / 362296.0, places=6)
         op = m["online_pile_count"]
         self.assertIn(op["quality"], ("ok", "partial", "missing"))
         if op["quality"] == "missing":

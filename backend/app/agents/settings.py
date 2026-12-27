@@ -47,6 +47,8 @@ class AgentSettings(BaseSettings):
     openai_base_url: str | None = None
     llm_model: str | None = None
     deepseek_model: str | None = None
+    llm_session_id: str | None = None
+    llm_user_agent: str | None = None
     llm_timeout_sec: int = 15
 
     # Docker-compatible MySQL read-only connection (cpw_ro only)

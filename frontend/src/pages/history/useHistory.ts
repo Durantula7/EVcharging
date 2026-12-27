@@ -208,10 +208,9 @@ export function useHistory(live: boolean) {
       return;
     }
     if (!n) {
-      router.push({
-        path: '/history',
-        query: { date: date.value, slot: 0, focus: district.value, street: street.value, grid: grid.value },
-      });
+      // On the live page 0/“全天” must never navigate away to /history (历史总览);
+      // it means "follow the latest live window" and stays on /realtime.
+      stream.go();
       return;
     }
     stream.go({ start: date.value, slot: n });

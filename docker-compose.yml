@@ -41,6 +41,8 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Keep Kafka disk growth bounded (7 days) without deleting topics between replay runs.
+      KAFKA_LOG_RETENTION_HOURS: 168
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 --list >/dev/null 2>&1"]
@@ -74,8 +76,10 @@ services:
       broker:
         condition: service_healthy
     volumes:
-      # SQL job: infra/flink/window.sql -> /opt/flink/sql/window.sql
+      # SQL job: infra/flink/window.sql -> /opt/flink/sql/window.sql (1x real tick)
+      #          infra/flink/window-compressed.sql -> /opt/flink/sql/window-compressed.sql (demo replay, CUMULATE 300s)
       - ./infra/flink/window.sql:/opt/flink/sql/window.sql:ro
+      - ./infra/flink/window-compressed.sql:/opt/flink/sql/window-compressed.sql:ro
       # Flink 1.20 Kafka SQL Connector (single-file mount, never commit JAR; see docs/runbook.md)
       - ./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro
       - ./tmp/flink-checkpoints:/opt/flink/checkpoints
@@ -102,6 +106,7 @@ services:
       - jobmanager
     volumes:
       - ./infra/flink/window.sql:/opt/flink/sql/window.sql:ro
+      - ./infra/flink/window-compressed.sql:/opt/flink/sql/window-compressed.sql:ro
       - ./infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar:ro
       - ./tmp/flink-checkpoints:/opt/flink/checkpoints
     environment:

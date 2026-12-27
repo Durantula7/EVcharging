@@ -14,6 +14,7 @@
   python gen_10s_stream.py --dt all --slots all --only power --rate 50000         # 7 天全网侧
   python gen_10s_stream.py --interval 5 --slots 69,70 --only all                  # 改 5 秒节拍
   python gen_10s_stream.py --slots 69 --only vehicle,power --realtime             # 按真实节拍（每 10 秒一批）
+  python gen_10s_stream.py --slots 1-96 --only vehicle,power,pile --slot-seconds 10 # 压缩回放：每 15 分钟时段 10 秒墙钟（×90），6 个事件节拍/时段，桩侧每时段 1 次
 依赖：写 Kafka 需 confluent-kafka 或 kafka-python；--dry-run 不需要。
 """
 import argparse, csv, json, os, sys, time
@@ -93,8 +94,16 @@ def main():
     ap.add_argument("--interval", type=int, default=10, help="节拍秒数（默认 10；须整除 900，如 5/10/15/30/60）")
     ap.add_argument("--only", default="vehicle,power", help="vehicle,power,pile 任意组合，或 all")
     ap.add_argument("--all-grids", action="store_true", help="不过滤有桩网格（默认仅 5,000 个有桩网格）")
-    ap.add_argument("--rate", type=float, default=10000.0, help="发送速率（条/秒，0 不限速）")
+    ap.add_argument("--rate", type=float, default=None, help="发送速率（条/秒，0 不限速；默认：非压缩 10000，压缩回放 0 不限速）")
     ap.add_argument("--realtime", action="store_true", help="按真实节拍发送（每 interval 秒一批），忽略 --rate")
+    ap.add_argument(
+        "--slot-seconds", type=float, default=0.0,
+        help="压缩回放：每个 15 分钟业务时段占用的墙钟秒数（如 10=×90）；0 关闭压缩，沿用 --realtime/--rate",
+    )
+    ap.add_argument(
+        "--compact-ticks", type=int, default=6,
+        help="压缩回放时每时段的事件节拍数（须整除 900，默认 6=150 秒事件间隔）；仅 --slot-seconds>0 生效",
+    )
     ap.add_argument("--bootstrap", default="localhost:9092")
     ap.add_argument("--topic-vehicle", default="cpw-vehicle")
     ap.add_argument("--topic-power", default="cpw-power")
@@ -112,7 +121,20 @@ def main():
 
     if 900 % a.interval:
         raise SystemExit("--interval 必须整除 900（可选 5/10/15/30/60/90/180/300/450/900）")
-    ticks = 900 // a.interval
+    if a.slot_seconds < 0:
+        raise SystemExit("--slot-seconds 不能为负数（0=关闭压缩）")
+    compressed = a.slot_seconds > 0
+    if compressed:
+        if a.compact_ticks < 1 or a.compact_ticks > 900 or 900 % a.compact_ticks:
+            raise SystemExit("--compact-ticks 必须为 900 的正约数（如 6/10/15/30/45/90）")
+        event_interval = 900 // a.compact_ticks
+        ticks = a.compact_ticks
+        wall_tick = a.slot_seconds / a.compact_ticks
+    else:
+        event_interval = a.interval
+        ticks = 900 // a.interval
+        wall_tick = float(a.interval) if a.realtime else 0.0
+    rate_limit = a.rate if a.rate is not None else (0.0 if compressed else 10000.0)
     only = set(x.strip() for x in a.only.split(","))
     if "all" in only:
         only = {"vehicle", "power", "pile"}
@@ -132,9 +154,14 @@ def main():
         with open(prof, encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
                 pile_grids.add(r["grid_id"])
-    print("data=%s dt=%s slots=%s interval=%ds ticks/slot=%d only=%s grids=%s" % (
-        a.data, a.dt, (str(len(slots)) + " slots" if len(slots) > 3 else a.slots), a.interval, ticks,
-        ",".join(sorted(only)), ("all" if a.all_grids else "%d pile grids" % len(pile_grids))), flush=True)
+    mode = "compressed" if compressed else ("realtime" if a.realtime else "rate")
+    print("data=%s dt=%s slots=%s mode=%s interval=%ds ticks/slot=%d only=%s grids=%s" % (
+        a.data, a.dt, (str(len(slots)) + " slots" if len(slots) > 3 else a.slots), mode,
+        event_interval, ticks, ",".join(sorted(only)),
+        ("all" if a.all_grids else "%d pile grids" % len(pile_grids))), flush=True)
+    if compressed:
+        print("compressed replay: slot_seconds=%ss (x%.1f wall speed) event_interval=%ds ticks=%d wall_tick=%.3fs pile=once-per-slot" % (
+            a.slot_seconds, 900.0 / a.slot_seconds, event_interval, ticks, wall_tick), flush=True)
 
     prod = None
     kind = None
@@ -209,10 +236,31 @@ def main():
     total = {"vehicle": 0, "power": 0, "pile": 0}
     sent = 0
     tick_g = 0
+    pace_t0 = None
     max_window_end_ms = 0
     t0 = time.time()
     hb_last = [0.0]
     hb_enabled = (not a.no_heartbeat) and bool(a.heartbeat_topic) and a.heartbeat_interval > 0
+    pile_mult = 1 if compressed else ticks
+
+    def send_heartbeat():
+        """Send a heartbeat if due; safe to call inside tick sends and wall-clock waits."""
+        if a.dry_run or not hb_enabled:
+            return
+        now_hb = time.time()
+        if now_hb - hb_last[0] >= a.heartbeat_interval:
+            hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(now_hb * 1000)).encode("utf-8")
+            send(a.heartbeat_topic, "heartbeat", hb_payload)
+            hb_last[0] = now_hb
+
+    def wait_until(deadline):
+        """Wait until deadline, polling the producer and keeping heartbeats alive every ~2s."""
+        while True:
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            send_heartbeat()
+            sleep_drain(min(0.1, rem))
 
     for dt in dts:
         day = datetime.strptime(dt, "%Y%m%d").replace(tzinfo=TZ)
@@ -222,57 +270,77 @@ def main():
                 int((day + timedelta(minutes=15 * max(slots))).timestamp() * 1000),
             )
         # ---------- load one day ----------
-        power = {}   # grid -> suffix (without event_ts)
-        vehicle = {} # grid -> suffix
-        pile = {}    # grid -> list of suffixes
+        # csv.reader + positional columns is ~4-6x faster than DictReader over the 8M-row ODS files;
+        # this keeps startup for the compressed demo replay to seconds rather than minutes.
+        power = {}   # slot -> list of (grid, suffix without event_ts)
+        vehicle = {} # slot -> list of (grid, suffix without event_ts)
+        pile = {}    # slot -> list of (grid, suffix without event_ts)
         if "power" in only:
             p = resolve_ods_csv(a.data, "power", dt, "power_15min.csv")
-            with open(p, encoding="utf-8-sig") as f:
-                for r in csv.DictReader(f):
-                    if int(r["slot"]) not in slot_set: continue
-                    g = r["grid_id"]
+            with open(p, encoding="utf-8-sig", newline="") as f:
+                rd = csv.reader(f)
+                ix = {name: i for i, name in enumerate(next(rd))}
+                si, gi = ix["slot"], ix["grid_id"]
+                li, sti, pvi = ix["charge_load"], ix["station_load"], ix["pv_gen"]
+                for r in rd:
+                    slot = int(r[si])
+                    if slot not in slot_set: continue
+                    g = r[gi]
                     if pile_grids is not None and g not in pile_grids: continue
-                    power.setdefault(int(r["slot"]), []).append((g, '"grid_id":"%s","charge_load":%s,"station_load":%s,"pv_gen":%s}' % (
-                        g, fmt(r["charge_load"], 3), fmt(r["station_load"], 3), fmt(r["pv_gen"], 3))))
+                    power.setdefault(slot, []).append((g, '"grid_id":"%s","charge_load":%s,"station_load":%s,"pv_gen":%s}' % (
+                        g, fmt(r[li], 3), fmt(r[sti], 3), fmt(r[pvi], 3))))
         if "vehicle" in only:
             p = resolve_ods_csv(a.data, "vehicle", dt, "vehicle_15min.csv")
             agg = {}
             seen = set()  # v1.2: dedupe by (start_time_15min, grid_id, vehicle_type), keep first row
             dup_skipped = 0
-            with open(p, encoding="utf-8-sig") as f:
-                for r in csv.DictReader(f):
-                    raw_ts = r["start_time_15min"]
-                    dedup_key = (raw_ts, r["grid_id"], r["vehicle_type"])
+            with open(p, encoding="utf-8-sig", newline="") as f:
+                rd = csv.reader(f)
+                ix = {name: i for i, name in enumerate(next(rd))}
+                tsi, gi = ix["start_time_15min"], ix["grid_id"]
+                vti, nvi = ix["vehicle_type"], ix["num_vehicle"]
+                nci, soci = ix["num_vehicle_c"], ix["avg_soc"]
+                for r in rd:
+                    raw_ts = r[tsi]
+                    # raw_ts is "YYYY-MM-DD HH:MM" in Asia/Shanghai; avoid datetime.strptime per row.
+                    slot = int(raw_ts[11:13]) * 4 + int(raw_ts[14:16]) // 15 + 1
+                    if slot not in slot_set: continue
+                    g = r[gi]
+                    if pile_grids is not None and g not in pile_grids: continue
+                    dedup_key = (raw_ts, g, r[vti])
                     if dedup_key in seen:
                         dup_skipped += 1
                         continue
                     seen.add(dedup_key)
-                    ts = datetime.strptime(raw_ts, "%Y-%m-%d %H:%M")
-                    slot = ts.hour * 4 + ts.minute // 15 + 1
-                    if slot not in slot_set: continue
-                    g = r["grid_id"]
-                    if pile_grids is not None and g not in pile_grids: continue
-                    nv = float(r["num_vehicle"] or 0); nc = float(r["num_vehicle_c"] or 0); soc = float(r["avg_soc"] or 0)
+                    nv = float(r[nvi] or 0); nc = float(r[nci] or 0); soc = float(r[soci] or 0)
                     x = agg.setdefault((slot, g), [0.0, 0.0, 0.0]); x[0] += nv; x[1] += nc; x[2] += soc * nv
             if dup_skipped:
                 print("dt=%s vehicle duplicate rows skipped=%d" % (dt, dup_skipped), flush=True)
             for (slot, g), (nv, nc, socw) in agg.items():
                 soc = fmt(socw / nv, 4) if nv > 0 else "0.0"
+                # Keep 9 decimals per tick: 90 ticks × 5,000 grids at 6 decimals can drift ~0.03
+                # vehicles on the window SUM; 9 decimals keeps the final SUM exact to <0.001
+                # while matching offline dws_panel after final rounding ("均分后保留精度，最终汇总再舍入").
                 vehicle.setdefault(slot, []).append((g, '"grid_id":"%s","vehicle_type":"全部车型","num_vehicle":%s,"num_vehicle_c":%s,"avg_soc":%s}' % (
-                    g, fmt(nv / ticks), fmt(nc / ticks), soc)))
+                    g, fmt(nv / ticks, 9), fmt(nc / ticks, 9), soc)))
         if "pile" in only:
             p = resolve_ods_csv(a.data, "pile", dt, "charge_15min.csv")
-            with open(p, encoding="utf-8-sig") as f:
-                for r in csv.DictReader(f):
-                    slot = int(r["slot"])
+            with open(p, encoding="utf-8-sig", newline="") as f:
+                rd = csv.reader(f)
+                ix = {name: i for i, name in enumerate(next(rd))}
+                si, gi = ix["slot"], ix["grid_id"]
+                swi = ix.get("swap_orders")
+                cols = [(pt, ix[pt + "_t"], ix[pt + "_o"], ix[pt + "_f"], ix[pt + "_p"]) for pt in PILE_TYPES]
+                for r in rd:
+                    slot = int(r[si])
                     if slot not in slot_set: continue
-                    g = r["grid_id"]
+                    g = r[gi]
                     if pile_grids is not None and g not in pile_grids: continue
-                    sw = fmt(r.get("swap_orders", 0), 3)
+                    sw = fmt(r[swi], 3) if swi is not None else "0"
                     arr = []
-                    for pt in PILE_TYPES:
-                        t = int(float(r.get(pt + "_t") or 0)); o = float(r.get(pt + "_o") or 0)
-                        fr = float(r.get(pt + "_f") or 0); pw = float(r.get(pt + "_p") or 0)
+                    for pt, ti, oi, fi, pi in cols:
+                        t = int(float(r[ti] or 0)); o = float(r[oi] or 0)
+                        fr = float(r[fi] or 0); pw = float(r[pi] or 0)
                         if not a.pile_include_zero and t == 0 and o == 0 and fr == 0 and pw == 0:
                             continue
                         arr.append((g, '"grid_id":"%s","pile_type":"%s","pile_total":%d,"pile_occupied":%s,"pile_free":%s,"pile_power":%s,"swap_orders":%s}' % (
@@ -287,15 +355,19 @@ def main():
             n_t = ticks if not a.dry_run else min(ticks, a.max_ticks)
             if not a.dry_run and a.limit_ticks > 0:
                 n_t = min(n_t, a.limit_ticks)
-            for sname, lst in (("vehicle", vl), ("power", pl), ("pile", il)):
-                total[sname] += len(lst) * ticks
+            total["vehicle"] += len(vl) * ticks
+            total["power"] += len(pl) * ticks
+            total["pile"] += len(il) * pile_mult
             print("slot %d %s: grids vehicle=%d power=%d ; msgs/tick vehicle=%d power=%d pile=%d ; msgs/slot vehicle=%d power=%d pile=%d" % (
                 slot, start.strftime("%F %T"), len(vl), len(pl), len(vl), len(pl), len(il),
-                len(vl) * ticks, len(pl) * ticks, len(il) * ticks), flush=True)
+                len(vl) * ticks, len(pl) * ticks, len(il) * pile_mult), flush=True)
             for k in range(n_t):
-                ts = int((start + timedelta(seconds=k * a.interval)).timestamp() * 1000)
+                ts = int((start + timedelta(seconds=k * event_interval)).timestamp() * 1000)
                 pre = '{"event_ts":%d,' % ts
                 for sname, lst, topic in (("vehicle", vl, a.topic_vehicle), ("power", pl, a.topic_power), ("pile", il, a.topic_pile)):
+                    if compressed and sname == "pile" and k > 0:
+                        # Pile side is a last-value-per-window snapshot in the consumer: once per slot is enough.
+                        continue
                     for g, suf in lst:
                         line = pre + suf
                         if a.dry_run:
@@ -303,21 +375,27 @@ def main():
                         else:
                             send(topic, g, line.encode("utf-8"))
                             sent += 1
-                            if hb_enabled:
-                                now_hb = time.time()
-                                if now_hb - hb_last[0] >= a.heartbeat_interval:
-                                    hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(now_hb * 1000)).encode("utf-8")
-                                    send(a.heartbeat_topic, "heartbeat", hb_payload)
-                                    hb_last[0] = now_hb
-                            if a.rate > 0:
-                                wait = t0 + sent / a.rate - time.time()
-                                if wait > 0: sleep_drain(wait)
-                if a.realtime and not a.dry_run:
+                            send_heartbeat()
+                            if rate_limit > 0:
+                                wait = t0 + sent / rate_limit - time.time()
+                                if wait > 0: wait_until(time.time() + wait)
+                if wall_tick > 0 and not a.dry_run:
                     tick_g += 1
-                    wait = t0 + tick_g * a.interval - time.time()
-                    if wait > 0: sleep_drain(wait)
+                    now = time.time()
+                    if pace_t0 is None:
+                        pace_t0 = now
+                    target = pace_t0 + tick_g * wall_tick
+                    if target <= now:
+                        # Behind schedule (e.g. the first tick of a slot transmits the whole pile
+                        # snapshot): rebase instead of firing the remaining ticks back-to-back.
+                        # Bursty catch-up makes per-partition watermarks skew and can drop late
+                        # vehicle ticks as "late" once the business window closes.
+                        pace_t0 = now - tick_g * wall_tick
+                        target = now
+                    wait_until(target)
             if not a.dry_run:
                 flush()
+                send_heartbeat()
         print("dt=%s done, sent=%d (%.0f msg/s) elapsed=%.1fs" % (dt, sent, sent / max(1e-6, time.time() - t0), time.time() - t0), flush=True)
 
     if a.dry_run:

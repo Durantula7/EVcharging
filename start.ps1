@@ -3,44 +3,61 @@
     上海市车桩网充电服务运行监测系统（EVcharging）一键启停脚本。
 
 .DESCRIPTION
-    自动清理易冲突的系统环境变量（MYSQL_PASSWORD），按需启动 Docker MySQL（及可选实时栈），
-    分别在后台拉起 FastAPI 后端（:8000）和 Vue 前端（:5173），等待健康就绪后打开浏览器。
+    自动清理易冲突的系统环境变量（MYSQL_PASSWORD），默认启动完整链路：
+    Docker MySQL + Kafka + Flink 实时栈（--profile realtime）、Flink SQL 作业、实时消费者、
+    契约真实 1x 回放生成器、FastAPI 后端（:8000）和 Vue 前端（:5173，默认后台运行，日志写入 tmp/api.*.log、tmp/web.*.log）；前后端就绪后先打开浏览器，
+    再完成实时链路重置与启动（实时页会先显示等待窗口，首窗约 2 分钟后自动出现：启动流程约 45-50 秒
+    + 生成器加载约 15 秒 + 首个 partial 需约 60 秒）。
 
 .EXAMPLE
     .\start.ps1
-    默认启动：Docker MySQL + FastAPI 后端 + Vue 前端，就绪后打开 /chat。
+    默认真实链路：Docker MySQL + Kafka/Flink + 后端/前端 + 实时消费者 + 真实 1x 回放生成器。
+    新一轮开始前自动重置：取消旧 Flink 作业、清空 checkpoint、删除消费组、清空 MySQL rt_* 表
+    （rt_rule_config 默认保留大屏调整过的 p1 阈值/开关，-ResetRealtimeRules 才恢复种子默认）。
+    默认提交 window.sql，从 2026-09-07 00:00 起回放 slots 1-96（每 10 秒一批、每 15 分钟 90 个节拍，
+    全天约 24 小时，可用 -RealtimeSlots 收窄），并打开 /realtime?source=backend。
+    首次打开实时页有约 2 分钟等待期（启动约 45-50 秒 + CSV 加载约 15 秒 + partial 需水位线越过 30 秒约 60 秒）；需要立即看到推进请用下面的快速演示。
+
+.EXAMPLE
+    .\start.ps1 -NoRealtime
+    不启动 Kafka/Flink/消费者/生成器，只起 Docker MySQL + FastAPI 后端 + Vue 前端；
+    适合只调试智能问数/历史/预测，或运行后端测试时使用（等价于旧版无参数行为）。
+
+.EXAMPLE
+    .\start.ps1 -RealtimeSlotSeconds 10
+    快速演示档（演示扩展，不替代任务书 10 秒/90 节拍契约）：提交 window-compressed.sql，
+    每 15 分钟业务时段=10 秒墙钟（×90），6 个事件节拍/时段，全天约 16 分钟；启动链路约 45 秒 + 生成器加载约 15 秒，约 1 分钟后开始出窗口。
+    -RealtimeSlots / -RealtimeOnly / -RealtimeGroup / -ResumeReplay 可调整范围与数据侧；
+    -WithRealtime 仍兼容接受（默认已启用实时链路）。
 
 .EXAMPLE
     .\start.ps1 -CheckDb
     启动并额外执行只读探针（app.agents.hive.probe）校验 18 表与只读权限。
 
 .EXAMPLE
-    .\start.ps1 -WithRealtime
-    同时启动 Kafka + Flink 实时栈（--profile realtime），自动创建/扩齐 Kafka topic 分区
-    （cpw-vehicle/power/window-agg=6，cpw-alert=3），再提交 window.sql、拉起实时消费者
-    （消费组 cpw-live，--offset-reset latest）和真实节拍回放生成器（默认 slots 71-96，vehicle,power,pile）。
-    可用 -RealtimeSlots / -RealtimeOnly / -RealtimeGroup 调整；-Stop 会一并停止这些进程。
-
-.EXAMPLE
     .\start.ps1 -SkipDocker
-    跳过 Docker，仅启动前后端（适合本地演示/Mock 模式）。
+    跳过 Docker，仅启动前后端（适合本地演示/Mock 模式；除非同时显式加 -WithRealtime，否则不启动实时链路）。
 
 .EXAMPLE
     .\start.ps1 -Stop
-    停止由本脚本拉起的前后端进程（加 -StopDocker 一并停止 Docker 容器，保留数据卷）。
+    停止由本脚本拉起的前后端、实时消费者、回放生成器进程（加 -StopDocker 一并停止 Docker 容器，保留数据卷）。
 #>
 
 [CmdletBinding()]
 param(
     [switch]$SkipDocker,
     [switch]$WithRealtime,
-    [string]$RealtimeSlots = "71-96",
+    [switch]$NoRealtime,
+    [string]$RealtimeSlots = "1-96",
+    [double]$RealtimeSlotSeconds = 0,
+    [switch]$ResumeReplay,
+    [switch]$ResetRealtimeRules,
     [string]$RealtimeOnly = "vehicle,power,pile",
     [string]$RealtimeGroup = "cpw-live",
     [switch]$CheckDb,
     [switch]$NoBrowser,
     [ValidateSet("chat", "history", "realtime", "forecast")]
-    [string]$Page = "chat",
+    [string]$Page = "realtime",
     [switch]$Stop,
     [switch]$StopDocker
 )
@@ -101,11 +118,162 @@ function Test-PortListening([int]$Port) {
     return [bool]$conn
 }
 
+function Invoke-NativeText([string]$FilePath, [string[]]$Arguments) {
+    # Windows PowerShell 5.1 turns native stderr into NativeCommandError when redirected and
+    # $ErrorActionPreference='Stop'; Docker/Java emit harmless warnings on stderr, so capture
+    # both streams with Continue and report the real process exit code instead.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = (& $FilePath @Arguments 2>&1 | Out-String)
+        return [pscustomobject]@{ Output = $out; ExitCode = $LASTEXITCODE }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-NativeToFile([string]$FilePath, [string[]]$Arguments, [string]$LogFile) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $FilePath @Arguments *> $LogFile
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Stop-ProcessTree([int]$ProcessId) {
     if ($ProcessId -le 0) { return }
     $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -eq $proc) { return }
-    & taskkill.exe /PID $ProcessId /T /F 2>&1 | Out-Null
+    [void](Invoke-NativeText -FilePath "taskkill.exe" -Arguments @("/PID", "$ProcessId", "/T", "/F"))
+}
+
+function Stop-RealtimeConsumerGracefully([string]$StopFile, [int]$TimeoutSec = 6) {
+    if (-not (Test-Path -LiteralPath $TmpDir)) {
+        New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+    }
+    New-Item -ItemType File -Path $StopFile -Force | Out-Null
+    try {
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            $left = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match 'consume_window_agg\.py' })
+            if ($left.Count -eq 0) { return $true }
+        }
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $StopFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Stop-RealtimeProcesses {
+    $stopped = 0
+    $targets = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and $_.CommandLine -and
+        ($_.Name -eq 'python.exe' -or $_.Name -eq 'powershell.exe') -and
+        ($_.CommandLine -match 'gen_10s_stream\.py' -or $_.CommandLine -match 'consume_window_agg\.py')
+    })
+    foreach ($t in $targets) {
+        if (Get-Process -Id $t.ProcessId -ErrorAction SilentlyContinue) {
+            Stop-ProcessTree ([int]$t.ProcessId)
+            $stopped++
+        }
+    }
+    return $stopped
+}
+
+function Get-FlinkWindowJobs {
+    try {
+        $overview = Invoke-RestMethod -Uri "http://localhost:8081/jobs/overview" -TimeoutSec 5
+        return @($overview.jobs | Where-Object { $_.name -match 'cpw_window' })
+    } catch {
+        return @()
+    }
+}
+
+function Get-FlinkActiveWindowJobs {
+    return @(Get-FlinkWindowJobs | Where-Object {
+        $_.state -in @("RUNNING", "RESTARTING", "CREATED", "RECONCILING", "INITIALIZING")
+    })
+}
+
+function Cancel-FlinkWindowJobs {
+    $jobs = @(Get-FlinkActiveWindowJobs)
+    foreach ($job in $jobs) {
+        [void](Invoke-NativeText -FilePath "curl.exe" -Arguments @("-s", "-X", "PATCH", "http://localhost:8081/jobs/$($job.jid)?mode=cancel"))
+    }
+    $deadline = (Get-Date).AddSeconds(25)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-FlinkActiveWindowJobs).Count -eq 0) { return $jobs.Count }
+        Start-Sleep -Milliseconds 800
+    }
+    return $jobs.Count
+}
+
+function Clear-FlinkCheckpoints {
+    $cpDir = Join-Path $TmpDir "flink-checkpoints"
+    if (Test-Path -LiteralPath $cpDir) {
+        Get-ChildItem -LiteralPath $cpDir -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-KafkaGroup([string]$Group) {
+    Push-Location $RepoRoot
+    try {
+        for ($i = 0; $i -lt 15; $i++) {
+            $res = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "compose", "exec", "-T", "broker", "/opt/kafka/bin/kafka-consumer-groups.sh",
+                "--bootstrap-server", "broker:19092", "--delete", "--group", $Group
+            )
+            if ($res.ExitCode -eq 0) { return $true }
+            if ($res.Output -match 'does not exist|not found') { return $true }
+            Start-Sleep -Seconds 1
+        }
+        return $false
+    } finally {
+        Pop-Location
+    }
+}
+
+function Wait-KafkaConsumerReady([string]$Group, [int]$TimeoutSec = 20) {
+    Push-Location $RepoRoot
+    try {
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            $res = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "compose", "exec", "-T", "broker", "/opt/kafka/bin/kafka-consumer-groups.sh",
+                "--bootstrap-server", "broker:19092", "--describe", "--group", $Group
+            )
+            if ($res.ExitCode -eq 0 -and $res.Output -match 'cpw-window-agg' -and $res.Output -match 'rdkafka|consumer-') { return $true }
+            Start-Sleep -Milliseconds 700
+        }
+        return $false
+    } finally {
+        Pop-Location
+    }
+}
+
+function Submit-FlinkWindowSql([string]$SqlPath) {
+    if (-not (Test-Path -LiteralPath $TmpDir)) {
+        New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+    }
+    Push-Location $RepoRoot
+    try {
+        [void](Invoke-NativeToFile -FilePath "docker" -Arguments @(
+            "compose", "exec", "-T", "jobmanager", "/opt/flink/bin/sql-client.sh", "-f", $SqlPath
+        ) -LogFile (Join-Path $TmpDir "flink-submit.log"))
+    } finally {
+        Pop-Location
+    }
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 2
+        if (@(Get-FlinkActiveWindowJobs | Where-Object { $_.state -eq "RUNNING" }).Count -gt 0) { return $true }
+    }
+    return $false
 }
 
 function Wait-HttpReady([string]$Url, [int]$TimeoutSec = 30) {
@@ -126,6 +294,7 @@ function Wait-HttpReady([string]$Url, [int]$TimeoutSec = 30) {
 # --- 停止模式 ---
 if ($Stop) {
     Write-Step "停止 EVcharging 开发服务"
+    [void](Stop-RealtimeConsumerGracefully -StopFile (Join-Path $TmpDir "realtime_consumer.stop") -TimeoutSec 4)
     if (Test-Path -LiteralPath $PidFile) {
         try {
             $saved = Get-Content -LiteralPath $PidFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -151,6 +320,10 @@ if ($Stop) {
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     } else {
         Write-WarnMsg "未找到 $PidFile（如前后端是手动启动的，请直接关闭对应终端窗口）"
+    }
+    $orphanRealtime = Stop-RealtimeProcesses
+    if ($orphanRealtime -gt 0) {
+        Write-Ok "已清理额外实时生成器/消费者进程 ($orphanRealtime 个)"
     }
 
     if ($StopDocker) {
@@ -215,38 +388,68 @@ if ($cfg.ContainsKey("MYSQL_PORT") -and $cfg.ContainsKey("MYSQL_HOST_PORT") -and
     Write-WarnMsg ".env 中 MYSQL_PORT ($($cfg['MYSQL_PORT'])) 与 MYSQL_HOST_PORT ($($cfg['MYSQL_HOST_PORT'])) 不一致，建议保持一致。"
 }
 # Python 运行依赖预检：缺依赖时后端窗口会直接退出，这里先给出明确修复命令
-& $VenvPython -B -c "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$depProbe = Invoke-NativeText -FilePath $VenvPython -Arguments @(
+    "-B", "-c", "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift"
+)
+if ($depProbe.ExitCode -ne 0) {
     Write-ErrMsg "Python 依赖缺失或未安装完整。请先执行：.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt"
     exit 1
 }
 Write-Ok "环境与依赖检查通过"
 
+# 默认启用完整实时链路（方案 A）；-NoRealtime 关闭；-SkipDocker 默认隐含关闭实时链路，
+# 除非显式同时给出 -WithRealtime（兼容旧用法：连接已有 Flink）。
+$explicitWithRealtime = $PSBoundParameters.ContainsKey("WithRealtime")
+if ($NoRealtime -and $explicitWithRealtime) {
+    Write-WarnMsg "-WithRealtime 与 -NoRealtime 同时指定：按 -NoRealtime 处理（仅启动前后端）。"
+}
+$useRealtime = -not $NoRealtime
+if ($SkipDocker -and -not $explicitWithRealtime) {
+    $useRealtime = $false
+}
+
+if ($useRealtime -and $RealtimeSlotSeconds -lt 0) {
+    Write-ErrMsg "-RealtimeSlotSeconds 不能为负数（0=真实 1x 节拍；>0=压缩回放每时段墙钟秒数，如 10）"
+    exit 1
+}
+if ($useRealtime -and -not $ResumeReplay) {
+    # Stop the old replay processes before docker compose up: if compose recreates the Flink
+    # containers (new mounts/env), old readers would otherwise error against a half-restarted stack.
+    [void](Stop-RealtimeConsumerGracefully -StopFile (Join-Path $TmpDir "realtime_consumer.stop") -TimeoutSec 5)
+    $oldRealtime = Stop-RealtimeProcesses
+    if ($oldRealtime -gt 0) {
+        Write-Ok "已停止旧实时回放生成器/消费者 ($oldRealtime 个进程)"
+    }
+}
+
 # --- 2. 启动 Docker MySQL（及可选实时栈） ---
 if (-not $SkipDocker) {
     Write-Step "2/5 启动 Docker 数据库服务"
-    if (!(Get-Command docker -ErrorAction SilentlyContinue)) { throw '未找到 Docker CLI，请先安装 Docker Desktop。' }
-    & docker info --format '{{.ServerVersion}}' | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        Write-ErrMsg "未找到 Docker CLI，请先安装并打开 Docker Desktop 后再重试（或使用 -SkipDocker 仅跑演示模式）。"
+        exit 1
+    }
+    $dockerInfo = Invoke-NativeText -FilePath "docker" -Arguments @("info", "--format", "{{.ServerVersion}}")
+    if ($dockerInfo.ExitCode -ne 0) {
         $desktop = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
         if (Test-Path -LiteralPath $desktop) {
-            Write-Host '  正在启动 Docker Desktop，等待引擎就绪…'
+            Write-Host "  正在启动 Docker Desktop，等待引擎就绪..." -ForegroundColor Gray
             Start-Process -FilePath $desktop -ArgumentList '--minimized' -WindowStyle Hidden
             for ($i = 0; $i -lt 45; $i++) {
                 Start-Sleep -Seconds 2
-                & docker info --format '{{.ServerVersion}}' | Out-Null
-                if ($LASTEXITCODE -eq 0) { break }
+                $dockerInfo = Invoke-NativeText -FilePath "docker" -Arguments @("info", "--format", "{{.ServerVersion}}")
+                if ($dockerInfo.ExitCode -eq 0) { break }
             }
         }
     }
-    if ($LASTEXITCODE -ne 0) {
+    if ($dockerInfo.ExitCode -ne 0) {
         Write-ErrMsg "Docker 引擎未运行，请先打开 Docker Desktop 等待就绪后再重试（或使用 -SkipDocker 仅跑演示模式）。"
         exit 1
     }
 
     Push-Location $RepoRoot
     try {
-        if ($WithRealtime) {
+        if ($useRealtime) {
             # Checkpoint storage is a shared host bind mount (Flink container runs as user flink).
             New-Item -ItemType Directory -Path (Join-Path $TmpDir "flink-checkpoints") -Force | Out-Null
             Write-Host "  正在启动 MySQL + Kafka + Flink (--profile realtime)..." -ForegroundColor Gray
@@ -261,7 +464,8 @@ if (-not $SkipDocker) {
         }
 
         # 核对端口映射确实指向 $MysqlPort（防止沿用旧容器）
-        $mappedPort = (& docker port evcharging-mysql 3306 2>&1 | Out-String).Trim()
+        $portInfo = Invoke-NativeText -FilePath "docker" -Arguments @("port", "evcharging-mysql", "3306")
+        $mappedPort = $portInfo.Output.Trim()
         if ($mappedPort -notmatch ":$MysqlPort(\s|$)") {
             Write-WarnMsg "检测到 evcharging-mysql 端口映射异常（当前: '$mappedPort'，期望: :$MysqlPort），正在重建容器..."
             & docker compose up -d --force-recreate mysql
@@ -275,7 +479,10 @@ if (-not $SkipDocker) {
         Write-Host "  等待 evcharging-mysql 健康就绪..." -ForegroundColor Gray
         $healthy = $false
         for ($i = 0; $i -lt 45; $i++) {
-            $status = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" evcharging-mysql 2>$null)
+            $inspect = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", "evcharging-mysql"
+            )
+            $status = $inspect.Output.Trim()
             if ($status -eq "healthy") {
                 $healthy = $true
                 break
@@ -288,34 +495,15 @@ if (-not $SkipDocker) {
         }
         Write-Ok "evcharging-mysql 已就绪 (127.0.0.1:$MysqlPort)"
 
-        if ($WithRealtime) {
-            Write-Host "  等待 evcharging-broker 就绪并对齐 Kafka topic 分区..." -ForegroundColor Gray
-            $brokerHealthy = $false
-            for ($i = 0; $i -lt 30; $i++) {
-                $brokerStatus = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" evcharging-broker 2>$null)
-                if ($brokerStatus -eq "healthy") {
-                    $brokerHealthy = $true
-                    break
-                }
-                Start-Sleep -Seconds 2
-            }
-            if ($brokerHealthy) {
-                & docker compose --profile realtime run --rm -T --no-deps kafka-init 2>&1 |
-                    ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
-                if ($LASTEXITCODE -eq 0) {
-                    Write-Ok "Kafka topics 已对齐（cpw-vehicle/power/window-agg=6 分区，cpw-alert=3 分区）"
-                } else {
-                    Write-WarnMsg "Kafka topic 初始化返回码 $LASTEXITCODE，将按现有分区继续"
-                }
-            } else {
-                Write-WarnMsg "evcharging-broker 未在 60 秒内就绪，跳过 topic 分区初始化"
-            }
+        Write-Host "  正在检查随仓库提供的 P4 预测结果，首次导入需要一些时间..." -ForegroundColor Gray
+        $importRes = Invoke-NativeText -FilePath $VenvPython -Arguments @(
+            "-B", (Join-Path $RepoRoot "scripts\forecast\import_bundle.py")
+        )
+        if ($importRes.ExitCode -ne 0) {
+            throw ("预测结果导入失败，请检查数据库连接与 backend/requirements.txt：" + $importRes.Output.Trim())
         }
-
-        Write-Host "  正在检查随仓库提供的 P4 预测结果，首次导入需要一些时间..."
-        & $VenvPython (Join-Path $RepoRoot "scripts\forecast\import_bundle.py")
-        if ($LASTEXITCODE -ne 0) {
-            throw "预测结果导入失败，请检查数据库连接和 backend/requirements.txt。"
+        if ($importRes.Output.Trim()) {
+            Write-Host ("  " + $importRes.Output.Trim()) -ForegroundColor DarkGray
         }
 
         if ($CheckDb) {
@@ -337,63 +525,6 @@ if (-not $SkipDocker) {
     Write-Step "2/5 跳过 Docker 启动 (-SkipDocker)"
 }
 
-# --- 2.5 实时链路（可选 -WithRealtime）：Flink 作业 + 实时消费者 + 实时回放生成器 ---
-$realtimeReady = $false
-if ($WithRealtime) {
-    Write-Step "2.5/5 检查实时链路（Flink 作业 / 消费者 / 回放生成器）"
-    if ($SkipDocker) {
-        Write-WarnMsg "-WithRealtime 与 -SkipDocker 同时使用：不检查 Docker，仅尝试连接已有 Flink。"
-    }
-    $flinkReady = $false
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            $null = Invoke-RestMethod -Uri "http://localhost:8081/overview" -TimeoutSec 2
-            $flinkReady = $true
-            break
-        } catch {
-            Start-Sleep -Seconds 2
-        }
-    }
-    if (-not $flinkReady) {
-        Write-WarnMsg "Flink REST (http://localhost:8081) 未就绪，跳过实时作业提交/消费者/生成器。请确认 Docker 实时栈已启动。"
-    } else {
-        $realtimeReady = $true
-        $runningJobs = @()
-        try {
-            $jobs = Invoke-RestMethod -Uri "http://localhost:8081/jobs/overview" -TimeoutSec 5
-            $runningJobs = @($jobs.jobs | Where-Object { $_.state -eq "RUNNING" -and $_.name -match "cpw_window_agg_sink" })
-        } catch {
-            $runningJobs = @()
-        }
-        if ($runningJobs.Count -eq 0) {
-            if (-not (Test-Path -LiteralPath $TmpDir)) {
-                New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
-            }
-            Write-Host "  未检测到运行中的 window.sql 作业，正在提交 Flink SQL..." -ForegroundColor Gray
-            Push-Location $RepoRoot
-            try {
-                & docker compose exec -T jobmanager /opt/flink/bin/sql-client.sh -f /opt/flink/sql/window.sql *> (Join-Path $TmpDir "flink-submit.log")
-            } finally {
-                Pop-Location
-            }
-            Start-Sleep -Seconds 4
-            try {
-                $jobs = Invoke-RestMethod -Uri "http://localhost:8081/jobs/overview" -TimeoutSec 5
-                $runningJobs = @($jobs.jobs | Where-Object { $_.state -eq "RUNNING" -and $_.name -match "cpw_window_agg_sink" })
-            } catch {
-                $runningJobs = @()
-            }
-            if ($runningJobs.Count -gt 0) {
-                Write-Ok "Flink window.sql 作业已 RUNNING"
-            } else {
-                Write-WarnMsg "Flink 作业提交后未变为 RUNNING，请查看 tmp\flink-submit.log"
-            }
-        } else {
-            Write-Ok "Flink window.sql 作业已在 RUNNING（跳过重复提交）"
-        }
-    }
-}
-
 # Only start local inference for the explicit loopback configuration.
 if ($cfg["LLM_ENABLED"] -eq "true" -and $cfg["LLM_BASE_URL"] -eq "http://127.0.0.1:11434/v1") {
     if (-not (Test-PortListening -Port 11434)) {
@@ -401,7 +532,7 @@ if ($cfg["LLM_ENABLED"] -eq "true" -and $cfg["LLM_BASE_URL"] -eq "http://127.0.0
         if ($ollama) {
             $env:OLLAMA_HOST = "127.0.0.1:11434"
             Start-Process -FilePath $ollama.Source -ArgumentList "serve" -WindowStyle Hidden
-            for ($i=0; $i -lt 15; $i++) {
+            for ($i = 0; $i -lt 15; $i++) {
                 if (Test-PortListening -Port 11434) { break }
                 Start-Sleep -Seconds 1
             }
@@ -434,7 +565,7 @@ Write-Host 'Starting FastAPI backend on http://127.0.0.1:$ApiPort ...' -Foregrou
         -RedirectStandardOutput (Join-Path $TmpDir "api.out.log") -RedirectStandardError (Join-Path $TmpDir "api.err.log") `
         -PassThru
     $backendPid = $backendProc.Id
-    Write-Ok "已在后台拉起后端 (PID: $backendPid)"
+    Write-Ok "已在后台拉起后端 (PID: $backendPid, 日志 tmp/api.*.log)"
 }
 
 # --- 4. 启动 Vue 前端 ---
@@ -456,64 +587,7 @@ npm.cmd run dev -- --host 127.0.0.1 --port $FrontendPort
         -RedirectStandardOutput (Join-Path $TmpDir "web.out.log") -RedirectStandardError (Join-Path $TmpDir "web.err.log") `
         -PassThru
     $frontendPid = $frontendProc.Id
-    Write-Ok "已在后台拉起前端 (PID: $frontendPid)"
-}
-
-# --- 4.5 实时消费者 + 实时回放生成器（需 --WithRealtime 且 Flink 就绪） ---
-$consumerPid = $null
-$generatorPid = $null
-if ($WithRealtime -and $realtimeReady) {
-    Write-Step "4.5/5 启动实时消费者与实时回放生成器"
-    $existingConsumer = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'consume_window_agg\.py' })
-    if ($existingConsumer.Count -gt 0) {
-        Write-WarnMsg "检测到已有实时消费者 (PID: $($existingConsumer.ProcessId -join ','))，跳过重复启动"
-    } else {
-        $consumerCmd = @"
-`$Host.UI.RawUI.WindowTitle = 'EVcharging Realtime Consumer'
-Set-Location -LiteralPath '$RepoRoot'
-& '$VenvPython' infra\realtime\consume_window_agg.py --bootstrap localhost:9092 --group-id $RealtimeGroup --offset-reset latest
-"@
-        $consumerProc = Start-Process -FilePath "powershell.exe" `
-            -ArgumentList @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $consumerCmd) `
-            -WorkingDirectory $RepoRoot `
-            -PassThru
-        $consumerPid = $consumerProc.Id
-        Write-Ok "已在新窗口拉起实时消费者 (PID: $consumerPid, group=$RealtimeGroup, offset-reset=latest)"
-        Start-Sleep -Seconds 3
-    }
-    $existingGenerator = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'gen_10s_stream\.py' })
-    if ($existingGenerator.Count -gt 0) {
-        Write-WarnMsg "检测到已有实时回放生成器 (PID: $($existingGenerator.ProcessId -join ','))，跳过重复启动"
-    } else {
-        $generatorCmd = @"
-`$Host.UI.RawUI.WindowTitle = 'EVcharging Live Replay Generator'
-Set-Location -LiteralPath '$RepoRoot'
-& '$VenvPython' realtime\gen_10s_stream.py --slots $RealtimeSlots --only $RealtimeOnly --realtime --bootstrap localhost:9092
-"@
-        $generatorProc = Start-Process -FilePath "powershell.exe" `
-            -ArgumentList @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $generatorCmd) `
-            -WorkingDirectory $RepoRoot `
-            -PassThru
-        $generatorPid = $generatorProc.Id
-        Write-Ok "已在新窗口拉起实时回放生成器 (PID: $generatorPid, slots=$RealtimeSlots, only=$RealtimeOnly, --realtime)"
-    }
-}
-
-# 保存本次拉起的 PID 以便 -Stop 一键关闭
-if ($backendPid -or $frontendPid -or $consumerPid -or $generatorPid) {
-    if (-not (Test-Path -LiteralPath $TmpDir)) {
-        New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
-    }
-    $pidRecord = [ordered]@{
-        started_at    = (Get-Date -Format "o")
-        backend_pid   = $backendPid
-        frontend_pid  = $frontendPid
-        consumer_pid  = $consumerPid
-        generator_pid = $generatorPid
-    }
-    $pidRecord | ConvertTo-Json | Set-Content -LiteralPath $PidFile -Encoding UTF8
+    Write-Ok "已在后台拉起前端 (PID: $frontendPid, 日志 tmp/web.*.log)"
 }
 
 # --- 5. 等待就绪并打开浏览器 ---
@@ -535,7 +609,11 @@ if ($null -ne $healthResp) {
 }
 
 $frontendUrl = "http://127.0.0.1:$FrontendPort/$Page"
-if (-not $SkipDocker -and $Page -in @("chat","history") -and $mysqlConn -eq $true) {
+$wantBackendSource = ($useRealtime -and $Page -eq "realtime") -or (
+    -not $SkipDocker -and $Page -in @("chat", "history", "realtime") -and $mysqlConn -eq $true
+)
+if ($wantBackendSource) {
+    # Frontend dev defaults to Mock; explicit source=backend opens real DB / live chain.
     $frontendUrl += "?source=backend"
 }
 $feResp = Wait-HttpReady -Url "http://127.0.0.1:$FrontendPort" -TimeoutSec 30
@@ -543,6 +621,200 @@ if ($null -ne $feResp) {
     Write-Ok "前端已就绪：http://127.0.0.1:$FrontendPort"
 } else {
     Write-WarnMsg "前端 30 秒内未响应，请查看 tmp/web.err.log。"
+}
+
+# --- 先打开浏览器；实时链路尚未完成时页面会自动轮询，首窗出现后自动显示 ---
+if (-not $NoBrowser -and ($null -ne $feResp)) {
+    Start-Process $frontendUrl
+}
+
+# --- 实时链路（在前后端启动后执行，避免 Flink 提交阻塞页面打开） ---
+# --- 2.5 实时链路（默认启用；-NoRealtime 关闭）：重置 + 提交 Flink 作业 ---
+$realtimeReady = $false
+$RealtimeActiveGroup = $RealtimeGroup
+$flinkWindowSql = if ($RealtimeSlotSeconds -gt 0) { "/opt/flink/sql/window-compressed.sql" } else { "/opt/flink/sql/window.sql" }
+if ($useRealtime) {
+    Write-Step "实时链路（1/2）重置回放状态并提交 Flink 作业"
+    if ($SkipDocker) {
+        Write-WarnMsg "-WithRealtime 与 -SkipDocker 同时使用：不检查 Docker，仅尝试连接已有 Flink。"
+    }
+    if (-not $SkipDocker) {
+        Write-Host "  等待 evcharging-broker 就绪并对齐 Kafka topic 分区..." -ForegroundColor Gray
+        $brokerHealthy = $false
+        for ($i = 0; $i -lt 30; $i++) {
+            $inspect = Invoke-NativeText -FilePath "docker" -Arguments @(
+                "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", "evcharging-broker"
+            )
+            $brokerStatus = $inspect.Output.Trim()
+            if ($brokerStatus -eq "healthy") {
+                $brokerHealthy = $true
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        if ($brokerHealthy) {
+            $topicsCheck = Invoke-NativeText -FilePath $VenvPython -Arguments @(
+                "-B", (Join-Path $RepoRoot "infra\realtime\kafka_topics_ok.py"), "--bootstrap", "localhost:9092"
+            )
+            if ($topicsCheck.ExitCode -eq 0) {
+                Write-Ok "Kafka topics 已就绪（跳过容器化 kafka-init）"
+            } else {
+                $kafkaInit = Invoke-NativeText -FilePath "docker" -Arguments @(
+                    "compose", "--profile", "realtime", "run", "--rm", "-T", "--no-deps", "kafka-init"
+                )
+                $kafkaInit.Output -split "`r?`n" | Where-Object { $_ -ne "" } | ForEach-Object {
+                    Write-Host "  $_" -ForegroundColor DarkGray
+                }
+                if ($kafkaInit.ExitCode -eq 0) {
+                    Write-Ok "Kafka topics 已对齐（cpw-vehicle/power/window-agg=6 分区，cpw-alert=3 分区）"
+                } else {
+                    Write-WarnMsg "Kafka topic 初始化返回码 $($kafkaInit.ExitCode)，将按现有分区继续"
+                }
+            }
+        } else {
+            Write-WarnMsg "evcharging-broker 未在 60 秒内就绪，跳过 topic 分区初始化"
+        }
+    }
+
+    $flinkReady = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $null = Invoke-RestMethod -Uri "http://localhost:8081/overview" -TimeoutSec 2
+            $flinkReady = $true
+            break
+        } catch {
+            Start-Sleep -Seconds 2
+        }
+    }
+    if (-not $flinkReady) {
+        Write-WarnMsg "Flink REST (http://localhost:8081) 未就绪，跳过实时作业提交/消费者/生成器。请确认 Docker 实时栈已启动。"
+    } else {
+        $realtimeReady = $true
+        if (-not $ResumeReplay) {
+            Write-Host "  重置实时回放状态（Flink 作业 / 消费组 / rt_* 表）..." -ForegroundColor Gray
+            $cancelled = Cancel-FlinkWindowJobs
+            if ($cancelled -gt 0) {
+                Write-Ok "已取消旧 Flink 作业 ($cancelled 个)"
+            }
+            Clear-FlinkCheckpoints
+            if (Remove-KafkaGroup $RealtimeGroup) {
+                Write-Ok "消费组 $RealtimeGroup 已删除（将以 latest 重新开始）"
+            } else {
+                $RealtimeActiveGroup = "$RealtimeGroup-r" + (Get-Date -Format "yyyyMMddHHmmss")
+                Write-WarnMsg "消费组 $RealtimeGroup 删除失败（可能仍有旧成员），本轮改用新消费组 $RealtimeActiveGroup"
+            }
+            $resetArgs = @("-B", "infra\realtime\reset_realtime.py")
+            if ($ResetRealtimeRules) { $resetArgs += "--reset-rules" }
+            Push-Location $RepoRoot
+            try {
+                & $VenvPython @resetArgs
+            } finally {
+                Pop-Location
+            }
+            if ($LASTEXITCODE -ne 0) {
+                Write-ErrMsg "清空 rt_* 实时表失败，无法开始新一轮回放（请检查 MySQL 连接与权限）"
+                exit 1
+            }
+            if ($ResetRealtimeRules) {
+                Write-Ok "rt_* 实时表已清空（rt_rule_config 恢复种子默认）"
+            } else {
+                Write-Ok "rt_* 实时表已清空（rt_rule_config 保留当前阈值/开关）"
+            }
+            Write-Host "  正在提交 Flink SQL: $flinkWindowSql ..." -ForegroundColor Gray
+            if (Submit-FlinkWindowSql $flinkWindowSql) {
+                Write-Ok "Flink 作业已 RUNNING ($flinkWindowSql)"
+            } else {
+                Write-WarnMsg "Flink 作业提交后未变为 RUNNING，跳过消费者/生成器启动；请查看 tmp\flink-submit.log"
+                $realtimeReady = $false
+            }
+        } else {
+            $running = @(Get-FlinkActiveWindowJobs | Where-Object { $_.state -eq "RUNNING" })
+            if ($running.Count -eq 0) {
+                Write-Host "  续播模式：未检测到运行中的窗口作业，正在提交 Flink SQL: $flinkWindowSql ..." -ForegroundColor Gray
+                if (Submit-FlinkWindowSql $flinkWindowSql) {
+                    Write-Ok "Flink 作业已 RUNNING ($flinkWindowSql)"
+                } else {
+                    Write-WarnMsg "Flink 作业提交后未变为 RUNNING，跳过消费者/生成器启动；请查看 tmp\flink-submit.log"
+                    $realtimeReady = $false
+                }
+            } else {
+                Write-Ok "续播模式：保留现有 Flink 作业 / 消费组 / rt_* 表（跳过重置）"
+            }
+        }
+    }
+}
+
+# --- 4.5 实时消费者 + 实时回放生成器（需 useRealtime 且 Flink 就绪） ---
+$consumerPid = $null
+$generatorPid = $null
+if ($useRealtime -and $realtimeReady) {
+    Write-Step "实时链路（2/2）启动消费者与实时回放生成器"
+    $consumerStopFile = Join-Path $TmpDir "realtime_consumer.stop"
+    $existingConsumer = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'consume_window_agg\.py' })
+    if ($existingConsumer.Count -gt 0) {
+        Write-WarnMsg "检测到已有实时消费者 (PID: $($existingConsumer.ProcessId -join ','))，跳过重复启动"
+    } else {
+        $consumerCmd = @"
+`$Host.UI.RawUI.WindowTitle = 'EVcharging Realtime Consumer'
+Set-Location -LiteralPath '$RepoRoot'
+& '$VenvPython' infra\realtime\consume_window_agg.py --bootstrap localhost:9092 --group-id $RealtimeActiveGroup --offset-reset latest --stop-file '$consumerStopFile'
+"@
+        $consumerProc = Start-Process -FilePath "powershell.exe" `
+            -ArgumentList @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $consumerCmd) `
+            -WorkingDirectory $RepoRoot `
+            -PassThru
+        $consumerPid = $consumerProc.Id
+        Write-Ok "已在新窗口拉起实时消费者 (PID: $consumerPid, group=$RealtimeActiveGroup, offset-reset=latest)"
+        Start-Sleep -Milliseconds 500
+        if (Wait-KafkaConsumerReady -Group $RealtimeActiveGroup -TimeoutSec 20) {
+            Write-Ok "消费者已加入消费组 $RealtimeActiveGroup 并分配到分区"
+        } else {
+            Write-WarnMsg "等待消费组 $RealtimeActiveGroup 分配分区超时；生成器将继续启动，若首页缺开头窗口请检查消费者窗口"
+        }
+    }
+    $existingGenerator = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'gen_10s_stream\.py' })
+    if ($existingGenerator.Count -gt 0) {
+        Write-WarnMsg "检测到已有实时回放生成器 (PID: $($existingGenerator.ProcessId -join ','))，跳过重复启动"
+    } else {
+        if ($RealtimeSlotSeconds -gt 0) {
+            $generatorPaceArgs = "--slot-seconds $RealtimeSlotSeconds"
+            $replayModeLabel = "压缩回放 ${RealtimeSlotSeconds}s/时段 (x$([Math]::Round(900 / $RealtimeSlotSeconds, 1)))"
+        } else {
+            $generatorPaceArgs = "--realtime"
+            $replayModeLabel = "真实 1x 节拍"
+        }
+        $generatorCmd = @"
+`$Host.UI.RawUI.WindowTitle = 'EVcharging Live Replay Generator'
+Set-Location -LiteralPath '$RepoRoot'
+& '$VenvPython' realtime\gen_10s_stream.py --slots $RealtimeSlots --only $RealtimeOnly --bootstrap localhost:9092 $generatorPaceArgs
+"@
+        $generatorProc = Start-Process -FilePath "powershell.exe" `
+            -ArgumentList @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $generatorCmd) `
+            -WorkingDirectory $RepoRoot `
+            -PassThru
+        $generatorPid = $generatorProc.Id
+        Write-Ok "已在新窗口拉起实时回放生成器 (PID: $generatorPid, slots=$RealtimeSlots, only=$RealtimeOnly, $replayModeLabel)"
+    }
+}
+
+# 保存本次拉起的 PID 以便 -Stop 一键关闭
+if ($backendPid -or $frontendPid -or $consumerPid -or $generatorPid) {
+    if (-not (Test-Path -LiteralPath $TmpDir)) {
+        New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+    }
+    $pidRecord = [ordered]@{
+        started_at               = (Get-Date -Format "o")
+        backend_pid              = $backendPid
+        frontend_pid             = $frontendPid
+        consumer_pid             = $consumerPid
+        generator_pid            = $generatorPid
+        realtime_group           = $RealtimeActiveGroup
+        realtime_slot_seconds    = $RealtimeSlotSeconds
+        realtime_resume          = [bool]$ResumeReplay
+    }
+    $pidRecord | ConvertTo-Json | Set-Content -LiteralPath $PidFile -Encoding UTF8
 }
 
 Write-Host ""
@@ -554,10 +826,16 @@ Write-Host "  - 实时监测 : http://127.0.0.1:$FrontendPort/realtime" -Foregro
 Write-Host "  - 负荷预测 : http://127.0.0.1:$FrontendPort/forecast" -ForegroundColor Green
 Write-Host "  - 后端文档 : http://127.0.0.1:$ApiPort/docs" -ForegroundColor Cyan
 Write-Host "  - 健康检查 : $healthUrl" -ForegroundColor Cyan
+if ($useRealtime -and $realtimeReady) {
+    if ($RealtimeSlotSeconds -gt 0) {
+        $summaryMode = "压缩回放 $RealtimeSlotSeconds 秒/时段 (x$([Math]::Round(900 / $RealtimeSlotSeconds, 1)))"
+    } else {
+        $summaryMode = "真实 1x 节拍"
+    }
+    $summaryReset = if ($ResumeReplay) { "续播（未重置）" } else { "新一轮（已重置 Flink/消费组/rt_*）" }
+    Write-Host "  实时回放：$summaryMode | slots=$RealtimeSlots | group=$RealtimeActiveGroup | $summaryReset" -ForegroundColor Gray
+}
 Write-Host "  当前入口：$frontendUrl" -ForegroundColor Yellow
 Write-Host "  停止服务：.\start.ps1 -Stop（加 -StopDocker 一并停容器）" -ForegroundColor Gray
 Write-Host "============================================================" -ForegroundColor Green
 
-if (-not $NoBrowser -and ($null -ne $feResp)) {
-    Start-Process $frontendUrl
-}
