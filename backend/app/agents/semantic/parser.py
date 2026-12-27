@@ -242,12 +242,22 @@ def _build_llm_system_prompt() -> str:
         f"Valid Shanghai districts: {districts_desc}.\n"
         f"Valid dates: {VALID_DATE_MIN} to {VALID_DATE_MAX}. Valid slot: integer 1..96.\n"
         "Return ONLY a JSON object matching QuerySpec fields: "
-        "{intent, metrics, group_by, filters, measure_filters, date, slot, order, limit, count_of, compare_values}."
+        "{intent, metrics, group_by, filters, measure_filters, date, slot, order, limit, count_of, compare_values}.\n"
+        "Omit unused keys. metrics and group_by are arrays of field names. "
+        "filters is an array of {field, op, value}; use [] for no filters. "
+        "For city-wide questions omit district, street, grid_id and group_by. "
+        "Do not use null for arrays. Use the supplied data_date unless asked for all dates. "
+        'Example for the total installed charging units: {"intent":"aggregate","metrics":["pile_count"]}. '
+        'If the request is unrelated to EV charging or cannot be represented, return {}.'
     )
 
 
 def _validate_llm_queryspec(raw: dict) -> QuerySpec | None:
     try:
+        # Local JSON-mode models can serialize an absent optional list as null.
+        # Only normalize unused grouping metadata; never discard a malformed filter.
+        if raw.get("compare_values") is None:
+            raw = {**raw, "compare_values": []}
         spec = QuerySpec.model_validate(raw)
     except Exception:
         return None
