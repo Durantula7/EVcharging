@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import type { StageStep } from '@/api/models';
-import { isVisualTurn, type TurnNode } from '@/stores/chatThread';
+import { isVisualTurn, projectOutput, type TurnNode } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
 import { isUncertifiedResult } from '../charting/highlights';
@@ -29,6 +29,7 @@ const props = withDefaults(
 );
 
 const emit = defineEmits<{
+  (e: 'pick', turnId: string, output: string): void;
   (e: 'select', turnId: string): void;
   (e: 'toggleFavorite', turnId: string): void;
 }>();
@@ -39,10 +40,11 @@ const isStepsExpanded = computed(() => manualExpanded.value);
 
 const rawSteps = computed<StageStep[]>(() => props.turn.result.steps ?? []);
 const normalizedSteps = computed(() => normalizeStageSteps(rawSteps.value));
-const visual = computed(() => isVisualTurn(props.turn));
-const normalized = computed(() => normalizeSpec(props.turn.result));
+const selected = computed(() => projectOutput(props.turn));
+const visual = computed(() => isVisualTurn(selected.value));
+const normalized = computed(() => normalizeSpec(selected.value.result));
 
-const isUncertified = computed(() => isUncertifiedResult(props.turn.result));
+const isUncertified = computed(() => isUncertifiedResult(selected.value.result));
 
 const cardTitle = computed(() => {
   const title = normalized.value.spec.title?.trim();
@@ -51,7 +53,8 @@ const cardTitle = computed(() => {
 });
 
 const totalElapsedMs = computed(() =>
-  rawSteps.value.reduce((sum, s) => sum + (typeof s.elapsed_ms === 'number' ? s.elapsed_ms : 0), 0),
+  props.turn.result.elapsed_ms ??
+    rawSteps.value.reduce((sum, s) => sum + (typeof s.elapsed_ms === 'number' ? s.elapsed_ms : 0), 0),
 );
 
 const formattedTotalMs = computed(() =>
@@ -59,6 +62,8 @@ const formattedTotalMs = computed(() =>
 );
 
 const primaryTableTag = computed(() => {
+  const actual = selected.value.result.sources?.map(s => s.name);
+  if (selected.value.result.outputs?.length && actual?.length) return actual.join('、');
   const tables = props.turn.result.semantic?.tables;
   if (tables?.length) return `⊞ ${tables[0]}`;
   for (const s of rawSteps.value) {
@@ -158,7 +163,7 @@ const cardTakeaway = computed(() => {
     return humanizeClockText(primary);
   }
 
-  const cleaned = humanizeClockText(props.turn.result.answer || '')
+  const cleaned = humanizeClockText(selected.value.result.answer || '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
@@ -166,7 +171,7 @@ const cardTakeaway = computed(() => {
   return firstSentence || cleaned;
 });
 
-const cleanDirectAnswer = computed(() => humanizeClockText(props.turn.result.answer || ''));
+const cleanDirectAnswer = computed(() => humanizeClockText(selected.value.result.answer || ''));
 
 function toggleSteps() {
   manualExpanded.value = !manualExpanded.value;
@@ -190,6 +195,7 @@ function onToggleFavorite() {
   >
     <!-- Stage 1: Right-aligned Apple conversational question bubble -->
     <div class="prompt-row">
+      <small class="turn-mode">{{ turn.mode === 'strict' ? '严格' : '自动' }}</small>
       <div class="prompt-bubble" :title="turn.time ? `提问时间 ${turn.time}` : undefined">
         <p class="prompt-text">{{ turn.question }}</p>
       </div>
@@ -202,12 +208,12 @@ function onToggleFavorite() {
         type="button"
         class="steps-collapsed-pill"
         :aria-expanded="false"
-        :aria-label="`展开推理与工具链路，共 ${normalizedSteps.length} 步`"
+        :aria-label="`展开执行记录，共 ${normalizedSteps.length} 步`"
         @click="toggleSteps"
       >
         <span class="capsule-main">
           <span class="capsule-spark" aria-hidden="true">✦</span>
-          <span class="capsule-title">推理与工具链路</span>
+          <span class="capsule-title">执行记录</span>
           <span class="pill-sep" aria-hidden="true">·</span>
           <span class="pill-count">{{ normalizedSteps.length }} 步</span>
           <template v-if="capsuleSource">
@@ -235,7 +241,7 @@ function onToggleFavorite() {
         <div class="steps-expanded-bar">
           <span class="steps-bar-label">
             <span class="capsule-spark" aria-hidden="true">✦</span>
-            <span>推理与工具链路 · {{ normalizedSteps.length }} 步</span>
+            <span>执行记录 · {{ normalizedSteps.length }} 步</span>
           </span>
           <button
             type="button"
@@ -301,6 +307,13 @@ function onToggleFavorite() {
       </div>
     </div>
 
+    <div v-if="(turn.result.outputs?.length ?? 0) > 1" class="item-choices">
+      <button type="button" v-for="o in turn.result.outputs" :key="o.output_id"
+        :disabled="disabled" :aria-pressed="isActive && (turn.view?.selectedOutputId ?? turn.result.primary_output_id) === o.output_id"
+        @click="emit('pick', turn.id, o.output_id)">
+        {{ o.title }}{{ o.status === 'ok' ? '' : ' · 未完成' }}
+      </button>
+    </div>
     <!-- Stage 3: Output Card -->
     <div class="output-row">
       <!-- Visual Result Card -->
@@ -319,8 +332,8 @@ function onToggleFavorite() {
           <MiniChartThumb
             :table="normalized.table"
             :spec="normalized.spec"
-            :view="turn.view"
-            :kind="turn.result.chart_type"
+            :view="selected.view"
+            :kind="selected.result.chart_type"
             :width="84"
             :height="50"
           />
@@ -330,7 +343,7 @@ function onToggleFavorite() {
               <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
               <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
                 <span class="trust-dot" aria-hidden="true" />
-                <span>{{ isUncertified ? 'AI 生成 SQL' : '认证口径' }}</span>
+                <span>{{ isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录' }}</span>
               </span>
               <button
                 type="button"
@@ -379,6 +392,10 @@ function onToggleFavorite() {
 </template>
 
 <style scoped>
+.turn-mode { margin: auto 8px auto 0; color: var(--ink-muted); white-space: nowrap; }
+.item-choices { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0; }
+.item-choices button { padding:6px 10px; font-size:12px; border-radius:6px; background:var(--surface-subtle); }
+.item-choices button[aria-pressed=true] { color: white; background:var(--teal); }
 .timeline-turn {
   display: grid;
   gap: 8px;

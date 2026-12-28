@@ -14,6 +14,7 @@ import {
   TooltipComponent,
   LegendComponent,
   MarkAreaComponent,
+  MarkLineComponent,
   MarkPointComponent,
   DatasetComponent,
   type GridComponentOption,
@@ -46,6 +47,7 @@ use([
   TooltipComponent,
   LegendComponent,
   MarkAreaComponent,
+  MarkLineComponent,
   MarkPointComponent,
   DatasetComponent,
   CanvasRenderer,
@@ -545,6 +547,10 @@ export function buildEChartsOption({
     (s) => /实际|actual|real|当日/i.test(s.name) || /actual|real/i.test(s.field),
   );
   const primarySeriesIdx = matchedPrimaryIdx >= 0 ? matchedPrimaryIdx : 0;
+  const reference = isLineLike && transformed.xField === 'date'
+    ? spec.highlights?.find(h => h.field === transformed.series[primarySeriesIdx]?.field &&
+        h.field === 'charge_load_kw' && typeof h.from === 'number' && h.from === h.to)
+    : undefined;
 
   const cartesianSeries: (BarSeriesOption | LineSeriesOption)[] = transformed.series.map((s, sIdx) => {
     const color = CHART_PALETTE[sIdx % CHART_PALETTE.length];
@@ -570,7 +576,7 @@ export function buildEChartsOption({
     }
 
     const peakMarkPoint =
-      sIdx === primarySeriesIdx && isTimeSeries && transformed.categories.length >= 4
+      sIdx === primarySeriesIdx && !reference && isTimeSeries && transformed.categories.length >= 4
         ? buildPeakMarkPoint(scaledVals, transformed.categories, s.unit || primaryUnit, color)
         : undefined;
 
@@ -584,7 +590,7 @@ export function buildEChartsOption({
     const lineOpts: LineSeriesOption = {
       name: s.name,
       type: 'line',
-      smooth: isTimeSeries ? 0.26 : 0.16,
+      smooth: reference ? false : isTimeSeries ? 0.26 : 0.16,
       connectNulls: false,
       showSymbol: transformed.categories.length <= 20,
       symbol: 'circle',
@@ -612,6 +618,15 @@ export function buildEChartsOption({
       data,
       ...(sIdx === 0 && markArea ? { markArea } : {}),
       ...(peakMarkPoint ? { markPoint: peakMarkPoint } : {}),
+      ...(reference && sIdx === primarySeriesIdx ? {
+        markLine: {
+          symbol: 'none', silent: true,
+          data: [{ yAxis: Number(reference.from) }],
+          lineStyle: { color: '#93621f', type: 'dashed' as const, width: 1.5 },
+          label: { position: 'insideStartBottom' as const, color: '#815311', backgroundColor: '#fffaf0',
+            padding: [3, 5], formatter: reference.label + '  ' + formatDisplayNumber(Number(reference.from), primaryUnit) },
+        },
+      } : {}),
     };
     return lineOpts;
   });
@@ -620,7 +635,7 @@ export function buildEChartsOption({
 
   return {
     ...baseOption,
-    grid: { ...WARM_GRID_OPTION, top: topPadding, bottom: 8 },
+    grid: { ...WARM_GRID_OPTION, top: topPadding, bottom: 8, right: isLineLike ? 32 : 12 },
     legend: showLegend ? WARM_LEGEND_OPTION : undefined,
     tooltip: {
       ...WARM_TOOLTIP_OPTION,
@@ -652,6 +667,7 @@ export function buildEChartsOption({
         fontSize: 11,
         fontFamily: APPLE_FONT_SANS,
         margin: 10,
+        formatter: (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.slice(5) : value,
         ...(isFullDaySlots
           ? {
               interval: (index: number) => index % 16 === 0 || index === 95,
@@ -662,6 +678,7 @@ export function buildEChartsOption({
     },
     yAxis: {
       type: 'value',
+      scale: Boolean(reference) && mark === 'line',
       splitNumber: 4,
       axisLine: { show: false },
       axisTick: { show: false },

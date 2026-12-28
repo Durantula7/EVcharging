@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +13,33 @@ from openai import AsyncOpenAI, BadRequestError, OpenAI
 from app.agents.settings import AgentSettings, get_agent_settings
 
 FALLBACK_NOTICE = "未使用模型，按规则生成"
+
+# LangGraph copies context into child tasks. One request owns this counter object.
+turn_usage: ContextVar[dict[str, Any] | None] = ContextVar("p2_llm_usage", default=None)
+
+
+def _count_request(purpose: str):
+    usage = turn_usage.get()
+    if usage is not None:
+        usage["calls"] += 1
+        usage["stages"].append(purpose)
+
+
+def _mark_unreported():
+    usage = turn_usage.get()
+    if usage is not None:
+        usage["tokens_reported"] = False
+
+
+def _count_tokens(response):
+    usage = turn_usage.get()
+    stats = getattr(response, "usage", None)
+    if usage is None:
+        return
+    if not isinstance(getattr(stats, "total_tokens", None), int):
+        usage["tokens_reported"] = False
+        return
+    usage["tokens"] += stats.total_tokens
 
 
 @dataclass(frozen=True)
@@ -158,6 +186,9 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
     cached = _CAPABILITY_CACHE.get(cache_key)
     if cached and cached.json_mode_supported:
         return cached
+    usage = turn_usage.get()
+    if usage and usage.get("probe_failed"):
+        return LLMCapability(probed=True, available=False, json_mode_supported=False, detail="本轮模型不可用")
 
     if not eff_client.enabled:
         cap = LLMCapability(
@@ -193,6 +224,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
     try:
         content: str | None = None
         for attempt_max_tokens in (512, 1536):
+            _count_request("probe")
             resp = await async_client.chat.completions.create(
                 model=eff_client.model,
                 messages=[
@@ -203,6 +235,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
                 max_tokens=attempt_max_tokens,
                 temperature=0,
             )
+            _count_tokens(resp)
             raw_content = resp.choices[0].message.content if resp.choices else None
             if raw_content and raw_content.strip():
                 content = raw_content
@@ -235,6 +268,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
                 )
                 should_cache = False
     except BadRequestError as exc:
+        _mark_unreported()
         cap = LLMCapability(
             probed=True,
             available=True,
@@ -243,6 +277,7 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
         )
         should_cache = True
     except Exception as exc:
+        _mark_unreported()
         cap = LLMCapability(
             probed=True,
             available=False,
@@ -258,6 +293,8 @@ async def probe_json_mode(client: LLMClient | None = None) -> LLMCapability:
 
     if should_cache:
         _CAPABILITY_CACHE[cache_key] = cap
+    if not cap.json_mode_supported and usage is not None:
+        usage["probe_failed"] = True
     return cap
 
 
@@ -268,6 +305,7 @@ async def generate_json(
     client: LLMClient | None = None,
     timeout_sec: float | None = None,
     max_tokens: int | None = None,
+    purpose: str = "query_spec",
 ) -> dict[str, Any] | None:
     """Request structured JSON object from LLM if JSON mode is supported; returns `dict | None`."""
     eff_client = client or LLMClient.from_settings()
@@ -295,13 +333,16 @@ async def generate_json(
         }
         if max_tokens is not None and int(max_tokens) > 0:
             req_kwargs["max_tokens"] = int(max_tokens)
+        _count_request(purpose)
         resp = await async_client.chat.completions.create(**req_kwargs)
+        _count_tokens(resp)
         content = resp.choices[0].message.content if resp.choices else None
         if not content:
             return None
         parsed = json.loads(_strip_code_fence(content))
         return parsed if isinstance(parsed, dict) else None
     except Exception:
+        _mark_unreported()
         return None
     finally:
         try:

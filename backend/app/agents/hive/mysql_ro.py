@@ -25,7 +25,9 @@ from pymysql.cursors import DictCursor
 from sqlglot import exp
 
 from app.agents.guard import validate_sql_ast
+from app.agents.hive.warehouse import hive_sql, read_hive
 from app.agents.settings import AgentSettings, get_agent_settings
+from app.data_sources.hbase_repo import HBaseRepository
 from app.data_sources.mysql_repo import (
     FORECAST_MISSING_TABLE_NOTE,
     FORECAST_MISSING_TABLE_SOURCE,
@@ -189,7 +191,7 @@ class AgentPorts:
         loop = asyncio.get_running_loop()
         sem = self._loop_semaphores.get(loop)
         if sem is None:
-            sem = asyncio.Semaphore(max(1, int(self.settings.chat_max_concurrency)))
+            sem = asyncio.Semaphore(max(1, min(4, int(self.settings.chat_max_concurrency))))
             self._loop_semaphores[loop] = sem
         return sem
 
@@ -298,8 +300,30 @@ class AgentPorts:
         timeout_s: int = 10,
         limit: int = 500,
     ) -> PortQueryResult:
-        if engine == "hive" and not self.settings.hive_enabled:
-            raise DataSourceUnavailableError("Hive 集群未配置或不可用（要求 hive 时不静默回退 MySQL）")
+        limit = min(500, max(1, int(limit)))
+        timeout_s = min(10, max(1, int(timeout_s)))
+        if engine == "hive":
+            if not self.settings.hive_enabled:
+                raise DataSourceUnavailableError("Hive 集群未配置或不可用（要求 hive 时不静默回退 MySQL）")
+            try:
+                rendered = hive_sql(sql, params, limit)
+                bound, values = _bind_sql_params(rendered, params)
+                async with self._get_semaphore():
+                    rows, elapsed = await asyncio.wait_for(
+                        asyncio.to_thread(read_hive, self.settings, bound, values, timeout_s, limit), timeout_s)
+            except TimeoutError as exc:
+                raise DataSourceTimeoutError("Hive 查询执行超时") from exc
+            except PermissionError:
+                raise
+            except (ValueError, sqlglot.errors.SqlglotError) as exc:
+                raise SqlExecutionError("Hive 方言、列名或查询参数校验失败") from exc
+            except Exception as exc:
+                if "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
+                    raise DataSourceTimeoutError("Hive 只读连接超时") from exc
+                raise DataSourceUnavailableError(f"HiveServer2 查询失败（{type(exc).__name__}）") from exc
+            return PortQueryResult(rows=_normalize_rows(rows[:limit]), engine="hive", sql=rendered,
+                                   source="HiveServer2 " + _extract_tables_label(sql), data_time=None,
+                                   mode="real", elapsed_ms=elapsed, truncated=len(rows) > limit)
         if engine not in ("hive", "mysql"):
             raise ValueError(f"Unsupported SQL engine: {engine}")
 
@@ -317,9 +341,59 @@ class AgentPorts:
             elapsed_ms=elapsed_ms,
         )
 
+    async def _hbase(self, kind, *keys) -> PortQueryResult:
+        if any(not key or "|" in key or len(key) > 100 for key in keys):
+            raise ValueError("无效的 HBase 点查条件")
+        started = time.perf_counter()
+        settings = self.settings
+
+        def read():
+            repo = HBaseRepository(True, settings.hbase_thrift_host, settings.hbase_thrift_port,
+                                   settings.hbase_namespace, timeout_ms=10000)
+            try:
+                if kind == "grid_latest":
+                    return repo.get_grid_latest(*keys)
+                if kind == "street_daily":
+                    return repo.get_street_daily(*keys)
+                return repo.scan_street_15min(*keys)
+            finally:
+                repo.close()
+
+        try:
+            async with self._get_semaphore():
+                raw = await asyncio.wait_for(asyncio.to_thread(read), 10)
+            rows = []
+            for values in raw:
+                row = {k: (None if v == "" else v) for k, v in values.items()}
+                key = "|".join(keys)
+                if kind == "street_15min":
+                    key += f"|{int(row['slot']):02d}"
+                    for field, name in (("charge_load", "charge_load_kw"), ("station_load", "station_load_kw"),
+                                        ("pv_gen", "pv_gen_kw"), ("num_vehicle", "veh_count"),
+                                        ("num_charging", "charging_veh_count"), ("pile_cnt", "pile_count")):
+                        if field in row:
+                            row[name] = row.pop(field)
+                if kind == "grid_latest":
+                    # The legacy d:charge_load column is 96 * daily mean. It is not instantaneous power.
+                    for legacy in ("charge_load", "xzq_name", "jd_name", "pile_cnt", "veh", "chg"):
+                        row.pop(legacy, None)
+                if (row.get("rowkey") != key or not row.get("date") or
+                        (kind != "grid_latest" and tuple(row.get(k) for k in ("district", "street", "date")) != keys)):
+                    raise DataSourceUnavailableError("HBase 行键与业务字段不一致")
+                rows.append(row)
+        except (TimeoutError, socket.timeout) as exc:
+            raise DataSourceTimeoutError("HBase 点查超时") from exc
+        except DataSourceUnavailableError:
+            raise
+        except Exception as exc:
+            raise DataSourceUnavailableError(f"HBase 点查失败（{type(exc).__name__}）") from exc
+        return PortQueryResult(rows=_normalize_rows(rows), source=f"HBase {settings.hbase_namespace}:{kind}",
+                               data_time=rows[0]["date"] if rows else None, mode="real",
+                               elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
+
     async def grid_get(self, grid_id: str) -> PortQueryResult:
         if self.settings.hbase_enabled:
-            raise DataSourceUnavailableError("HBase Thrift 适配器尚未启用")
+            return await self._hbase("grid_latest", grid_id)
         sql = (
             "SELECT h.date, h.grid_id, d.district, d.street, d.lng, d.lat, "
             "h.energy_kwh, h.avg_charge_load_kw, h.load_ratio, h.avg_veh_count, "
@@ -348,7 +422,7 @@ class AgentPorts:
         daily: bool = False,
     ) -> PortQueryResult:
         if self.settings.hbase_enabled:
-            raise DataSourceUnavailableError("HBase Thrift 适配器尚未启用")
+            return await self._hbase("street_daily" if daily else "street_15min", district, street, date)
         if daily:
             sql = (
                 "SELECT date, district, street, energy_kwh, pile_count, capacity_kw, load_ratio "
@@ -432,6 +506,9 @@ class AgentPorts:
                 clauses.append(f"DATE(a.window_start) = :p{idx}")
                 params[f"p{idx}"] = flt["date"]
                 idx += 1
+            if flt.get("slot") is not None:
+                clauses.append(f"1 + FLOOR((HOUR(a.window_start) * 60 + MINUTE(a.window_start)) / 15) = :p{idx}")
+                params[f"p{idx}"] = int(flt["slot"])
             where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
             lim = min(int(flt.get("limit", 200)), 500)
             sql = (
@@ -454,7 +531,7 @@ class AgentPorts:
                 elapsed_ms=elapsed_ms,
             )
 
-        # overview or timeseries from rt_grid_15min
+        # rt_grid_15min holds finalized windows only. Never read the provisional partial table here.
         clauses = []
         params = {}
         idx = 1
@@ -478,14 +555,15 @@ class AgentPorts:
             params[f"p{idx}"] = int(flt["slot"])
             idx += 1
         where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        order_dir = "ASC" if kind == "timeseries" else "DESC"
+        order_dir = "DESC"
         lim = 96 if kind == "timeseries" else 1
         sql = (
             "SELECT "
             "DATE(rt.window_start) AS date, "
             "1 + FLOOR((HOUR(rt.window_start) * 60 + MINUTE(rt.window_start)) / 15) AS slot, "
             "rt.window_start, rt.window_end, "
-            "SUM(rt.charge_load_kw) AS charge_load_kw, "
+            "SUM(CASE WHEN rt.missing_power = 0 THEN rt.charge_load_kw END) AS charge_load_kw, "
+            "SUM(CASE WHEN rt.missing_power = 0 AND rt.charge_load_kw IS NOT NULL THEN 1 ELSE 0 END) AS observed_count, "
             "SUM(rt.veh_count) AS veh_count, "
             "SUM(rt.charging_veh_count) AS charging_veh_count, "
             "SUM(rt.online_pile_count) AS online_pile_count, "
@@ -500,20 +578,73 @@ class AgentPorts:
             f"ORDER BY rt.window_start {order_dir} LIMIT {lim}"
         )
         rows, elapsed_ms, _ = await self._run_guarded_sql(sql, params, limit=lim)
+        if kind == "timeseries":
+            rows.reverse()
         for row in rows:
             if row.get("slot") is not None:
                 row["slot"] = int(row["slot"])
+            if kind == "completed":
+                row.update({k: flt[k] for k in ("district", "street", "grid_id") if flt.get(k)})
+                row.update(completed=True, unit="kW", missing_count=row.get("missing_power_count"))
+                for k in ("window_start", "window_end", "updated_at"):
+                    if row.get(k):
+                        dt = datetime.fromisoformat(str(row[k]))
+                        row[k] = (dt if dt.tzinfo else dt.replace(tzinfo=SHANGHAI_TZ)).isoformat()
             row["stale"] = _compute_stale(
                 row.get("updated_at"), self.settings.realtime_stale_threshold_sec
             )
-        data_time = str(rows[0]["window_start"]) if rows and rows[0].get("window_start") else None
+        data_time = str(rows[-1]["window_start"]) if rows and rows[-1].get("window_start") else None
         return PortQueryResult(
             rows=rows,
             source="cpw_app.rt_grid_15min",
             data_time=data_time,
-            mode="real",
+            mode="replay",
             elapsed_ms=elapsed_ms,
         )
+
+    @staticmethod
+    def _published_cells(flt):
+        """Use P4 rolling predictions, including its per-horizon columns and current enabled rules."""
+        from app.services.forecast.service import DATE, ForecastQuery
+
+        day = flt["date"]
+        start, length = int(flt["from_slot"]), int(flt["horizon"])
+        if day != DATE or not 1 <= start <= 96 or not 1 <= length <= 4 or start + length > 97:
+            return []
+        scope = {k: flt[k] for k in ("district", "street", "grid_id") if flt.get(k)}
+        with ForecastQuery() as query:
+            # publish.rows stores the one-step issue time for each slot. P4 cells derives
+            # the other steps from that rolling origin, so check the stored time independently.
+            summary = query.db.fetch_one(
+                "SELECT COUNT(DISTINCT slot) AS slots, MAX(placeholder) AS placeholder, "
+                "SUM(CASE WHEN horizon = 1 AND TIMESTAMPDIFF(SECOND, data_date, issued_at) "
+                "= (CAST(slot AS SIGNED) - 2) * 900 THEN 0 ELSE 1 END) AS invalid_issuance, "
+                "COUNT(DISTINCT model_name) AS models, MIN(model_name) AS model "
+                "FROM ads_forecast WHERE data_date=%s AND slot BETWEEN %s AND %s",
+                (day, start, start + length - 1))
+            if not summary or not summary["slots"]:
+                return []
+            if summary["invalid_issuance"]:
+                raise DataSourceUnavailableError("预测发布表的起算时间或步长与目标时段不一致")
+            if (summary["slots"] != length or summary["placeholder"] or summary["models"] != 1 or
+                    summary["model"] != query.model or query.metrics.get("placeholder") or not query.metrics.get("batch_id")):
+                raise DataSourceUnavailableError("预测批次不完整、混入占位值或与已发布模型不一致")
+            batch = query.metrics["batch_id"]
+            rows = []
+            for step in range(1, length + 1):
+                for cell in query.cells(day, start + step - 1, step):
+                    if any(cell.get(key) != value for key, value in scope.items()):
+                        continue
+                    rows.append(dict(cell, batch_id=batch))
+                    if len(rows) > 500:
+                        return rows
+            # Reject a batch switch between threshold, profile and prediction reads.
+            after = query.db.fetch_one(
+                "SELECT batch_id FROM ads_forecast_metrics WHERE date=%s AND model_name=%s AND placeholder=0",
+                (day, query.model))
+            if not after or after["batch_id"] != batch:
+                raise DataSourceUnavailableError("预测批次发生变化，请重新查询")
+            return rows
 
     async def forecast_read(
         self,
@@ -525,6 +656,20 @@ class AgentPorts:
         target_date = str(flt.get("date") or "2026-09-07")
         flt["date"] = target_date
         started = time.perf_counter()
+
+        if kind == "published":
+            try:
+                async with self._get_semaphore():
+                    rows = await asyncio.wait_for(asyncio.to_thread(self._published_cells, flt), 10)
+            except TimeoutError as exc:
+                raise DataSourceTimeoutError("读取已发布预测超时") from exc
+            except DataSourceUnavailableError:
+                raise
+            except Exception as exc:
+                raise DataSourceUnavailableError("无法读取已发布的预测批次或预警规则") from exc
+            return PortQueryResult(rows=_normalize_rows(rows[:500]), mode="real", source="cpw_app.ads_forecast",
+                                   data_time=target_date, truncated=len(rows) > 500,
+                                   elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
 
         if kind in ("grid", "heatmap", "alerts"):
             start = int(flt.get("from_slot") or flt.get("slot") or flt.get("target_slot") or 73)

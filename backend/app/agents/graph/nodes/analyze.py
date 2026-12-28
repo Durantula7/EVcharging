@@ -8,7 +8,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 
 from app.agents.chart import build_table_and_spec, sanitize_rows, sanitize_value
-from app.agents.graph.events import emit_partial, emit_step, upsert_step
+from app.agents.graph.events import emit_step, upsert_step
 from app.agents.graph.state import TurnState
 from app.agents.semantic.metrics import METRIC_REGISTRY
 
@@ -207,7 +207,6 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         table = sanitize_value(state.get("table") or {})
         chart_spec = sanitize_value(state.get("chart_spec") or {})
         facts = sanitize_value(state.get("facts") or {})
-        emit_partial(table=table, chart_spec=chart_spec, answer=state.get("answer"))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         row_count = int((table or {}).get("row_count") or 0)
         step_rec = emit_step(
@@ -230,7 +229,7 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
     compiled = dict(state.get("compiled_query") or {})
     query_specs = list(state.get("query_specs") or [])
     metric_key = slots.get("metric")
-    if not metric_key and query_specs:
+    if query_specs:
         ms = query_specs[0].get("metrics") or []
         if ms:
             metric_key = ms[0]
@@ -315,8 +314,8 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         title=title,
         unit=unit,
         mark_hint=mark_hint,
-        x_field=("slot" if mark_hint == "line" else None) if route == "forecast" else preferred_x,
-        y_field=metric_key if route == "forecast" else preferred_y,
+        x_field="slot" if mark_hint == "line" else preferred_x,
+        y_field=metric_key if route == "forecast" or mark_hint == "line" else preferred_y,
         highlights=highlights,
         metric_meta=extra_meta or None,
     )
@@ -324,7 +323,6 @@ async def analyze_node(state: TurnState, config: RunnableConfig) -> dict[str, An
     row_facts = _compute_row_facts(rows, metric_key)
     merged_facts = sanitize_value({**dict(state.get("facts") or {}), **row_facts})
 
-    emit_partial(table=table, chart_spec=chart_spec)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     step_rec = emit_step(
         "analyze",

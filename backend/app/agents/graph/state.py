@@ -13,7 +13,21 @@ class TurnState(TypedDict, total=False):
     turn_id: str
     parent_turn_id: str | None
     request_id: str
-    mode: Literal["strict", "explore"]
+    mode: Literal["auto", "strict"]
+    parent_output_id: str | None
+    parent_output: dict[str, Any]
+    parent_snapshot: dict[str, Any]
+    graph_version: str
+    window_request: dict[str, Any]
+    snapshot: dict[str, Any]
+    outputs: list[dict[str, Any]]
+    tasks: list[dict[str, Any]]
+    evidence: dict[str, Any]
+    findings: dict[str, Any]
+    need_data: dict[str, Any]
+    query_meta: dict[str, Any]
+    query_task: dict[str, Any]
+    task_result: dict[str, Any]
     message: str
     context: dict[str, Any]
     inherited: dict[str, Any]
@@ -21,6 +35,7 @@ class TurnState(TypedDict, total=False):
     fallback_notice: str
     slots: dict[str, Any]
     candidates: dict[str, Any]
+    restore_clarify: dict[str, Any]
     clarify_count: int
     route: str
     query_specs: list[dict[str, Any]]

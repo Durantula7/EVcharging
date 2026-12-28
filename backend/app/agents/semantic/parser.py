@@ -316,7 +316,45 @@ def _build_llm_system_prompt() -> str:
     )
 
 
-def _validate_llm_queryspec(raw: dict) -> QuerySpec | None:
+def _matches_request(spec: QuerySpec, slots: ExtractedSlots) -> bool:
+    """A proposed DSL expression must not replace approved filters or entity keys."""
+    if spec.street_keys or spec.count_of not in (None, "grid_id", "pile_id"):
+        return False
+    if slots.count_of and slots.count_of != spec.count_of:
+        return False
+    if slots.metric and slots.metric not in spec.metrics and not any(
+            flt.metric == slots.metric for flt in spec.measure_filters):
+        return False
+    if slots.top_n and spec.limit != slots.top_n:
+        return False
+    if slots.threshold is not None and not any(
+            flt.metric == slots.metric and flt.op == slots.op and flt.value == slots.threshold
+            for flt in spec.measure_filters):
+        return False
+    if spec.order and spec.order.field not in (*spec.metrics, *spec.group_by):
+        return False
+    compare = set(slots.compare_districts) if len(slots.compare_districts) >= 2 else set()
+    if compare != set(spec.compare_values):
+        return False
+    for field in ("district", "street", "grid_id", "date", "slot"):
+        expected = slots.data_date if field == "date" else getattr(slots, field)
+        if field == "district" and compare:
+            expected = None
+        filters = [f for f in spec.filters if f.field == field]
+        if any(f.op != "=" or f.value != expected or expected is None for f in filters):
+            return False
+        if field in ("date", "slot"):
+            supplied = getattr(spec, field)
+            if supplied is not None and supplied != expected and (field == "slot" or expected):
+                return False
+            if expected is not None:
+                setattr(spec, field, expected)
+        elif expected and not filters:
+            spec.filters.append(FilterSpec(field=field, value=expected))
+    return True
+
+
+def _validate_llm_queryspec(raw: dict, slots: ExtractedSlots) -> QuerySpec | None:
     try:
         # Local JSON-mode models can serialize an absent optional list as null.
         # Only normalize unused grouping metadata; never discard a malformed filter.
@@ -349,6 +387,8 @@ def _validate_llm_queryspec(raw: dict) -> QuerySpec | None:
         spec.compare_values = norm_cmp
 
     if not spec.metrics and not spec.count_of and not spec.measure_filters:
+        return None
+    if not _matches_request(spec, slots):
         return None
 
     try:
@@ -400,9 +440,9 @@ async def parse_to_queryspec(
         },
         ensure_ascii=False,
     )
-    llm_raw = await generate_json(_build_llm_system_prompt(), user_prompt, client=llm_client)
+    llm_raw = await generate_json(_build_llm_system_prompt(), user_prompt, client=llm_client, purpose="semantic")
     if llm_raw is not None:
-        validated = _validate_llm_queryspec(llm_raw)
+        validated = _validate_llm_queryspec(llm_raw, slots)
         if validated is not None:
             return ParseResult(spec=validated, confidence=0.8, strategy="llm")
 

@@ -16,8 +16,9 @@ from app.agents.guard import validate_sql_ast
 from app.agents.lexicon import VALID_DATE_MAX, ExtractedSlots
 from app.agents.llm import FALLBACK_NOTICE, LLMClient, generate_json
 from app.agents.playbooks import PLAYBOOK_REGISTRY
+from app.agents.query.sql import bind_generated_sql
 from app.agents.semantic.catalog import TABLE_CATALOG
-from app.agents.settings import get_agent_settings
+from app.agents.settings import AgentSettings, get_agent_settings
 from app.agents.tools import BaseAgentTool, build_default_tool_registry
 
 
@@ -75,11 +76,11 @@ async def _run_explore_sql(
     state: TurnState,
     tools: dict[str, BaseAgentTool],
     llm_client: LLMClient | None,
+    settings: AgentSettings,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     message = str(state.get("message") or "").strip()
-    settings = get_agent_settings()
-    max_rows = int(settings.nl2sql_max_rows or 500)
+    max_rows = min(500, max(1, int(settings.nl2sql_max_rows)))
 
     table_metas = retrieve_relevant_tables(message, top_k=6)
     system_prompt = _build_explore_system_prompt(table_metas)
@@ -87,7 +88,8 @@ async def _run_explore_sql(
     clean_slots = {
         k: v
         for k, v in raw_slots.items()
-        if v not in (None, False, []) and k in ("district", "street", "grid_id", "data_date", "slot", "top_n", "threshold")
+        if v is not None and v != [] and k in ("district", "street", "grid_id", "data_date", "slot", "top_n",
+                                               "metric", "threshold", "op", "compare_districts")
     }
     user_payload = json.dumps(
         {
@@ -100,7 +102,7 @@ async def _run_explore_sql(
 
     guard_reason = ""
     rewritten_sql: str | None = None
-    explanation = ""
+    explanation = "按已校验的模型 SQL 查询"
     repaired = False
 
     for attempt in range(2):
@@ -108,15 +110,20 @@ async def _run_explore_sql(
             f"{user_payload}\n上一次生成的 SQL 未通过安全护栏校验，拒绝原因：{guard_reason}。\n"
             "请修正 SQL，严格遵守 18 张表及列白名单、显式 JOIN ON 和只读 SELECT 限制，仅返回 JSON。"
         )
-        llm_out = await generate_json(system_prompt, prompt, client=llm_client)
+        llm_out = await generate_json(system_prompt, prompt, client=llm_client,
+                                      purpose="sql_repair" if attempt else "sql")
         if not isinstance(llm_out, dict) or not str(llm_out.get("sql") or "").strip():
             guard_reason = "模型未返回有效 SQL JSON"
             break
         raw_sql = str(llm_out["sql"]).strip()
-        explanation = str(llm_out.get("explanation") or "")
         guard = validate_sql_ast(raw_sql, max_limit=max_rows)
         if guard.allowed and guard.rewritten_sql:
-            rewritten_sql = guard.rewritten_sql
+            try:
+                rewritten_sql, bindings = bind_generated_sql(guard.rewritten_sql, clean_slots, message)
+            except (ValueError, TypeError) as exc:
+                guard_reason = str(exc)
+                continue
+            display_sql = guard.rewritten_sql
             repaired = attempt > 0
             break
         guard_reason = guard.reason or "未通过 AST 安全护栏校验"
@@ -137,7 +144,7 @@ async def _run_explore_sql(
             "status": "boundary",
             "strategy": "fallback",
             "fallback_notice": FALLBACK_NOTICE,
-            "boundary_reason": f"探索模式 SQL 未通过只读安全护栏校验：{guard_reason}",
+            "boundary_reason": f"模型 SQL 未通过只读校验。{guard_reason}",
             "boundary_hints": [
                 "18点全市充电负荷是多少？",
                 "充电桩最多的五个区是哪些？",
@@ -150,15 +157,18 @@ async def _run_explore_sql(
         "guard",
         "ok",
         elapsed_ms=guard_ms,
-        detail="探索模式 SQL 通过 AST 六道护栏校验（已自动修正）" if repaired else "探索模式 SQL 通过 AST 六道护栏校验",
+        detail="模型 SQL 通过 AST 六道护栏校验（已自动修正）" if repaired else "模型 SQL 通过 AST 六道护栏校验",
         title="6 关 AST 安全护栏",
         tags=["只读 SELECT", "白名单表校验", "自动修正通过" if repaired else "已通过"],
     )
     steps = upsert_step(state.get("steps"), step_guard)
+    emit_step("query", "running", title="查询数据", detail="正在读取已确认的范围")
 
     hive_tool = tools["hive_query"]
     t_q = time.perf_counter()
-    res = await hive_tool.aexecute({"sql": rewritten_sql, "params": {}, "limit": max_rows})
+    engine = "hive" if "hive" in message.casefold() else "mysql"
+    res = await hive_tool.aexecute({"sql": rewritten_sql, "params": bindings, "limit": max_rows,
+                                    "engine": engine, "method": "model_sql", "mode": state.get("mode")})
     q_ms = (time.perf_counter() - t_q) * 1000.0
 
     res_status = str(res.get("status") or "ok")
@@ -174,12 +184,13 @@ async def _run_explore_sql(
         "row_count": row_count,
         "source": str(res.get("source") or "cpw_app"),
         "summary": res.get("error") or explanation or f"返回 {row_count} 条记录",
-        "sql": res.get("sql") or rewritten_sql,
+        "sql": res.get("sql") or rewritten_sql, "params": bindings, "engine": engine,
+        "attempt": 2 if repaired else 1,
     }
     emit_trace(trace_item)
     if res_status in ("unavailable", "timeout", "rejected", "query_error"):
         explore_query_tags = [
-            "MySQL cpw_ro",
+            "HiveServer2" if engine == "hive" else "MySQL cpw_ro",
             "超时"
             if res_status == "timeout"
             else (
@@ -189,7 +200,7 @@ async def _run_explore_sql(
             ),
         ]
     else:
-        explore_query_tags = ["MySQL cpw_ro", *(f"⊞ {t}" for t in tables[:2]), f"{row_count} 行"]
+        explore_query_tags = ["HiveServer2" if engine == "hive" else "MySQL cpw_ro", *(f"⊞ {t}" for t in tables[:2]), f"{row_count} 行"]
     step_query = emit_step(
         "query",
         "failed" if res_status in ("unavailable", "timeout", "rejected", "query_error") else "ok",
@@ -202,7 +213,7 @@ async def _run_explore_sql(
     sources = [
         {
             "name": str(res.get("source") or "cpw_app"),
-            "source_type": "mysql",
+            "source_type": engine,
             "data_time": res.get("data_time"),
             "mode": str(res.get("mode") or "real"),
         }
@@ -226,10 +237,12 @@ async def _run_explore_sql(
     return {
         "results": list(res.get("rows") or []),
         "trace": [trace_item],
-        "plan": [{"step": 1, "tool": "hive_query", "status": trace_status, "summary": explanation or "探索模式 SQL 查询"}],
+        "plan": [{**(state.get("plan") or [{}])[0], "step": 1, "tool": "hive_query", "status": trace_status,
+                  "summary": explanation, "attempt": 2 if repaired else 1}],
         "sources": sources,
         "semantic": semantic,
-        "sql": res.get("sql") or rewritten_sql,
+        "sql": display_sql,
+        "query_meta": {"truncated": res.get("truncated", False), "expected_source": engine},
         "strategy": "llm",
         "meta_status": meta_status,
         "meta_mode": str(res.get("mode") or "real"),
@@ -248,7 +261,10 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
     steps = list(state.get("steps") or [])
 
     if route == "explore_sql":
-        return await _run_explore_sql(state, tools, llm_client)
+        if state.get("mode") not in ("auto", "explore"):
+            return {"route": "boundary", "status": "boundary", "sql": None,
+                    "boundary_reason": "严格模式禁止生成或修复模型 SQL。"}
+        return await _run_explore_sql(state, tools, llm_client, configurable.get("settings") or get_agent_settings())
 
     if route == "playbook":
         pb_id = str(state.get("playbook") or "")
@@ -271,6 +287,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             tags=["只读 SELECT", "白名单表校验", "已通过"],
         )
         steps = upsert_step(steps, step_guard)
+        emit_step("query", "running", title="查询数据", detail="正在读取已确认的范围")
 
         t_q = time.perf_counter()
         slots_dict = dict(state.get("slots") or {})
@@ -365,10 +382,13 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             tags=["只读 SELECT", "白名单表校验", "已通过"],
         )
         steps = upsert_step(steps, step_guard)
+        emit_step("query", "running", title="查询数据", detail="正在读取已确认的范围")
 
         hive_tool = tools["hive_query"]
         t_q = time.perf_counter()
-        res = await hive_tool.aexecute({"sql": guard.rewritten_sql, "params": params, "limit": 500})
+        engine = "hive" if "hive" in state.get("message", "").casefold() else "mysql"
+        res = await hive_tool.aexecute({"sql": guard.rewritten_sql, "params": params, "limit": 500,
+                                        "engine": engine, "method": "semantic", "mode": state.get("mode")})
         q_ms = (time.perf_counter() - t_q) * 1000.0
 
         res_status = str(res.get("status") or "ok")
@@ -383,12 +403,12 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "row_count": row_count,
             "source": str(res.get("source") or "cpw_app"),
             "summary": res.get("error") or f"命中 {row_count} 条记录",
-            "sql": compiled.get("display_sql") or res.get("sql"),
+            "sql": res.get("sql"), "engine": engine, "params": params,
         }
         emit_trace(trace_item)
         if res_status in ("unavailable", "timeout", "rejected", "query_error"):
             sem_query_tags = [
-                "MySQL cpw_ro",
+                "HiveServer2" if engine == "hive" else "MySQL cpw_ro",
                 "超时"
                 if res_status == "timeout"
                 else (
@@ -398,7 +418,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
                 ),
             ]
         else:
-            sem_query_tags = ["MySQL cpw_ro", f"{row_count} 行"]
+            sem_query_tags = ["HiveServer2" if engine == "hive" else "MySQL cpw_ro", f"{row_count} 行"]
         step_query = emit_step(
             "query",
             "failed" if res_status in ("unavailable", "timeout", "rejected", "query_error") else "ok",
@@ -419,7 +439,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
         sources = [
             {
                 "name": str(res.get("source") or ", ".join(f"cpw_app.{t}" for t in (compiled.get("tables") or []))),
-                "source_type": "mysql",
+                "source_type": engine,
                 "data_time": res.get("data_time") or (state.get("slots") or {}).get("data_date"),
                 "mode": str(res.get("mode") or "real"),
             }
@@ -429,6 +449,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "trace": [trace_item],
             "sources": sources,
             "sql": compiled.get("display_sql") or res.get("sql"),
+            "query_meta": {"truncated": res.get("truncated", False), "expected_source": engine},
             "meta_status": meta_status,
             "meta_mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time") or (state.get("slots") or {}).get("data_date"),
@@ -446,8 +467,10 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             tags=["受控参数化点查", "免 SQL 护栏"],
         )
         steps = upsert_step(steps, step_guard)
+        emit_step("query", "running", title="查询数据", detail="正在读取已确认的范围")
         hbase_tool = tools["hbase_lookup"]
         lparams = dict(state.get("lookup_params") or {})
+        lparams["require_hbase"] = "hbase" in state.get("message", "").casefold()
         t_q = time.perf_counter()
         res = await hbase_tool.aexecute(lparams)
         q_ms = (time.perf_counter() - t_q) * 1000.0
@@ -463,6 +486,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
             "row_count": row_count,
             "source": str(res.get("source") or "hbase_lookup"),
+            "params": lparams,
             "summary": res.get("error") or f"{res.get('source')}，返回 {row_count} 条记录",
             "sql": None,
         }
@@ -501,6 +525,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "trace": [trace_item],
             "sources": sources,
             "sql": None,
+            "query_meta": {"expected_source": "hbase", "truncated": res.get("truncated", False)},
             "meta_status": meta_status,
             "meta_mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time"),
@@ -518,6 +543,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             tags=["受控实时接口", "免 SQL 护栏"],
         )
         steps = upsert_step(steps, step_guard)
+        emit_step("query", "running", title="查询数据", detail="正在读取已确认的范围")
         rt_tool = tools["realtime_stats"]
         rparams = dict(state.get("realtime_params") or {"query": "overview"})
         t_q = time.perf_counter()
@@ -531,6 +557,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "step": 1,
             "tool": "realtime_stats",
             "strategy": "lookup",
+            "params": rparams,
             "status": trace_status,
             "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
             "row_count": row_count,
@@ -568,6 +595,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
             "trace": [trace_item],
             "sources": sources,
             "sql": None,
+            "query_meta": {"expected_source": "realtime", "truncated": res.get("truncated", False)},
             "meta_status": meta_status,
             "meta_mode": str(res.get("mode") or "real"),
             "stale": bool(res.get("stale", False)),
@@ -595,8 +623,21 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
         tags=["受控预测接口", "免 SQL 护栏"],
     )
     steps = upsert_step(steps, step_guard)
+    emit_step("query", "running", title="查询数据", detail="正在读取已确认的范围")
     fc_tool = tools["forecast_lookup"]
     fparams = dict(state.get("forecast_params") or {"query": "alerts", "date": VALID_DATE_MAX, "from_slot": 73, "horizon": 4})
+    first = int(fparams.get("from_slot") or fparams.get("slot") or 1)
+    last = first + int(fparams.get("horizon") or 1) - 1
+    if fparams.get("query") != "rules" and (fparams.get("date") != VALID_DATE_MAX or not 1 <= first <= last <= 96):
+        reason = f"预测发布范围为 {VALID_DATE_MAX} 第 1 至 96 段，请选择范围内的时段。"
+        trace = dict(step=1, tool="forecast_lookup", strategy="lookup", params=fparams, status="skipped",
+                     elapsed_ms=0, row_count=0, source="未执行", summary=reason)
+        emit_trace(trace)
+        step = emit_step("query", "skipped", title="检查预测覆盖范围", detail=reason)
+        return dict(results=[], trace=[trace], sources=[], query_meta={"status": "out_of_range"},
+                    steps=upsert_step(steps, step), meta_status="unavailable",
+                    error={"code": "INVALID_RESULT", "message": reason},
+                    plan=[{**p, "status": "skipped"} for p in state.get("plan", [])])
     t_q = time.perf_counter()
     res = await fc_tool.aexecute(fparams)
     q_ms = (time.perf_counter() - t_q) * 1000.0
@@ -608,6 +649,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
         "step": 1,
         "tool": "forecast_lookup",
         "strategy": "lookup",
+        "params": fparams,
         "status": trace_status,
         "elapsed_ms": float(res.get("elapsed_ms") or q_ms),
         "row_count": row_count,
@@ -656,6 +698,7 @@ async def execute_tools_node(state: TurnState, config: RunnableConfig) -> dict[s
         "trace": [trace_item],
         "sources": sources,
         "sql": None,
+        "query_meta": {"truncated": res.get("truncated", False), "expected_source": "forecast"},
         "meta_status": meta_status,
         "meta_mode": "placeholder" if res.get("placeholder") else str(res.get("mode") or "real"),
         "placeholder": bool(res.get("placeholder", False)),

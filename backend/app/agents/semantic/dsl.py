@@ -109,6 +109,7 @@ class QuerySpec(BaseModel):
     limit: int | None = None
     count_of: str | None = None
     compare_values: list[str] = Field(default_factory=list)
+    street_keys: list[tuple[str, str]] = Field(default_factory=list, max_length=20)
 
     @field_validator("metrics")
     @classmethod

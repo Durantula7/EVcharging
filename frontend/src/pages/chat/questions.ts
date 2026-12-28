@@ -13,6 +13,6 @@ export const playbooks = [
     key: 'realtime_risk',
     icon: 'forecast',
     label: '实时偏差与风险',
-    text: '最新窗口与历史差多少？下一时段哪些网格可能过载？',
+    text: '最新完整窗口比前五天同期怎样？下个时段有过载风险吗？',
   },
 ];

@@ -6,13 +6,13 @@ against this protocol and implements test doubles with the identical async signa
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol, Sequence, TypedDict
+from typing import Any, Literal, NotRequired, Protocol, Sequence, TypedDict
 
 from app.schemas.common import MetaMode
 
 SqlEngine = Literal["hive", "mysql"]
-RealtimeReadKind = Literal["overview", "timeseries", "alerts"]
-ForecastReadKind = Literal["overview", "series", "heatmap", "grid", "alerts", "rules"]
+RealtimeReadKind = Literal["overview", "timeseries", "alerts", "rules", "completed"]
+ForecastReadKind = Literal["overview", "series", "heatmap", "grid", "alerts", "rules", "published"]
 
 
 class PortQueryResult(TypedDict):
@@ -23,6 +23,9 @@ class PortQueryResult(TypedDict):
     data_time: str | None
     mode: MetaMode
     elapsed_ms: float
+    engine: NotRequired[SqlEngine]
+    sql: NotRequired[str]
+    truncated: NotRequired[bool]
 
 
 class DataSourcePorts(Protocol):

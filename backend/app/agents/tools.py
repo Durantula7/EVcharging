@@ -1,4 +1,4 @@
-"""Four restricted sub-agent/tool contracts for Main Agent (Owned by Role C).
+"""Four registered data tools for the query agent.
 
 Registered exclusively on the backend per 开发与协作指南.md §10.6:
 1. `hive_query`      - Read-only SQL over 18 whitelisted tables (`cpw_ro`, LIMIT 500, 10s timeout)
@@ -15,7 +15,7 @@ import socket
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine, Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, get_args
 
 import sqlglot
 from sqlglot import exp
@@ -29,10 +29,8 @@ from app.data_sources.mysql_repo import (
     FORECAST_MISSING_TABLE_SOURCE,
     is_mysql_missing_table_error,
 )
+from app.data_sources.ports import DataSourcePorts, ForecastReadKind, RealtimeReadKind
 from app.services.forecast import WarningThreshold, compute_metrics, evaluate_grid_warning
-
-if TYPE_CHECKING:
-    from app.data_sources.ports import DataSourcePorts
 
 ToolSourceStatus = Literal["ready", "unavailable", "placeholder", "mock"]
 _T = TypeVar("_T")
@@ -111,18 +109,48 @@ class BaseAgentTool(ABC):
             self._ports = AgentPorts()
         return self._ports
 
-    def _has_custom_ports(self) -> bool:
+    def _engine(self, params: dict[str, Any]) -> str:
+        return {"hbase_lookup": "hbase", "realtime_stats": "realtime",
+                "forecast_lookup": "forecast"}.get(self.tool_name, params.get("engine") or "mysql")
+
+    def source_status(self, engine: str | None = None) -> ToolSourceStatus:
+        """Connectivity hint only. The result and trace identify the actual source."""
         from app.agents.hive.mysql_ro import AgentPorts
 
-        return self._ports is not None and not isinstance(self._ports, AgentPorts)
+        key = self._engine({"engine": engine})
+        ports = self._ports
+        if getattr(ports, "mode", "") == "mock" or key in getattr(ports, "sources", ()):
+            return "mock"
+        ports = getattr(ports, "real", ports)
+        if ports is not None and not isinstance(ports, AgentPorts):
+            return "ready"  # An injected provider may be in process, with no TCP service.
+        settings = ports.settings if ports else get_agent_settings()
+        if key not in ("hive", "hbase"):
+            return "ready" if _probe_mysql_tcp(ports) else "unavailable"
+        if not (settings.hive_enabled if key == "hive" else settings.hbase_enabled):
+            return "unavailable"
+        endpoint = ((settings.hive_host, settings.hive_port) if key == "hive" else
+                    (settings.hbase_thrift_host, settings.hbase_thrift_port))
+        try:
+            with socket.create_connection(endpoint, timeout=.25):
+                return "ready"
+        except OSError:
+            return "unavailable"
 
-    @abstractmethod
-    def source_status(self) -> ToolSourceStatus:
-        """Report honest connectivity/mode status of this tool's backing data source."""
-
-    @abstractmethod
     async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Run the restricted tool query asynchronously and return structured result + provenance."""
+        """Keep the source label accurate even when the port fails before returning rows."""
+        result = await self._read(params)
+        engine = self._engine(params)
+        if (getattr(self._ports, "mode", "") == "mock" or
+                engine in getattr(self._ports, "sources", ())):
+            result["mode"] = "mock"
+            if result.get("status") not in ("ok", "empty"):
+                result["source"] = f"mock.{engine}"
+        return result
+
+    @abstractmethod
+    async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Read an approved source and normalize its response."""
 
     def execute(self, params: dict[str, Any]) -> dict[str, Any]:
         """Run the restricted tool query synchronously (works both inside and outside an event loop)."""
@@ -137,21 +165,20 @@ class HiveQueryTool(BaseAgentTool):
             "sql": {"type": "string"},
             "params": {"type": ["array", "object"]},
             "engine": {"type": "string", "enum": ["mysql", "hive"]},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 30},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 10},
+            "mode": {"type": "string", "enum": ["auto", "strict"]},
+            "method": {"type": "string", "enum": ["template", "semantic", "model_sql"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
         "required": ["sql"],
     }
 
-    def source_status(self) -> ToolSourceStatus:
-        if self._has_custom_ports():
-            return "ready"
-        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
-
-    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
-        timeout_s = max(1, min(30, int(params.get("timeout_s") or 10)))
+        timeout_s = max(1, min(10, int(params.get("timeout_s") or 10)))
+        if params.get("mode") == "strict" and params.get("method") == "model_sql":
+            return {"rows": [], "status": "rejected", "error": "严格模式禁止执行模型 SQL"}
         limit = max(1, min(500, int(params.get("limit") or 500)))
         raw_params = params.get("params")
 
@@ -206,6 +233,8 @@ class HiveQueryTool(BaseAgentTool):
         rewritten_sql = guard.rewritten_sql
         tables = _extract_tables_from_sql(rewritten_sql)
         default_source = ", ".join(f"cpw_app.{t}" for t in tables) if tables else "cpw_app"
+        if engine == "hive":
+            default_source = "HiveServer2 " + default_source
         ports = self._get_ports()
         from app.agents.hive.mysql_ro import (
             DataSourceTimeoutError,
@@ -214,14 +243,14 @@ class HiveQueryTool(BaseAgentTool):
         )
 
         try:
-            res = await ports.select(
+            res = await asyncio.wait_for(ports.select(
                 engine,  # type: ignore[arg-type]
                 rewritten_sql,
                 bound_params,  # type: ignore[arg-type]
                 timeout_s=timeout_s,
                 limit=limit,
-            )
-        except DataSourceTimeoutError as exc:
+            ), timeout=timeout_s)
+        except TimeoutError as exc:
             return {
                 "rows": [],
                 "row_count": 0,
@@ -232,7 +261,7 @@ class HiveQueryTool(BaseAgentTool):
                 "sql": rewritten_sql,
                 "tables": tables,
                 "status": "timeout",
-                "error": str(exc),
+                "error": "查询超时，请缩小范围",
             }
         except SqlExecutionError as exc:
             return {
@@ -275,14 +304,20 @@ class HiveQueryTool(BaseAgentTool):
             }
 
         rows = sanitize_rows(list(res.get("rows") or []))
+        if engine == "hive" and not (res.get("mode") == "mock" or res.get("engine") == "hive"
+                                     or str(res.get("source", "")).lower().startswith("hive")):
+            return {"rows": [], "status": "unavailable", "error": "无法核实 Hive 实际读取来源",
+                    "source": res.get("source") or "未知"}
         return {
-            "rows": rows,
-            "row_count": len(rows),
+            "rows": rows[:limit],
+            "row_count": min(len(rows), limit),
+            "truncated": bool(res.get("truncated") or len(rows) >= limit),
+            "engine": engine,
             "source": str(res.get("source") or default_source),
             "mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time"),
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
-            "sql": rewritten_sql,
+            "sql": res.get("sql") or rewritten_sql,
             "tables": tables,
             "status": "ok" if rows else "empty",
         }
@@ -297,6 +332,7 @@ class HBaseLookupTool(BaseAgentTool):
                 "type": "string",
                 "enum": ["street_15min", "street_daily", "grid_latest"],
             },
+            "require_hbase": {"type": "boolean"},
             "district": {"type": "string"},
             "street": {"type": "string"},
             "grid_id": {"type": "string"},
@@ -305,12 +341,7 @@ class HBaseLookupTool(BaseAgentTool):
         "required": ["lookup_type"],
     }
 
-    def source_status(self) -> ToolSourceStatus:
-        if self._has_custom_ports():
-            return "ready"
-        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
-
-    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
         lookup_type = str(params.get("lookup_type") or "").strip()
         district = str(params.get("district") or "").strip() or None
         street = str(params.get("street") or "").strip() or None
@@ -373,6 +404,12 @@ class HBaseLookupTool(BaseAgentTool):
         )
 
         try:
+            if params.get("require_hbase"):
+                from app.agents.hive.mysql_ro import AgentPorts
+
+                target = ports._port("hbase") if hasattr(ports, "_port") else ports
+                if isinstance(target, AgentPorts) and not target.settings.hbase_enabled:
+                    raise DataSourceUnavailableError("HBase 未启用，未改用其他来源")
             if lookup_type == "grid_latest":
                 res = await ports.grid_get(grid_id or "")
             else:
@@ -420,8 +457,11 @@ class HBaseLookupTool(BaseAgentTool):
         rows = sanitize_rows(list(res.get("rows") or []))
         source = str(res.get("source") or "hbase_lookup")
         fallback_used = ("回退" in source) or ("mysql" in source.lower()) or ("fallback" in source.lower())
+        if params.get("require_hbase") and (fallback_used or ("hbase" not in source.lower() and res.get("mode") != "mock")):
+            return {"rows": [], "status": "unavailable", "source": source, "error": "未取得指定 HBase 数据"}
         return {
             "rows": rows,
+            "truncated": bool(res.get("truncated")),
             "row_count": len(rows),
             "lookup_type": lookup_type,
             "district": district,
@@ -444,7 +484,7 @@ class RealtimeStatsTool(BaseAgentTool):
         "properties": {
             "query": {
                 "type": "string",
-                "enum": ["overview", "timeseries", "alerts", "rules"],
+                "enum": list(get_args(RealtimeReadKind)),
             },
             "district": {"type": "string"},
             "street": {"type": "string"},
@@ -457,14 +497,9 @@ class RealtimeStatsTool(BaseAgentTool):
         "required": ["query"],
     }
 
-    def source_status(self) -> ToolSourceStatus:
-        if self._has_custom_ports():
-            return "ready"
-        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
-
-    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
         query = str(params.get("query") or "overview").strip()
-        if query not in ("overview", "timeseries", "alerts", "rules"):
+        if query not in get_args(RealtimeReadKind):
             return {
                 "rows": [],
                 "row_count": 0,
@@ -572,6 +607,7 @@ class RealtimeStatsTool(BaseAgentTool):
             "updated_at": updated_at,
             "stale": stale,
             "connected": connected,
+            "truncated": bool(res.get("truncated") or len(rows) > 500),
             "source": str(res.get("source") or "cpw_app.rt_grid_15min"),
             "mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time") or window_start,
@@ -587,12 +623,13 @@ class ForecastLookupTool(BaseAgentTool):
         "properties": {
             "query": {
                 "type": "string",
-                "enum": ["overview", "series", "heatmap", "grid", "alerts", "rules"],
+                "enum": list(get_args(ForecastReadKind)),
             },
             "date": {"type": "string"},
             "slot": {"type": "integer", "minimum": 1, "maximum": 96},
             "from_slot": {"type": "integer", "minimum": 1, "maximum": 96},
             "horizon": {"type": "integer", "minimum": 1, "maximum": 4},
+            "issued_before": {"type": "string", "format": "date-time"},
             "scope": {"type": "string", "enum": ["city", "district", "street", "grid"]},
             "id": {"type": "string"},
             "district": {"type": "string"},
@@ -601,11 +638,6 @@ class ForecastLookupTool(BaseAgentTool):
         },
         "required": ["query"],
     }
-
-    def source_status(self) -> ToolSourceStatus:
-        if self._has_custom_ports():
-            return "ready"
-        return "ready" if _probe_mysql_tcp(self._ports) else "unavailable"
 
     async def _fallback_historical_mean_via_select(
         self,
@@ -810,9 +842,9 @@ class ForecastLookupTool(BaseAgentTool):
             "source_note": FORECAST_MISSING_TABLE_NOTE,
         }
 
-    async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
         query = str(params.get("query") or "overview").strip()
-        if query not in ("overview", "series", "heatmap", "grid", "alerts", "rules"):
+        if query not in get_args(ForecastReadKind):
             return {
                 "rows": [],
                 "row_count": 0,
@@ -831,7 +863,7 @@ class ForecastLookupTool(BaseAgentTool):
             }
 
         filters: dict[str, Any] = {}
-        for key in ("date", "slot", "from_slot", "horizon", "scope", "id", "district", "street", "grid_id"):
+        for key in ("date", "slot", "from_slot", "horizon", "scope", "id", "district", "street", "grid_id", "issued_before"):
             val = params.get(key)
             if val is not None and val != "":
                 filters[key] = val
@@ -899,7 +931,7 @@ class ForecastLookupTool(BaseAgentTool):
                 "error": str(exc),
             }
         except Exception as exc:
-            if is_mysql_missing_table_error(exc):
+            if is_mysql_missing_table_error(exc) and query != "published":
                 try:
                     res = await self._fallback_historical_mean_via_select(
                         ports,
@@ -971,6 +1003,11 @@ class ForecastLookupTool(BaseAgentTool):
         rows = sanitize_rows(list(res.get("rows") or []))
         source = str(res.get("source") or "cpw_app.ads_forecast")
 
+        if query == "published":
+            # P4 also serves backtests. Only expose information known at prediction time to the risk analysis.
+            for row in rows:
+                for field in ("actual_kw", "error_kw"):
+                    row.pop(field, None)
         if query == "series" and filters.get("slot") is not None:
             rows = [r for r in rows if r.get("slot") == int(filters["slot"])]
         for row in rows:
@@ -1070,6 +1107,7 @@ class ForecastLookupTool(BaseAgentTool):
             "target_slots": target_slots,
             "model_name": model_name,
             "placeholder": placeholder,
+            "truncated": bool(res.get("truncated") or len(rows) > 500),
             "baseline_note": baseline_note,
             "warnings": warnings,
             "overload_threshold": overload_ratio,

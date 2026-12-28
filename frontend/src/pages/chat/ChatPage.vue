@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { format, type Card, type ChatLink, type Overview } from '@/api/models';
 import { useAsyncResource } from '@/composables/useAsyncResource';
 import { useDismissible } from '@/composables/useDismissible';
-import { useChatThreadStore, type TurnNode } from '@/stores/chatThread';
+import { projectOutput, selectedOutput, useChatThreadStore, type TurnNode } from '@/stores/chatThread';
 import { destination, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
 import StateView from '@/components/ui/StateView.vue';
@@ -18,6 +18,8 @@ import ResultWorkbench, {
   type WorkbenchTurn,
 } from './components/ResultWorkbench.vue';
 import StageProgress from './components/StageProgress.vue';
+import ModeToggle from './components/ModeToggle.vue';
+import OutputSummary from './components/OutputSummary.vue';
 import { playbooks, questions } from './questions';
 
 type PopoverKind = 'sessions' | 'overview' | 'prompts' | null;
@@ -73,7 +75,37 @@ watch(
 
 const sessionTurns = computed(() => chatThread.sessionTurns);
 const focusedTurn = computed(() => chatThread.activeTurn);
-const visualTurn = computed(() => chatThread.activeVisualTurn);
+const legacy = computed(() => route.query.ui === 'legacy');
+const currentOutput = computed(() => selectedOutput(focusedTurn.value, legacy.value));
+function primaryView(turn: TurnNode) {
+  return projectOutput(turn, selectedOutput(turn, true));
+}
+const results = computed(() => chatThread.pending?.outputs ?? focusedTurn.value?.result.outputs ?? []);
+const shownOutput = computed(() => {
+  if (!chatThread.pending) return currentOutput.value;
+  return results.value.find(o => o.output_id === chatThread.pending?.selectedOutputId) ?? results.value[0];
+});
+const visualTurn = computed(() => {
+  if (legacy.value) return chatThread.activeVisualTurn ? primaryView(chatThread.activeVisualTurn) : null;
+  const output = shownOutput.value;
+  const p = chatThread.pending;
+  if (p && output) {
+    const {status, ...data} = output;
+    return {id: 'stream', favorite: false, question: p.question, date: output.link?.date ?? chatThread.date, mode: p.mode,
+      result: {...data, outputs: [output], mode: p.mode, primary_output_id: output.output_id}};
+  }
+  if (focusedTurn.value && output) return projectOutput(focusedTurn.value, output);
+  const previous = chatThread.activeVisualTurn;
+  return previous ? projectOutput(previous) : null;
+});
+function chooseOutput(id: string) {
+  chatThread.selectOutput(chatThread.activeId, id);
+  mapOverride.value = null;
+}
+function followSelected() {
+  mobileTab.value = 'timeline';
+  nextTick(() => editor.value?.focus());
+}
 const isFallbackVisual = computed(() => chatThread.isFallbackVisual);
 const sessions = computed(() => chatThread.sessions);
 
@@ -97,7 +129,7 @@ const selectedDate = computed({
 
 const pendingPartial = computed<PendingPartialVisual | null>(() => {
   const p = chatThread.pending;
-  if (!p?.partial) return null;
+  if (!p?.partial || p.outputs.length) return null;
   if (!p.partial.table && !p.partial.chart_spec) return null;
   return {
     table: p.partial.table ?? null,
@@ -107,19 +139,13 @@ const pendingPartial = computed<PendingPartialVisual | null>(() => {
   };
 });
 
-const hasPendingPartialVisual = computed(() => Boolean(pendingPartial.value));
-
-const latestTurn = computed<TurnNode | null>(() =>
-  sessionTurns.value.length ? sessionTurns.value[sessionTurns.value.length - 1] : null,
-);
+const hasPendingPartialVisual = computed(() => Boolean(pendingPartial.value || chatThread.pending?.outputs.length));
 
 // Display at most 2 concise follow-up suggestions above the composer without ellipsis truncation.
 const followUpSuggestions = computed<string[]>(() => {
-  const fromFocused = focusedTurn.value?.result.follow_up_questions;
-  if (fromFocused?.length) return fromFocused.slice(0, 2);
-  const fromLatest = latestTurn.value?.result.follow_up_questions;
-  if (fromLatest?.length) return fromLatest.slice(0, 2);
-  return [];
+  const questions = currentOutput.value
+    ? currentOutput.value.follow_up_questions : focusedTurn.value?.result.follow_up_questions;
+  return questions?.slice(0, 2) ?? [];
 });
 
 const favoriteItems = computed<TurnNode[]>(() => {
@@ -130,7 +156,7 @@ const favoriteItems = computed<TurnNode[]>(() => {
 });
 
 watch(
-  [() => chatThread.activeId, () => visualTurn.value?.id],
+  [() => chatThread.activeId, () => visualTurn.value?.id, () => shownOutput.value?.output_id],
   () => {
     mapOverride.value = null;
   },
@@ -318,7 +344,7 @@ async function askQuestion(text: string) {
   closeOverlays();
   draft.value = '';
   scrollTimelineToBottom();
-  const res = await chatThread.ask(q);
+  const res = await chatThread.ask(q, undefined, legacy.value);
   if (!disposed && !res && chatThread.error) {
     draft.value = q;
   }
@@ -343,7 +369,7 @@ async function retryFailed() {
 function onUpdateView(patch: Partial<ChartViewConfig>) {
   const target = visualTurn.value;
   if (!target) return;
-  chatThread.updateTurnView(target.id, patch);
+  chatThread.updateTurnView(target.id, patch, legacy.value);
 }
 
 function onToggleFavorite(turnId: string) {
@@ -407,7 +433,8 @@ watch(
       shouldReplace = true;
     }
     if (shouldReplace) {
-      void router.replace({ path: '/chat' });
+      const {q, date, ...rest} = route.query;
+      void router.replace({ path: '/chat', query: rest });
     }
   },
   { immediate: true },
@@ -419,6 +446,7 @@ watch(
     id="main-content"
     tabindex="-1"
     class="chat-workspace"
+    :class="{ 'p2-current': !legacy }"
     aria-label="智能问数工作台"
   >
     <!-- 42px Translucent Apple Sub-header -->
@@ -636,6 +664,19 @@ watch(
             v-if="!sessionTurns.length && !chatThread.pending && !chatThread.pause"
             class="timeline-empty"
           >
+            <div v-if="!legacy" class="day-guide">
+              <h2>从一条街道的负荷看起</h2>
+              <p>9 月 7 日，杨浦区长海路街道 · 96 时段示意</p>
+              <div class="day-slots" aria-label="全天 96 个时段，17 至 20 点为故障窗口">
+                <i v-for="n in 96" :key="n" :class="{ fault: n >= 69 && n <= 80 }" />
+              </div>
+              <div class="day-hours"><span>00:00</span><span>12:00</span><span>17–20 时故障窗口</span><span>24:00</span></div>
+              <button type="button" class="start-curve" @click="askQuestion('看长海路街道 9 月 7 日全天负荷')">
+                <Icon name="realtime" :size="16" /> 查询全天负荷曲线
+              </button>
+              <p>再问最新负荷比前五天同期怎样，下一时段有没有过载风险。</p>
+            </div>
+            <template v-else>
             <div class="empty-brand">
               <Icon name="chat" :size="16" />
               <span>沪电助手</span>
@@ -644,24 +685,27 @@ watch(
             <p class="empty-hint">
               支持按区、街道、网格与 15 分钟时段连续追问；也可从左下角 + 菜单或右侧示例开始分析。
             </p>
+            </template>
           </div>
 
           <div v-else class="timeline-feed">
             <AgentTimelineTurn
               v-for="(turn, idx) in sessionTurns"
               :key="turn.id"
-              :turn="turn"
+              :turn="legacy ? primaryView(turn) : turn"
               :is-active="turn.id === chatThread.activeId"
               :is-latest="idx === sessionTurns.length - 1 && !chatThread.pending"
               :disabled="!!chatThread.pending"
               @select="onSelectTurn"
               @toggle-favorite="onToggleFavorite"
+              @pick="(id, key) => { onSelectTurn(id); chooseOutput(key) }"
             />
           </div>
 
           <StageProgress
             v-if="chatThread.pending"
             :steps="chatThread.pending.steps"
+            :plan="chatThread.pending.plan"
             :live="true"
             :has-partial="hasPendingPartialVisual"
             :question="chatThread.pending.question"
@@ -677,6 +721,7 @@ watch(
             @cancel="chatThread.cancelPause()"
           />
 
+          <p v-if="chatThread.stopped" class="timeline-notice" role="status">已停止本次查询，可继续提问。</p>
           <div v-if="chatThread.error" class="timeline-notice" role="alert">
             <span>{{ chatThread.error }}</span>
             <button v-if="chatThread.failedQuestion" type="button" @click="retryFailed">
@@ -687,6 +732,14 @@ watch(
 
         <!-- Floating Bottom Composer Dock -->
         <div class="composer-dock">
+          <div v-if="!legacy && currentOutput && !chatThread.pending && !chatThread.pause" class="reply-target">
+            <span>追问 · {{ currentOutput.title }}</span>
+            <button type="button" @click="chatThread.activeId = ''; chatThread.persist()">取消引用</button>
+          </div>
+          <button v-if="focusedTurn?.mode === 'strict' && focusedTurn.result.status === 'boundary'"
+            type="button" class="reask-auto" :disabled="!!chatThread.pending" @click="chatThread.reaskInExplore()">
+            用自动模式重问
+          </button>
           <div
             v-if="followUpSuggestions.length && !chatThread.pending && !chatThread.pause"
             class="follow-strip"
@@ -788,6 +841,8 @@ watch(
                 </Transition>
               </div>
 
+              <ModeToggle v-if="!legacy" :mode="chatThread.pause?.mode ?? chatThread.pending?.mode ?? chatThread.mode" :disabled="!!chatThread.pending || !!chatThread.pause"
+                @change="mode => chatThread.setMode(mode)" />
               <span class="composer-hint">Enter 发送</span>
 
               <button
@@ -809,7 +864,12 @@ watch(
 
       <!-- Right Column: Visualization & Evidence Workbench -->
       <section class="workbench-pane" aria-label="可视化与证据结果区">
+        <OutputSummary v-if="!legacy && shownOutput" :outputs="results" :selected="shownOutput"
+          :mode="chatThread.pending?.mode ?? focusedTurn?.mode" :busy="!!chatThread.pending"
+          :overview="chatThread.pending ? '' : focusedTurn?.result.answer"
+          @select="chooseOutput" @follow="followSelected" />
         <ResultWorkbench
+          :key="legacy ? 'legacy' : shownOutput?.output_id"
           :visual-turn="visualTurn"
           :focused-turn="focusedTurn"
           :is-fallback-visual="isFallbackVisual"
@@ -819,7 +879,7 @@ watch(
           :overview-pending="overviewPending"
           :overview-error="overviewError"
           :date="turnDate"
-          :mode="chatThread.mode"
+          :mode="chatThread.pending?.mode ?? visualTurn?.mode ?? chatThread.mode"
           :is-favorite="Boolean(visualTurn?.favorite)"
           :map-override="mapOverride"
           :mock-enabled="store.mockEnabled"

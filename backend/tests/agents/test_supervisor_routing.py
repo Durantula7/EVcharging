@@ -474,7 +474,7 @@ class SupervisorRoutingTests(unittest.TestCase):
         )
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
 
-        # 1. Automatic open_sql EVEN IN default mode="strict" (no manual strict/explore toggle needed!)
+        # Automatic mode allows validated model SQL for unsupported groups.
         sup_open = AsyncMock(
             return_value={
                 "route": "open_sql",
@@ -510,7 +510,7 @@ class SupervisorRoutingTests(unittest.TestCase):
                 orc.handle_turn(
                     ChatTurnRequest(
                         session_id="ds-open",
-                        mode="strict",  # Default mode: Route-2 auto-routes open_sql without manual toggle!
+                        mode="auto",
                         context={"date": "2026-09-07", "district": "浦东新区", "street": "张江镇"},
                         message="哪个建成年份总功率最大？",
                     )
@@ -663,6 +663,13 @@ class SupervisorRoutingTests(unittest.TestCase):
         ]
 
         class _FakeStore:
+            def get_turn(self, session_id: str, turn_id: str):
+                for i, entry in enumerate(fake_persisted_turns):
+                    if entry["session_id"] == session_id and entry["turn_id"] == turn_id:
+                        if i:
+                            entry["result"]["parent_turn_id"] = fake_persisted_turns[i - 1]["turn_id"]
+                        return entry
+
             def get_recent_turns(self, session_id: str, limit: int = 6) -> list[dict[str, Any]]:
                 return fake_persisted_turns if session_id == "sess-restart" else []
 

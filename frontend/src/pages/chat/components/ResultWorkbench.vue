@@ -95,7 +95,7 @@ const props = withDefaults(
     overviewPending: false,
     overviewError: '',
     date: '2026-09-07',
-    mode: 'strict',
+    mode: 'auto',
     isFavorite: undefined,
     mapOverride: null,
     mockEnabled: false,
@@ -117,7 +117,12 @@ const configBtnRef = ref<HTMLButtonElement>();
 const exportAnchorRef = ref<HTMLElement>();
 const exportBtnRef = ref<HTMLButtonElement>();
 
-const activeTab = ref<EvidenceTab>('map');
+const initialTab = (): EvidenceTab => {
+  const output = props.visualTurn?.result.outputs?.[0];
+  if (!output) return 'map';
+  return output.status === 'ok' ? 'table' : 'evidence';
+};
+const activeTab = ref<EvidenceTab>(initialTab());
 const configOpen = ref(false);
 const exportMenuOpen = ref(false);
 const partialLocalView = ref<ChartViewConfig | undefined>(undefined);
@@ -153,10 +158,10 @@ watch(
 );
 
 watch(
-  () => props.visualTurn?.id,
+  [() => props.visualTurn?.id, () => props.visualTurn?.result.outputs?.[0]?.output_id],
   () => {
     closePopovers();
-    activeTab.value = 'map';
+    activeTab.value = initialTab();
   },
 );
 
@@ -181,7 +186,7 @@ const activeResult = computed<ChatTurnData | null>(() => {
       link: null,
       sources: [],
       trace: [],
-      mode: (props.mode === 'explore' ? 'explore' : 'strict') as ChatMode,
+      mode: props.mode === 'strict' ? 'strict' : 'auto',
       table: props.pendingPartial.table ?? null,
       chart_spec: props.pendingPartial.chart_spec ?? null,
     };
@@ -513,7 +518,7 @@ function onJumpDashboard() {
     <div v-else class="studio-shell wb-enter">
       <div class="studio-scroll">
         <!-- 1. Hero Full-Width Chart Floating Card -->
-        <section class="studio-card apple-card" aria-label="主图表工作室">
+        <section v-if="hasVisualData || !activeResult?.outputs?.length" class="studio-card apple-card" aria-label="主图表工作室">
           <header class="studio-header">
             <div class="header-title-wrap">
               <h3 class="studio-title">
@@ -533,7 +538,7 @@ function onJumpDashboard() {
                   :class="isUncertified ? 'badge-amber' : 'badge-teal'"
                 >
                   <span class="badge-dot" aria-hidden="true" />
-                  {{ isUncertified ? 'AI 生成 SQL' : '认证口径' }}
+                  {{ isUncertified ? 'AI 生成 SQL' : activeResult?.semantic?.certified ? '认证口径' : '查询记录' }}
                 </span>
                 <span
                   v-if="baselineFallbackNote && !hasPendingVisual"
@@ -781,6 +786,8 @@ function onJumpDashboard() {
           <p v-else class="conclusion-text">
             {{ conclusionText || '已完成取数，可查看下方数据明细与 SQL 口径。' }}
           </p>
+          <p v-for="note of activeResult?.outputs?.[0]?.limitations" :key="note" class="result-note"
+            :class="{neutral: note.includes('模板')}">{{ note }}</p>
 
           <p v-if="showBaselineNoteDetail" class="baseline-note-bar" role="note">
             <Icon name="alert" :size="13" />
@@ -812,6 +819,9 @@ function onJumpDashboard() {
 </template>
 
 <style scoped>
+.result-note { margin: 6px 0 0; color: #90551e; font-size: 13px; line-height: 1.6; }
+.result-note.neutral { color: var(--ink-sub); font-size: 12px; }
+.conclusion-block { order: -1; }
 .result-workbench {
   height: 100%;
   min-height: 0;
@@ -1296,14 +1306,16 @@ function onJumpDashboard() {
 /* Responsive adjustments */
 @media (max-width: 720px) {
   .kpi-highlight-strip {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
+    gap: 4px;
   }
   .kpi-highlight-item {
-    padding: 0 0 10px;
-    border-left: none;
-    border-bottom: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
+    padding: 0 4px;
+    overflow-wrap: anywhere;
   }
+  .kpi-hl-value strong { font-size: clamp(14px, 3.7vw, 17px); }
+  .kpi-hl-sub { font-size: 11px; }
+  .kpi-hl-label { font-size: 11px; }
+  .conclusion-block { padding: 14px; }
   .kpi-highlight-item:last-child {
     padding-bottom: 0;
     border-bottom: none;

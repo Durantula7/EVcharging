@@ -264,7 +264,7 @@ class AgentSettingsTests(unittest.TestCase):
         self.assertEqual(cfg.llm_model, "deepseek-chat")
         self.assertEqual(cfg.chat_turn_timeout_sec, 60)
         self.assertEqual(cfg.chat_max_concurrency, 4)
-        self.assertEqual(cfg.chat_default_mode, "strict")
+        self.assertEqual(cfg.chat_default_mode, "auto")
         self.assertEqual(cfg.nl2sql_max_rows, 500)
         self.assertAlmostEqual(cfg.forecast_overload_ratio, 0.9)
         self.assertAlmostEqual(cfg.forecast_queue_ratio, 0.8)
@@ -531,7 +531,7 @@ class AgentPortsAndProbeTests(unittest.TestCase):
 class ChatSchemaExtensionTests(unittest.TestCase):
     def test_backward_compatibility_and_highlight_from_alias(self) -> None:
         req = ChatTurnRequest(session_id="s1", message="test")
-        self.assertEqual(req.mode, "strict")
+        self.assertEqual(req.mode, "auto")
         self.assertIsNone(req.parent_turn_id)
         self.assertIsNone(req.resume)
 
