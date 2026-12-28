@@ -11,6 +11,7 @@ import {
   type StageStep,
 } from '@/api/models';
 import { fixture } from './index';
+import { p2Preview } from './p2Preview';
 
 export type MockStreamOptions = {
   onEvent?: (ev: ChatStreamEvent) => void;
@@ -2016,6 +2017,7 @@ export async function streamMockChatTurn(
     contextObj.date && /^2026-09-0[1-7]$/.test(contextObj.date) ? contextObj.date : '2026-09-07';
   const date = extractDateFromText(question, baseDate);
   const generatedTurnId = createId('mock');
+  const preview = p2Preview(req, date, generatedTurnId);
 
   let meta: ApiMeta;
   let data: ChatTurnData;
@@ -2027,10 +2029,15 @@ export async function streamMockChatTurn(
 
   // Check dedicated rich scenarios before fixture() so cached slot context in questions.ts
   // never intercepts full-day grid curve or street ranking queries.
-  const preGridCurve = !req.resume ? await buildGridCurveFallback(req, date, generatedTurnId) : null;
-  const preStreetRank = !req.resume && !preGridCurve ? await buildStreetRankingFallback(req, date, generatedTurnId) : null;
+  const preGridCurve = !preview && !req.resume ? await buildGridCurveFallback(req, date, generatedTurnId) : null;
+  const preStreetRank = !preview && !req.resume && !preGridCurve ? await buildStreetRankingFallback(req, date, generatedTurnId) : null;
 
-  if (preGridCurve) {
+  if (preview) {
+    data = preview;
+    meta = {request_id: 'mock-' + generatedTurnId, source: 'mock.ui', mode: 'mock',
+      status: preview.outputs?.some(o => o.status !== 'ok') ? 'partial' : 'ok',
+      data_time: date, generated_at: new Date().toISOString(), stale: false, placeholder: false};
+  } else if (preGridCurve) {
     meta = preGridCurve.meta;
     data = preGridCurve.data;
   } else if (preStreetRank) {
@@ -2072,7 +2079,14 @@ export async function streamMockChatTurn(
   }
 
   const turnId = data.turn_id || generatedTurnId;
-  const enriched = upgradeMockTurnData(data, req, date, turnId);
+  const enriched = preview ?? upgradeMockTurnData(data, req, date, turnId);
+  enriched.mode = req.mode === 'strict' ? 'strict' : 'auto';
+  enriched.parent_output_id = req.parent_output_id;
+  if (enriched.mode === 'strict' && enriched.semantic?.certified === false && enriched.sql) {
+    Object.assign(enriched, {status: 'boundary', answer: '严格模式未覆盖该分组，可用自动模式重问。',
+      sql: null, chart: null, chart_type: 'none', table: null, chart_spec: null, semantic: null,
+      link: null, checks: [], sources: [], steps: [], plan: [], trace: [], highlights: []});
+  }
   const steps = enriched.steps ?? [];
 
   onEvent({
@@ -2081,9 +2095,27 @@ export async function streamMockChatTurn(
     session_id: req.session_id,
     turn_id: turnId,
     parent_turn_id: req.parent_turn_id ?? null,
-    mode: 'mock',
+    parent_output_id: req.parent_output_id,
+    mode: enriched.mode,
   });
 
+  if (preview) {
+    onEvent({type: 'plan', plan: (preview.plan ?? []).map(t => ({...t, status: 'pending'}))});
+    for (const step of steps) onEvent({type: 'step', ...step, status: 'running'});
+    for (const step of steps) {
+      await delayWithSignal(stepDelayMs, signal);
+      onEvent({type: 'step', ...step});
+      const output = preview.outputs?.find(o => o.output_id === step.task_id);
+      if (output) onEvent({type: 'partial', output});
+    }
+    await delayWithSignal(stepDelayMs, signal);
+    onEvent({type: 'final', meta, data: preview});
+    return preview;
+  }
+
+  if (enriched.plan) onEvent({ type: 'plan', plan: enriched.plan });
+  for (const trace of enriched.trace) onEvent({ type: 'trace', trace });
+  for (const output of enriched.outputs ?? []) onEvent({ type: 'partial', output });
   const emitSteps = steps.slice(0, 4);
   for (const step of emitSteps) {
     await delayWithSignal(stepDelayMs, signal);

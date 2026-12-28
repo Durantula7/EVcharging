@@ -11,6 +11,9 @@ import type {
   ChartEncoding,
   ChartMark,
   ChatMode,
+  ChatOutput,
+  ChatPlanStep,
+  ChatTraceStep,
   ChatResume,
   ChatTurnData,
   ChatTurnRequest,
@@ -23,6 +26,9 @@ import type {
 import { useDashboardStore } from './dashboard';
 
 export type TurnViewPatch = {
+  dismissed?: boolean;
+  selectedOutputId?: string;
+  outputs?: Record<string, TurnViewPatch>;
   mark?: ChartMark;
   encoding?: Partial<ChartEncoding>;
   sort?: 'asc' | 'desc' | 'none';
@@ -41,6 +47,7 @@ export type TurnNode = {
   favorite: boolean;
   time: string;
   view?: TurnViewPatch;
+  request?: ChatTurnRequest;
 };
 
 export type ChatTurn = TurnNode;
@@ -59,15 +66,23 @@ export type PendingTurn = {
   parentId: string | null;
   steps: StageStep[];
   partial?: Partial<ChatTurnData>;
+  mode: ChatMode;
+  plan: ChatPlanStep[];
+  trace: ChatTraceStep[];
+  outputs: ChatOutput[];
+  selectedOutputId?: string;
   startedAt?: number;
 };
 
 export type PauseState = {
   turnId: string;
+  mode?: ChatMode;
+  question?: string;
   clarify: ClarifyPayload;
 };
 
 type PauseContext = {
+  request?: ChatTurnRequest;
   question: string;
   parentId: string | null;
   date: string;
@@ -111,6 +126,8 @@ type ChatThreadState = {
   pause: PauseState | null;
   error: string;
   failedQuestion: string;
+  failedRequest?: ChatTurnRequest;
+  stopped?: boolean;
   preview: ChatTurnData | null;
   previewBusy: boolean;
   storageWarning: string;
@@ -209,8 +226,33 @@ function resolveActiveVisualTurn(state: ChatThreadState): TurnNode | null {
   return null;
 }
 
+function sameStep(a: StageStep, b: StageStep) {
+  return a.stage === b.stage && a.task_id === b.task_id && (a.attempt ?? 1) === (b.attempt ?? 1);
+}
+
+export function selectedOutput(node?: TurnNode | null, primaryOnly = false): ChatOutput | undefined {
+  const outputs = node?.result.outputs;
+  return (primaryOnly ? undefined : outputs?.find(o => o.output_id === node?.view?.selectedOutputId))
+    ?? outputs?.find(o => o.output_id === node?.result.primary_output_id) ?? outputs?.[0];
+}
+
+export function projectOutput(node: TurnNode, output = selectedOutput(node)): TurnNode {
+  if (!output) return node;
+  const {status: _status, ...display} = output;
+  const taskIds = new Set(output.evidence?.map(e => e.task_id));
+  for (const task of node.result.plan ?? []) {
+    if (task.output_id === output.output_id && task.task_id) taskIds.add(task.task_id);
+  }
+  const relevant = (item: {task_id?: string | null; output_id?: string | null}) =>
+    !item.task_id || taskIds.has(item.task_id) || item.output_id === output.output_id;
+  return {...node, date: output.link?.date ?? node.date, view: node.view?.outputs?.[output.output_id],
+    result: {...node.result, ...display, steps: node.result.steps?.filter(relevant),
+      plan: node.result.plan?.filter(relevant), outputs: [output], primary_output_id: output.output_id}};
+}
+
 function cloneStep(step: StageStep): StageStep {
   return {
+    task_id: step.task_id, role: step.role, attempt: step.attempt,
     stage: step.stage,
     status: step.status,
     ...(step.elapsed_ms !== undefined ? { elapsed_ms: step.elapsed_ms } : {}),
@@ -241,6 +283,8 @@ function formatIsoTime(iso?: string): string {
 function sanitizeViewForPatch(view?: TurnViewPatch): PersistedTurnView {
   if (!view) return {};
   const out: PersistedTurnView = {};
+  if (view.selectedOutputId) out.selectedOutputId = view.selectedOutputId;
+  if (view.outputs) out.outputs = view.outputs;
   if (view.mark !== undefined) out.mark = view.mark;
   if (view.sort !== undefined) out.sort = view.sort;
   if (view.topN !== undefined) out.topN = view.topN;
@@ -312,7 +356,7 @@ function loadStateFromStorage(): ChatThreadState {
   let order: string[] = [];
   let session = fallbackSession;
   let activeId = '';
-  const mode: ChatMode = 'explore';
+  let mode: ChatMode = 'auto';
   let date = fallbackDate;
 
   try {
@@ -323,6 +367,7 @@ function loadStateFromStorage(): ChatThreadState {
         const cleaned = retainNodes(parsed.nodes, Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.nodes));
         nodes = cleaned.nodes;
         order = cleaned.order;
+        mode = parsed.mode === 'strict' ? 'strict' : 'auto';
         session = parsed.session || fallbackSession;
         activeId = parsed.activeId && nodes[parsed.activeId] ? parsed.activeId : '';
         date = parsed.date || fallbackDate;
@@ -401,7 +446,7 @@ function loadStateFromStorage(): ChatThreadState {
 
 // Track active request controllers & pause metadata outside Pinia serialized state.
 let activeController: AbortController | null = null;
-let userAborted = false;
+
 let pauseContext: PauseContext | null = null;
 let previewSeq = 0;
 let switchSeq = 0;
@@ -606,7 +651,14 @@ export const useChatThreadStore = defineStore('chatThread', {
             activeId: this.activeId,
             mode: this.mode,
             date: this.date,
-          } satisfies PersistedV2),
+          } satisfies PersistedV2, (key, value) => {
+            // Server-owned records can include hundreds of grid observations.
+            // Follow-ups send references only, so never duplicate raw evidence in localStorage.
+            if (key === 'snapshot' && value) return {
+              question: value.question, context: value.context, model_usage: value.model_usage,
+            };
+            return value;
+          }),
         );
         this.storageWarning = '';
       } catch {
@@ -664,7 +716,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       for (const rec of sortedTurns) {
         if (!rec?.turn_id || !rec.result) continue;
         const steps = Array.isArray(rec.result.steps) ? rec.result.steps.map(cloneStep) : [];
-        const parentId = rec.result.parent_turn_id ?? prevId;
+        const parentId = rec.result.parent_turn_id === undefined ? prevId : rec.result.parent_turn_id;
         const cleanView =
           rec.view && typeof rec.view === 'object' && Object.keys(rec.view).length > 0
             ? { ...rec.view }
@@ -682,7 +734,7 @@ export const useChatThreadStore = defineStore('chatThread', {
             steps,
           },
           date: rec.date || this.date,
-          mode: rec.result.mode === 'strict' ? 'strict' : 'explore',
+          mode: rec.result.mode === 'strict' ? 'strict' : 'auto',
           favorite: Boolean(rec.favorite),
           time: formatIsoTime(rec.created_at) || formatIsoTime(rec.updated_at),
           ...(cleanView ? { view: cleanView } : {}),
@@ -711,6 +763,16 @@ export const useChatThreadStore = defineStore('chatThread', {
 
       if (options?.activate && lastNode) {
         this.session = sessionId;
+        if (lastNode.result.status === 'clarify' && lastNode.result.clarify && !lastNode.view?.dismissed) {
+          const result = lastNode.result;
+          this.pause = {turnId: lastNode.id, clarify: lastNode.result.clarify, mode: lastNode.mode, question: lastNode.question};
+          pauseContext = {
+            question: lastNode.question, mode: lastNode.mode, parentId: lastNode.parentId, date: lastNode.date,
+            request: {session_id: sessionId, message: lastNode.question, mode: lastNode.mode,
+              context: result.snapshot?.context ?? {date: lastNode.date},
+              parent_turn_id: lastNode.parentId, parent_output_id: result.parent_output_id},
+          };
+        }
         if (!this.activeId || !this.nodes[this.activeId] || this.nodes[this.activeId].session !== sessionId) {
           this.activeId = lastNode.id;
         }
@@ -774,22 +836,32 @@ export const useChatThreadStore = defineStore('chatThread', {
     },
 
     setMode(mode: ChatMode) {
-      this.mode = mode;
+      this.mode = mode === 'strict' ? 'strict' : 'auto';
       this.persist();
     },
 
     buildRequestContext(parentId: string | null) {
       const dashboard = useDashboardStore();
-      const parentLink = parentId ? this.nodes[parentId]?.result.link : null;
+      // A map hit is presentation state, never a filter for a follow-up.
+      if (parentId) return { date: this.date };
       return {
-        page: parentLink?.page || dashboard.lastPage,
+        page: dashboard.lastPage,
         date: this.date,
-        slot: parentLink?.slot ?? dashboard.slot,
-        district: parentLink ? parentLink.focus : dashboard.focusDistrict || undefined,
-        street: parentLink ? parentLink.street : dashboard.focusStreet || undefined,
-        grid_id: parentLink ? parentLink.grid_id : dashboard.selectedGridId || undefined,
-        metric: parentLink?.metric || dashboard.metric,
+        slot: dashboard.slot,
+        district: dashboard.focusDistrict || undefined,
+        street: dashboard.focusStreet || undefined,
+        grid_id: dashboard.selectedGridId || undefined,
+        metric: dashboard.metric,
       };
+    },
+
+    selectOutput(id: string, key: string) {
+      if (this.pending) {
+        if (this.pending.outputs.some(o => o.output_id === key)) this.pending.selectedOutputId = key;
+        return;
+      }
+      if (!this.nodes[id]?.result.outputs?.some(o => o.output_id === key)) return;
+      this.setView(id, {selectedOutputId: key});
     },
 
     async executeTurn(
@@ -801,7 +873,8 @@ export const useChatThreadStore = defineStore('chatThread', {
     ): Promise<ChatTurnData | null> {
       const controller = new AbortController();
       activeController = controller;
-      userAborted = false;
+      this.stopped = false;
+      this.failedRequest = undefined;
 
       let startTurnId = '';
       this.error = '';
@@ -809,7 +882,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.pending = {
         question: displayQuestion,
         parentId: effectiveParentId,
-        steps: [],
+        steps: [], mode: requestedMode, plan: [], trace: [], outputs: [],
         startedAt: Date.now(),
       };
 
@@ -817,13 +890,22 @@ export const useChatThreadStore = defineStore('chatThread', {
         const result = await streamChatTurn(req, {
           signal: controller.signal,
           onEvent: (ev) => {
-            if (!this.pending) return;
+            if (!this.pending || activeController !== controller || controller.signal.aborted) return;
             if (ev.type === 'start') {
               startTurnId = ev.turn_id;
+              if (ev.mode !== 'mock') this.pending.mode = ev.mode;
+              return;
+            }
+            if (ev.type === 'plan') this.pending.plan = ev.plan;
+            if (ev.type === 'trace' && (ev.step || ev.trace)) this.pending.trace.push((ev.step ?? ev.trace)!);
+            if (ev.type === 'partial' && ev.output) {
+              const index = this.pending.outputs.findIndex(o => o.output_id === ev.output?.output_id);
+              if (index < 0) this.pending.outputs.push(ev.output);
+              else this.pending.outputs[index] = ev.output;
               return;
             }
             if (ev.type === 'step') {
-              const idx = this.pending.steps.findIndex((s) => s.stage === ev.stage);
+              const idx = this.pending.steps.findIndex((s) => sameStep(s, ev));
               const prev = idx >= 0 ? this.pending.steps[idx] : undefined;
               const mergedTags = ev.tags?.length
                 ? [...ev.tags]
@@ -831,6 +913,7 @@ export const useChatThreadStore = defineStore('chatThread', {
                   ? [...prev.tags]
                   : undefined;
               const stepObj: StageStep = {
+                task_id: ev.task_id, role: ev.role, attempt: ev.attempt,
                 stage: ev.stage,
                 status: ev.status,
                 elapsed_ms: ev.elapsed_ms ?? prev?.elapsed_ms,
@@ -856,18 +939,23 @@ export const useChatThreadStore = defineStore('chatThread', {
           },
         });
 
+        if (activeController !== controller || controller.signal.aborted) return null;
         const resolvedId = result.turn_id || startTurnId || newId();
 
         if (result.status === 'clarify' && result.clarify) {
+          const original = result.snapshot?.question || displayQuestion;
+          const mode = result.mode === 'strict' ? 'strict' : this.pending?.mode ?? requestedMode;
           this.pause = {
             turnId: resolvedId,
             clarify: result.clarify,
+            mode, question: original,
           };
           pauseContext = {
-            question: displayQuestion,
+            request: req,
+            question: original,
             parentId: effectiveParentId,
             date: requestedDate,
-            mode: requestedMode,
+            mode,
           };
           return result;
         }
@@ -875,7 +963,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         const liveSteps = this.pending?.steps ?? [];
         const mergedSteps: StageStep[] = result.steps?.length
           ? result.steps.map((step) => {
-              const live = liveSteps.find((s) => s.stage === step.stage);
+              const live = liveSteps.find((s) => sameStep(s, step));
               const title = step.title || live?.title;
               const tags = step.tags?.length
                 ? [...step.tags]
@@ -893,18 +981,24 @@ export const useChatThreadStore = defineStore('chatThread', {
           ...result,
           turn_id: resolvedId,
           session_id: result.session_id || this.session,
-          parent_turn_id: result.parent_turn_id ?? effectiveParentId,
+          parent_turn_id: result.parent_turn_id === undefined ? effectiveParentId : result.parent_turn_id,
+          parent_output_id: result.parent_output_id === undefined ? req.parent_output_id : result.parent_output_id,
+          mode: result.mode ?? requestedMode,
+          plan: result.plan ?? this.pending?.plan,
+          trace: result.trace?.length ? result.trace : this.pending?.trace ?? [],
           steps: mergedSteps,
         };
 
         this.nodes[resolvedId] = {
           id: resolvedId,
           session: this.session,
-          parentId: effectiveParentId,
+          parentId: finalResult.parent_turn_id ?? null,
           question: displayQuestion,
           result: finalResult,
-          date: requestedDate,
-          mode: requestedMode,
+          request: req,
+          date: finalResult.link?.date ?? requestedDate,
+          mode: finalResult.mode === 'strict' ? 'strict' : 'auto',
+          view: {selectedOutputId: this.pending?.selectedOutputId ?? finalResult.primary_output_id ?? undefined},
           favorite: false,
           time: formatNowTime(),
         };
@@ -939,7 +1033,8 @@ export const useChatThreadStore = defineStore('chatThread', {
         this.persist();
         return finalResult;
       } catch (err) {
-        if (!userAborted) {
+        if (activeController === controller && !controller.signal.aborted) {
+          this.failedRequest = req;
           this.error = (err as Error).message || '请求失败';
           this.failedQuestion = req.message;
         }
@@ -947,16 +1042,17 @@ export const useChatThreadStore = defineStore('chatThread', {
       } finally {
         if (activeController === controller) {
           activeController = null;
+          this.pending = null;
         }
-        this.pending = null;
       }
     },
 
-    async ask(text: string, parentId?: string | null): Promise<ChatTurnData | null> {
+    async ask(text: string, parentId?: string | null, primaryOnly = false): Promise<ChatTurnData | null> {
       const q = text.trim();
       if (!q || this.pending || this.pause) return null;
 
-      const effectiveParentId = parentId !== undefined ? parentId : this.activeId || null;
+      const effectiveParentId = /^(新话题|重新开始|另一个问题)/.test(q)
+        ? null : parentId !== undefined ? parentId : this.activeId || null;
       const requestedDate = this.date;
       const requestedMode = this.mode;
       const context = this.buildRequestContext(effectiveParentId);
@@ -966,6 +1062,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         message: q,
         context,
         parent_turn_id: effectiveParentId,
+        parent_output_id: effectiveParentId ? selectedOutput(this.nodes[effectiveParentId], primaryOnly)?.output_id : undefined,
         mode: requestedMode,
       };
 
@@ -1004,7 +1101,8 @@ export const useChatThreadStore = defineStore('chatThread', {
       const req: ChatTurnRequest = {
         session_id: this.session,
         message,
-        context: this.buildRequestContext(ctx.parentId),
+        context: ctx.request?.context ?? this.buildRequestContext(ctx.parentId),
+        parent_output_id: ctx.request?.parent_output_id,
         parent_turn_id: ctx.parentId,
         mode: ctx.mode,
         resume: resumePayload,
@@ -1054,7 +1152,8 @@ export const useChatThreadStore = defineStore('chatThread', {
       const needsHydrate =
         !isDemoStorage() &&
         Boolean(remoteMeta) &&
-        (localList.length === 0 || (remoteMeta?.turn_count ?? 0) > localList.length);
+        (localList.length === 0 || (remoteMeta?.turn_count ?? 0) > localList.length ||
+          localList[localList.length - 1].result.status === 'clarify');
 
       if (localList.length > 0) {
         const latest = localList[localList.length - 1];
@@ -1171,32 +1270,39 @@ export const useChatThreadStore = defineStore('chatThread', {
       }
     },
 
-    updateTurnView(id: string, patch: TurnViewPatch) {
-      this.setView(id, patch);
+    updateTurnView(id: string, patch: TurnViewPatch, primaryOnly = false) {
+      const node = this.nodes[id];
+      const key = selectedOutput(node, primaryOnly)?.output_id;
+      if (!key) return this.setView(id, patch);
+      const views = node.view?.outputs ?? {};
+      const prev = views[key];
+      const encoding = patch.encoding ? {...prev?.encoding, ...patch.encoding} : prev?.encoding;
+      this.setView(id, {outputs: {...views, [key]: {...prev, ...patch, encoding}}});
     },
 
     async reaskInExplore(): Promise<ChatTurnData | null> {
       if (this.pending || this.pause) return null;
       const target = this.activeNode;
-      this.mode = 'explore';
-      if (target) {
-        return this.ask(target.question, target.parentId);
-      }
-      if (this.failedQuestion) {
-        return this.ask(this.failedQuestion);
-      }
-      this.persist();
-      return null;
+      if (!target) return null;
+      const req: ChatTurnRequest = {
+        session_id: target.session, message: target.question,
+        context: target.request?.context ?? {date: target.date},
+        parent_turn_id: target.parentId, parent_output_id: target.result.parent_output_id, mode: 'auto',
+      };
+      return this.executeTurn(req, target.question, target.parentId, target.date, 'auto');
     },
 
     async retryFailed(): Promise<ChatTurnData | null> {
       if (!this.failedQuestion || this.pending || this.pause) return null;
-      return this.ask(this.failedQuestion);
+      const req = this.failedRequest;
+      if (!req || req.session_id !== this.session) return null;
+      const date = typeof req.context?.date === 'string' ? req.context.date : this.date;
+      return this.executeTurn(req, req.message, req.parent_turn_id ?? null, date, req.mode ?? 'auto');
     },
 
     abortPending() {
       if (activeController) {
-        userAborted = true;
+        this.stopped = true;
         activeController.abort(new DOMException('已取消当前问答', 'AbortError'));
         activeController = null;
       }
@@ -1204,6 +1310,9 @@ export const useChatThreadStore = defineStore('chatThread', {
     },
 
     cancelPause() {
+      if (this.pause && !isDemoStorage()) {
+        void patchChatTurn(this.pause.turnId, {view: {dismissed: true}}).catch(() => {});
+      }
       this.pause = null;
       pauseContext = null;
     },

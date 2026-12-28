@@ -93,6 +93,13 @@ def resolve_chat_history_db_path(db_path: str | Path | None = None) -> Path | st
     """Resolve the SQLite database path from explicit arg, env var, or repo default."""
     raw = db_path if db_path is not None else os.environ.get("CHAT_HISTORY_DB_PATH", "").strip()
     if not raw:
+        from app.agents.settings import get_agent_settings
+
+        settings = get_agent_settings()
+        if settings.chat_history_db_path.strip():
+            return resolve_chat_history_db_path(settings.chat_history_db_path.strip())
+        if settings.sample_sources:
+            return REPO_ROOT / "tmp" / "p2-sample.db"
         return DEFAULT_DB_PATH
     raw_str = str(raw).strip()
     if raw_str == ":memory:":
@@ -250,6 +257,13 @@ class ChatHistoryStore:
             "turns": [self._row_to_turn(r) for r in turn_rows],
         }
 
+    def get_turn(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_turns WHERE session_id=? AND turn_id=?", (session_id, turn_id)
+            ).fetchone()
+        return self._row_to_turn(row) if row else None
+
     def save_turn(
         self,
         session_id: str,
@@ -316,11 +330,7 @@ class ChatHistoryStore:
                 if str(existing_turn["session_id"]) == sid:
                     turn_index = int(existing_turn["turn_index"])
                 else:
-                    idx_row = conn.execute(
-                        "SELECT COALESCE(MAX(turn_index), 0) + 1 AS next_idx FROM chat_turns WHERE session_id = ?",
-                        (sid,),
-                    ).fetchone()
-                    turn_index = int(idx_row["next_idx"])
+                    raise ValueError("不能跨会话移动问答记录")
                 # Preserve original ambiguous question if resuming a clarify turn with a short option label
                 saved_question = (
                     str(existing_turn["question"])
@@ -416,7 +426,12 @@ class ChatHistoryStore:
             if existing is None:
                 return None
 
-            new_view_json = _dumps_json(view) if view is not None else str(existing["view_json"] or "{}")
+            previous = _loads_json_dict(existing["view_json"])
+            merged = {**previous, **(view or {})}
+            if view and isinstance(view.get("outputs"), dict):
+                old = previous.get("outputs") if isinstance(previous.get("outputs"), dict) else {}
+                merged["outputs"] = {**old, **view["outputs"]}
+            new_view_json = _dumps_json(merged)
             new_fav = int(bool(favorite)) if favorite is not None else int(existing["favorite"])
 
             conn.execute(

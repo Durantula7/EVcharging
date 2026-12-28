@@ -117,7 +117,7 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
           type="button"
           class="fav-btn"
           :class="{ saved: resolvedFavorite }"
-          :disabled="!visualTurn || hasPendingVisual"
+          :disabled="!visualTurn || hasPendingVisual || visualTurn.id === 'stream'"
           :aria-pressed="resolvedFavorite"
           @click="emit('toggleFavorite')"
         >
@@ -128,7 +128,7 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
         <button
           type="button"
           class="jump-btn"
-          :disabled="!visualTurn || hasPendingVisual"
+          :disabled="!visualTurn?.result.link || hasPendingVisual"
           :title="visualTurn?.result.link ? '携带当前区/街道/网格/时段跳转监控大屏' : '跳转监控大屏'"
           @click="emit('jumpDashboard')"
         >

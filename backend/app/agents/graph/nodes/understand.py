@@ -1,13 +1,14 @@
 """Stage 1: Route-2 DeepSeek Supervisor planning & conditional context inheritance.
 
 Supports at most 1 fast LLM JSON planning call (with deterministic rule fallback when
-offline/disabled) to triage every turn across 6 routes:
+offline/disabled) to triage every turn across 7 routes:
   1. `chitchat` - greeting / identity / capability (0 DB queries, 0 context pollution)
   2. `concept`  - metric formulas / 96-slot rule / thresholds / table catalog (0 DB queries, 0 context pollution)
   3. `clarify`  - genuine slot ambiguity routed to `clarify_gate`
   4. `playbook` - 4 certified multi-step diagnostic playbooks
   5. `semantic` - controlled semantic layer, HBase lookup, realtime, forecast
   6. `open_sql` - valid open exploration SQL guarded by the 6-gate AST validator
+  7. `plan` - a structured task graph validated by the supervisor
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from app.agents.chart import slot_to_time_label
 from app.agents.graph.events import emit_step, upsert_step
 from app.agents.graph.state import TurnState
+from app.agents.query.refine import refine_slots, resolve_reference
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, extract_slots
 from app.agents.llm import LLMClient, generate_json
 from app.agents.playbooks import match_playbook
@@ -30,9 +32,10 @@ from app.agents.semantic.dimensions import get_default_street_cache, normalize_d
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.semantic.parser import parse_rule_based
 from app.agents.semantic.synonyms import COMPARE_CUES
+from app.agents.graph.planning import PLAN_PROMPT, propose
 
 VALID_SUPERVISOR_ROUTES: frozenset[str] = frozenset(
-    {"chitchat", "concept", "clarify", "playbook", "semantic", "open_sql"}
+    {"chitchat", "concept", "clarify", "playbook", "semantic", "open_sql", "plan"}
 )
 
 _FORBIDDEN_OBJECT_RE = re.compile(
@@ -317,7 +320,7 @@ _WHOLE_DAY_CURVE_CUES: tuple[str, ...] = (
 _SUPERVISOR_SYSTEM_PROMPT = (
     "你是上海市车桩网充电服务运行监测平台的智能问数总控大脑「沪电助手」。\n"
     "请对用户问题做一次性意图分诊与上下文继承判定，仅返回合法 JSON 对象。\n"
-    "可选 route（6 选 1）：\n"
+    "可选 route 包括以下单任务路径和 plan 多任务路径。\n"
     "1. chitchat：闲聊问候、身份询问（如「你是谁」「你好」「谢谢」「你能做什么」）。0 查库直出，inherit_context 必须为 false。\n"
     "2. concept：指标口径/公式/规则/数据表/96时段换算等概念解释（如「负载率怎么算」「96时段是什么」「高负载阈值」「有哪些数据表」）。0 查库直出，inherit_context 必须为 false。\n"
     "3. clarify：用户问题存在必须澄清的歧义（如仅问某区“负荷是多少”未说明日均/分时/曲线，或同名街道未指区，或对比仅给出1个区）。\n"
@@ -332,9 +335,9 @@ _SUPERVISOR_SYSTEM_PROMPT = (
     "- 96 时段规则：每日每 15 分钟 1 个 slot（1..96），公式 slot = 1 + floor((hour*60 + minute)/15)；00:00=1，17:00=69，17:45=72，18:00=73，23:45=96；故障窗口 2026-09-07 17:00-20:00（slot 69-80）。\n"
     "- 核心口径：负载率 = SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)；充电量 = SUM(charge_load_kw) * 0.25 (kWh)；日均充电负荷 = energy_kwh / 24.0 (kW)；车流量（veh_count）= SUM(veh_count)（15 分钟窗口到达车辆合计，来源 dws_panel / rt_grid_15min）；充电车辆数（charging_veh_count）= SUM(charging_veh_count)；日均车辆数（avg_veh_count）与日均充电车辆数（avg_charging_veh_count）来源 ads_grid_heatmap；供需缺口得分 = 0.45*D + 0.25*(100-S) + 0.30*P；闲置得分 = 100 - P；缺测率 = SUM(numerator)/NULLIF(SUM(denominator), 0)。\n"
     f"- 已注册指标清单（key/中文名/单位）：{'；'.join(f'{m.key}/{m.label}/{m.unit}' for m in METRIC_REGISTRY.values())}。\n"
-    "- 风险阈值：预测过载阈值 load_ratio >= 90% (0.90)，排队预警阈值 charging_veh_count / pile_count >= 80% (0.80)，实时断流阈值 8 秒。\n\n"
+    "- 过载与排队风险要按已启用规则严格大于阈值判断，默认过载 90%，排队 80%，实时断流阈值 8 秒。\n\n"
     "返回 JSON 格式（direct_reply 必须为纯中文自然段，严禁使用 **粗体**、`反引号` 或 # 标题等 Markdown 符号）：\n"
-    '{"route": "chitchat|concept|clarify|playbook|semantic|open_sql", "inherit_context": false, "reason": "简短中文理由", '
+    '{"route": "chitchat|concept|clarify|playbook|semantic|open_sql|plan", "inherit_context": false, '
     '"direct_reply": "仅当 route 为 chitchat 或 concept 时填写自然中文纯文本回答，否则为空字符串", '
     '"follow_ups": ["可选2-3条推荐追问"]}'
 )
@@ -349,6 +352,7 @@ class SupervisorDecision:
     concept_topic: str | None = None
     direct_reply: str = ""
     follow_ups: list[str] = field(default_factory=list)
+    proposal: dict[str, Any] = field(default_factory=dict)
 
 
 def _slots_to_dict(s: ExtractedSlots) -> dict[str, Any]:
@@ -838,6 +842,8 @@ async def _call_supervisor_llm(
     recent_turns: list[dict[str, Any]],
     ctx_norm: dict[str, Any],
     llm_client: LLMClient | None,
+    mode: str = "auto",
+    parent_output: dict[str, Any] | None = None,
 ) -> SupervisorDecision | None:
     if llm_client is None or not llm_client.is_configured:
         return None
@@ -845,6 +851,9 @@ async def _call_supervisor_llm(
     user_payload = json.dumps(
         {
             "message": message,
+            "mode": mode,
+            "selected_result": {k: v for k, v in (parent_output or {}).items()
+                                if k in ("output_id", "window", "title", "ambiguous", "status")},
             "extracted_slots": {k: v for k, v in cur_dict.items() if v not in (None, False, [])},
             "inherited_slots": {k: v for k, v in inherited.items() if v is not None},
             "recent_turns": recent_turns[-3:],
@@ -852,11 +861,12 @@ async def _call_supervisor_llm(
         },
         ensure_ascii=False,
     )
-    timeout_sec = max(15.0, float(llm_client.timeout_sec or 15))
+    timeout_sec = max(1.0, float(llm_client.timeout_sec or 15))
     try:
         raw = await generate_json(
-            _SUPERVISOR_SYSTEM_PROMPT,
+            _SUPERVISOR_SYSTEM_PROMPT + PLAN_PROMPT,
             user_payload,
+            purpose="supervisor",
             client=llm_client,
             timeout_sec=timeout_sec,
             max_tokens=2048,
@@ -887,7 +897,8 @@ async def _call_supervisor_llm(
         route=route,
         inherit_context=inherit_ctx,
         source="llm",
-        reason=str(raw.get("reason") or "DeepSeek 主管规划"),
+        reason="模型规划",
+        proposal={k: raw[k] for k in ("tasks", "days", "horizon", "context_action", "reference") if k in raw},
         concept_topic=concept_topic,
         direct_reply=direct_reply,
         follow_ups=follow_ups,
@@ -940,6 +951,7 @@ def _build_understand_tags(
     *,
     expired_notice: bool,
     blocking_reasons: list[str],
+    model_label: str = "模型",
 ) -> list[str]:
     tags: list[str] = []
 
@@ -947,17 +959,19 @@ def _build_understand_tags(
         tags.append("闲聊直答")
         tags.append("独立新问")
         if decision.source == "llm":
-            tags.append("DeepSeek 规划")
+            tags.append(f"{model_label} 规划")
         return tags
 
     if decision.route == "concept":
         tags.append("概念口径")
         tags.append("独立新问")
         if decision.source == "llm":
-            tags.append("DeepSeek 规划")
+            tags.append(f"{model_label} 规划")
         return tags
 
-    if decision.route == "playbook":
+    if decision.route == "plan":
+        intent_tag = "跨源任务"
+    elif decision.route == "playbook":
         intent_tag = "专题剧本"
     elif decision.route == "open_sql":
         intent_tag = "开放探索 SQL"
@@ -977,7 +991,7 @@ def _build_understand_tags(
         tags.append("独立新问")
 
     if decision.source == "llm":
-        tags.append("DeepSeek 规划")
+        tags.append(f"{model_label} 规划")
 
     if merged.get("data_date"):
         tags.append(str(merged["data_date"]))
@@ -1009,6 +1023,9 @@ def _build_understand_tags(
 
 async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]:
     t0 = time.perf_counter()
+    if state.get("restore_clarify"):
+        step = emit_step("understand", "ok", title="恢复查询条件", detail="恢复原有范围和查询模式，等待重新确认。")
+        return {**state["restore_clarify"], "restore_clarify": {}, "steps": [step]}
     emit_step(
         "understand",
         "running",
@@ -1039,7 +1056,9 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
         or _is_chitchat(message, cur_dict)
         or _match_concept_topic(message, cur_dict) is not None
     )
-    if not is_fast_zero_db and ports is not None and not street_cache.loaded_from_db:
+    if (not is_fast_zero_db and ports is not None and not street_cache.loaded_from_db
+            and not getattr(ports, "mode", None) == "mock" and not getattr(ports, "sources", None)
+            and not cur_dict.get("street") and ("街道" in message or "镇" in message)):
         try:
             await street_cache.refresh(ports)
             if street_cache.loaded_from_db:
@@ -1059,6 +1078,8 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
         cur_dict["time_explicit"] = True
         cur_dict["metric_ambiguous"] = False
 
+    resolve_reference(message, cur_dict, inherited, state.get("parent_snapshot") or {})
+
     # 1. Deterministic baseline triage (always available offline)
     rule_decision = _rule_triage(
         message, cur_dict, inherited, ctx_norm, expired_notice=expired_notice
@@ -1069,10 +1090,15 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
     is_hard_boundary = bool(_FORBIDDEN_OBJECT_RE.search(message) or cur_dict.get("date_out_of_range"))
     if not is_hard_boundary:
         llm_decision = await _call_supervisor_llm(
-            message, cur_dict, inherited, recent_turns, ctx_norm, llm_client
+            message, cur_dict, inherited, recent_turns, ctx_norm, llm_client,
+            state.get("mode", "auto"), state.get("parent_output")
         )
         if llm_decision is not None:
             decision = llm_decision
+            if decision.route == "chitchat" and rule_decision.route != "chitchat" and (
+                    cur_dict.get("metric") or cur_dict.get("district") or cur_dict.get("grid_id")
+                    or re.search(r"\d|桩|负荷|容量|比较|同期|时段|过载|风险|多少|网格", message)):
+                decision = rule_decision
             # A concept route is only valid when deterministic concept cues match.
             # Never let the supervisor LLM turn a data query (e.g. "全市车流量是多少")
             # into an ungrounded 0-DB concept answer.
@@ -1099,6 +1125,14 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
             ):
                 decision.inherit_context = False
 
+    window_request = {}
+    if decision.route == "plan" and state.get("graph_version") == "v1":
+        decision = rule_decision
+    action = decision.proposal.get("context_action")
+    if action in ("inherit", "entities", "replace") and inherited:
+        decision.inherit_context = True
+    if action == "new" and not any(x in message for x in _DEICTIC_FOLLOWUP_CUES):
+        decision.inherit_context = False
     # 3. Build slots & blocking reasons without polluting chitchat/concept/fresh turns
     if decision.route in ("chitchat", "concept"):
         merged: dict[str, Any] = {}
@@ -1122,10 +1156,32 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
             inherit_context=decision.inherit_context,
             expired_notice=expired_notice,
         )
+        if refine_slots(message, cur_dict, merged, state, action=action):
+            decision.inherit_context = True
+            is_refinement = True
+            merged["refine_spec"] = True
+            if state.get("parent_snapshot", {}).get("query_specs") and decision.route != "plan":
+                decision.route = "semantic"
+        if cur_dict.get("slot") is None and (
+                cur_dict.get("metric") in ("pile_count", "piled_grid_count", "capacity_kw", "avg_charge_load_kw")
+                or any(word in message for word in ("每日", "日均", "日充电量", "全天"))):
+            merged["slot"] = None
         suppress_load_ambig = decision.route == "open_sql" or _has_open_sql_cue(message)
         blocking_reasons, flags = _compute_blocking_reasons(
             message, merged, cur_dict, suppress_ambiguous_load=suppress_load_ambig
         )
+        if state.get("graph_version", "v2") == "v2" and not is_hard_boundary and not merged.get("date_out_of_range"):
+            window_request = propose(state, cur_dict, merged, decision)
+            if window_request:
+                decision.route = "plan"
+                flags.update(compare_too_few=False, ambiguous_load=False,
+                             missing_lookup_scope=bool(window_request.get("missing_scope")),
+                             choose_output=bool(window_request.get("choose")))
+                blocking_reasons = [key for key, value in flags.items() if value]
+        if cur_dict.get("missing_level"):
+            merged["missing_level"] = cur_dict["missing_level"]
+            flags["missing_lookup_scope"] = True
+            blocking_reasons = [key for key, value in flags.items() if value]
         if decision.route == "clarify" and not blocking_reasons:
             # Downgrade LLM clarify if no structured clarify payload applies
             decision.route = rule_decision.route if rule_decision.route != "clarify" else "semantic"
@@ -1169,6 +1225,7 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
         merged,
         expired_notice=expired_notice,
         blocking_reasons=blocking_reasons,
+        model_label="DeepSeek" if llm_client and "deepseek" in llm_client.model.lower() else "模型",
     )
     step_rec = emit_step(
         "understand",
@@ -1182,6 +1239,7 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
 
     return {
         "slots": merged,
+        "window_request": window_request,
         "candidates": candidates,
         "supervisor_route": decision.route,
         "supervisor_source": decision.source,

@@ -36,10 +36,12 @@ function submitFreeText() {
       <div class="pause-title">
         <Icon name="help" :size="16" />
         <strong>需要确认您的查询意图</strong>
+        <span v-if="pause.mode">{{ pause.mode === 'strict' ? '严格' : '自动' }}</span>
       </div>
       <span v-if="pause.clarify.reason" class="pause-reason">{{ pause.clarify.reason }}</span>
     </div>
 
+    <p v-if="pause.question" class="pause-reason">{{ pause.question }}</p>
     <p class="pause-question">{{ pause.clarify.question }}</p>
 
     <div v-if="pause.clarify.options?.length" class="pause-options">
@@ -77,6 +79,7 @@ function submitFreeText() {
 
     <div class="pause-actions">
       <button
+        v-if="pause.clarify.slot !== 'parent_output_id'"
         type="button"
         class="default-continue"
         :disabled="busy"

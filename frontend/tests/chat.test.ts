@@ -85,6 +85,36 @@ afterEach(() => {
 });
 
 describe('api/chat.ts NDJSON streaming parser & client', () => {
+  it('discards late progress after a terminal result', async () => {
+    const events: ChatStreamEvent[] = [];
+    const body = makeChunkedStream([
+      JSON.stringify({type: 'final', data: makeAnsweredTurn('accepted')}) + '\n',
+      JSON.stringify({type: 'step', status: 'running', stage: 'query'}) + '\n',
+    ]);
+    const result = await parseNdjsonStream(body, ev => events.push(ev));
+    expect(result.turn_id).toBe('accepted');
+    expect(events.map(e => e.type)).toEqual(['final']);
+  });
+
+  it('simulates parallel UI events, unavailable prediction and a comparison-only follow-up', async () => {
+    const events: ChatStreamEvent[] = [];
+    const options = {stepDelayMs: 0, onEvent: (e: ChatStreamEvent) => events.push(e)};
+    const first = await streamMockChatTurn({session_id:'demo',message:'看长海路街道 9 月 7 日全天负荷'}, options);
+    expect(first.table?.row_count).toBe(96);
+    events.length = 0;
+    const second = await streamMockChatTurn({session_id:'demo', parent_turn_id:first.turn_id, parent_output_id:'main',
+      mode:'strict', message:'这里最新的负荷比前五天同期怎样？下个时段有风险吗？模拟预测超时'}, options);
+    expect(second.mode).toBe('strict');
+    expect(second.outputs?.map(o => o.status)).toEqual(['ok','unavailable']);
+    expect(events.filter(e=>e.type === 'partial')).toHaveLength(2);
+    expect(events.slice(2,4).every(e=> e.type === 'step' && e.status === 'running')).toBe(true);
+    expect(events.filter(e=>e.type === 'final')).toHaveLength(1);
+    const third = await streamMockChatTurn({session_id:'demo',parent_turn_id:second.turn_id,
+      parent_output_id:'comparison',message:'只比较六天都有记录的网格呢？'}, options);
+    expect(third.outputs?.map(o=>o.output_id)).toEqual(['comparison']);
+    expect(third.outputs?.[0].limitations?.[0]).toContain('未调用后端');
+  });
+
   it('parses split JSON lines across chunks and handles heartbeats without resetting terminal state', async () => {
     const finalData = makeAnsweredTurn('turn-1', { answer: '全市 18:00 充电负荷为 174,246 kW。' });
     const line1 = JSON.stringify({
@@ -362,6 +392,27 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
     expect(csv).toContain('0.0876543');
   });
 
+  it('plots the verified baseline only for the matching date and power axes', () => {
+    const table: ResultTable = {
+      columns: [
+        { key: 'date', label: '日期', role: 'time' },
+        { key: 'charge_load_kw', label: '负荷', role: 'measure', unit: 'kW' },
+      ],
+      rows: [105, 95, 132].map((value, i) => ({date: '2026-09-0' + (5 + i), charge_load_kw: value})),
+      row_count: 3,
+    };
+    const spec: ChartSpec = {
+      mark: 'line', encoding: {x: 'date', y: 'charge_load_kw'}, unit: 'kW',
+      highlights: [{field: 'charge_load_kw', from: 100, to: 100, label: '前 2 天同期均值'}],
+    };
+    const option = buildEChartsOption({ table, spec });
+    expect(option.series).toMatchObject([{ markLine: {data: [{yAxis: 100}]}}]);
+    expect(option.yAxis).toMatchObject({scale: true});
+    const bar = buildEChartsOption({ table, spec, view: { mark: 'bar' } });
+    expect(bar.yAxis).toMatchObject({scale: false});
+    expect(JSON.stringify(bar.series)).not.toContain('markLine');
+  });
+
   it('sets connectNulls: false and renders red markArea on 2026-09-07 slots 69..80', () => {
     const rows = Array.from({ length: 96 }, (_, idx) => {
       const slot = idx + 1;
@@ -422,6 +473,110 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
 });
 
 describe('useChatThreadStore branching, clarify & persistence', () => {
+  it('does not allow a cancelled late response to replace the new request', async () => {
+    setActivePinia(createPinia());
+    useDashboardStore().mockEnabled = false;
+    const store = useChatThreadStore();
+    let release!: () => void;
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const q = JSON.parse(init.body).message;
+      if (q === '慢请求') await new Promise<void>(resolve => { release = resolve; });
+      return Response.json({data: makeAnsweredTurn(q, {mode:'auto'})});
+    }));
+    const slow = store.ask('慢请求');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    store.abortPending();
+    expect(store.stopped).toBe(true);
+    await store.ask('新请求');
+    release();
+    expect(await slow).toBeNull();
+    expect(store.order).toEqual(['新请求']);
+    expect(store.activeId).toBe('新请求');
+    expect(store.pending).toBeNull();
+    expect(store.error).toBe('');
+  });
+
+  it('reasks a strict boundary in automatic mode as a sibling, keeping the original reference', async () => {
+    setActivePinia(createPinia());
+    useDashboardStore().mockEnabled = false;
+    const store = useChatThreadStore();
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      if (init.method !== 'POST') return Response.json({});
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      const n = bodies.length;
+      const answer = makeAnsweredTurn('turn-' + n, {mode:body.mode, status:n === 2 ? 'boundary' : 'answered',
+        parent_turn_id:body.parent_turn_id, parent_output_id:body.parent_output_id});
+      if (n === 1) answer.outputs = ['comparison','risk'].map(output_id => ({
+        output_id, title:output_id, status:'ok', answer:'已确认', query_method:'analysis', sources:[], trace:[],link:null
+      }));
+      return Response.json({data:answer});
+    }));
+    await store.ask('上一轮');
+    store.selectOutput('turn-1','risk');
+    store.setDate('2026-09-05');
+    store.setMode('strict');
+    await store.ask('按建成年份统计功率');
+    store.setDate('2026-09-03');
+    await store.reaskInExplore();
+    expect(bodies[2]).toEqual({...bodies[1],mode:'auto'});
+    expect(bodies[2]).toMatchObject({parent_turn_id:'turn-1',parent_output_id:'risk',context:{date:'2026-09-05'}});
+    expect(store.nodes['turn-2'].result.status).toBe('boundary');
+    expect(store.nodes['turn-3'].mode).toBe('auto');
+    expect(store.mode).toBe('strict');
+    await store.ask('旧页追问', 'turn-1', true);
+    expect(bodies[3].parent_output_id).toBe('comparison');
+    expect(store.nodes['turn-1'].view?.selectedOutputId).toBe('risk');
+  });
+
+  it('keeps parallel steps, retries, result choices, own views and original modes isolated', async () => {
+    setActivePinia(createPinia());
+    useDashboardStore().mockEnabled = false;
+    const store = useChatThreadStore();
+    const outputs = ['comparison','risk'].map(output_id => ({
+      output_id, title:output_id, status:'ok', answer:output_id, query_method:'analysis',
+      link:{page:'history', street:'长海路街道'}, sources:[], trace:[]
+    }));
+    const line = (ev:unknown) => JSON.stringify(ev) + '\n';
+    const chunks = ['B','C','B'].map((task_id,i) => line({type:'step',task_id,stage:'query',attempt:i===2?2:1,status:'running'}));
+    const first = chunks.join('') + line({type:'partial',output:outputs[1]}) + line({type:'partial',output:outputs[0]});
+    const final = line({type:'final',meta:{mode:'mock'},data:{...makeAnsweredTurn('multi'), outputs,primary_output_id:'comparison'}});
+    let finish!: () => void;
+    const requests: Record<string,unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url,init) => {
+      if (init.method !== 'POST') return Response.json({});
+      requests.push(JSON.parse(init.body));
+      if (requests.length === 1) return new Response(new ReadableStream({
+        start(controller){
+          controller.enqueue(new TextEncoder().encode(first));
+          finish = () => { controller.enqueue(new TextEncoder().encode(final)); controller.close(); };
+        },
+      }),{headers:{'Content-Type':'application/x-ndjson'}});
+      if (requests.length === 2) throw new Error('网络中断');
+      return Response.json({data:makeAnsweredTurn('next')});
+    }));
+    store.setMode('strict');
+    const ask = store.ask('同期与预测');
+    await vi.waitFor(()=> expect(store.pending?.outputs.length).toBe(2));
+    expect(store.pending?.steps.map(s=>s.task_id)).toEqual(['B','C','B']);
+    finish();
+    await ask;
+    store.updateTurnView('multi',{mark:'line'});
+    store.selectOutput('multi','risk');
+    store.updateTurnView('multi',{mark:'table'});
+    store.syncModeStorage();
+    expect(store.nodes.multi.view?.outputs?.comparison.mark).toBe('line');
+    expect(store.nodes.multi.view?.selectedOutputId).toBe('risk');
+    await store.ask('那下一段呢');
+    store.setMode('auto');
+    await store.retryFailed();
+    expect(requests[1]).toMatchObject({parent_turn_id:'multi',parent_output_id:'risk', mode:'strict'});
+    expect(requests[1].context).not.toHaveProperty('street');
+    expect(requests[2]).toEqual(requests[1]);
+    expect(store.mode).toBe('auto');
+  });
+
   it('supports Data Thread fork + parentId branching and refuses node insertion on clarify', async () => {
     setActivePinia(createPinia());
     const dashboard = useDashboardStore();
@@ -1003,7 +1158,7 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
     await store.hydrateFromBackend({ force: true });
     expect(fetcher.mock.calls.length).toBe(callsBeforeMock);
 
-    // Stale localStorage "mode": "strict" migrates cleanly to "explore" on load
+    // A user-selected strict mode survives storage reloads.
     dashboard.mockEnabled = false;
     localStorage.setItem(
       'evcharging.chatThread.v2.api',
@@ -1017,7 +1172,7 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
       }),
     );
     store.syncModeStorage();
-    expect(store.mode).toBe('explore');
+    expect(store.mode).toBe('strict');
 
     // Async race guard: slow switchSession cannot hijack a newer startOver()
     offlineMode = false;
@@ -1317,7 +1472,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
         loadDemo,
       );
       expect(clarify.status).toBe('clarify');
-      expect(clarify.mode).toBe('mock');
+      expect(clarify.mode).toBe('auto');
       expect(clarify.clarify?.options.map((o) => o.label)).toEqual(['日均功率', '某时段负荷']);
 
       const resumed = await sampleAnswer(
@@ -1329,7 +1484,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
         loadDemo,
       );
       expect(resumed.status).toBe('answered');
-      expect(resumed.mode).toBe('mock');
+      expect(resumed.mode).toBe('auto');
       expect(resumed.table?.rows).toHaveLength(1);
       expect(resumed.chart_spec?.mark).toBe('kpi');
 
@@ -1338,7 +1493,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
         loadDemo,
       );
       expect(fault.status).toBe('answered');
-      expect(fault.mode).toBe('mock');
+      expect(fault.mode).toBe('auto');
       expect(fault.table?.rows).toHaveLength(96);
       expect(fault.table?.columns.map((c) => c.key)).toEqual(['slot', 'actual_kw', 'baseline_kw']);
       expect(fault.chart_spec?.mark).toBe('line');
@@ -1844,7 +1999,8 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(root.querySelector('.workbench-pane')).not.toBeNull();
       expect(root.querySelector('.map-slot')).toBeNull();
       expect(root.querySelector('.lazy-map-shell')).toBeNull();
-      expect(root.querySelector('.mode-toggle')).toBeNull();
+      expect(root.querySelector('.mode-toggle')).not.toBeNull();
+      expect(store.mode).toBe('auto');
       expect(root.querySelector('.boundary-inline')).toBeNull();
       expect(root.querySelector('.chat-subheader')?.textContent).not.toContain('严谨模式');
       expect(root.querySelector('.chat-subheader')?.textContent).not.toContain('探索模式');
@@ -1872,7 +2028,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       const turn1Capsule = turn1El.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!;
       expect(turn1Capsule).not.toBeNull();
       expect(turn1Capsule.getAttribute('aria-expanded')).toBe('false');
-      expect(turn1Capsule.textContent).toContain('推理与工具链路');
+      expect(turn1Capsule.textContent).toContain('执行记录');
       expect(turn1Capsule.textContent).toContain('4 步');
       expect(turn1Capsule.textContent).toContain('⊞ ads_street_supply');
       expect(turn1El.querySelector('.steps-expanded')).toBeNull();
@@ -2133,7 +2289,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(host.querySelector('.stage-node.status-running .node-running-label')?.textContent).toContain('执行中');
       expect(host.querySelector('.node-tag.tag-table')?.textContent?.trim()).toBe('⊞ ads_street_supply');
       expect(host.querySelector('.partial-hint')?.textContent).toContain('图表已生成，正在撰写深度解读');
-      expect(host.querySelector('.working-bar')?.textContent).toContain('推理与工具链路');
+      expect(host.querySelector('.working-bar')?.textContent).toContain('执行进度');
 
       vi.advanceTimersByTime(1200);
       await nextTick();

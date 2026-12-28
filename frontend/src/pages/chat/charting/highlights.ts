@@ -72,6 +72,27 @@ export function computeKpiHighlights(input: {
 }): KpiHighlight[] {
   const { result: res, table, spec, view } = input;
   if (!res) return [];
+  const item = res.outputs?.find(o => o.output_id === res.primary_output_id);
+  const facts = item?.facts;
+  if (item && item.status !== 'ok') return [];
+  if (item?.output_id === 'comparison' && facts && typeof facts.current_kw === 'number' &&
+      typeof facts.baseline_kw === 'number') {
+    const kw = (n: number) => n.toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' kW';
+    const pct = facts.change_pct;
+    return [
+      {label: facts.common_count ? `共同网格 · ${facts.common_count} 个` : '目标时段负荷', value: kw(facts.current_kw)},
+      {label: `前 ${facts.days} 天同期均值`, value: kw(facts.baseline_kw)},
+      {label: '相对变化', value: typeof pct === 'number' ? `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%` : '基线为零'},
+    ];
+  }
+  if (item?.output_id === 'risk' && facts && typeof facts.overload_count === 'number' &&
+      typeof facts.threshold === 'number') {
+    return [
+      {label: '预测覆盖', value: `${facts.grid_count} 个网格`},
+      {label: '过载阈值', value: `> ${Number((facts.threshold * 100).toFixed(2))}%`},
+      {label: item.window?.horizon === 1 ? '过载网格' : '过载网格时段', value: String(facts.overload_count)},
+    ];
+  }
 
   // Priority 1: Backend-computed highlights
   if (Array.isArray(res.highlights) && res.highlights.length > 0) {
@@ -223,12 +244,12 @@ export function computeKpiHighlights(input: {
 
     return [
       {
-        label: '全天峰值',
+        label: xCol?.key === 'date' ? '期间峰值' : '全天峰值',
         value: formatKpiMetric(peakPoint.val, yUnit),
         sub: peakSub,
       },
       {
-        label: '全天均值',
+        label: xCol?.key === 'date' ? '期间均值' : '全天均值',
         value: formatKpiMetric(avg, yUnit),
         sub: '',
       },
@@ -236,7 +257,7 @@ export function computeKpiHighlights(input: {
         ? {
             label: '峰均比',
             value: `${peakToAvg.toFixed(1)}×`,
-            sub: ratioSub,
+            sub: xCol?.key === 'date' ? '' : ratioSub,
           }
         : {
             label: '覆盖时段',

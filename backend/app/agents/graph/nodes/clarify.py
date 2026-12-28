@@ -53,6 +53,14 @@ def _build_clarify_payload(
         }
 
     if reason_key == "missing_lookup_scope":
+        if slots.get("missing_level") == "district":
+            return {
+                "question": "你指的是哪个行政区？",
+                "reason": "原回答无法确定唯一行政区，请选择或输入区名。",
+                "slot": "district",
+                "options": [{"id": f"district:{d}", "label": d} for d in ("杨浦区", "浦东新区", "徐汇区")],
+                "allow_free_text": True,
+            }
         return {
             "question": "点查需要指定具体街道或网格编号，请选择示例或直接输入：",
             "reason": "HBase/点查按行政区+街道或网格ID定位，当前缺少具体范围。",
@@ -97,7 +105,7 @@ def _apply_defaults(
             new_slots["district"] = cands[0]
         new_cands["duplicate_street"] = False
     if new_cands.get("missing_lookup_scope"):
-        if not new_slots.get("grid_id") and not new_slots.get("street"):
+        if not new_slots.get("missing_level") and not new_slots.get("grid_id") and not new_slots.get("street"):
             new_slots["district"] = new_slots.get("district") or "杨浦区"
             new_slots["street"] = "长海路街道"
         new_cands["missing_lookup_scope"] = False
@@ -188,7 +196,13 @@ def _apply_resume_answer(
             return new_slots, new_cands, False
 
     elif reason_key == "missing_lookup_scope":
-        if choice_id == "sample_changhai":
+        if slots.get("missing_level") == "district":
+            district = normalize_district(choice_id.removeprefix("district:")) or (extracted and extracted.district)
+            if not district:
+                return new_slots, new_cands, False
+            new_slots.update(district=district, street=None, grid_id=None, compare_districts=[])
+            new_cands["missing_lookup_scope"] = False
+        elif choice_id == "sample_changhai":
             new_slots["district"] = "杨浦区"
             new_slots["street"] = "长海路街道"
             new_cands["missing_lookup_scope"] = False
@@ -205,6 +219,9 @@ def _apply_resume_answer(
             new_cands["missing_lookup_scope"] = False
         else:
             return new_slots, new_cands, False
+
+        if not new_cands["missing_lookup_scope"]:
+            new_slots.pop("missing_level", None)
 
     elif reason_key == "compare_too_few":
         cur = list(new_slots.get("compare_districts") or [])
@@ -242,6 +259,36 @@ async def clarify_gate_node(state: TurnState, config: RunnableConfig) -> dict[st
     slots = dict(state.get("slots") or {})
     candidates = dict(state.get("candidates") or {})
     clarify_count = int(state.get("clarify_count") or 0)
+    if candidates.get("choose_output"):
+        choices = state.get("parent_output", {}).get("choices", {})
+        payload = {
+            "question": "要继续查看哪一项结果？",
+            "reason": "同期对比使用实测窗口，风险使用预测窗口。请确认追问目标。",
+            "slot": "parent_output_id",
+            "options": [{"id": k, "label": v} for k, v in choices.items()],
+            "allow_free_text": True,
+        }
+        reply = interrupt(payload)
+        value = reply.get("choice_id") or reply.get("text")
+        chosen = next((key for key, title in choices.items() if value in (key, title)), None)
+        request = dict(state["window_request"])
+        if request.get("replace") and chosen in ("comparison", "risk", "current"):
+            from app.agents.graph.planning import propose
+            from app.agents.graph.nodes.understand import SupervisorDecision
+
+            state_with_selection = {**state, "parent_output": {"output_id": chosen}}
+            request = propose(state_with_selection, {**slots, "data_date": request["date"], "slot": None}, slots,
+                              SupervisorDecision("semantic", True))
+        elif not chosen or chosen not in (
+            "comparison" if any(g in request.get("required", []) for g in ("compare", "common")) else "",
+            "risk" if "risk" in request.get("required", []) else "",
+        ):
+            request["error"] = "所选结果与追问条件不一致，请选择对应分项并说明想查看的内容。"
+        candidates["choose_output"] = False
+        step = emit_step("clarify_gate", "ok" if chosen else "failed", title="确认追问目标",
+                         detail=choices.get(chosen, "未选择有效分项"))
+        return {"candidates": candidates, "parent_output_id": chosen, "window_request": request, "slots": slots,
+                "steps": upsert_step(state.get("steps"), step)}
     blocking = [
         k
         for k in ("ambiguous_load", "duplicate_street", "missing_lookup_scope", "compare_too_few")
@@ -279,6 +326,14 @@ async def clarify_gate_node(state: TurnState, config: RunnableConfig) -> dict[st
     upd_slots, upd_cands, resolved = _apply_resume_answer(
         resume_val, reason_key, slots, candidates, street_cache
     )
+    if reason_key == "missing_lookup_scope" and resolved and state.get("window_request") and (
+            state["window_request"].get("missing_scope") or slots.get("missing_level")):
+        from app.agents.graph.planning import propose
+        from app.agents.graph.nodes.understand import SupervisorDecision
+
+        request = propose(state, upd_slots, upd_slots, SupervisorDecision("semantic", True))
+        return {"window_request": request, "slots": upd_slots, "candidates": upd_cands,
+                "clarify_count": new_count, "clarify": None}
     if not resolved and new_count >= MAX_CLARIFY_ROUNDS:
         upd_slots, upd_cands = _apply_defaults(upd_slots, upd_cands)
         resolved = True

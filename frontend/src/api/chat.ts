@@ -103,6 +103,7 @@ export async function parseNdjsonStream(
     if (!ev || typeof ev !== 'object' || typeof (ev as { type?: unknown }).type !== 'string') {
       throw new Error('流式响应事件格式无效');
     }
+    if (terminalSeen && ev.type !== 'final' && ev.type !== 'error') return;
 
     if (ev.type === 'final') {
       if (terminalSeen) {

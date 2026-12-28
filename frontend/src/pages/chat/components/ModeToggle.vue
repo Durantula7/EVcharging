@@ -9,43 +9,26 @@ defineProps<{
 
 const emit = defineEmits<{
   (e: 'change', mode: ChatMode): void;
-  (e: 'reask-explore'): void;
 }>();
 </script>
 
 <template>
   <div class="mode-toggle-wrap">
     <div class="mode-toggle" role="group" aria-label="问数模式切换">
+      <button type="button" :class="{ active: mode !== 'strict' }" :aria-pressed="mode !== 'strict'"
+        :disabled="disabled" title="优先使用标准查询，未覆盖时允许模型生成并校验 SQL"
+        @click="emit('change', 'auto')">自动</button>
       <button
         type="button"
         :class="{ active: mode === 'strict' }"
         :aria-pressed="mode === 'strict'"
         :disabled="disabled"
-        title="严谨模式：仅使用受控语义层与分析剧本"
+        title="仅使用注册工具、模板和受控编译，不生成模型 SQL"
         @click="emit('change', 'strict')"
       >
-        严谨
-      </button>
-      <button
-        type="button"
-        :class="{ active: mode === 'explore' }"
-        :aria-pressed="mode === 'explore'"
-        :disabled="disabled"
-        title="探索模式：允许模型生成自由 SQL（结果标注未认证）"
-        @click="emit('change', 'explore')"
-      >
-        探索
+        严格
       </button>
     </div>
-    <button
-      v-if="isBoundary"
-      type="button"
-      class="reask-explore-btn"
-      :disabled="disabled"
-      @click="emit('reask-explore')"
-    >
-      用探索模式重问
-    </button>
   </div>
 </template>
 

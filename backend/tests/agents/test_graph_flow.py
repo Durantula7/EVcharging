@@ -48,6 +48,9 @@ def _assert_no_nan_or_inf(obj: Any, path: str = "root") -> None:
             _assert_no_nan_or_inf(item, f"{path}[{idx}]")
 
 
+V2G_SHARE = "SELECT operator, AVG(v2g_capable) AS v2g_ratio FROM dim_station_info GROUP BY operator LIMIT 20"
+
+
 class GraphFakePorts:
     """In-memory DataSourcePorts double covering T07, §8.2, playbooks, NaN, delay, and outages."""
 
@@ -94,6 +97,10 @@ class GraphFakePorts:
             raise self.fail_select
 
         sql_l = sql.lower()
+        if "dim_station_info" in sql_l and "v2g_ratio" in sql_l:
+            return PortQueryResult(
+                rows=[{"operator": "甲", "v2g_ratio": .5}, {"operator": "乙", "v2g_ratio": .25}],
+                source="cpw_app.dim_station_info", data_time=None, mode="real", elapsed_ms=1.1)
         if "from `dim_pile_info`" in sql_l:
             return PortQueryResult(rows=[{"pile_count": 56708}], source="cpw_app.dim_pile_info", data_time=None, mode="real", elapsed_ms=1.2)
         if "from `dim_grid_pile_profile`" in sql_l:
@@ -454,13 +461,14 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 )
             )
         )
-        self.assertEqual(r_lost.data.status, "answered")
+        self.assertEqual(r_lost.data.status, "boundary")
         understand_step = next(s for s in r_lost.data.steps if s.stage == "understand")
         self.assertIn("上下文已过期", understand_step.detail)
 
-    def test_lineage_inheritance_district_clear_and_expired_parent(self) -> None:
+    def test_v1_lineage_inheritance_district_clear_and_expired_parent(self) -> None:
         ports = GraphFakePorts()
-        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+        # The rollback graph keeps the same-day, four-window playbook and its old data contract.
+        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False, chat_graph_version="v1"))
 
         # §8.2 Turn 1: HBase street curve lookup
         t1 = asyncio.run(
@@ -534,7 +542,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 )
             )
         )
-        self.assertEqual(t_exp.data.status, "answered")
+        self.assertEqual(t_exp.data.status, "boundary")
         understand_step = next(s for s in t_exp.data.steps if s.stage == "understand")
         self.assertIn("上下文已过期", understand_step.detail)
 
@@ -586,7 +594,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
             )
         )
         self.assertEqual(b_strict.data.status, "boundary")
-        self.assertIn("探索模式", b_strict.data.answer)
+        self.assertIn("自动模式", b_strict.data.answer)
         self.assertEqual(b_strict.data.chart_type, "none")
 
         # 2. Out-of-range date -> boundary even in explore mode
@@ -641,7 +649,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
             # Attempt 1: SELECT * rejected by guard -> triggers 1 retry with rejection reason
             {"sql": "SELECT * FROM dim_grid", "explanation": "查询网格"},
             # Attempt 2: valid whitelisted SQL
-            {"sql": "SELECT district, COUNT(DISTINCT grid_id) AS grid_count FROM dim_grid GROUP BY district LIMIT 16", "explanation": "按区统计网格数"},
+            {"sql": V2G_SHARE, "explanation": "各运营商支持 V2G 的充电站占比"},
         ]
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
         with (
@@ -667,6 +675,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(r_exp.data.trace[0].strategy, "llm")
         self.assertFalse(r_exp.data.semantic.certified)
         self.assertEqual(len(r_exp.data.table.rows), 2)
+        self.assertEqual(r_exp.data.table.rows[0], {"operator": "甲", "v2g_ratio": .5})
 
         # 6. Explore mode LLM fails guard twice -> clean boundary transition
         with (
@@ -722,7 +731,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 )
             self.assertEqual(res_strict.data.status, "boundary")
             self.assertEqual(res_strict.data.chart_type, "none")
-            self.assertIn("探索模式", res_strict.data.answer)
+            self.assertIn("自动模式", res_strict.data.answer)
 
         # 2. ValueError from compile_queryspec in explore mode with LLM available -> routes cleanly to explore_sql
         orc_explore = AgentOrchestrator(
@@ -742,7 +751,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 "app.agents.graph.nodes.execute_tools.generate_json",
                 new=AsyncMock(
                     return_value={
-                        "sql": "SELECT district, COUNT(DISTINCT grid_id) AS grid_count FROM dim_grid GROUP BY district LIMIT 16",
+                        "sql": "SELECT MAX(kw) AS peak_load_kw FROM (SELECT p.slot,SUM(p.charge_load_kw) AS kw FROM dws_panel p JOIN dim_grid g ON g.grid_id=p.grid_id WHERE g.district='杨浦区' AND p.date='2026-09-07' GROUP BY p.slot) AS daily LIMIT 1",
                         "explanation": "fallback explore SQL",
                     }
                 ),
@@ -847,14 +856,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 if ev.get("type") == "step":
                     acc = upsert_step(
                         acc,
-                        {
-                            "stage": ev["stage"],
-                            "status": ev["status"],
-                            "elapsed_ms": ev["elapsed_ms"],
-                            "detail": ev["detail"],
-                            "title": ev["title"],
-                            "tags": ev["tags"],
-                        },
+                        StageStep.model_validate(ev).model_dump(),
                     )
             return acc
 
@@ -903,6 +905,8 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertIn("认证口径", sem_by_stage["present"]["tags"])
 
         # 3. Multi-turn lookup -> playbook inheritance (独立新问 -> 承接上轮)
+        # Keep the old playbook timeline covered alongside v2's per-task timeline in test_p2_dispatch.
+        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False, chat_graph_version="v1"))
         t1_events = _collect_stream(
             orc,
             ChatTurnRequest(session_id="step-chain", message="杨浦区长海路街道 9 月 7 日的充电负荷曲线"),
@@ -1006,7 +1010,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 new=AsyncMock(
                     side_effect=[
                         {"sql": "SELECT * FROM dim_grid", "explanation": "bad"},
-                        {"sql": "SELECT district, COUNT(DISTINCT grid_id) AS grid_count FROM dim_grid GROUP BY district LIMIT 16", "explanation": "ok"},
+                        {"sql": V2G_SHARE, "explanation": "ok"},
                     ]
                 ),
             ),
@@ -1022,7 +1026,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(exp_by_stage["guard"]["title"], "6 关 AST 安全护栏")
         self.assertIn("自动修正通过", exp_by_stage["guard"]["tags"])
         self.assertIn("MySQL cpw_ro", exp_by_stage["query"]["tags"])
-        self.assertIn("⊞ dim_grid", exp_by_stage["query"]["tags"])
+        self.assertIn("⊞ dim_station_info", exp_by_stage["query"]["tags"])
         self.assertIn("2 行", exp_by_stage["query"]["tags"])
         self.assertIn("AI 生成 SQL", exp_by_stage["present"]["tags"])
 

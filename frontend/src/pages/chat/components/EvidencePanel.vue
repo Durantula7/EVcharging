@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import type { ChatTurnData, StageStep } from '@/api/models';
 import { isUncertifiedResult } from '../charting/highlights';
 import StageProgress from './StageProgress.vue';
+import { engineNames, fields, readDescription, sourceModes, windowLabel } from '../evidence';
 
 type StepWithMeta = StageStep & {
   title?: string;
@@ -26,6 +27,8 @@ const copied = ref(false);
 let resetTimer: number | undefined;
 
 const CHECK_LABELS: Record<string, string> = {
+  scope_window_coverage: '对象与窗口核对',
+  recomputed: '独立复算',
   no_nan_or_inf: '空值与异常浮点清洗',
   slot_range_valid: '时段区间校验 (1..96)',
   non_empty_or_honest: '结果完整性核验',
@@ -33,12 +36,13 @@ const CHECK_LABELS: Record<string, string> = {
   boundary_enforced: '边界安全保护',
 };
 
-const sqlText = computed(() => {
-  const traces = props.result.trace || [];
-  return [
-    ...new Set([props.result.sql, ...traces.map((t) => t.sql)].filter((v): v is string => !!v)),
-  ].join('\n\n');
+const sqlReads = computed(() => {
+  const reads = (props.result.trace ?? []).filter(t => t.sql);
+  if (reads.length || !props.result.sql) return reads;
+  return [{sql: props.result.sql, tool: 'SQL', summary: '查询记录', params: undefined, engine: null, task_id: null}];
 });
+const sqlText = computed(() => sqlReads.value.map(t => t.sql).join('\n\n'));
+const lookups = computed(() => (props.result.trace ?? []).filter(t => !t.sql));
 
 const steps = computed<StepWithMeta[]>(() => (props.result.steps || []) as StepWithMeta[]);
 const traceList = computed(() => props.result.trace || []);
@@ -61,17 +65,7 @@ const guardStatusInfo = computed(() => {
     if (g.status === 'skipped') {
       return { tone: 'muted', label: g.title || '6 关 AST 安全护栏', state: '无需校验', detail: g.detail, tags: g.tags || [], ms: g.elapsed_ms };
     }
-    return { tone: 'ok', label: g.title || '6 关 AST 安全护栏', state: '已通过', detail: g.detail, tags: g.tags || [], ms: g.elapsed_ms };
-  }
-  if (sqlText.value) {
-    return {
-      tone: 'ok',
-      label: '受控只读安全校验',
-      state: isUncertified.value ? '只读执行' : '语义层编译',
-      detail: isUncertified.value ? '仅允许白名单只读查询' : '由受控语义模板生成，免自由 SQL 风险',
-      tags: ['只读 SELECT'],
-      ms: undefined,
-    };
+    if (g.status === 'ok') return { tone: 'ok', label: g.title || '6 关 AST 安全护栏', state: '已通过', detail: g.detail, tags: g.tags || [], ms: g.elapsed_ms };
   }
   return null;
 });
@@ -83,16 +77,7 @@ const summaryCountText = computed(() => {
   return props.mockEnabled ? '本地查询' : '无查询语句';
 });
 
-const filterEntries = computed(() => {
-  const f = semantic.value?.filters;
-  if (!f || typeof f !== 'object') return [];
-  return Object.entries(f)
-    .filter(([, v]) => v !== null && v !== undefined && v !== '')
-    .map(([k, v]) => ({
-      key: k,
-      value: Array.isArray(v) ? v.join(', ') : String(v),
-    }));
-});
+const filterEntries = computed(() => fields(semantic.value?.filters ?? {}));
 
 const filterText = computed(() =>
   filterEntries.value.map((e) => `${e.key}=${e.value}`).join('；'),
@@ -138,13 +123,13 @@ onUnmounted(() => {
       <div class="banner-main">
         <span class="banner-pill">
           <span class="pill-dot" aria-hidden="true" />
-          {{ isUncertified ? 'AI 生成 SQL' : '认证语义口径' }}
+          {{ isUncertified ? 'AI 生成 SQL' : result.semantic?.certified ? '认证语义口径' : '查询依据' }}
         </span>
         <span class="banner-desc">
           {{
             isUncertified
               ? '模型生成 SQL，口径未经认证，请结合下方语句与明细复核'
-              : '指标定义与取数口径已与平台指标目录对齐'
+              : '请结合数据范围和核验记录复核本项结果'
           }}
         </span>
       </div>
@@ -157,7 +142,7 @@ onUnmounted(() => {
 
     <section class="ev-card">
       <div class="ev-card-head">
-        <h4>可复跑 SQL</h4>
+        <h4>{{ sqlText ? '查询 SQL' : '读取范围' }}</h4>
         <button
           v-if="sqlText"
           type="button"
@@ -168,8 +153,19 @@ onUnmounted(() => {
           {{ copied ? '✓ 已复制' : copyLabel }}
         </button>
       </div>
-      <pre v-if="sqlText" class="sql-code">{{ sqlText }}</pre>
-      <p v-else class="muted-note">
+      <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
+        <b>{{ read.task_id || i + 1 }} · {{ engineNames[read.engine ?? ''] ?? read.tool }}</b>
+        <pre class="sql-code">{{ read.sql }}</pre>
+        <details v-if="read.params && Object.keys(read.params).length">
+          <summary>绑定参数</summary>
+          <pre class="sql-code">{{ JSON.stringify(read.params, null, 2) }}</pre>
+        </details>
+      </div>
+      <p v-for="(read, i) in lookups" :key="'read' + i" class="ev-read">
+        <b>{{ read.task_id ?? read.tool }} · {{ read.source }}</b>
+        {{ readDescription(read) }}
+      </p>
+      <p v-if="!sqlText && !lookups.length" class="muted-note">
         {{ mockEnabled ? '当前使用本地演示数据，未执行数据库 SQL。' : '本次回答未生成 SQL 语句。' }}
       </p>
     </section>
@@ -177,7 +173,7 @@ onUnmounted(() => {
     <div class="ev-grid">
       <section class="ev-card">
         <div class="ev-card-head">
-          <h4>认证指标与数据范围</h4>
+          <h4>指标与数据范围</h4>
         </div>
         <div v-if="semantic" class="semantic-body">
           <ul v-if="semantic.metrics?.length" class="metric-list">
@@ -199,7 +195,7 @@ onUnmounted(() => {
           <div v-if="filterEntries.length" class="filter-row">
             <span class="filter-label">筛选条件</span>
             <span v-for="item in filterEntries" :key="item.key" class="chip chip-filter">
-              {{ item.key }}={{ item.value }}
+              {{ item.key }} {{ item.value }}
             </span>
           </div>
         </div>
@@ -233,19 +229,31 @@ onUnmounted(() => {
       </section>
     </div>
 
-    <section class="ev-card">
+    <section v-for="e in result.outputs?.[0]?.evidence" :key="e.evidence_id" class="ev-card scope-evidence">
       <div class="ev-card-head">
-        <h4>取数链路与执行 Trace</h4>
-        <span class="ev-count">{{ summaryCountText }}</span>
+        <h4>{{ e.actual_source }} · {{ sourceModes[e.mode] ?? e.mode }}</h4>
+        <span>任务 {{ e.task_id }} · 请求 {{ engineNames[e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
       </div>
+      <p>{{ windowLabel(e) }}</p>
+      <dl>
+        <div v-for="item in fields(e.coverage)" :key="item.key">
+          <dt>{{ item.key }}</dt><dd>{{ item.value }}</dd>
+        </div>
+      </dl>
+      <p v-if="e.error" class="uncertified-warn">{{ e.error }}</p>
+    </section>
+    <details class="ev-card">
+      <summary>执行日志 · {{ summaryCountText }}</summary>
       <StageProgress v-if="steps.length" :steps="steps" :live="false" />
       <p v-for="step in planList" :key="step.step" class="plan-line">
-        {{ step.step }}. [{{ step.tool }}] {{ step.summary }}
+        {{ step.task_id ?? step.step }}. [{{ step.role }} / {{ step.tool }}] {{ step.summary }}
+        <small v-if="step.depends_on?.length">依赖 {{ step.depends_on.join('、') }}</small>
       </p>
       <div v-if="traceList.length" class="trace-list">
         <div v-for="(t, i) in traceList" :key="i" class="trace-line">
           <b class="trace-tool">{{ t.tool }}</b>
           <span class="trace-summary">{{ t.summary }}</span>
+          <code v-if="t.params && Object.keys(t.params).length">{{ t.params }}</code>
           <span class="trace-meta">
             <span v-if="t.source" class="trace-source">⊞ {{ t.source }}</span>
             <code v-if="t.row_count != null">{{ t.row_count }} 行</code>
@@ -256,7 +264,7 @@ onUnmounted(() => {
       <p v-if="!steps.length && !planList.length && !traceList.length" class="muted-note">
         {{ mockEnabled ? '查询使用本地演示数据。' : '本次回答未返回取数链路记录。' }}
       </p>
-    </section>
+    </details>
   </div>
 
   <details v-else class="execution">
@@ -433,12 +441,15 @@ onUnmounted(() => {
   }
 }
 .ev-card {
+  overflow-wrap: anywhere;
+  min-width: 0;
   padding: 12px 14px;
   border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
   border-radius: var(--radius-subcard, 14px);
   background: var(--card-bg, #FFFEFA);
 }
 .ev-card-head {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -554,6 +565,8 @@ onUnmounted(() => {
   font-size: 12px;
 }
 .trace-meta {
+  min-width: 0;
+  flex-wrap: wrap;
   margin-left: auto;
   display: inline-flex;
   align-items: center;
@@ -728,4 +741,11 @@ summary span {
   border-color: var(--teal, #087C78);
   color: #FFFEFA;
 }
+.ev-read { margin: 8px 0 0; }
+.ev-read b { display: block; margin-bottom: 4px; }
+.scope-evidence p { margin: 0; }
+.scope-evidence dl { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 8px 0 0; }
+.scope-evidence dt { font-size: 12px; color: var(--ink-muted); }
+.scope-evidence dd { margin: 0; font-variant-numeric: tabular-nums; color: var(--ink); }
+.chip, .formula-code { max-width: 100%; }
 </style>

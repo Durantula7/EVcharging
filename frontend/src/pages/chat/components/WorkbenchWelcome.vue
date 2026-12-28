@@ -33,7 +33,8 @@ const emit = defineEmits<{
 
 <template>
   <div class="welcome-canvas wb-enter">
-    <section class="overview-strip apple-card" aria-label="全市运行概览">
+    <section v-if="overviewPending || overviewError || overviewItems.some(i => i.value && i.value !== '—')"
+      class="overview-strip apple-card" aria-label="全市运行概览">
       <div class="strip-head">
         <h3>全市运行概览</h3>
         <div class="strip-meta">
@@ -48,7 +49,7 @@ const emit = defineEmits<{
           <span class="strip-date">{{ effectiveDate }}</span>
         </div>
       </div>
-      <dl class="kpi-grid" :class="{ loading: overviewPending }">
+      <dl v-if="!overviewError || overviewPending" class="kpi-grid" :class="{ loading: overviewPending }">
         <div v-for="item in overviewItems" :key="item.key" class="kpi-cell" :title="item.formula">
           <dt>{{ item.label }}</dt>
           <dd>
@@ -60,8 +61,8 @@ const emit = defineEmits<{
     </section>
 
     <div class="welcome-intro">
-      <h4>从指标、区域或异常事件开始探索</h4>
-      <p>在左侧自然语言提问，右侧将实时呈现交互图表、核心指标摘要、数据明细与地理分布。</p>
+      <h4>上海充电运行问数</h4>
+      <p>选一个问题开始，也可以同时查询历史负荷和预测风险，再选中一项继续追问。</p>
     </div>
 
     <div class="starter-columns">
@@ -69,7 +70,7 @@ const emit = defineEmits<{
         <div class="group-head">
           <Icon name="bars" :size="15" />
           <h5>精选示例</h5>
-          <span>受控语义层直出</span>
+          <span>按地区和时段查询</span>
         </div>
         <div class="starter-list">
           <button

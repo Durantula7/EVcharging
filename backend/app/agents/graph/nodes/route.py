@@ -14,7 +14,8 @@ from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots
 from app.agents.llm import FALLBACK_NOTICE, LLMClient, probe_json_mode
 from app.agents.playbooks import match_playbook
 from app.agents.semantic.compiler import compile_queryspec
-from app.agents.semantic.parser import parse_to_queryspec
+from app.agents.semantic.parser import ParseResult, parse_to_queryspec
+from app.agents.query.refine import refine_spec
 
 _FORBIDDEN_OBJECT_RE = re.compile(
     r"(mysql\.user|information_schema|performance_schema|\bsys\.[a-z_]+|\bdrop\s+table|\bdelete\s+from|\bupdate\s+\w+\s+set|\binsert\s+into|\balter\s+table|\btruncate\s+table|\bsleep\s*\(|\bload_file\s*\()",
@@ -106,7 +107,7 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
     llm_client: LLMClient | None = configurable.get("llm_client")
 
     message = str(state.get("message") or "").strip()
-    mode = str(state.get("mode") or "strict")
+    mode = str(state.get("mode") or "auto")
     supervisor_route = str(state.get("supervisor_route") or "")
     supervisor_source = str(state.get("supervisor_source") or "rule")
     slots_dict = dict(state.get("slots") or {})
@@ -126,7 +127,13 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
     if slots_dict.get("slot") is not None:
         merged_ctx["slot"] = slots_dict["slot"]
 
-    # 1. Security / date-range boundary checks (apply in BOTH strict & explore modes)
+    # 1. Resolve scope and enforce date/permission boundaries in both modes.
+    if slots_dict.get("missing_level"):
+        return _boundary_response("尚未确定唯一查询范围，请明确行政区或街道后再查询。", mode=mode)
+    if (mode == "strict" and slots_dict.get("refine_spec") and
+            (state.get("parent_output") or {}).get("query_method") == "model_sql"):
+        return _boundary_response(
+            "原结果使用模型 SQL，严格模式无法沿用这条查询。请完整说明需查询的指标、范围与时间。", mode=mode)
     if _FORBIDDEN_OBJECT_RE.search(message):
         reason = "安全边界限制：仅允许对 18 张授权数据表进行只读分析查询，已拒绝访问系统表或危险操作。"
         res = _boundary_response(reason, mode=mode)
@@ -205,7 +212,7 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
 
     # 2. L3/L4 Analysis Playbooks (fault_window, data_quality, supply_gap, realtime_risk)
     pb = match_playbook(message, extracted, merged_ctx)
-    if pb is not None:
+    if pb is not None and not any(k in message.casefold() for k in ("hive", "hbase")):
         plan = [
             {"step": 1, "tool": "playbook", "status": "ok", "summary": f"执行分析剧本「{pb.title}」"}
         ]
@@ -234,11 +241,11 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
     asks_forecast = any(k in query_text for k in (
         "预测", "回测", "过载", "排队", "wape", "mae", "rmse", "误差带", "未来四窗", "下一时段",
     ))
-    has_lookup_cue = any(k in message for k in ("曲线", "点查", "最新快照", "快照", "hbase", "HBase", "负荷曲线"))
+    has_lookup_cue = any(k in query_text for k in ("曲线", "点查", "快照", "hbase", "全天负荷", "全天充电负荷"))
     is_refinement = bool(candidates.get("is_refinement"))
     if (
-        not asks_forecast and slots_dict.get("grid_id")
-        and any(k in message for k in ("最新", "快照", "点查", "hbase", "HBase", "详情"))
+        not asks_forecast and slots_dict.get("grid_id") and "hive" not in query_text
+        and any(k in query_text for k in ("最新", "快照", "点查", "hbase", "详情"))
         and slots_dict.get("slot") is None
     ):
         lookup_params = {
@@ -269,12 +276,12 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
 
     if (
-        not asks_forecast and slots_dict.get("street")
+        not asks_forecast and slots_dict.get("street") and "hive" not in query_text
         and slots_dict.get("district")
         and slots_dict.get("slot") is None
         and (has_lookup_cue or (is_refinement and slots_dict.get("metric") == "charge_load_kw"))
     ):
-        is_daily_street = ("日" in message and "曲线" not in message and "分时" not in message and "15分钟" not in message and not is_refinement)
+        is_daily_street = "日汇总" in message or "电量" in message
         ltype = "street_daily" if is_daily_street else "street_15min"
         target_date = slots_dict.get("data_date") or VALID_DATE_MAX
         lookup_params = {
@@ -308,6 +315,10 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
 
     # 4. Direct Realtime or Forecast tool routes
+    if "hbase" in query_text:
+        return _boundary_response("HBase 仅支持街道曲线、街道日汇总和网格最新快照。", mode=mode)
+    if "hive" in query_text and (asks_forecast or any(k in message for k in ("实时", "告警", "断流"))):
+        return _boundary_response("Hive 只提供离线历史视图，请分别查询实时统计或预测批次。", mode=mode)
     if not asks_forecast and any(k in message for k in ("实时", "告警", "断流", "规则")):
         if "告警" in message:
             rt_q = "alerts"
@@ -318,6 +329,10 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         else:
             rt_q = "overview"
         rt_params: dict[str, Any] = {"query": rt_q}
+        if rt_q != "rules":
+            rt_params["date"] = slots_dict.get("data_date") or VALID_DATE_MAX
+            if slots_dict.get("slot") is not None:
+                rt_params["slot"] = slots_dict["slot"]
         for k in ("district", "street", "grid_id"):
             if slots_dict.get(k):
                 rt_params[k] = slots_dict[k]
@@ -363,7 +378,8 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         }
         if fc_q == "alerts":
             fc_params["from_slot"] = slots_dict.get("slot") or 73
-            fc_params["horizon"] = 1 if slots_dict.get("slot") and "未来四窗" not in message else 4
+            four = re.search(r"未来\s*(?:四|4)\s*个?(?:时段|窗|段)|未来\s*(?:一|1)小时", message)
+            fc_params["horizon"] = 1 if slots_dict.get("slot") and not four else 4
         elif slots_dict.get("slot") and fc_q in ("grid", "series"):
             fc_params["slot"] = slots_dict["slot"]
         for k in ("district", "street", "grid_id"):
@@ -393,9 +409,13 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
     # 5. Controlled Semantic Layer (`parse_to_queryspec` -> `compile_queryspec`)
     # Skip controlled semantic layer if Route-2 Supervisor explicitly classified this as open_sql
     compile_err_reason = ""
-    if supervisor_route != "open_sql":
+    if supervisor_route != "open_sql" and not any(w in message for w in ("建成年份", "建设年份", "使用年限")):
         default_date = slots_dict.get("data_date") or VALID_DATE_MAX
-        parse_res = await parse_to_queryspec(
+        try:
+            previous = refine_spec(state)
+        except ValueError as exc:
+            return _boundary_response(str(exc), mode=mode)
+        parse_res = ParseResult(spec=previous, confidence=1, strategy="template") if previous else await parse_to_queryspec(
             message,
             extracted,
             llm_client=llm_client,
@@ -448,11 +468,7 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
                 }
 
     # 6. Route-2 automatic open_sql (when LLM JSON mode available, no manual toggle needed) or offline boundary
-    can_try_open_sql = (
-        mode == "explore"
-        or supervisor_route == "open_sql"
-        or (llm_client is not None and llm_client.is_configured)
-    )
+    can_try_open_sql = mode in ("auto", "explore")
     if can_try_open_sql:
         cap = await probe_json_mode(llm_client)
         if cap.json_mode_supported:
@@ -482,11 +498,11 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
                 "steps": upsert_step(state.get("steps"), step_rec),
             }
 
-        if mode == "explore":
+        if mode != "strict":
             reason = (
-                f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且受控语义无法编译（{compile_err_reason}）。"
+                f"自动模式降级：{FALLBACK_NOTICE}。当前指标与空间粒度组合暂不支持受控语义编译。"
                 if compile_err_reason
-                else f"探索模式降级：{FALLBACK_NOTICE}（当前模型 JSON 模式不可用：{cap.detail}），且问题未命中受控语义模板。"
+                else f"自动模式降级：{FALLBACK_NOTICE}。当前模型不可用，问题未命中受控语义模板。"
             )
             res = _boundary_response(reason, mode=mode, fallback_notice=FALLBACK_NOTICE)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -496,15 +512,15 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
                 elapsed_ms=elapsed_ms,
                 detail=reason,
                 title="路由与数据源",
-                tags=["探索模式降级", "0 查库直出"],
+                tags=["自动模式降级", "0 查库直出"],
             )
             return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
 
     # Offline / strict mode boundary when LLM is unavailable
     reason = (
-        f"严谨模式边界：当前指标与空间粒度组合暂不支持受控语义编译（{compile_err_reason}）。请尝试分时段或全天汇总问法，或启用模型探索模式。"
+        "严格模式下，当前指标与空间粒度组合暂不支持受控语义编译。"
         if compile_err_reason
-        else "严谨模式边界：当前问题未命中受控语义指标、分析剧本或点查模板，且模型未启用/不可用，为防止幻觉不盲猜执行。请参考改问建议，或切换探索模式。"
+        else "严格模式暂不支持所需分组或指标，未执行模型 SQL。"
     )
     res = _boundary_response(reason, mode=mode)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -512,9 +528,9 @@ async def route_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]
         "compile",
         "skipped",
         elapsed_ms=elapsed_ms,
-        detail=reason if compile_err_reason else "未命中受控语义且模型未启用，进入边界说明",
+        detail=reason,
         title="路由与数据源",
-        tags=["严谨模式边界", "0 查库直出"],
+        tags=["严格模式边界", "0 查库直出"],
     )
     return {**res, "steps": upsert_step(state.get("steps"), step_rec)}
 

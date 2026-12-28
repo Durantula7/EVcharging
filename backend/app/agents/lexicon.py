@@ -36,8 +36,8 @@ VALID_DATE_MIN = "2026-09-01"
 VALID_DATE_MAX = "2026-09-07"
 
 _GRID_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+_\d+)(?![A-Za-z0-9_])")
-_FULL_DATE_RE = re.compile(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})[日号]?")
-_MONTH_DAY_ZH_RE = re.compile(r"(\d{1,2})月(\d{1,2})[日号]?")
+_FULL_DATE_RE = re.compile(r"(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*[日号]?")
+_MONTH_DAY_ZH_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?")
 _MONTH_DAY_DASH_RE = re.compile(r"(?<!\d)(0?\d|1[0-2])-(0?[1-9]|[12]\d|3[01])(?!\d)")
 
 _SLOT_RANGE_RE = re.compile(
@@ -50,7 +50,7 @@ _HHMM_RANGE_RE = re.compile(
 _HOUR_RANGE_RE = re.compile(
     r"(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?\s*[-~至到]\s*(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?"
 )
-_SLOT_SINGLE_RE = re.compile(r"slot\s*(\d{1,2})\b", re.IGNORECASE)
+_SLOT_SINGLE_RE = re.compile(r"(?:slot\s*|第\s*(?=\d{1,2}\s*(?:段|时段|个时段)))(\d{1,2})(?!\d)", re.IGNORECASE)
 _HHMM_SINGLE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
 _HOUR_SINGLE_RE = re.compile(r"(\d{1,2})\s*点\s*(?:(半)|(\d{1,2})\s*分?)?")
 
@@ -60,7 +60,8 @@ _TOP_N_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:最多|最高|最大|最低|最少)的\s*([一二两三四五六七八九十0-9]+)\s*(?:个|条|名|家|位)?"),
 )
 
-_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[%％]")
+_SPOKEN_PERCENT_RE = re.compile(r"百分之\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十零百]+(?:点[零一二三四五六七八九]+)?)")
 _SINGLE_TOP_RE = re.compile(r"(?:哪一天|哪天|哪个区|哪个街道|哪一网格|哪个网格).*(?:最高|最多|最大|最低|最少)")
 _COUNT_QUESTION_RE = re.compile(r"(?:有多少|多少个|多少根|几个|几根|数量|总数|共有多少)")
 
@@ -123,7 +124,7 @@ def _extract_date(question: str) -> tuple[str | None, str | None]:
     try:
         parsed = dt_date(year, month, day).isoformat()
     except ValueError:
-        return None, None
+        return None, f"{year:04d}-{month:02d}-{day:02d}"
     if VALID_DATE_MIN <= parsed <= VALID_DATE_MAX:
         return parsed, None
     return None, parsed
@@ -235,6 +236,16 @@ def _extract_op_and_threshold(question: str) -> tuple[str | None, float | None]:
     if m_pct:
         pct_val = float(m_pct.group(1))
         return detected_op or ">", percent_to_ratio(pct_val)
+    spoken = _SPOKEN_PERCENT_RE.search(question)
+    if spoken:
+        token = spoken.group(1)
+        if token[0].isdigit():
+            return detected_op or ">", percent_to_ratio(float(token))
+        whole, _, decimal = token.partition("点")
+        number = {"零": 0, "一百": 100}.get(whole, parse_chinese_or_arabic_int(whole))
+        if number is not None:
+            digits = decimal.translate(str.maketrans("零一二三四五六七八九", "0123456789"))
+            return detected_op or ">", percent_to_ratio(float(f"{number}.{digits}"))
 
     if detected_op is not None and op_end_idx >= 0:
         tail = question[op_end_idx : op_end_idx + 24]
@@ -314,9 +325,9 @@ def extract_slots(
     slots.metric = matched_metric
 
     is_count_q = bool(_COUNT_QUESTION_RE.search(question))
-    if "有桩网格" in question or "有桩格" in question:
+    if "有桩网格" in question or "有桩格" in question or "有桩的网格" in question:
         slots.count_of = "grid_id"
-        if slots.metric is None:
+        if slots.metric in (None, "grid_count"):
             slots.metric = "piled_grid_count"
     elif is_count_q and ("网格" in question or "格数" in question):
         slots.count_of = "grid_id"

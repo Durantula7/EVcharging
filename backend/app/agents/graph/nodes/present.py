@@ -12,6 +12,8 @@ from langchain_core.runnables import RunnableConfig
 from app.agents.chart import legacy_chart, sanitize_value, slot_to_time_label
 from app.agents.graph.events import emit_step, upsert_step
 from app.agents.graph.state import TurnState
+from app.agents.graph.outputs import finish_single
+from app.agents.graph.nodes.verify import grounded_answer
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
 from app.agents.llm import LLMClient, generate_json
 from app.agents.semantic.catalog import TABLE_CATALOG
@@ -197,7 +199,7 @@ def _build_link(state: TurnState) -> dict[str, Any] | None:
     focus = slots.get("district") or first.get("district")
     street = slots.get("street") or first.get("street")
     grid_id = slots.get("grid_id") or first.get("grid_id")
-    slot = slots.get("slot") or first.get("slot") or first.get("target_slot")
+    slot = slots.get("slot") or (0 if len(rows) == 96 else first.get("slot") or first.get("target_slot"))
     date = slots.get("data_date") or first.get("date") or first.get("target_date") or VALID_DATE_MAX
     metric = slots.get("metric")
     if page == "forecast":
@@ -215,7 +217,7 @@ def _build_link(state: TurnState) -> dict[str, Any] | None:
         "focus": str(focus) if focus else None,
         "street": str(street) if street else None,
         "grid_id": str(grid_id) if grid_id else None,
-        "slot": int(slot) if isinstance(slot, (int, float)) and 1 <= int(slot) <= 96 else None,
+        "slot": int(slot) if isinstance(slot, (int, float)) and 0 <= int(slot) <= 96 else None,
         "metric": str(metric) if metric else None,
     }
 
@@ -328,13 +330,17 @@ def _build_template_answer(state: TurnState) -> str:
     if route == "boundary":
         reason = state.get("boundary_reason") or "当前问题超出受控语义范围。"
         hints = state.get("boundary_hints") or []
-        hint_text = "；".join(hints[:3])
+        hint_text = "、".join(hints[:3])
+        if not hint_text:
+            return reason
         if state.get("mode") == "strict":
-            return f"{reason}\n可尝试改问：{hint_text}；或点击“切换探索模式”后重问。"
+            return f"{reason}\n可尝试改问：{hint_text}。也可以用自动模式重问。"
         return f"{reason}\n可尝试改问：{hint_text}。"
 
     if meta_status == "unavailable":
         err_msg = (state.get("error") or {}).get("message") or "只读数据源当前不可用"
+        if (state.get("error") or {}).get("code") == "INVALID_RESULT":
+            return err_msg
         return f"数据源当前不可用（{err_msg}），未返回任何结果行（请检查数据库或服务连接后重试）。"
 
     err_obj = state.get("error") or {}
@@ -391,7 +397,9 @@ def _build_template_answer(state: TurnState) -> str:
             else ""
         )
         avg_desc = f"，平均负荷 {_format_metric_value(avg_val, 'kW')}" if avg_val is not None else ""
-        return f"{scope} {date_txt}共查询到 {len(rows)} 个时段的负荷曲线{avg_desc}{pk_desc}（来源：{source_note}）。"
+        observations = sum(r.get("charge_load_kw") is not None for r in rows)
+        count = f"{len(rows)} 个时段" if len(rows) == observations else f"{len(rows)} 个时段，其中 {observations} 段有效"
+        return f"{scope} {date_txt}负荷曲线共 {count}{avg_desc}{pk_desc}（来源：{source_note}）。"
 
     if route == "realtime":
         r = rows[0]
@@ -406,7 +414,7 @@ def _build_template_answer(state: TurnState) -> str:
         return _forecast_answer(query, scope, rows, facts)
 
     # Semantic / explore_sql
-    uncertified_prefix = "【探索模式·未经认证 SQL】" if route == "explore_sql" else ""
+    uncertified_prefix = "【自动模式 · 模型 SQL · 未认证口径】" if route == "explore_sql" else ""
     if len(rows) == 1 and primary_metric:
         val_str = _format_metric_value(rows[0].get(primary_metric), unit)
         dim_parts = [
@@ -415,10 +423,16 @@ def _build_template_answer(state: TurnState) -> str:
             if rows[0].get(k) is not None and k != primary_metric
         ]
         subj = " ".join(dim_parts) if dim_parts else f"{scope} {date_txt}{slot_txt}".strip()
+        if dim_parts and not rows[0].get("date") and primary_metric not in ("pile_count", "piled_grid_count"):
+            subj = f"{subj} {date_txt}{slot_txt}".strip()
         return f"{uncertified_prefix}{subj}的{metric_label}为 {val_str}。"
 
     if len(rows) > 1 and primary_metric:
         spec_x = (chart_spec.get("encoding") or {}).get("x")
+        if len(rows) == 96 and spec_x == "slot" and facts.get("peak_slot"):
+            return (f"{uncertified_prefix}{scope} {date_txt}{metric_label}共 96 段，"
+                    f"峰值为 {_format_metric_value(facts['peak_value'], unit)}，"
+                    f"出现在 {slot_to_time_label(facts['peak_slot'])}。")
         valid_col_keys = {c.get("key") for c in cols}
         if spec_x and spec_x in valid_col_keys and spec_x != primary_metric:
             dim_key = str(spec_x)
@@ -447,7 +461,7 @@ def _build_follow_ups(state: TurnState) -> list[str]:
         return list(state.get("boundary_hints") or ["18点全市充电负荷是多少？", "9月7日傍晚负荷为何异常？"])
     if route == "lookup":
         return [
-            "这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载？",
+            "这里最新的负荷比前五天同期怎样？下个时段有风险吗？",
             "9月7日傍晚负荷为何异常？",
         ]
     if route == "forecast":
@@ -507,11 +521,12 @@ async def _synthesize_with_llm(
         },
         ensure_ascii=False,
     )
-    timeout_sec = max(18.0, float(llm_client.timeout_sec or 15))
+    timeout_sec = max(1.0, float(llm_client.timeout_sec or 15))
     try:
         raw = await generate_json(
             _SYNTHESIS_SYSTEM_PROMPT,
             payload,
+            purpose="presentation",
             client=llm_client,
             timeout_sec=timeout_sec,
             max_tokens=2048,
@@ -522,7 +537,7 @@ async def _synthesize_with_llm(
     if not isinstance(raw, dict):
         return None
     ans = _strip_plain_markdown(str(raw.get("answer") or ""))
-    if not ans:
+    if not grounded_answer(ans, template_draft, rows, state.get("facts", {}), slots, chart_spec.get("unit", "")):
         return None
     raw_fups = raw.get("follow_up_questions")
     fups = (
@@ -537,6 +552,7 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
     t0 = time.perf_counter()
     configurable = (config or {}).get("configurable") or {}
     llm_client: LLMClient | None = configurable.get("llm_client")
+    model_label = "DeepSeek" if llm_client and "deepseek" in llm_client.model.lower() else "模型"
     route = str(state.get("route") or "")
 
     # 1. Direct zero-DB routes (`chitchat` / `concept`)
@@ -549,7 +565,7 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
             fallback_ans, fallback_fups = _build_chitchat_fallback(str(state.get("message") or ""))
             answer = sup_reply or fallback_ans
             follow_ups = sup_fups or fallback_fups
-            present_tags = ["DeepSeek 直答", "0 查库"] if used_llm else ["规则直答", "0 查库"]
+            present_tags = [f"{model_label} 直答", "0 查库"] if used_llm else ["规则直答", "0 查库"]
         else:
             fallback_ans, fallback_fups = _build_concept_fallback(state.get("concept_topic"))
             topic = state.get("concept_topic")
@@ -566,7 +582,7 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
                 answer = fallback_ans
                 follow_ups = fallback_fups
                 used_llm = False
-            present_tags = ["DeepSeek 直答", "0 查库"] if used_llm else ["认证口径直答", "0 查库"]
+            present_tags = [f"{model_label} 直答", "0 查库"] if used_llm else ["认证口径直答", "0 查库"]
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         step_rec = emit_step(
@@ -655,6 +671,12 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
     plan = list(state.get("plan") or [])
     trace = list(state.get("trace") or [])
     sql = state.get("sql")
+    if status == "answered" and trace and not used_llm_synthesis:
+        meta = dict(state.get("query_meta") or {})
+        note = ("模型未启用，使用已校验的计算模板。" if not llm_client or not llm_client.is_configured
+                else "未使用模型润色，按规则呈现查询结果。")
+        meta["limitations"] = [*meta.get("limitations", []), note]
+        state = {**state, "query_meta": meta}
 
     if route == "boundary":
         present_tags = ["边界引导回复"]
@@ -666,8 +688,8 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         present_tags = ["查询失败说明"]
         detail = "已生成 SQL 执行失败说明"
     elif used_llm_synthesis:
-        present_tags = ["DeepSeek 解读", "AI 生成 SQL" if route == "explore_sql" else "认证口径"]
-        detail = "已基于核验事实生成 DeepSeek 深度解读与追问"
+        present_tags = [f"{model_label} 解读", "AI 生成 SQL" if route == "explore_sql" else "认证口径"]
+        detail = "已核对模型解读与查询事实"
     elif route == "playbook":
         present_tags = ["剧本模板解读", "认证口径"]
         detail = "已生成剧本化结论与图表响应"
@@ -720,7 +742,7 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
         "semantic": semantic,
         "follow_up_questions": follow_ups,
         "steps": steps,
-        "data": turn_data.model_dump(),
+        "data": finish_single(state, turn_data.model_dump()),
     }
 
 

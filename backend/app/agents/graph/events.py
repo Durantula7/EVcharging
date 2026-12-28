@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from copy import deepcopy
 from typing import Any
 
 from langgraph.config import get_stream_writer
+
+task_ref: ContextVar[dict[str, Any]] = ContextVar("chat_task", default={})
 
 
 def _safe_stream_write(payload: dict[str, Any]) -> None:
@@ -28,6 +32,7 @@ def build_start_event(
     turn_id: str,
     parent_turn_id: str | None,
     mode: str,
+    parent_output_id: str | None = None,
 ) -> dict[str, Any]:
     return {
         "type": "start",
@@ -35,6 +40,7 @@ def build_start_event(
         "session_id": session_id,
         "turn_id": turn_id,
         "parent_turn_id": parent_turn_id,
+        "parent_output_id": parent_output_id,
         "mode": mode,
     }
 
@@ -75,7 +81,7 @@ def build_step_event(
 def build_plan_event(plan: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "type": "plan",
-        "plan": list(plan),
+        "plan": deepcopy(plan),
     }
 
 
@@ -137,6 +143,9 @@ def emit_step(
     detail: str = "",
     title: str = "",
     tags: list[str] | None = None,
+    task_id: str | None = None,
+    role: str = "main",
+    attempt: int = 1,
 ) -> dict[str, Any]:
     clean_tags = _normalize_tags(tags)
     ev = build_step_event(
@@ -147,24 +156,29 @@ def emit_step(
         title=title,
         tags=clean_tags,
     )
+    ev.update(task_id=task_id, role=role, attempt=attempt)
+    ev.update(task_ref.get())
     _safe_stream_write(ev)
-    return {
-        "stage": stage,
-        "status": status,
-        "elapsed_ms": round(float(elapsed_ms), 2),
-        "detail": detail,
-        "title": title,
-        "tags": clean_tags,
-    }
+    return {k: v for k, v in ev.items() if k != "type"}
+
+
+def emit_output(output: dict[str, Any]) -> None:
+    _safe_stream_write({"type": "partial", "output": output})
 
 
 def emit_plan(plan: list[dict[str, Any]]) -> dict[str, Any]:
+    if task_ref.get():
+        for item in plan:
+            item.update(task_ref.get())
+            item["status"] = "pending"
     ev = build_plan_event(plan)
     _safe_stream_write(ev)
     return ev
 
 
 def emit_trace(trace_step: dict[str, Any]) -> dict[str, Any]:
+    for k, v in task_ref.get().items():
+        trace_step.setdefault(k, v)
     ev = build_trace_event(trace_step)
     _safe_stream_write(ev)
     return ev
@@ -193,7 +207,8 @@ def upsert_step(steps: list[dict[str, Any]] | None, step: dict[str, Any]) -> lis
     )
     stage = new_step.get("stage")
     for idx, existing in enumerate(out):
-        if existing.get("stage") == stage:
+        if (existing.get("stage") == stage and existing.get("task_id") == step.get("task_id")
+                and existing.get("attempt", 1) == step.get("attempt", 1)):
             out[idx] = new_step
             return out
     out.append(new_step)
@@ -209,6 +224,7 @@ __all__ = [
     "build_step_event",
     "build_trace_event",
     "emit_partial",
+    "emit_output",
     "emit_plan",
     "emit_step",
     "emit_trace",

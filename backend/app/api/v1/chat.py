@@ -35,6 +35,14 @@ def _extract_turn_date(
     result: dict[str, Any],
     meta: dict[str, Any] | None = None,
 ) -> str:
+    # A resumed or relative-time request may carry a different date picker value.
+    # The server-resolved business date always wins over the display default.
+    snapshot = result.get("snapshot") or {}
+    for source in (snapshot.get("slots"), snapshot.get("context"), result.get("link")):
+        if isinstance(source, dict):
+            day = source.get("data_date") or source.get("date")
+            if isinstance(day, str) and day.strip():
+                return day.strip()
     direct_date = getattr(payload, "date", None)
     if isinstance(direct_date, str) and direct_date.strip():
         return direct_date.strip()
@@ -46,10 +54,6 @@ def _extract_turn_date(
         ctx_date = getattr(ctx, "date", None)
     if isinstance(ctx_date, str) and ctx_date.strip():
         return ctx_date.strip()
-
-    link = result.get("link")
-    if isinstance(link, dict) and isinstance(link.get("date"), str) and link["date"].strip():
-        return link["date"].strip()
 
     semantic = result.get("semantic")
     if isinstance(semantic, dict):
@@ -344,6 +348,8 @@ async def delete_chat_session(session_id: str) -> dict[str, Any]:
     deleted = get_chat_history_store().delete_session(session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}")
+    orchestrator = get_default_orchestrator()
+    orchestrator.memory_index.delete_session(session_id, orchestrator.checkpointer)
     return {"data": {"deleted": True, "session_id": session_id}}
 
 

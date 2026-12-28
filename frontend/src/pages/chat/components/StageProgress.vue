@@ -1,5 +1,5 @@
 <script lang="ts">
-import type { StageStep } from '@/api/models';
+import type { ChatPlanStep, StageStep } from '@/api/models';
 import { formatHumanClockText, slotToClock } from '../charting/clockFormat';
 
 export { formatHumanClockText, slotToClock };
@@ -63,6 +63,7 @@ export const STAGE_ICON_PATHS: Record<StageIconName, string[]> = {
 
 export const STAGE_META: Record<string, StageMeta> = {
   understand: { iconName: 'compass', label: '意图识别与规划', tone: 'teal' },
+  plan: { iconName: 'layers', label: '校验任务计划', tone: 'slate' },
   clarify: { iconName: 'compass', label: '口径歧义确认', tone: 'amber' },
   clarify_gate: { iconName: 'compass', label: '歧义检查', tone: 'amber' },
   route: { iconName: 'grid', label: '路由与数据源', tone: 'slate' },
@@ -97,6 +98,11 @@ const DATE_TAG_RE = /^20\d{2}-(\d{2}-\d{2})$/;
 const ROW_COUNT_RE = /^\d+\s*行$/;
 
 function polishSingleTag(stage: string, rawTag: string): string {
+  const tools: Record<string, string> = {
+    realtime_stats: '实时统计', hive_query: 'Hive 查询', forecast_lookup: '预测结果',
+    hbase_lookup: 'HBase 点查', analysis: '数据分析',
+  };
+  if (tools[rawTag]) return tools[rawTag];
   const cleaned = formatHumanClockText(rawTag.trim());
   if (!cleaned) return '';
 
@@ -210,10 +216,14 @@ export function normalizeStageSteps(steps: StageStep[]): NormalizedStep[] {
     }
     prevTags = nextPrev;
 
+    const role = step.role && {main: '主控', query: '查询', analysis: '分析'}[step.role];
+    if (role && step.task_id && step.task_id !== 'query') {
+      finalTags.unshift(`${step.task_id} · ${role}`);
+    }
     return {
-      key: `${step.stage}-${idx}`,
+      key: [step.task_id, step.attempt ?? 1, step.stage, idx].join('-'),
       stage: step.stage,
-      title,
+      title: (step.attempt ?? 1) > 1 ? title + ' · 第 ' + step.attempt + ' 次' : title,
       meta,
       status: step.status,
       elapsed_ms: step.elapsed_ms,
@@ -230,6 +240,7 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 const props = withDefaults(
   defineProps<{
     steps: StageStep[];
+    plan?: ChatPlanStep[];
     live?: boolean;
     hasPartial?: boolean;
     question?: string;
@@ -322,11 +333,17 @@ function onCancel() {
     <div v-if="live" class="working-bar">
       <span class="working-status">
         <span class="working-spinner" aria-hidden="true" />
-        <span class="working-label">推理与工具链路</span>
+        <span class="working-label">执行进度</span>
         <span class="working-sep" aria-hidden="true">·</span>
         <span class="working-time">{{ formattedElapsed }}</span>
       </span>
-      <button type="button" class="cancel-btn" @click="onCancel">取消</button>
+      <button type="button" class="cancel-btn" @click="onCancel">停止</button>
+    </div>
+    <div v-for="task in plan?.filter(t => t.status === 'pending' && !steps.some(
+      s => s.task_id === t.task_id && (s.attempt ?? 1) === (t.attempt ?? 1) && ['query', 'analyze'].includes(s.stage)))"
+      :key="[task.task_id ?? task.step, task.attempt ?? 1].join('-')" class="queued">
+      {{ task.task_id ?? task.step }} · 待执行 · {{ task.summary }}
+      <span v-if="task.depends_on?.length">（等待 {{ task.depends_on.join('、') }}）</span>
     </div>
 
     <!-- Compact Apple-polished step cards -->
@@ -393,6 +410,7 @@ function onCancel() {
 </template>
 
 <style scoped>
+.queued { padding: 4px 12px; font-size: 12px; color: var(--ink-muted); }
 .stage-progress {
   position: relative;
   display: grid;
