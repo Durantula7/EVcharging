@@ -398,7 +398,7 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
         self.assertEqual([t["turn_id"] for t in session["turns"]], [turn_id_1, turn_id_2])
         persisted_steps = session["turns"][0]["result"]["steps"]
         self.assertGreaterEqual(len(persisted_steps), 5)
-        self.assertTrue(any(st.get("title") == "路由与数据源" for st in persisted_steps))
+        self.assertTrue(any(st.get("title") in ("查询策略选择", "意图理解与任务规划") for st in persisted_steps))
         self.assertTrue(any(isinstance(st.get("tags"), list) and len(st["tags"]) > 0 for st in persisted_steps))
 
         # 5. PATCH /api/v1/chat/turns/{turn_id}

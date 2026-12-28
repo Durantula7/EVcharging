@@ -12,7 +12,7 @@ from app.agents.guard import validate_sql_ast
 from app.agents.hive.mysql_ro import AgentPorts, DataSourceUnavailableError, DataSourceTimeoutError
 from app.agents.hive.warehouse import hive_sql
 from app.agents.local_ports import DAY
-from app.agents.query.windows import _history_sql
+from app.agents.query.strategies import build_multi_day_history_sql
 from app.agents.settings import AgentSettings
 from app.agents.tools import HBaseLookupTool, HiveQueryTool
 
@@ -51,7 +51,8 @@ def test_real_hbase_keys_and_grid_aliases_and_no_silent_switch():
 def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
     from pyhive.hive import ttypes
     ports = AgentPorts(AgentSettings(hive_enabled=True))
-    params = _history_sql(SCOPE, {"date": DAY, "slot": 79}, 5, False)
+    params, _ = build_multi_day_history_sql(SCOPE, {"date": DAY, "slot": 79}, 5, False)
+    params["engine"] = "hive"
     with patch("app.agents.hive.warehouse._connect") as connect, patch.object(ports, "_execute_ro_sync") as mysql:
         cursor = connect.return_value.cursor.return_value
         code = ttypes.TOperationState
@@ -161,12 +162,15 @@ def test_course_archive_through_p4_cells_and_p2_risk(monkeypatch, tmp_path):
                                             dict(rule_id="F-QUEUE", threshold=.8, enabled=1)]
                 question = f"长海路街道最新窗口之后{text}有过载风险吗？"
                 events = [e async for e in agent.stream_turn(ChatTurnRequest(
-                    session_id="archive", mode="strict", message=question))]
+                    session_id="archive", message=question))]
                 data = events[-1]["data"]
                 output = data["outputs"][0]
                 assert output["status"] == "ok" and output["facts"]["batch_id"] == "archive"
-                evidence = data["snapshot"]["window_evidence"]["forecast"]
-                assert evidence["mode"] == "mock" and len(evidence["rows"]) == length * 40
+                # Raw evidence rows stay in backend chat_evidence pool, NEVER shipped in snapshot
+                assert "window_evidence" not in data["snapshot"]
+                fc_ev_meta = next(e for e in output["evidence"] if e["expected_source"] == "forecast")
+                evidence = agent.memory_manager.get_evidence("archive", fc_ev_meta["evidence_id"])
+                assert evidence is not None and evidence["mode"] == "mock" and len(evidence["rows"]) == length * 40
                 assert all("actual_kw" not in row and "error_kw" not in row for row in evidence["rows"])
                 rows = output["table"]["rows"]
                 assert rows[0]["grid_id"] == "133_122" and rows[0]["load_pct"] == 37.16

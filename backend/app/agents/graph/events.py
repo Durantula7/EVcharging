@@ -1,4 +1,4 @@
-"""Safe LangGraph stream writer helpers & NDJSON event builders (Owned by Role C)."""
+"""Safe LangGraph stream writer helpers & NDJSON event builders for unified Main Agent."""
 
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ def build_start_event(
     request_id: str,
     session_id: str,
     turn_id: str,
-    parent_turn_id: str | None,
-    mode: str,
+    parent_turn_id: str | None = None,
+    mode: str = "auto",
     parent_output_id: str | None = None,
 ) -> dict[str, Any]:
     return {
@@ -98,8 +98,11 @@ def build_partial_event(
     table: dict[str, Any] | None = None,
     chart_spec: dict[str, Any] | None = None,
     answer: str | None = None,
+    output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ev: dict[str, Any] = {"type": "partial"}
+    if output is not None:
+        ev["output"] = output
     if table is not None:
         ev["table"] = table
     if chart_spec is not None:
@@ -107,6 +110,20 @@ def build_partial_event(
     if answer is not None:
         ev["answer"] = answer
     return ev
+
+
+def build_answer_delta_event(delta: str) -> dict[str, Any]:
+    return {
+        "type": "answer_delta",
+        "delta": str(delta),
+    }
+
+
+def build_answer_replace_event(answer: str) -> dict[str, Any]:
+    return {
+        "type": "answer_replace",
+        "answer": str(answer),
+    }
 
 
 def build_final_event(meta: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
@@ -167,19 +184,22 @@ def emit_output(output: dict[str, Any]) -> None:
 
 
 def emit_plan(plan: list[dict[str, Any]]) -> dict[str, Any]:
-    if task_ref.get():
-        for item in plan:
-            item.update(task_ref.get())
+    copied = deepcopy(plan)
+    ref = task_ref.get()
+    if ref:
+        for item in copied:
+            item.update(ref)
             item["status"] = "pending"
-    ev = build_plan_event(plan)
+    ev = build_plan_event(copied)
     _safe_stream_write(ev)
     return ev
 
 
 def emit_trace(trace_step: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(trace_step)
     for k, v in task_ref.get().items():
-        trace_step.setdefault(k, v)
-    ev = build_trace_event(trace_step)
+        copied.setdefault(k, v)
+    ev = build_trace_event(copied)
     _safe_stream_write(ev)
     return ev
 
@@ -189,8 +209,22 @@ def emit_partial(
     table: dict[str, Any] | None = None,
     chart_spec: dict[str, Any] | None = None,
     answer: str | None = None,
+    output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ev = build_partial_event(table=table, chart_spec=chart_spec, answer=answer)
+    ev = build_partial_event(table=table, chart_spec=chart_spec, answer=answer, output=output)
+    _safe_stream_write(ev)
+    return ev
+
+
+def emit_answer_delta(delta: str) -> dict[str, Any]:
+    ev = build_answer_delta_event(delta)
+    if delta:
+        _safe_stream_write(ev)
+    return ev
+
+
+def emit_answer_replace(answer: str) -> dict[str, Any]:
+    ev = build_answer_replace_event(answer)
     _safe_stream_write(ev)
     return ev
 
@@ -207,8 +241,11 @@ def upsert_step(steps: list[dict[str, Any]] | None, step: dict[str, Any]) -> lis
     )
     stage = new_step.get("stage")
     for idx, existing in enumerate(out):
-        if (existing.get("stage") == stage and existing.get("task_id") == step.get("task_id")
-                and existing.get("attempt", 1) == step.get("attempt", 1)):
+        if (
+            existing.get("stage") == stage
+            and existing.get("task_id") == step.get("task_id")
+            and existing.get("attempt", 1) == step.get("attempt", 1)
+        ):
             out[idx] = new_step
             return out
     out.append(new_step)
@@ -216,6 +253,8 @@ def upsert_step(steps: list[dict[str, Any]] | None, step: dict[str, Any]) -> lis
 
 
 __all__ = [
+    "build_answer_delta_event",
+    "build_answer_replace_event",
     "build_error_event",
     "build_final_event",
     "build_partial_event",
@@ -223,10 +262,13 @@ __all__ = [
     "build_start_event",
     "build_step_event",
     "build_trace_event",
-    "emit_partial",
+    "emit_answer_delta",
+    "emit_answer_replace",
     "emit_output",
+    "emit_partial",
     "emit_plan",
     "emit_step",
     "emit_trace",
+    "task_ref",
     "upsert_step",
 ]

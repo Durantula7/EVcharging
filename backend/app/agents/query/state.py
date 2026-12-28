@@ -1,0 +1,98 @@
+"""Stateless input/state/evidence contracts for the unified Query Sub-Agent.
+
+Completely decoupled from the Main Agent's multi-turn TurnState: the Query Sub-Agent
+receives a single self-contained QueryTaskInput and returns a standardized EvidenceRecord.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal, TypedDict
+
+SourceHint = Literal["auto", "hive", "hbase", "realtime", "forecast"]
+QueryStrategy = Literal["tool_lookup", "semantic", "model_sql", "fallback"]
+
+
+class QueryTaskInput(TypedDict, total=False):
+    """Self-contained query sub-task dispatched by the Main Agent."""
+
+    task_id: str
+    question: str
+    source_hint: SourceHint | str | None
+    window_ref: dict[str, Any] | None
+    extra_params: dict[str, Any]
+    goal: str
+    step: int
+    attempt: int
+    summary: str
+
+
+class EvidenceRecord(TypedDict, total=False):
+    """Standardized evidence record written to the backend evidence pool."""
+
+    evidence_id: str
+    task_id: str
+    question: str
+    expected_source: str
+    actual_source: str
+    mode: str
+    strategy: str
+    certified: bool
+    scope: dict[str, Any]
+    window: dict[str, Any]
+    coverage: dict[str, Any]
+    unit: str
+    metric: str
+    sql: str | None
+    status: str
+    error: str
+    limitations: list[str]
+    rows: list[dict[str, Any]]
+    data_time: str | None
+    semantic: dict[str, Any]
+    trace: dict[str, Any]
+
+
+class QueryState(TypedDict, total=False):
+    """Stateless LangGraph state for the 4-node unified Query Sub-Agent."""
+
+    task: QueryTaskInput
+    turn_id: str
+    strategy: str
+    tool_name: str
+    params: dict[str, Any]
+    sql: str | None
+    display_sql: str | None
+    rows: list[dict[str, Any]]
+    repair_attempts: int
+    error: str
+    error_code: str
+    semantic_summary: dict[str, Any]
+    evidence: EvidenceRecord | dict[str, Any]
+    trace: list[dict[str, Any]]
+    steps: list[dict[str, Any]]
+
+    # Internal execution metadata scoped strictly to one subgraph invocation
+    goal: str
+    slots: dict[str, Any]
+    scope: dict[str, Any]
+    window: dict[str, Any]
+    metric: str
+    unit: str
+    expected_source: str
+    actual_source: str
+    certified: bool
+    raw_sql: str | None
+    sql_bindings: dict[str, Any]
+    candidate_tables: list[str]
+    fallback_spec: dict[str, Any] | None
+    tool_result: dict[str, Any]
+    out_of_range: bool
+
+
+__all__ = [
+    "EvidenceRecord",
+    "QueryState",
+    "QueryStrategy",
+    "QueryTaskInput",
+    "SourceHint",
+]

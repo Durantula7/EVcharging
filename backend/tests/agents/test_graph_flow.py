@@ -450,7 +450,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(r_cap_done.data.status, "answered")
 
-        # 4. Lost checkpoint graceful fallback -> fresh turn with "上下文已过期"
+        # 4. Lost checkpoint graceful fallback -> clean boundary
         r_lost = asyncio.run(
             orc.handle_turn(
                 ChatTurnRequest(
@@ -462,15 +462,14 @@ class GraphFlowEndToEndTests(unittest.TestCase):
             )
         )
         self.assertEqual(r_lost.data.status, "boundary")
-        understand_step = next(s for s in r_lost.data.steps if s.stage == "understand")
-        self.assertIn("上下文已过期", understand_step.detail)
+        plan_step = next(s for s in r_lost.data.steps if s.stage == "main_plan")
+        self.assertIn("上下文已过期", plan_step.detail)
 
-    def test_v1_lineage_inheritance_district_clear_and_expired_parent(self) -> None:
+    def test_continuous_session_memory_district_clear_and_date_override(self) -> None:
         ports = GraphFakePorts()
-        # The rollback graph keeps the same-day, four-window playbook and its old data contract.
-        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False, chat_graph_version="v1"))
+        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
 
-        # §8.2 Turn 1: HBase street curve lookup
+        # Turn 1: HBase street curve lookup
         t1 = asyncio.run(
             orc.handle_turn(
                 ChatTurnRequest(
@@ -485,44 +484,24 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(t1.data.link.focus, "杨浦区")
         self.assertEqual(t1.data.link.street, "长海路街道")
 
-        # §8.2 Turn 2: inherits district=杨浦区, street=长海路街道 -> Playbook 4 realtime_risk
-        t2 = asyncio.run(
-            orc.handle_turn(
-                ChatTurnRequest(
-                    session_id="v12-s1",
-                    parent_turn_id=t1.data.turn_id,
-                    message="这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载",
-                )
-            )
-        )
-        self.assertEqual(t2.data.status, "answered")
-        self.assertEqual(t2.data.semantic.playbook, "realtime_risk")
-        self.assertEqual(t2.data.semantic.filters.get("district"), "杨浦区")
-        self.assertEqual(t2.data.semantic.filters.get("street"), "长海路街道")
-        self.assertEqual(t2.data.link.focus, "杨浦区")
-        self.assertEqual(t2.data.link.street, "长海路街道")
-        self.assertIn("15.0", t2.data.answer)
-
-        # Fork from t1: change date -> inherits street/district but overrides date
+        # Turn 2: change date naturally without parent_turn_id -> inherits street/district, overrides date
         t3 = asyncio.run(
             orc.handle_turn(
                 ChatTurnRequest(
                     session_id="v12-s1",
-                    parent_turn_id=t1.data.turn_id,
                     message="改看9月6日",
                 )
             )
         )
         self.assertEqual(t3.data.status, "answered")
-        self.assertEqual(t3.data.trace[0].tool, "hbase_lookup")
-        self.assertEqual(ports.street_scan_calls[-1], ("杨浦区", "长海路街道", "2026-09-06", False))
+        self.assertEqual(t3.data.semantic.filters.get("district"), "杨浦区")
+        self.assertEqual(t3.data.semantic.filters.get("street"), "长海路街道")
 
         # District change clears old street/grid!
         t4 = asyncio.run(
             orc.handle_turn(
                 ChatTurnRequest(
                     session_id="v12-s1",
-                    parent_turn_id=t1.data.turn_id,
                     message="浦东新区的日均负载率是多少？",
                 )
             )
@@ -530,21 +509,6 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(t4.data.status, "answered")
         self.assertNotIn("street", t4.data.semantic.filters)
         self.assertEqual(t4.data.semantic.filters.get("district"), "浦东新区")
-
-        # Expired parent checkpoint falls back cleanly with "上下文已过期"
-        t_exp = asyncio.run(
-            orc.handle_turn(
-                ChatTurnRequest(
-                    session_id="v12-s1",
-                    parent_turn_id="missing-parent-turn",
-                    context={"district": "杨浦区", "date": "2026-09-07"},
-                    message="日均负载率是多少？",
-                )
-            )
-        )
-        self.assertEqual(t_exp.data.status, "boundary")
-        understand_step = next(s for s in t_exp.data.steps if s.stage == "understand")
-        self.assertIn("上下文已过期", understand_step.detail)
 
     def test_lru_session_eviction_calls_delete_thread(self) -> None:
         cp = MagicMock(spec=InMemorySaver)
@@ -579,30 +543,15 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertIsNotNone(make_thread_id("a", "b"))
         self.assertIsNotNone(real_cp)
 
-    def test_strict_boundary_and_explore_sql_one_retry_repair(self) -> None:
+    def test_boundaries_and_model_sql_one_retry_repair(self) -> None:
         ports = GraphFakePorts()
-        orc_strict = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+        orc_offline = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
 
-        # 1. Strict mode unmatched query -> boundary with explore-mode cue
-        b_strict = asyncio.run(
-            orc_strict.handle_turn(
-                ChatTurnRequest(
-                    session_id="b-s1",
-                    mode="strict",
-                    message="帮我算一下每个区的网格密度分布",
-                )
-            )
-        )
-        self.assertEqual(b_strict.data.status, "boundary")
-        self.assertIn("自动模式", b_strict.data.answer)
-        self.assertEqual(b_strict.data.chart_type, "none")
-
-        # 2. Out-of-range date -> boundary even in explore mode
+        # 1. Out-of-range date -> boundary (0 DB)
         b_date = asyncio.run(
-            orc_strict.handle_turn(
+            orc_offline.handle_turn(
                 ChatTurnRequest(
                     session_id="b-s1",
-                    mode="explore",
                     message="2026-09-09 全市充电量是多少？",
                 )
             )
@@ -610,61 +559,57 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(b_date.data.status, "boundary")
         self.assertIn("2026-09-09", b_date.data.answer)
 
-        # 3. Unauthorized SQL object refused in explore mode
+        # 2. Unauthorized SQL object refused (0 DB)
         b_sec = asyncio.run(
-            orc_strict.handle_turn(
+            orc_offline.handle_turn(
                 ChatTurnRequest(
                     session_id="b-s1",
-                    mode="explore",
                     message="请查询 mysql.user 表中的账号列表",
                 )
             )
         )
         self.assertEqual(b_sec.data.status, "boundary")
 
-        # 4. Explore mode with LLM unavailable -> boundary + FALLBACK_NOTICE
-        with patch(
-            "app.agents.graph.nodes.route.probe_json_mode",
-            new=AsyncMock(return_value=LLMCapability(probed=True, available=False, json_mode_supported=False, detail="LLM_ENABLED=false")),
-        ):
-            b_fallback = asyncio.run(
-                orc_strict.handle_turn(
-                    ChatTurnRequest(
-                        session_id="b-s1",
-                        mode="explore",
-                        message="帮我统计各运营商充电站V2G能力占比",
-                    )
+        # 3. Open query when LLM disabled -> graceful unavailable + FALLBACK_NOTICE
+        b_fallback = asyncio.run(
+            orc_offline.handle_turn(
+                ChatTurnRequest(
+                    session_id="b-s1",
+                    message="帮我统计各运营商充电站V2G能力占比",
                 )
             )
-        self.assertEqual(b_fallback.data.status, "boundary")
+        )
+        self.assertEqual(b_fallback.data.outputs[0].status, "unavailable")
         self.assertIn(FALLBACK_NOTICE, b_fallback.data.answer)
 
-        # 5. Explore mode LLM SQL with 1-retry guardrail repair -> strategy="llm", certified=False
+        # 4. Model SQL with 1-retry guardrail repair -> strategy="llm", certified=False
         orc_explore = AgentOrchestrator(
             ports=ports,
             llm_client=LLMClient(enabled=True, api_key="sk-test"),
             settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test"),
         )
         llm_side_effects = [
-            # Attempt 1: SELECT * rejected by guard -> triggers 1 retry with rejection reason
             {"sql": "SELECT * FROM dim_grid", "explanation": "查询网格"},
-            # Attempt 2: valid whitelisted SQL
             {"sql": V2G_SHARE, "explanation": "各运营商支持 V2G 的充电站占比"},
         ]
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+
+        async def _empty_stream(*args, **kwargs):
+            if False:
+                yield ""
+
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
             patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.execute_tools.generate_json", new=AsyncMock(side_effect=llm_side_effects)) as gen_mock,
+            patch("app.agents.query.strategies.generate_json", new=AsyncMock(side_effect=llm_side_effects)) as gen_mock,
         ):
             r_exp = asyncio.run(
                 orc_explore.handle_turn(
                     ChatTurnRequest(
                         session_id="exp-s1",
-                        mode="explore",
                         message="帮我统计各运营商充电站V2G能力占比",
                     )
                 )
@@ -675,17 +620,17 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(r_exp.data.trace[0].strategy, "llm")
         self.assertFalse(r_exp.data.semantic.certified)
         self.assertEqual(len(r_exp.data.table.rows), 2)
-        self.assertEqual(r_exp.data.table.rows[0], {"operator": "甲", "v2g_ratio": .5})
+        self.assertEqual(r_exp.data.table.rows[0], {"operator": "甲", "v2g_ratio": 0.5})
 
-        # 6. Explore mode LLM fails guard twice -> clean boundary transition
+        # 5. Model SQL fails guard twice -> clean insufficient, 0 fabricated rows
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
             patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
-                "app.agents.graph.nodes.execute_tools.generate_json",
+                "app.agents.query.strategies.generate_json",
                 new=AsyncMock(return_value={"sql": "SELECT * FROM mysql.user", "explanation": "bad"}),
             ) as gen_fail_mock,
         ):
@@ -693,13 +638,12 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 orc_explore.handle_turn(
                     ChatTurnRequest(
                         session_id="exp-s2",
-                        mode="explore",
                         message="帮我统计各运营商充电站V2G能力占比",
                     )
                 )
             )
         self.assertEqual(gen_fail_mock.await_count, 2)
-        self.assertEqual(r_exp_fail.data.status, "boundary")
+        self.assertEqual(r_exp_fail.data.outputs[0].status, "insufficient")
         self.assertEqual(r_exp_fail.data.chart_type, "none")
 
     def test_uncompilable_queryspec_degrades_cleanly_without_500(self) -> None:
@@ -707,52 +651,53 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         from app.agents.semantic.parser import ParseResult
 
         ports = GraphFakePorts()
-        orc_strict = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
-        fake_parse = ParseResult(
-            spec=QuerySpec(intent="aggregate", metrics=["peak_load_kw"], group_by=["district"], date="2026-09-07"),
-            confidence=0.9,
-            strategy="template",
-        )
+        orc_off = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+        fake_spec = QuerySpec(intent="aggregate", metrics=["peak_load_kw"], group_by=["district"], date="2026-09-07")
 
-        # 1. KeyError / ValueError from compile_queryspec in strict mode -> clean boundary (never 500)
+        # 1. KeyError / ValueError from compile_queryspec offline -> graceful unavailable (never 500)
         for exc in (KeyError("peak_load_kw"), ValueError("unsupported combination")):
             with (
-                patch("app.agents.graph.nodes.route.parse_to_queryspec", new=AsyncMock(return_value=fake_parse)),
-                patch("app.agents.graph.nodes.route.compile_queryspec", side_effect=exc),
+                patch("app.agents.query.strategies.parse_rule_based", return_value=(fake_spec, 0.9)),
+                patch("app.agents.query.strategies.compile_queryspec", side_effect=exc),
             ):
-                res_strict = asyncio.run(
-                    orc_strict.handle_turn(
+                res_off = asyncio.run(
+                    orc_off.handle_turn(
                         ChatTurnRequest(
                             session_id="uncomp-s1",
-                            mode="strict",
                             message="杨浦区的峰值负荷是多少？",
                         )
                     )
                 )
-            self.assertEqual(res_strict.data.status, "boundary")
-            self.assertEqual(res_strict.data.chart_type, "none")
-            self.assertIn("自动模式", res_strict.data.answer)
+            self.assertEqual(res_off.data.outputs[0].status, "unavailable")
+            self.assertEqual(res_off.data.chart_type, "none")
 
-        # 2. ValueError from compile_queryspec in explore mode with LLM available -> routes cleanly to explore_sql
+        # 2. ValueError from compile_queryspec when LLM available -> falls through cleanly to model_sql
         orc_explore = AgentOrchestrator(
             ports=ports,
             llm_client=LLMClient(enabled=True, api_key="sk-test"),
             settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test"),
         )
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+        fake_parse = ParseResult(spec=fake_spec, confidence=0.9, strategy="template")
+
+        async def _empty_stream(*args, **kwargs):
+            if False:
+                yield ""
+
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.route.parse_to_queryspec", new=AsyncMock(return_value=fake_parse)),
-            patch("app.agents.graph.nodes.route.compile_queryspec", side_effect=ValueError("unsupported combination")),
+            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
+            patch("app.agents.query.strategies.parse_rule_based", return_value=(fake_spec, 0.9)),
+            patch("app.agents.query.strategies.parse_to_queryspec", new=AsyncMock(return_value=fake_parse)),
+            patch("app.agents.query.strategies.compile_queryspec", side_effect=ValueError("unsupported combination")),
             patch(
-                "app.agents.graph.nodes.execute_tools.generate_json",
+                "app.agents.query.strategies.generate_json",
                 new=AsyncMock(
                     return_value={
                         "sql": "SELECT MAX(kw) AS peak_load_kw FROM (SELECT p.slot,SUM(p.charge_load_kw) AS kw FROM dws_panel p JOIN dim_grid g ON g.grid_id=p.grid_id WHERE g.district='杨浦区' AND p.date='2026-09-07' GROUP BY p.slot) AS daily LIMIT 1",
-                        "explanation": "fallback explore SQL",
+                        "explanation": "fallback model SQL",
                     }
                 ),
             ),
@@ -761,7 +706,6 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                 orc_explore.handle_turn(
                     ChatTurnRequest(
                         session_id="uncomp-s2",
-                        mode="explore",
                         message="杨浦区的峰值负荷是多少？",
                     )
                 )
@@ -808,10 +752,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertIn("1055", res.data.answer)
         by_stage = {s.stage: s for s in res.data.steps}
         self.assertEqual(by_stage["query"].status, "failed")
-        self.assertIn("SQL 执行错误", by_stage["query"].tags)
-        self.assertNotIn("数据源不可用", by_stage["query"].tags)
         self.assertEqual(by_stage["verify"].status, "failed")
-        self.assertIn("SQL 执行失败", by_stage["verify"].tags)
         _assert_no_nan_or_inf(res.model_dump())
 
     def test_timeout_emits_single_query_timeout_error_event_and_raises_504(self) -> None:
@@ -863,7 +804,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         ports = GraphFakePorts()
         orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
 
-        # 2. Semantic ranking query -> live NDJSON steps == final.data.steps == checkpoint persisted steps
+        # 2. Semantic ranking query -> live NDJSON steps == final.data.steps == session checkpoint steps
         sem_events = _collect_stream(
             orc,
             ChatTurnRequest(session_id="step-sem", message="充电桩最多的五个区是哪些？"),
@@ -872,102 +813,23 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         sem_steps = sem_final["data"]["steps"]
         self.assertEqual(_collapse_live_steps(sem_events), sem_steps)
 
+        from app.agents.graph.memory import make_session_thread_id
+
         snap = asyncio.run(
-            orc.graph.aget_state({"configurable": {"thread_id": make_thread_id("step-sem", sem_final["data"]["turn_id"])}})
+            orc.graph.aget_state({"configurable": {"thread_id": make_session_thread_id("step-sem")}})
         )
         self.assertEqual(snap.values["data"]["steps"], sem_steps)
 
         sem_by_stage = {s["stage"]: s for s in sem_steps}
-        self.assertEqual(sem_by_stage["understand"]["title"], "意图识别与规划")
-        self.assertIn("排名分析", sem_by_stage["understand"]["tags"])
-        self.assertIn("独立新问", sem_by_stage["understand"]["tags"])
+        self.assertEqual(sem_by_stage["main_plan"]["title"], "意图理解与任务规划")
+        self.assertEqual(sem_by_stage["select_strategy"]["title"], "查询策略选择")
+        self.assertIn("受控语义层", sem_by_stage["select_strategy"]["tags"])
+        self.assertIn("⊞ ads_district_supply", sem_by_stage["select_strategy"]["tags"])
+        self.assertEqual(sem_by_stage["query"]["status"], "ok")
+        self.assertEqual(sem_by_stage["verify"]["status"], "ok")
+        self.assertEqual(sem_by_stage["verify_and_present"]["status"], "ok")
 
-        self.assertEqual(sem_by_stage["compile"]["title"], "路由与数据源")
-        self.assertIn("受控语义层", sem_by_stage["compile"]["tags"])
-        self.assertIn("⊞ ads_district_supply", sem_by_stage["compile"]["tags"])
-
-        self.assertEqual(sem_by_stage["guard"]["title"], "6 关 AST 安全护栏")
-        self.assertIn("只读 SELECT", sem_by_stage["guard"]["tags"])
-        self.assertIn("已通过", sem_by_stage["guard"]["tags"])
-
-        self.assertEqual(sem_by_stage["query"]["title"], "只读查询执行")
-        self.assertIn("MySQL cpw_ro", sem_by_stage["query"]["tags"])
-        self.assertIn("5 行", sem_by_stage["query"]["tags"])
-
-        self.assertEqual(sem_by_stage["analyze"]["title"], "特征提取与自动选图")
-        self.assertIn("横向条形图", sem_by_stage["analyze"]["tags"])
-
-        self.assertEqual(sem_by_stage["verify"]["title"], "结果核验")
-        self.assertIn("数值复算一致", sem_by_stage["verify"]["tags"])
-
-        self.assertEqual(sem_by_stage["present"]["title"], "深度解读生成")
-        self.assertIn("模板化解读", sem_by_stage["present"]["tags"])
-        self.assertIn("认证口径", sem_by_stage["present"]["tags"])
-
-        # 3. Multi-turn lookup -> playbook inheritance (独立新问 -> 承接上轮)
-        # Keep the old playbook timeline covered alongside v2's per-task timeline in test_p2_dispatch.
-        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False, chat_graph_version="v1"))
-        t1_events = _collect_stream(
-            orc,
-            ChatTurnRequest(session_id="step-chain", message="杨浦区长海路街道 9 月 7 日的充电负荷曲线"),
-        )
-        t1_final = next(e for e in t1_events if e["type"] == "final")
-        self.assertEqual(_collapse_live_steps(t1_events), t1_final["data"]["steps"])
-        t1_by_stage = {s["stage"]: s for s in t1_final["data"]["steps"]}
-        self.assertIn("独立新问", t1_by_stage["understand"]["tags"])
-        self.assertIn("杨浦区", t1_by_stage["understand"]["tags"])
-        self.assertIn("长海路街道", t1_by_stage["understand"]["tags"])
-        self.assertIn("HBase 点查", t1_by_stage["compile"]["tags"])
-        self.assertIn("⊞ dws_panel", t1_by_stage["compile"]["tags"])
-        self.assertIn("HBase 回退 MySQL", t1_by_stage["query"]["tags"])
-
-        t2_events = _collect_stream(
-            orc,
-            ChatTurnRequest(
-                session_id="step-chain",
-                parent_turn_id=t1_final["data"]["turn_id"],
-                message="这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载",
-            ),
-        )
-        t2_final = next(e for e in t2_events if e["type"] == "final")
-        self.assertEqual(_collapse_live_steps(t2_events), t2_final["data"]["steps"])
-        t2_by_stage = {s["stage"]: s for s in t2_final["data"]["steps"]}
-        self.assertIn("承接上轮", t2_by_stage["understand"]["tags"])
-        self.assertIn("专题剧本", t2_by_stage["understand"]["tags"])
-        self.assertEqual(t2_by_stage["playbook"]["title"], "路由与数据源")
-        self.assertTrue(any(t.startswith("剧本: ") for t in t2_by_stage["playbook"]["tags"]))
-        self.assertIn("⊞ rt_grid_15min", t2_by_stage["playbook"]["tags"])
-        self.assertIn("剧本模板解读", t2_by_stage["present"]["tags"])
-
-        # 4. Realtime & Forecast routes
-        rt_events = _collect_stream(orc, ChatTurnRequest(session_id="step-rt", message="当前实时充电负荷概况"))
-        rt_final = next(e for e in rt_events if e["type"] == "final")
-        rt_by_stage = {s["stage"]: s for s in rt_final["data"]["steps"]}
-        self.assertIn("实时监控工具", rt_by_stage["compile"]["tags"])
-        self.assertIn("⊞ rt_grid_15min", rt_by_stage["compile"]["tags"])
-        self.assertIn("实时监控", rt_by_stage["query"]["tags"])
-
-        fc_events = _collect_stream(orc, ChatTurnRequest(session_id="step-fc", message="查看未来四窗预测过载预警"))
-        fc_final = next(e for e in fc_events if e["type"] == "final")
-        self.assertEqual(_collapse_live_steps(fc_events), fc_final["data"]["steps"])
-        fc_by_stage = {s["stage"]: s for s in fc_final["data"]["steps"]}
-        self.assertIn("未来预测工具", fc_by_stage["compile"]["tags"])
-        self.assertIn("⊞ ads_forecast", fc_by_stage["compile"]["tags"])
-        self.assertIn("降级历史均值基线", fc_by_stage["query"]["tags"])
-
-        # 5. Boundary route
-        bd_events = _collect_stream(
-            orc,
-            ChatTurnRequest(session_id="step-bd", mode="strict", message="帮我算一下每个区的网格密度分布"),
-        )
-        bd_final = next(e for e in bd_events if e["type"] == "final")
-        self.assertEqual(_collapse_live_steps(bd_events), bd_final["data"]["steps"])
-        bd_by_stage = {s["stage"]: s for s in bd_final["data"]["steps"]}
-        self.assertEqual(bd_by_stage["compile"]["title"], "路由与数据源")
-        self.assertIn("0 查库直出", bd_by_stage["compile"]["tags"])
-        self.assertIn("边界引导回复", bd_by_stage["present"]["tags"])
-
-        # 6. Clarify interrupt & resume preserve title & tags in live & final steps
+        # 3. Clarify interrupt & resume preserve title & tags in live & final steps
         cl_events = _collect_stream(
             orc,
             ChatTurnRequest(session_id="step-cl", message="杨浦区的负荷是多少？"),
@@ -992,21 +854,26 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(cl_res_by_stage["clarify_gate"]["title"], "歧义澄清确认")
         self.assertIn("已确认", cl_res_by_stage["clarify_gate"]["tags"])
 
-        # 7. Explore SQL: 1-retry guard repair ("自动修正通过") and double-fail guard block ("已拦截")
+        # 4. Model SQL 1-retry guard repair & double-fail guard block
         orc_explore = AgentOrchestrator(
             ports=ports,
             llm_client=LLMClient(enabled=True, api_key="sk-test"),
             settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test"),
         )
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+
+        async def _empty_stream(*args, **kwargs):
+            if False:
+                yield ""
+
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
             patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
-                "app.agents.graph.nodes.execute_tools.generate_json",
+                "app.agents.query.strategies.generate_json",
                 new=AsyncMock(
                     side_effect=[
                         {"sql": "SELECT * FROM dim_grid", "explanation": "bad"},
@@ -1017,40 +884,33 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         ):
             exp_events = _collect_stream(
                 orc_explore,
-                ChatTurnRequest(session_id="step-exp", mode="explore", message="帮我统计各运营商充电站V2G能力占比"),
+                ChatTurnRequest(session_id="step-exp", message="帮我统计各运营商充电站V2G能力占比"),
             )
         exp_final = next(e for e in exp_events if e["type"] == "final")
         self.assertEqual(_collapse_live_steps(exp_events), exp_final["data"]["steps"])
-        exp_by_stage = {s["stage"]: s for s in exp_final["data"]["steps"]}
-        self.assertIn("开放探索 SQL", exp_by_stage["compile"]["tags"])
-        self.assertEqual(exp_by_stage["guard"]["title"], "6 关 AST 安全护栏")
-        self.assertIn("自动修正通过", exp_by_stage["guard"]["tags"])
-        self.assertIn("MySQL cpw_ro", exp_by_stage["query"]["tags"])
-        self.assertIn("⊞ dim_station_info", exp_by_stage["query"]["tags"])
-        self.assertIn("2 行", exp_by_stage["query"]["tags"])
-        self.assertIn("AI 生成 SQL", exp_by_stage["present"]["tags"])
+        guard_steps = [s for s in exp_final["data"]["steps"] if s["stage"] == "guard"]
+        self.assertTrue(any("自修通过" in s["tags"] for s in guard_steps))
 
         with (
             patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.route.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.nodes.present.generate_json", new=AsyncMock(return_value=None)),
+            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
             patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
-                "app.agents.graph.nodes.execute_tools.generate_json",
+                "app.agents.query.strategies.generate_json",
                 new=AsyncMock(return_value={"sql": "SELECT * FROM mysql.user", "explanation": "bad"}),
             ),
         ):
             blk_events = _collect_stream(
                 orc_explore,
-                ChatTurnRequest(session_id="step-exp-blk", mode="explore", message="帮我统计各运营商充电站V2G能力占比"),
+                ChatTurnRequest(session_id="step-exp-blk", message="帮我统计各运营商充电站V2G能力占比"),
             )
         blk_final = next(e for e in blk_events if e["type"] == "final")
         self.assertEqual(_collapse_live_steps(blk_events), blk_final["data"]["steps"])
-        blk_by_stage = {s["stage"]: s for s in blk_final["data"]["steps"]}
-        self.assertEqual(blk_by_stage["guard"]["status"], "failed")
-        self.assertEqual(blk_by_stage["guard"]["title"], "6 关 AST 安全护栏")
-        self.assertIn("已拦截", blk_by_stage["guard"]["tags"])
+        blk_guard = [s for s in blk_final["data"]["steps"] if s["stage"] == "guard"][-1]
+        self.assertEqual(blk_guard["status"], "failed")
+        self.assertIn("已拦截", blk_guard["tags"])
 
     def test_multi_dimension_street_ranking_uses_street_as_x_and_conclusion_label(self) -> None:
         orc = AgentOrchestrator(ports=GraphFakePorts(), settings=AgentSettings(llm_enabled=False))

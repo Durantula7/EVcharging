@@ -6,7 +6,7 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
   const q = req.message.replace(/\s/g, '');
   const curve = /长海路街道.*全天(充电)?负荷/.test(q);
   const compare = /最新.*同期.*(风险|过载)/.test(q) && /长海路街道|这里|最新完整窗口比前五天/.test(q);
-  const common = req.parent_output_id === 'comparison' && /都有记录|共同网格|排除缺测/.test(q);
+  const common = /都有记录|共同网格|排除缺测/.test(q);
   if (!curve && !compare && !common) return null;
   const scope = /长海路街道|这里/.test(q) || common ? {focus: '杨浦区', street: '长海路街道'} : {};
   const outputs: ChatOutput[] = [];
@@ -67,8 +67,7 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
   const primary = outputs[0];
   return {
     session_id: req.session_id, turn_id: turnId, status: 'answered', graph_version: 'v2',
-    mode: req.mode === 'strict' ? 'strict' : 'auto', intent: 'preview', parent_turn_id: req.parent_turn_id,
-    parent_output_id: req.parent_output_id, primary_output_id: primary.output_id, outputs,
+    mode: 'auto', intent: 'preview', primary_output_id: primary.output_id, outputs,
     answer: outputs.map(o => o.answer).join(' '), link: primary.link, table: primary.table, chart_spec: primary.chart_spec,
     sources: primary.sources, trace: [], follow_up_questions: primary.follow_up_questions,
     plan: outputs.map((o, i) => ({step: i + 1, task_id: o.output_id, output_id: o.output_id,

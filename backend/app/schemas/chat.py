@@ -9,11 +9,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 from app.schemas.common import ApiResponse, MetaMode
 
 ChatChartType = Literal["single", "bar_horizontal", "line", "table", "none"]
-TraceStrategy = Literal["template", "llm", "fallback", "lookup"]
+TraceStrategy = Literal["template", "semantic", "model_sql", "tool_lookup", "llm", "fallback", "lookup"]
 StepStatus = Literal["pending", "running", "ok", "empty", "failed", "skipped"]
 LinkTargetPage = Literal["history", "realtime", "forecast"]
 ChatMode = Literal["auto", "strict", "explore"]
-ChatTurnStatus = Literal["answered", "clarify", "boundary"]
+ChatTurnStatus = Literal["answered", "partial", "clarify", "boundary"]
 StageStatus = Literal["running", "ok", "failed", "skipped"]
 ColumnRole = Literal["time", "dimension", "measure"]
 
@@ -40,13 +40,15 @@ class ChatTurnRequest(BaseModel):
     context: ChatTurnContext | dict[str, Any] | None = None
     parent_turn_id: str | None = Field(None, max_length=128)
     parent_output_id: str | None = Field(None, min_length=1, max_length=128)
-    mode: ChatMode = "auto"
+    mode: ChatMode | None = "auto"
     resume: ChatResume | None = None
 
     @field_validator("mode")
     @classmethod
-    def normalize_mode(cls, value: ChatMode) -> ChatMode:
-        return "auto" if value == "explore" else value
+    def normalize_mode(cls, value: ChatMode | None) -> ChatMode:
+        if value is None or value == "explore":
+            return "auto"
+        return value
 
 
 class ClarifyOption(BaseModel):
@@ -195,6 +197,10 @@ class Evidence(BaseModel):
     window: dict[str, Any] = Field(default_factory=dict)
     coverage: dict[str, Any] = Field(default_factory=dict)
     unit: str = ""
+    metric: str = ""
+    strategy: str = ""
+    certified: bool = True
+    question: str = ""
     rows_ref: str = ""
     error: str = ""
 
@@ -203,7 +209,7 @@ class ChatOutput(BaseModel):
     output_id: str
     title: str
     status: Literal["ok", "empty", "unavailable", "out_of_range", "insufficient"]
-    query_method: Literal["template", "semantic", "model_sql", "lookup", "analysis", "unknown"]
+    query_method: Literal["template", "semantic", "model_sql", "tool_lookup", "lookup", "analysis", "unknown"]
     answer: str
     window: dict[str, Any] = Field(default_factory=dict)
     table: ResultTable | None = None
@@ -243,9 +249,9 @@ class ChatTurnData(BaseModel):
     primary_output_id: str | None = None
     elapsed_ms: float | None = None
     outputs: list[ChatOutput] = Field(default_factory=list)
-    graph_version: Literal["v1", "v2"] = "v2"
+    graph_version: str | None = "v2"
     snapshot: dict[str, Any] = Field(default_factory=dict)
-    mode: ChatMode = "auto"
+    mode: ChatMode | None = "auto"
     status: ChatTurnStatus = "answered"
     clarify: ClarifyPayload | None = None
     table: ResultTable | None = None

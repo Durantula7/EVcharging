@@ -102,7 +102,8 @@ def report(records, db):
         outputs = {o["output_id"]: o for o in data.get("outputs", [])}
         ports = [item["port"] for item in record["calls"]]
         wanted = record["source"].split("+") if record["source"] != "none" else []
-        good = set(ports) == set(wanted) and data.get("status") == "answered"
+        expected_statuses = ("partial", "answered") if text == PARTIAL else ("answered",)
+        good = set(ports) == set(wanted) and data.get("status") in expected_statuses
         if text in cases:
             group = "rewrites" if text in REWRITES else "basic"
             good &= _matches(rows, expected[cases[text]])

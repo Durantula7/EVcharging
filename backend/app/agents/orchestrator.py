@@ -1,8 +1,9 @@
-"""Main Agent orchestrator for multi-turn `/api/v1/chat/turn` (Owned by Role C, v1.2 §8.2 & §10.6)."""
+"""Unified Main Agent orchestrator for `/api/v1/chat/turn` with continuous session memory & durable persistence."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -20,10 +21,12 @@ from app.agents.graph.events import (
     build_step_event,
     upsert_step,
 )
-from app.agents.graph.memory import SessionMemoryIndex, make_thread_id
+from app.agents.graph.memory import SessionMemoryManager, make_session_thread_id
+from app.agents.graph.report import build_turn_data_from_outputs
 from app.agents.llm import LLMClient, probe_json_mode, turn_usage
 from app.agents.semantic.dimensions import StreetCache, get_default_street_cache
 from app.agents.settings import AgentSettings, get_agent_settings
+from app.agents.storage import get_chat_history_store
 from app.agents.tools import BaseAgentTool, build_default_tool_registry
 from app.data_sources.ports import DataSourcePorts
 from app.schemas.chat import (
@@ -40,9 +43,8 @@ from app.schemas.chat import (
 )
 from app.schemas.common import Meta, new_request_id
 
-
-_PAUSE_FIELDS = ("slots", "candidates", "clarify_count", "window_request", "supervisor_route",
-                 "supervisor_source", "inherit_context")
+logger = logging.getLogger(__name__)
+DEFAULT_TURN_DATE = "2026-09-07"
 
 
 class ChatTurnError(RuntimeError):
@@ -63,114 +65,6 @@ class ChatTurnError(RuntimeError):
         self.request_id = request_id
         self.status_code = status_code
         self.retryable = retryable
-
-
-_NON_CONTEXT_INTENTS: frozenset[str] = frozenset({"chitchat", "chat", "concept", "boundary", "clarify"})
-
-
-def _extract_slots_from_persisted_result(result: dict[str, Any]) -> dict[str, Any]:
-    """Extract normalized context slots from a persisted ChatTurnData dict (skipping non-data turns)."""
-    if not isinstance(result, dict):
-        return {}
-    intent = str(result.get("intent") or "").lower()
-    status = str(result.get("status") or "").lower()
-    if intent in _NON_CONTEXT_INTENTS or status in ("boundary", "clarify"):
-        return {}
-
-    slots: dict[str, Any] = {}
-    semantic = result.get("semantic") if isinstance(result.get("semantic"), dict) else None
-    link = result.get("link") if isinstance(result.get("link"), dict) else None
-    if not semantic and not link:
-        return {}
-
-    filters = semantic.get("filters") if isinstance(semantic, dict) and isinstance(semantic.get("filters"), dict) else {}
-    if filters.get("district"):
-        slots["district"] = str(filters["district"])
-    elif link and link.get("focus"):
-        slots["district"] = str(link["focus"])
-
-    if filters.get("street"):
-        slots["street"] = str(filters["street"])
-    elif not filters.get("district") and link and link.get("street"):
-        slots["street"] = str(link["street"])
-
-    if filters.get("grid_id"):
-        slots["grid_id"] = str(filters["grid_id"])
-    elif link and link.get("grid_id"):
-        slots["grid_id"] = str(link["grid_id"])
-
-    date_val = filters.get("data_date") or filters.get("date") or (link.get("date") if link else None)
-    if date_val:
-        slots["data_date"] = str(date_val)
-
-    raw_slot = filters.get("slot") if filters.get("slot") is not None else (link.get("slot") if link else None)
-    if isinstance(raw_slot, int) and 1 <= raw_slot <= 96:
-        slots["slot"] = raw_slot
-
-    metrics = semantic.get("metrics") if isinstance(semantic, dict) and isinstance(semantic.get("metrics"), list) else []
-    if metrics and isinstance(metrics[0], dict) and metrics[0].get("key"):
-        slots["metric"] = str(metrics[0]["key"])
-    elif link and link.get("metric"):
-        slots["metric"] = str(link["metric"])
-
-    return slots
-
-
-def _stored(session_id: str, turn_id: str | None = None) -> dict[str, Any] | None:
-    from app.agents.storage import get_chat_history_store
-
-    store = get_chat_history_store()
-    if turn_id:
-        return store.get_turn(session_id, turn_id)
-    rows = store.get_recent_turns(session_id, limit=1)
-    return rows[-1] if rows else None
-
-
-async def _recover_parent(graph, session_id, parent_turn_id, output_id):
-    """Walk only the requested branch. A complete snapshot replaces earlier scopes, including cleared fields."""
-    current = parent_turn_id
-    summaries, seen = [], set()
-    inherited, selected, snapshot = {}, {}, {}
-    while current and current not in seen and len(seen) < 30:
-        seen.add(current)
-        cfg = {"configurable": {"thread_id": make_thread_id(session_id, current)}}
-        checkpoint = await graph.aget_state(cfg)
-        state = dict(checkpoint.values or {})
-        data = state.get("data")
-        if data and (data.get("session_id") != session_id or data.get("turn_id") != current):
-            break
-        question = state.get("message", "")
-        if not data:
-            record = _stored(session_id, current)
-            if not record:
-                break
-            data, question = record["result"], record["question"]
-        snap = data.get("snapshot") or {}
-        slots = snap.get("slots") or _extract_slots_from_persisted_result(data)
-        if current == parent_turn_id:
-            outputs = data.get("outputs") or []
-            target = output_id or data.get("primary_output_id")
-            selected = next((o for o in outputs if o["output_id"] == target), {})
-            if output_id and not selected:
-                return {}, [], {}, {}, True
-            if len(outputs) > 1 and not output_id:
-                selected = {"ambiguous": [o["title"] for o in outputs]}
-            if len(outputs) > 1:
-                selected = {**selected, "choices": {o["output_id"]: o["title"] for o in outputs}}
-        summaries.append(dict(turn_id=current, question=question, intent=data.get("intent"),
-                              slots=slots, answer_excerpt=data.get("answer", "")[:120]))
-        if not inherited and data.get("intent") not in _NON_CONTEXT_INTENTS and data.get("status") == "answered":
-            inherited, snapshot = dict(slots), snap
-            if selected.get("window"):
-                window = selected["window"]
-                if window.get("date"):
-                    inherited["data_date"] = window["date"]
-                if window.get("slot"):
-                    inherited["slot"] = window["slot"]
-        if inherited and len(summaries) >= 4:
-            break
-        current = data.get("parent_turn_id")
-    return inherited, list(reversed(summaries[:4])), selected, snapshot, bool(parent_turn_id and not summaries)
 
 
 def _context_to_dict(ctx: ChatTurnContext | dict[str, Any] | None) -> dict[str, Any]:
@@ -211,12 +105,39 @@ def _extract_interrupt_payload(interrupt_tuple: Any) -> dict[str, Any]:
     }
 
 
+def _extract_turn_date(
+    ctx_dict: dict[str, Any],
+    result: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> str:
+    snapshot = result.get("snapshot") if isinstance(result.get("snapshot"), dict) else {}
+    active = snapshot.get("active_state") if isinstance(snapshot.get("active_state"), dict) else {}
+    for source in (active, snapshot.get("context"), result.get("link")):
+        if isinstance(source, dict):
+            day = source.get("data_date") or source.get("date")
+            if isinstance(day, str) and day.strip():
+                return day.strip()[:10]
+    if isinstance(ctx_dict.get("date"), str) and ctx_dict["date"].strip():
+        return ctx_dict["date"].strip()[:10]
+    semantic = result.get("semantic") if isinstance(result.get("semantic"), dict) else {}
+    filters = semantic.get("filters") if isinstance(semantic.get("filters"), dict) else {}
+    fdate = filters.get("data_date") or filters.get("date")
+    if isinstance(fdate, str) and fdate.strip():
+        return fdate.strip()[:10]
+    if isinstance(meta, dict):
+        dt_val = meta.get("data_time")
+        if isinstance(dt_val, str) and len(dt_val.strip()) >= 10 and dt_val.strip()[4:5] == "-":
+            return dt_val.strip()[:10]
+    return DEFAULT_TURN_DATE
+
+
 def _build_meta_from_state(
     state: dict[str, Any],
     *,
     request_id: str,
 ) -> dict[str, Any]:
-    sources = state.get("sources") or []
+    data = state.get("data") if isinstance(state.get("data"), dict) else {}
+    sources = data.get("sources") or []
     if sources and isinstance(sources[0], dict) and sources[0].get("name"):
         source_label = ", ".join(str(s["name"]) for s in sources[:3] if isinstance(s, dict) and s.get("name"))
     else:
@@ -230,7 +151,7 @@ def _build_meta_from_state(
     if meta_mode not in ("real", "replay", "mock", "placeholder"):
         meta_mode = "real"
 
-    meta = Meta(
+    return Meta(
         request_id=request_id,
         status=meta_status,  # type: ignore[arg-type]
         source=source_label or "cpw_app",
@@ -238,12 +159,34 @@ def _build_meta_from_state(
         data_time=state.get("data_time"),
         stale=bool(state.get("stale", False)),
         placeholder=bool(state.get("placeholder", False)),
-    )
-    return meta.model_dump()
+    ).model_dump()
+
+
+def _build_turn_memo(turn_data: dict[str, Any], active_state: dict[str, Any] | None) -> str:
+    parts: list[str] = []
+    act = active_state if isinstance(active_state, dict) else {}
+    for k in ("district", "street", "grid_id", "data_date", "metric"):
+        if act.get(k):
+            parts.append(f"{k}={act[k]}")
+    if act.get("slot") is not None:
+        parts.append(f"slot={act['slot']}")
+    if act.get("top_n") is not None:
+        parts.append(f"top={act['top_n']}")
+    outputs = turn_data.get("outputs") or []
+    if outputs:
+        parts.append(f"outputs={','.join(str(o.get('output_id') or '') for o in outputs)}")
+    return " ".join(parts)[:220]
+
+
+def _delete_thread_safe(checkpointer: InMemorySaver, thread_id: str) -> None:
+    try:
+        checkpointer.delete_thread(thread_id)
+    except Exception:
+        pass
 
 
 class AgentOrchestrator:
-    """Main agent coordinating the query and analysis subgraphs and their shared turn budget."""
+    """Unified Main Agent orchestrating continuous session memory, sub-agents, and durable SQLite persistence."""
 
     def __init__(
         self,
@@ -267,11 +210,19 @@ class AgentOrchestrator:
         self.street_cache = street_cache or get_default_street_cache()
 
         self.checkpointer = InMemorySaver()
-        self.memory_index = SessionMemoryIndex()
+        self.memory_manager = SessionMemoryManager(
+            window_size=self.settings.chat_memory_window,
+            evidence_index_limit=self.settings.chat_evidence_index_limit,
+        )
         self.graph = build_chat_graph(checkpointer=self.checkpointer)
-        self.legacy_graph = build_chat_graph(checkpointer=self.checkpointer, version="v1")
         self._probed = False
         self._probe_lock = asyncio.Lock()
+
+    def delete_session(self, session_id: str) -> None:
+        """Clear in-memory checkpointer state when a session is deleted."""
+        tid = make_session_thread_id(session_id)
+        if tid:
+            _delete_thread_safe(self.checkpointer, tid)
 
     async def ensure_llm_probed(self) -> None:
         if self._probed:
@@ -279,105 +230,224 @@ class AgentOrchestrator:
         async with self._probe_lock:
             if not self._probed:
                 try:
-                    await probe_json_mode(self.llm_client)
+                    await probe_json_mode(
+                        self.llm_client,
+                        failure_ttl_sec=self.settings.llm_probe_failure_ttl_sec,
+                    )
                 except Exception:
                     pass
-                self._probed = True
+
+    def _persist_turn_sync(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        question: str,
+        ctx_dict: dict[str, Any],
+        turn_data: dict[str, Any],
+        meta_dict: dict[str, Any] | None,
+        evidence_records: list[dict[str, Any]] | None,
+        active_state: dict[str, Any] | None,
+        update_memory: bool,
+    ) -> None:
+        """Synchronous durable SQLite write safe inside `finally:` / disconnect cleanup."""
+        try:
+            store = get_chat_history_store()
+            turn_date = _extract_turn_date(ctx_dict, turn_data, meta_dict)
+            store.save_turn(
+                session_id=session_id,
+                turn_id=turn_id,
+                question=question,
+                date=turn_date,
+                result=turn_data,
+            )
+            for idx, rec in enumerate(evidence_records or []):
+                if not isinstance(rec, dict):
+                    continue
+                tid_task = str(rec.get("task_id") or f"task_{idx + 1}")
+                eid = str(rec.get("evidence_id") or f"{turn_id}.{tid_task}")
+                store.save_evidence(session_id, turn_id, tid_task, eid, rec)
+            if update_memory:
+                existing = store.get_session_memory(session_id) or {}
+                msgs = list(existing.get("messages") or [])
+                entry = {
+                    "turn_id": turn_id,
+                    "user": str(question or "")[:400],
+                    "assistant": str(turn_data.get("answer") or "")[:600],
+                    "memo": _build_turn_memo(turn_data, active_state),
+                }
+                msgs = [m for m in msgs if not (isinstance(m, dict) and m.get("turn_id") == turn_id)]
+                msgs.append(entry)
+                msgs = msgs[-self.memory_manager.window_size :]
+                next_state = dict(active_state) if active_state is not None else dict(existing.get("active_state") or {})
+                store.upsert_session_memory(
+                    session_id,
+                    active_state=next_state,
+                    messages=msgs,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Sync turn persistence failed (session=%s turn=%s): %s", session_id, turn_id, exc)
+
+    async def _persist_turn_async(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        question: str,
+        ctx_dict: dict[str, Any],
+        turn_data: dict[str, Any],
+        meta_dict: dict[str, Any] | None,
+        evidence_records: list[dict[str, Any]] | None,
+        active_state: dict[str, Any] | None,
+        update_memory: bool,
+    ) -> None:
+        """Persist turn to `chat_turns` and update `SessionMemoryManager` + `chat_evidence`."""
+        try:
+            store = get_chat_history_store()
+            turn_date = _extract_turn_date(ctx_dict, turn_data, meta_dict)
+            store.save_turn(
+                session_id=session_id,
+                turn_id=turn_id,
+                question=question,
+                date=turn_date,
+                result=turn_data,
+            )
+            if update_memory:
+                await self.memory_manager.append_turn(
+                    session_id,
+                    turn_id,
+                    user_message=question,
+                    assistant_answer=str(turn_data.get("answer") or ""),
+                    memo=_build_turn_memo(turn_data, active_state),
+                    active_state=active_state,
+                    evidence_records=evidence_records,
+                    llm_client=self.llm_client if self.llm_client.is_configured else None,
+                )
+            elif evidence_records:
+                for idx, rec in enumerate(evidence_records):
+                    if isinstance(rec, dict):
+                        tid_task = str(rec.get("task_id") or f"task_{idx + 1}")
+                        eid = str(rec.get("evidence_id") or f"{turn_id}.{tid_task}")
+                        store.save_evidence(session_id, turn_id, tid_task, eid, rec)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Async turn persistence failed (session=%s turn=%s): %s", session_id, turn_id, exc)
 
     async def stream_turn(
         self,
         request: ChatTurnRequest,
         request_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Execute a single QA turn via LangGraph and yield NDJSON stream events.
+        """Execute a single QA turn on the unified LangGraph and yield NDJSON stream events.
 
-        Guarantees **exactly one** terminal event (`final` or `error`) per stream.
+        Guarantees:
+        - Exactly ONE terminal event (`final` or `error`) per stream.
+        - Durable SQLite turn + session memory + evidence pool persistence inside the orchestrator.
+        - On timeout or client disconnect, preserves and persists any already-verified outputs as `status="partial"`.
         """
         rid = request_id or new_request_id()
         timeout_sec = max(0.05, float(self.settings.chat_turn_timeout_sec))
         started = time.monotonic()
         deadline = started + timeout_sec
-        usage = dict(calls=0, tokens=0, tokens_reported=True, stages=[])
+        usage: dict[str, Any] = {"calls": 0, "tokens": 0, "tokens_reported": True, "stages": []}
         usage_token = turn_usage.set(usage)
+
+        sid = request.session_id
+        ctx_dict = _context_to_dict(request.context)
+        turn_id = f"t-{uuid.uuid4().hex[:12]}"
+        original_question = request.message
+        thread_id = make_session_thread_id(sid)
+
+        collector: dict[str, Any] = {
+            "tasks": [],
+            "outputs": [],
+            "evidence_records": [],
+            "steps": [],
+            "trace": [],
+            "active_state": None,
+            "persisted": False,
+        }
 
         try:
             async with asyncio.timeout(timeout_sec):
-                ctx_dict = _context_to_dict(request.context)
-                sid = request.session_id
-                parent_id, output_id = request.parent_turn_id, request.parent_output_id
-                if not request.resume and request.message.lstrip().startswith(("新话题", "重新开始", "另一个问题")):
-                    parent_id = output_id = None
-                mode = request.mode if "mode" in request.model_fields_set else self.settings.chat_default_mode
-                version = self.settings.chat_graph_version
-                try:
-                    latest = _stored(sid)
-                except Exception:
-                    latest = None
-                if latest:
-                    version = latest["result"].get("graph_version") or "v1"
-                is_resuming = False
-                restore = {}
-                message = request.message
-                turn_id = f"t-{uuid.uuid4().hex[:12]}"
+                memory = self.memory_manager.load(sid)
+                is_resuming_live = False
+                restore_pause: dict[str, Any] | None = None
                 problem = ""
-                if request.resume:
-                    resume_cfg = {"configurable": {"thread_id": make_thread_id(sid, request.resume.turn_id)}}
+
+                if request.resume is not None:
+                    resume_cfg = {"configurable": {"thread_id": thread_id}}
                     snap = await self.graph.aget_state(resume_cfg)
-                    original = dict(snap.values or {})
-                    is_resuming = _is_interrupted_snapshot(snap) and original.get("session_id") == sid
-                    if not is_resuming:
-                        saved = _stored(sid, request.resume.turn_id)
-                        original = saved["result"] if saved and saved["status"] == "clarify" else {}
-                        previous = original.get("snapshot") or {}
-                        pause = previous.get("pause") or {}
-                        # Only the server's SQLite snapshot can re-establish a lost interrupt.
-                        # Never apply the incoming answer to a reconstructed checkpoint.
-                        flags = pause.get("candidates", {})
-                        if (original.get("mode") in ("strict", "auto", "explore") and previous.get("question")
-                                and not (saved.get("view") or {}).get("dismissed")
-                                and any(flags.get(k) for k in ("choose_output", "ambiguous_load", "duplicate_street",
-                                                               "missing_lookup_scope", "compare_too_few"))
-                                and pause.get("clarify_count", 0) < 2):
-                            restore = {k: pause[k] for k in _PAUSE_FIELDS if k in pause}
-                            message, ctx_dict = previous["question"], previous.get("context") or {}
-                        else:
-                            problem = "澄清上下文已过期，请重新提交原问题并确认查询条件。"
-                    else:
-                        message, ctx_dict = original["message"], original.get("context") or {}
-                    original_mode = original.get("mode") or "strict"
-                    original_mode = "auto" if original_mode == "explore" else original_mode
-                    if "mode" in request.model_fields_set and mode != original_mode:
-                        problem = "澄清需要沿用原轮次模式，请另起一轮更改模式。"
-                    mode = original_mode
-                    parent_id, output_id = original.get("parent_turn_id"), original.get("parent_output_id")
-                    if not problem:
+                    snap_vals = dict(getattr(snap, "values", {}) or {})
+                    if (
+                        _is_interrupted_snapshot(snap)
+                        and snap_vals.get("session_id") == sid
+                        and snap_vals.get("turn_id") == request.resume.turn_id
+                    ):
+                        is_resuming_live = True
                         turn_id = request.resume.turn_id
-                if mode == "explore":
-                    mode = "auto"
-                inherited, recent_turns, parent_output, snapshot, expired_notice = await _recover_parent(
-                    self.graph, sid, parent_id, output_id
-                )
-                if output_id and (not parent_id or not parent_output):
-                    problem = "所选结果不存在、已过期或不属于本会话，请重新查询。"
-                if expired_notice and not problem:
-                    problem = "父轮上下文已过期，请重新查询后再追问。"
+                        original_question = str(snap_vals.get("message") or request.message)
+                        ctx_dict = dict(snap_vals.get("context") or ctx_dict)
+                    else:
+                        saved_pause = memory.get("pause") or {}
+                        if (
+                            isinstance(saved_pause, dict)
+                            and saved_pause.get("turn_id") == request.resume.turn_id
+                            and saved_pause.get("clarify")
+                            and int(saved_pause.get("clarify_count") or 0) < 2
+                        ):
+                            restore_pause = saved_pause
+                            turn_id = request.resume.turn_id
+                            original_question = str(saved_pause.get("original_message") or request.message)
+                            ctx_dict = dict(saved_pause.get("context") or ctx_dict)
+                            _delete_thread_safe(self.checkpointer, thread_id)
+                        else:
+                            problem = "澄清上下文已过期或已完成，请重新提交原问题。"
+                else:
+                    # Fresh turn in session: clear any abandoned interrupt checkpoint / pause
+                    _delete_thread_safe(self.checkpointer, thread_id)
+                    if memory.get("pause"):
+                        self.memory_manager.clear_pause(sid)
 
                 yield build_start_event(
-                    request_id=rid, session_id=sid, turn_id=turn_id, parent_turn_id=parent_id,
-                    parent_output_id=output_id, mode=mode,
+                    request_id=rid,
+                    session_id=sid,
+                    turn_id=turn_id,
+                    mode="auto",
                 )
-                if problem:
-                    step = {"stage": "understand", "status": "failed", "detail": problem}
-                    boundary = ChatTurnData(session_id=sid, turn_id=turn_id, parent_turn_id=parent_id,
-                                            parent_output_id=output_id, mode=mode, status="boundary",
-                                            graph_version=version, intent="boundary", answer=problem, steps=[step])
-                    boundary.elapsed_ms = round((time.monotonic() - started) * 1000, 2)
-                    yield build_final_event(_build_meta_from_state({}, request_id=rid), boundary.model_dump())
-                    return
-                if not restore:
-                    await self.ensure_llm_probed()
 
-                thread_id = make_thread_id(request.session_id, turn_id)
+                if problem:
+                    step = {"stage": "main_plan", "status": "failed", "detail": problem, "title": "恢复澄清"}
+                    boundary = ChatTurnData(
+                        session_id=sid,
+                        turn_id=turn_id,
+                        mode="auto",
+                        status="boundary",
+                        graph_version="unified",
+                        intent="boundary",
+                        answer=problem,
+                        steps=[step],  # type: ignore[list-item]
+                        snapshot={"evidence_ids": [], "model_usage": usage},
+                    )
+                    boundary.elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+                    b_dump = boundary.model_dump()
+                    b_meta = _build_meta_from_state({}, request_id=rid)
+                    await self._persist_turn_async(
+                        session_id=sid,
+                        turn_id=turn_id,
+                        question=original_question,
+                        ctx_dict=ctx_dict,
+                        turn_data=b_dump,
+                        meta_dict=b_meta,
+                        evidence_records=None,
+                        active_state=None,
+                        update_memory=False,
+                    )
+                    collector["persisted"] = True
+                    yield build_final_event(b_meta, b_dump)
+                    return
+
+                await self.ensure_llm_probed()
+
                 run_cfg: dict[str, Any] = {
                     "configurable": {
                         "thread_id": thread_id,
@@ -387,44 +457,92 @@ class AgentOrchestrator:
                         "tools": self.tools,
                         "llm_client": self.llm_client,
                         "street_cache": self.street_cache,
+                        "memory_manager": self.memory_manager,
+                        "turn_collector": collector,
                     }
                 }
 
-                if is_resuming and request.resume is not None:
+                if is_resuming_live and request.resume is not None:
                     graph_input: Any = Command(
                         resume={
                             "choice_id": request.resume.choice_id,
                             "text": request.resume.text or request.message,
                         }
                     )
+                elif restore_pause is not None and request.resume is not None:
+                    graph_input = {
+                        "session_id": sid,
+                        "turn_id": turn_id,
+                        "request_id": rid,
+                        "message": original_question,
+                        "context": ctx_dict,
+                        "memory": memory,
+                        "action": "clarify",
+                        "direct_intent": "",
+                        "direct_reply": "",
+                        "concept_topic": None,
+                        "follow_ups": [],
+                        "active_state": dict(restore_pause.get("active_state") or {}),
+                        "clarify": dict(restore_pause["clarify"]),
+                        "clarify_count": int(restore_pause.get("clarify_count") or 0),
+                        "restore_resume": {
+                            "choice_id": request.resume.choice_id,
+                            "text": request.resume.text or request.message,
+                        },
+                        "tasks": [],
+                        "evidence_map": {},
+                        "evidence_records": [],
+                        "findings": {},
+                        "outputs": [],
+                        "steps": [],
+                        "trace": [],
+                        "data": {},
+                        "meta_status": "ok",
+                        "meta_mode": "real",
+                        "data_time": None,
+                        "stale": False,
+                        "placeholder": False,
+                        "error": None,
+                        "used_fallback_planner": False,
+                    }
                 else:
                     graph_input = {
-                        "session_id": request.session_id,
+                        "session_id": sid,
                         "turn_id": turn_id,
-                        "parent_turn_id": parent_id,
-                        "parent_output_id": output_id,
-                        "parent_output": parent_output,
-                        "parent_snapshot": snapshot,
-                        "graph_version": version,
                         "request_id": rid,
-                        "mode": mode,
-                        "message": message,
-                        "restore_clarify": restore,
+                        "message": original_question,
                         "context": ctx_dict,
-                        "inherited": inherited,
-                        "recent_turns": recent_turns,
-                        "expired_notice": expired_notice,
+                        "memory": memory,
+                        "action": "execute",
+                        "direct_intent": "",
+                        "direct_reply": "",
+                        "concept_topic": None,
+                        "follow_ups": [],
+                        "active_state": dict(memory.get("active_state") or {}),
+                        "clarify": None,
                         "clarify_count": 0,
-                        "retry": 0,
-                        "trace": [],
+                        "restore_resume": None,
+                        "tasks": [],
+                        "evidence_map": {},
+                        "evidence_records": [],
+                        "findings": {},
+                        "outputs": [],
                         "steps": [],
+                        "trace": [],
+                        "data": {},
+                        "meta_status": "ok",
+                        "meta_mode": "real",
+                        "data_time": None,
+                        "stale": False,
+                        "placeholder": False,
+                        "error": None,
+                        "used_fallback_planner": False,
                     }
 
                 interrupted_payload: dict[str, Any] | None = None
                 accumulated_steps: list[dict[str, Any]] = []
 
-                graph = self.legacy_graph if version == "v1" else self.graph
-                async for namespace, stream_kind, payload in graph.astream(
+                async for namespace, stream_kind, payload in self.graph.astream(
                     graph_input,
                     config=run_cfg,
                     stream_mode=["custom", "updates"],
@@ -436,18 +554,14 @@ class AgentOrchestrator:
                                 accumulated_steps,
                                 {k: v for k, v in payload.items() if k != "type"},
                             )
+                            collector["steps"] = accumulated_steps
                         yield payload
                     elif not namespace and stream_kind == "updates" and isinstance(payload, dict):
                         if "__interrupt__" in payload:
                             interrupted_payload = _extract_interrupt_payload(payload["__interrupt__"])
 
                 if interrupted_payload is not None:
-                    self.memory_index.register_turn(request.session_id, turn_id, self.checkpointer)
-                    paused = (await graph.aget_state(run_cfg)).values
-                    pause = {k: paused[k] for k in _PAUSE_FIELDS if k in paused}
                     clarify_obj = ClarifyPayload.model_validate(interrupted_payload)
-                    if restore:
-                        clarify_obj.reason = "服务重启后已恢复原查询条件，请重新确认。" + clarify_obj.reason
                     clarify_tags = [t for t in ("等待确认", f"槽位: {clarify_obj.slot}" if clarify_obj.slot else "") if t]
                     clarify_step = build_step_event(
                         "clarify_gate",
@@ -461,18 +575,10 @@ class AgentOrchestrator:
                     yield clarify_step
                     accumulated_steps = upsert_step(
                         accumulated_steps,
-                        {
-                            "stage": "clarify_gate",
-                            "role": "main",
-                            "status": "running",
-                            "elapsed_ms": 0.0,
-                            "detail": clarify_obj.question,
-                            "title": "歧义澄清确认",
-                            "tags": clarify_tags,
-                        },
+                        {k: v for k, v in clarify_step.items() if k != "type"},
                     )
                     turn_data = ChatTurnData(
-                        session_id=request.session_id,
+                        session_id=sid,
                         turn_id=turn_id,
                         intent="clarify",
                         answer=clarify_obj.question,
@@ -484,16 +590,16 @@ class AgentOrchestrator:
                         link=None,
                         sql=None,
                         follow_up_questions=[],
-                        parent_turn_id=parent_id,
-                        parent_output_id=output_id,
-                        graph_version=version,
-                        mode=mode,  # type: ignore[arg-type]
+                        graph_version="unified",
+                        mode="auto",
                         status="clarify",
-                        snapshot={"context": ctx_dict, "question": message, "pause": pause, "model_usage": usage},
+                        snapshot={"context": ctx_dict, "question": original_question, "model_usage": usage},
                         clarify=clarify_obj,
                         steps=accumulated_steps,  # type: ignore[arg-type]
                     )
-                    meta = Meta(
+                    turn_data.elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+                    c_dump = turn_data.model_dump()
+                    c_meta = Meta(
                         request_id=rid,
                         status="ok",
                         source="cpw_app",
@@ -501,48 +607,120 @@ class AgentOrchestrator:
                         data_time=ctx_dict.get("date"),
                         stale=False,
                         placeholder=False,
+                    ).model_dump()
+                    await self._persist_turn_async(
+                        session_id=sid,
+                        turn_id=turn_id,
+                        question=original_question,
+                        ctx_dict=ctx_dict,
+                        turn_data=c_dump,
+                        meta_dict=c_meta,
+                        evidence_records=None,
+                        active_state=None,
+                        update_memory=False,
                     )
-                    turn_data.elapsed_ms = round((time.monotonic() - started) * 1000, 2)
-                    yield build_final_event(meta.model_dump(), turn_data.model_dump())
+                    collector["persisted"] = True
+                    yield build_final_event(c_meta, c_dump)
                     return
 
-                # Normal completion: fetch final state from checkpointer
-                final_snapshot = await graph.aget_state(run_cfg)
+                # Normal completion
+                final_snapshot = await self.graph.aget_state(run_cfg)
                 final_values = dict(getattr(final_snapshot, "values", {}) or {})
-                self.memory_index.register_turn(request.session_id, turn_id, self.checkpointer)
-
                 final_data = final_values.get("data")
                 if not isinstance(final_data, dict):
                     final_data = ChatTurnData(
-                        session_id=request.session_id,
+                        session_id=sid,
                         turn_id=turn_id,
-                        intent=str(final_values.get("intent") or "unknown"),
-                        answer=str(final_values.get("answer") or "没有找到相关数据。"),
-                        parent_turn_id=parent_id,
-                        parent_output_id=output_id,
-                        graph_version=version,
-                        mode=mode,  # type: ignore[arg-type]
+                        intent="unknown",
+                        answer="没有找到相关数据。",
+                        graph_version="unified",
+                        mode="auto",
                         status="answered",
                         steps=accumulated_steps,  # type: ignore[arg-type]
                     ).model_dump()
                 elif accumulated_steps:
                     final_data = {**final_data, "steps": accumulated_steps}
 
-                final_data.update(graph_version=version, parent_output_id=final_values.get("parent_output_id", output_id), mode=mode)
-                final_data["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
+                final_data["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 2)
                 final_data["snapshot"] = {**(final_data.get("snapshot") or {}), "model_usage": usage}
                 final_data = ChatTurnData.model_validate(final_data).model_dump()
                 meta_dict = _build_meta_from_state(final_values, request_id=rid)
+
+                ev_records = list(final_values.get("evidence_records") or collector.get("evidence_records") or [])
+                active_state = final_values.get("active_state")
+                is_boundary = final_data.get("status") == "boundary"
+                is_non_data_direct = final_data.get("intent") in ("chitchat", "concept")
+
+                await self._persist_turn_async(
+                    session_id=sid,
+                    turn_id=turn_id,
+                    question=original_question,
+                    ctx_dict=ctx_dict,
+                    turn_data=final_data,
+                    meta_dict=meta_dict,
+                    evidence_records=ev_records,
+                    active_state=None if (is_boundary or is_non_data_direct) else active_state,
+                    update_memory=not is_boundary,
+                )
+                collector["persisted"] = True
                 yield build_final_event(meta_dict, final_data)
 
         except TimeoutError:
-            yield build_error_event(
-                code="QUERY_TIMEOUT",
-                message="智能问数执行超时，请缩小查询范围后重试",
-                request_id=rid,
-                retryable=True,
-            )
+            verified_ok = [o for o in collector["outputs"] if o.get("status") == "ok"]
+            if verified_ok:
+                # Preserve already-verified outputs instead of throwing them away on timeout!
+                partial_tasks = list(collector["tasks"])
+                for t in partial_tasks:
+                    if t.get("status") in ("pending", "running"):
+                        t["status"] = "failed"
+                partial_answer = " ".join(
+                    str(o.get("answer") or "") for o in verified_ok
+                ) + "（部分任务执行超时，已保留已完成并通过核验的结果。）"
+                partial_data, _, p_mode, p_time, p_stale, p_placeholder = build_turn_data_from_outputs(
+                    session_id=sid,
+                    turn_id=turn_id,
+                    tasks=partial_tasks,
+                    outputs=list(collector["outputs"]),
+                    evidence_records=list(collector["evidence_records"]),
+                    steps=list(collector["steps"]),
+                    trace=list(collector["trace"]),
+                    active_state=dict(collector.get("active_state") or {}),
+                    answer=partial_answer,
+                    status_override="partial",
+                )
+                partial_data["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 2)
+                partial_data["snapshot"] = {**(partial_data.get("snapshot") or {}), "model_usage": usage}
+                partial_meta = Meta(
+                    request_id=rid,
+                    status="partial",
+                    source="cpw_app",
+                    mode=p_mode,  # type: ignore[arg-type]
+                    data_time=p_time,
+                    stale=p_stale,
+                    placeholder=p_placeholder,
+                ).model_dump()
+                self._persist_turn_sync(
+                    session_id=sid,
+                    turn_id=turn_id,
+                    question=original_question,
+                    ctx_dict=ctx_dict,
+                    turn_data=partial_data,
+                    meta_dict=partial_meta,
+                    evidence_records=list(collector["evidence_records"]),
+                    active_state=collector.get("active_state"),
+                    update_memory=True,
+                )
+                collector["persisted"] = True
+                yield build_final_event(partial_meta, partial_data)
+            else:
+                yield build_error_event(
+                    code="QUERY_TIMEOUT",
+                    message="智能问数执行超时，请缩小查询范围后重试",
+                    request_id=rid,
+                    retryable=True,
+                )
         except Exception:
+            logger.exception("Unified orchestrator stream_turn error (request_id=%s)", rid)
             yield build_error_event(
                 code="INTERNAL_ERROR",
                 message="智能问数执行失败，请稍后重试",
@@ -550,8 +728,40 @@ class AgentOrchestrator:
                 retryable=True,
             )
         finally:
-            # The streaming pump normally closes in this task. Async generator
-            # finalization after a disconnect may instead run in a fresh context.
+            # Disconnect resilience: if client closed stream after >=1 output verified, persist as `partial`!
+            if not collector["persisted"]:
+                verified_ok = [o for o in collector["outputs"] if o.get("status") == "ok"]
+                if verified_ok:
+                    partial_answer = " ".join(
+                        str(o.get("answer") or "") for o in verified_ok
+                    ) + "（连接提前中断，已自动保存已完成并通过核验的分项结果。）"
+                    partial_data, _, p_mode, p_time, p_stale, p_placeholder = build_turn_data_from_outputs(
+                        session_id=sid,
+                        turn_id=turn_id,
+                        tasks=list(collector["tasks"]),
+                        outputs=list(collector["outputs"]),
+                        evidence_records=list(collector["evidence_records"]),
+                        steps=list(collector["steps"]),
+                        trace=list(collector["trace"]),
+                        active_state=dict(collector.get("active_state") or {}),
+                        answer=partial_answer,
+                        status_override="partial",
+                    )
+                    partial_data["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 2)
+                    partial_data["snapshot"] = {**(partial_data.get("snapshot") or {}), "model_usage": usage}
+                    self._persist_turn_sync(
+                        session_id=sid,
+                        turn_id=turn_id,
+                        question=original_question,
+                        ctx_dict=ctx_dict,
+                        turn_data=partial_data,
+                        meta_dict={"data_time": p_time},
+                        evidence_records=list(collector["evidence_records"]),
+                        active_state=collector.get("active_state"),
+                        update_memory=True,
+                    )
+                    collector["persisted"] = True
+
             try:
                 turn_usage.reset(usage_token)
             except ValueError:

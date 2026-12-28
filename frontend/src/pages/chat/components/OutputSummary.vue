@@ -1,20 +1,26 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { ChatMode, ChatOutput } from '@/api/models';
+import type { ChatOutput } from '@/api/models';
 import { sourceModes } from '../evidence';
 
 const props = defineProps<{
   outputs: ChatOutput[];
   selected: ChatOutput;
-  mode?: ChatMode;
   busy: boolean;
   overview?: string;
 }>();
-defineEmits<{ select: [key: string]; follow: [] }>();
+defineEmits<{ select: [key: string] }>();
 
 const states = {ok: '已完成', empty: '无记录', unavailable: '不可用', out_of_range: '超出范围', insufficient: '证据不足'};
-const methods = {template: '标准模板', semantic: '语义编译', model_sql: '模型 SQL', lookup: '工具点查',
-  analysis: '证据分析', unknown: '未记录查询方式'};
+const methods: Record<string, string> = {
+  template: '标准模板',
+  semantic: '语义编译',
+  model_sql: '模型 SQL',
+  lookup: '工具点查',
+  tool_lookup: '工具点查',
+  analysis: '证据分析',
+  unknown: '未记录查询方式',
+};
 const sources = computed(() => {
   return [...new Set(props.selected.sources.map(s => [sourceModes[s.mode] ?? s.mode, s.name].join(' · ')))].join(' / ');
 });
@@ -27,8 +33,11 @@ const summary = computed(() => {
     }
     if (item.output_id === 'risk' && typeof f?.overload_count === 'number') {
       const horizon = Number(item.window?.horizon ?? 1);
-      return (horizon === 1 ? '下一时段' : `未来 ${horizon} 段`) +
-        (f.overload_count ? `预计有 ${f.overload_count} 个${horizon === 1 ? '网格' : '网格时段'}过载` : '未预测到过载');
+      const unit = horizon === 1 ? '网格' : '网格时段';
+      const prefix = horizon === 1 ? '下一时段' : `未来 ${horizon} 段`;
+      const queueCount = typeof f.queue_count === 'number' ? f.queue_count : 0;
+      const overloadText = f.overload_count ? `预计 ${f.overload_count} 个${unit}过载` : '未预测到过载';
+      return queueCount ? `${prefix}${overloadText}、${queueCount} 个${unit}排队` : `${prefix}${overloadText}`;
     }
     return item.title + states.ok;
   });
@@ -48,10 +57,8 @@ const summary = computed(() => {
       </button>
     </div>
     <div class="result-meta">
-      <b>{{ mode === 'strict' ? '严格' : '自动' }}</b>
-      <span>{{ methods[selected.query_method] }}</span>
+      <span class="method-pill">{{ methods[selected.query_method] ?? selected.query_method }}</span>
       <span class="origin" :title="sources">{{ sources || '无读取记录' }}</span>
-      <button v-if="!busy && selected.status === 'ok'" type="button" @click="$emit('follow')">追问此项</button>
     </div>
   </section>
 </template>
@@ -68,10 +75,8 @@ const summary = computed(() => {
 .choices small { font-weight: 400; font-size: 11px; }
 .warn { color: #a2571e; }
 .result-meta { font-size: 12px; color: var(--ink-sub); gap: 10px; white-space: nowrap; }
-.result-meta b { color: var(--teal); }
+.method-pill { color: var(--teal); font-weight: 600; }
 .origin { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.result-meta button { color: var(--teal); font-weight: 600; padding: 4px 8px; background: var(--teal-soft);
-  border-radius: 6px; }
 button:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
 @media(max-width: 500px) {
   .choices { gap: 10px; }

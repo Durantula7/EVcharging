@@ -1,314 +1,2180 @@
-"""The supervisor owns scope, permissions, budget and dependencies. Plans never contain SQL."""
+"""Main Agent safety-baseline DAG validator and deterministic offline fallback planner.
+
+Main Agent NEVER holds 18-table column schemas and NEVER writes SQL.
+"""
+
 from __future__ import annotations
 
 import re
-import time
+from datetime import date as dt_date
+from datetime import timedelta
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal
 
-from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.agents.graph.events import emit_plan, emit_step, upsert_step
-from app.agents.graph.outputs import SCOPE
-from app.agents.graph.state import TurnState
-from app.agents.semantic.dimensions import STATIC_STREET_TO_DISTRICT
+from app.agents.analysis.operators import register_builtin_operators
+from app.agents.analysis.registry import OPERATOR_REGISTRY
+from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, extract_slots
+from app.agents.semantic.dimensions import (
+    SHANGHAI_DISTRICTS,
+    STATIC_STREET_TO_DISTRICT,
+    get_default_street_cache,
+    normalize_district,
+)
+from app.agents.semantic.metrics import METRIC_REGISTRY
 
-# goal -> registered tool, required upstream goals, public title, output identifier
-GOALS = {
-    "latest": ("realtime_stats", (), "确认已完成窗口", None),
-    "history": ("hive_query", ("latest",), "查询目标日与历史同期", None),
-    "forecast": ("forecast_lookup", ("latest",), "读取目标时段的预测批次", None),
-    "compare": ("analysis", ("latest", "history"), "同期对比", "comparison"),
-    "common": ("analysis", ("latest", "history"), "共同网格对比", "comparison"),
-    "risk": ("analysis", ("forecast",), "预测风险", "risk"),
-    "current": ("analysis", ("latest",), "已完成窗口", "current"),
-    "curve": ("hbase_lookup", (), "街道全天负荷", "curve"),
-    "details": ("hive_query", ("latest",), "补查各日网格明细", None),
-}
-PLAN_PROMPT = (
-    "\n复杂的实时负荷、历史同期对比、未来过载、街道日曲线组合可返回 route=plan 和 tasks 列表。"
-    '每项格式 {"task_id":"A","goal":"latest","depends_on":[]}。'
-    "任务的地区和时间由系统绑定，不返回 SQL、工具参数或推理过程。"
-    "latest 读取已完成窗口，history、forecast、current 各依赖 latest，compare 或 common 依赖 latest 和 history，"
-    "risk 仅依赖 forecast，curve 无依赖。current、compare、common、risk、curve 才是展示结果。"
-    "只安排用户要求的结果。排除网格缺测或共同样本使用 common。"
-    "可给出 days (前1至6天)、horizon (未来1至4段)、context_action "
-    "(inherit/clear/replace/new/entities) 和 reference (comparison/risk)。新话题清空，明确引用一组实体用 entities。"
+register_builtin_operators()
+
+SCOPE: tuple[str, ...] = ("district", "street", "grid_id")
+
+_FORBIDDEN_OBJECT_RE = re.compile(
+    r"(mysql\.user|information_schema|performance_schema|\bsys\.[a-z_]+|"
+    r"\bdrop\s+table|\bdelete\s+from|\bupdate\s+\w+\s+set|\binsert\s+into|"
+    r"\balter\s+table|\btruncate\s+table|\bsleep\s*\(|\bload_file\s*\()",
+    re.IGNORECASE,
 )
 
+_CHITCHAT_PATTERNS: tuple[str, ...] = (
+    "你好",
+    "您好",
+    "嗨",
+    "哈喽",
+    "hello",
+    "hi",
+    "hey",
+    "你是谁",
+    "你叫什么",
+    "介绍一下你自己",
+    "介绍下你自己",
+    "自我介绍",
+    "你是干什么的",
+    "你是做什么的",
+    "你能做什么",
+    "你可以做什么",
+    "你能干什么",
+    "你会什么",
+    "有什么功能",
+    "怎么用",
+    "使用帮助",
+    "谢谢",
+    "感谢",
+    "多谢",
+    "thanks",
+    "thank you",
+    "辛苦了",
+    "再见",
+    "拜拜",
+    "早安",
+    "早上好",
+    "下午好",
+    "晚上好",
+    "在吗",
+    "在不在",
+    "沪电助手",
+)
 
-class Proposal(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    task_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,30}$")
-    goal: str
-    depends_on: list[str] = Field(default_factory=list, max_length=4)
-    role: Literal["query", "analysis"] | None = None
-    tool: str | None = None
+_DATA_QUERY_BLOCK_CHITCHAT: tuple[str, ...] = (
+    "充电量",
+    "充电桩",
+    "负荷",
+    "负载率",
+    "网格",
+    "街道",
+    "预测",
+    "告警",
+    "实时",
+    "缺测",
+    "扩容",
+    "排名",
+    "top",
+    "功率",
+    "年份",
+    "运营商",
+    "站点",
+    "设备",
+    "曲线",
+    "公式",
+    "怎么算",
+    "阈值",
+    "数据表",
+    "哪些表",
+    "sql",
+    "select",
+    "hbase",
+    "hive",
+    "wape",
+    "mae",
+    "rmse",
+    "slot",
+    "时段",
+    "缺口",
+    "车流",
+    "车辆",
+    "对比",
+    "比较",
+)
+
+_CONCEPT_CUES: tuple[str, ...] = (
+    "怎么算",
+    "如何计算",
+    "怎么计算",
+    "计算公式",
+    "公式是什么",
+    "什么公式",
+    "公式",
+    "口径是什么",
+    "是什么口径",
+    "统计口径",
+    "计算口径",
+    "怎么定义",
+    "定义是什么",
+    "是什么意思",
+    "怎么划分",
+    "怎么换算",
+    "如何换算",
+    "对应哪个slot",
+    "对应哪个时段",
+    "第几个slot",
+    "阈值是多少",
+    "阈值怎么",
+    "高负载阈值",
+    "过载阈值",
+    "排队阈值",
+    "预警阈值",
+    "告警阈值",
+    "有哪些数据表",
+    "有哪些表",
+    "接入了哪些表",
+    "支持哪些表",
+    "数据范围是什么",
+    "数据时间范围",
+    "支持哪几天",
+    "覆盖哪几天",
+    "是什么",
+)
+
+_CONCEPT_TOPIC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("load_ratio", ("负载率", "利用率", "load_ratio")),
+    ("slot_96", ("96时段", "96个时段", "slot", "时段", "15分钟")),
+    ("thresholds", ("阈值", "过载", "排队", "断流", "高负载")),
+    ("tables", ("数据表", "哪些表", "表结构", "数据范围", "哪几天", "日期范围")),
+    ("gap_score", ("缺口得分", "供需缺口", "gap_score", "闲置得分", "idle_score")),
+    ("missing_rate", ("缺测率", "缺失率", "missing_rate", "缺测口径")),
+    ("forecast_metrics", ("wape", "mae", "rmse", "误差指标", "评估指标")),
+    (
+        "veh_count",
+        (
+            "车流量",
+            "车流",
+            "车辆数",
+            "充电车辆数",
+            "充电车数",
+            "veh_count",
+            "charging_veh_count",
+            "avg_veh_count",
+            "avg_charging_veh_count",
+        ),
+    ),
+    ("energy_load", ("充电量", "日均负荷", "日均充电负荷", "峰值负荷", "充电负荷", "额定容量")),
+)
+
+_CITY_WIDE_CUES: tuple[str, ...] = ("全市", "上海市", "上海", "全上海")
+_TOPIC_RESET_PREFIXES: tuple[str, ...] = ("新话题", "重新开始", "另一个问题", "换个话题")
+_DEICTIC_FOLLOWUP_CUES: tuple[str, ...] = (
+    "这里",
+    "那里",
+    "改看",
+    "换成",
+    "改成",
+    "再看",
+    "只看",
+    "换个",
+    "换到",
+    "该街道",
+    "这个街道",
+    "原街道",
+    "该网格",
+    "这个网格",
+    "该区",
+    "这个区",
+    "同时段",
+    "同日",
+    "此时",
+    "它们",
+    "这些",
+    "原窗口",
+    "这个窗口",
+    "该窗口",
+    "同一窗口",
+)
+_WHOLE_DAY_CURVE_CUES: tuple[str, ...] = ("一天", "全天", "变化", "走势", "波动", "曲线", "趋势", "分时")
+_OPEN_SQL_CUES: tuple[str, ...] = (
+    "建成年份",
+    "建设年份",
+    "年份",
+    "build_year",
+    "运营商",
+    "operator",
+    "充电站",
+    "站点",
+    "station_id",
+    "设备条数",
+    "设备数",
+    "pile_id",
+    "v2g",
+    "v2g_capable",
+    "单桩功率",
+    "平均功率",
+    "rated_power_kw",
+    "total_power_kw",
+    "换电站",
+    "光伏",
+    "pv_gen_kw",
+)
+
+_LEGACY_OPERATOR_ALIASES: dict[str, tuple[str, dict[str, Any]]] = {
+    "compare": ("period_compare", {"common_only": False}),
+    "common": ("period_compare", {"common_only": True}),
+    "risk": ("forecast_risk", {}),
+    "current": ("multi_compare", {"mode": "current"}),
+    "fault_window": ("fault_missing", {}),
+    "data_quality": ("fault_missing", {}),
+}
+
+_SOURCE_HINT_TO_TOOL: dict[str, str] = {
+    "realtime": "realtime_stats",
+    "forecast": "forecast_lookup",
+    "hbase": "hbase_lookup",
+    "hive": "hive_query",
+    "mysql": "hive_query",
+    "auto": "hive_query",
+}
+
+_GOAL_TO_TOOL: dict[str, str] = {
+    "latest": "realtime_stats",
+    "forecast": "forecast_lookup",
+    "curve": "hbase_lookup",
+    "grid_latest": "hbase_lookup",
+    "street_daily": "hbase_lookup",
+    "history": "hive_query",
+    "details": "hive_query",
+}
+
+_GOAL_TO_EVIDENCE_KEY: dict[str, str] = {
+    "latest": "latest",
+    "history": "history",
+    "details": "details",
+    "forecast": "forecast",
+    "curve": "curve",
+    "fault_actual": "actual",
+    "fault_baseline": "baseline",
+    "fault_slots": "slots",
+    "fault_districts": "districts",
+    "quality_summary": "quality",
+    "slot_missing": "slots",
+    "district_missing": "districts",
+    "dual_capacity": "capacity",
+    "gap_top": "gap",
+    "gap_districts": "districts",
+    "gap_idle": "idle",
+}
 
 
-def scope_of(slots):
-    return {key: slots[key] for key in SCOPE if slots.get(key)}
+class TaskPlanItem(BaseModel):
+    """Safety-validated schema for a single Main Agent task node (NO raw SQL permitted)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(..., pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,30}$")
+    role: Literal["query", "analysis"]
+    title: str = Field(default="", max_length=120)
+    summary: str = Field(default="", max_length=160)
+    question: str = Field(default="", max_length=400)
+    source_hint: Literal["auto", "mysql", "hive", "hbase", "realtime", "forecast"] = "auto"
+    goal: str = Field(default="", max_length=64)
+    evidence_key: str | None = Field(default=None, max_length=64)
+    operator_id: str | None = Field(default=None, max_length=64)
+    params: dict[str, Any] = Field(default_factory=dict)
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+    window_ref: dict[str, Any] | None = None
+    depends_on: list[str] = Field(default_factory=list, max_length=6)
+    optional_depends_on: list[str] = Field(default_factory=list, max_length=6)
+    reuse_evidence_id: str | None = Field(default=None, max_length=128)
+    reuse_evidence_ids: list[str] = Field(default_factory=list, max_length=6)
+    output_id: str | None = Field(default=None, max_length=64)
+    playbook: str | None = Field(default=None, max_length=64)
 
 
-def _number(text, pattern, default):
+_CANONICAL_METRICS: frozenset[str] = frozenset(
+    {
+        *METRIC_REGISTRY.keys(),
+        "charge_load_kw",
+        "energy_kwh",
+        "load_ratio",
+        "pile_count",
+        "piled_grid_count",
+        "grid_count",
+        "veh_count",
+        "charging_veh_count",
+        "avg_charge_load_kw",
+        "peak_load_kw",
+        "station_load_kw",
+        "pv_gen_kw",
+        "pile_occupied",
+        "gap_score",
+        "idle_score",
+        "missing_rate",
+        "capacity_kw",
+    }
+)
+
+_METRIC_ALIASES: dict[str, str] = {
+    "充电量": "energy_kwh",
+    "日充电量": "energy_kwh",
+    "电量": "energy_kwh",
+    "总充电量": "energy_kwh",
+    "充电负荷": "charge_load_kw",
+    "负荷": "charge_load_kw",
+    "功率": "charge_load_kw",
+    "分时负荷": "charge_load_kw",
+    "日均负荷": "avg_charge_load_kw",
+    "日均充电负荷": "avg_charge_load_kw",
+    "平均负荷": "avg_charge_load_kw",
+    "平均充电负荷": "avg_charge_load_kw",
+    "峰值负荷": "peak_load_kw",
+    "最高负荷": "peak_load_kw",
+    "负载率": "load_ratio",
+    "日均负载率": "load_ratio",
+    "平均负载率": "load_ratio",
+    "充电桩": "pile_count",
+    "充电桩数": "pile_count",
+    "桩数": "pile_count",
+    "有桩网格": "piled_grid_count",
+    "有桩网格数": "piled_grid_count",
+    "网格数": "grid_count",
+    "网格总数": "grid_count",
+    "车流量": "veh_count",
+    "车流": "veh_count",
+    "车辆数": "veh_count",
+    "充电车数": "charging_veh_count",
+    "充电车辆数": "charging_veh_count",
+    "缺测率": "missing_rate",
+    "缺失率": "missing_rate",
+    "供需缺口": "gap_score",
+    "缺口得分": "gap_score",
+    "闲置得分": "idle_score",
+    "额定容量": "capacity_kw",
+    "容量": "capacity_kw",
+    "光伏出力": "pv_gen_kw",
+    "光伏": "pv_gen_kw",
+    "场站负荷": "station_load_kw",
+    "场站充电负荷": "station_load_kw",
+    "占用桩数": "pile_occupied",
+}
+
+
+def normalize_metric_key(raw_metric: Any) -> str | None:
+    """Normalize a canonical or Chinese metric alias to a valid metric key, or None if unrecognized."""
+    if not isinstance(raw_metric, str):
+        return None
+    cleaned = raw_metric.strip()
+    if not cleaned:
+        return None
+    if cleaned in _CANONICAL_METRICS:
+        return cleaned
+    lowered = cleaned.lower()
+    if lowered in _CANONICAL_METRICS:
+        return lowered
+    if cleaned in _METRIC_ALIASES:
+        return _METRIC_ALIASES[cleaned]
+    extracted = extract_slots(cleaned).metric
+    if extracted and extracted in _CANONICAL_METRICS:
+        return extracted
+    return None
+
+
+def normalize_scope_value(raw_scope: Any) -> dict[str, str]:
+    """Normalize LLM or user `scope` into a clean `{district/street/grid_id}` dict (never a string)."""
+    if isinstance(raw_scope, dict):
+        out: dict[str, str] = {}
+        for k in SCOPE:
+            val = raw_scope.get(k)
+            if not isinstance(val, str):
+                continue
+            cleaned = val.strip()
+            if not cleaned or cleaned in _CITY_WIDE_CUES or cleaned.lower() in ("all", "city", "citywide", "shanghai"):
+                continue
+            out[k] = (normalize_district(cleaned) or cleaned) if k == "district" else cleaned
+        return out
+    if isinstance(raw_scope, str):
+        cleaned = raw_scope.strip()
+        if not cleaned or cleaned in _CITY_WIDE_CUES or cleaned.lower() in ("all", "city", "citywide", "shanghai"):
+            return {}
+        return scope_of(extract_slots(cleaned))
+    return {}
+
+
+def _coerce_optional_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if val.is_integer() else None
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r"-?\d+", s):
+            return int(s)
+    return None
+
+
+def scope_of(slots: dict[str, Any] | ExtractedSlots | None) -> dict[str, str]:
+    if slots is None:
+        return {}
+    if isinstance(slots, ExtractedSlots):
+        return {k: str(getattr(slots, k)) for k in SCOPE if getattr(slots, k, None)}
+    return {k: str(slots[k]) for k in SCOPE if slots.get(k)}
+
+
+def normalize_context(ctx: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(ctx, dict):
+        return {}
+    out: dict[str, Any] = {}
+    raw_dist = ctx.get("district") or ctx.get("focus")
+    if isinstance(raw_dist, str) and raw_dist.strip():
+        out["district"] = normalize_district(raw_dist.strip()) or raw_dist.strip()
+    if isinstance(ctx.get("street"), str) and ctx["street"].strip():
+        out["street"] = ctx["street"].strip()
+    raw_grid = ctx.get("grid_id") or ctx.get("grid")
+    if isinstance(raw_grid, str) and raw_grid.strip():
+        out["grid_id"] = raw_grid.strip()
+    if isinstance(ctx.get("date"), str) and ctx["date"].strip():
+        d = ctx["date"].strip()[:10]
+        if VALID_DATE_MIN <= d <= VALID_DATE_MAX:
+            out["data_date"] = d
+    raw_slot = ctx.get("slot")
+    if isinstance(raw_slot, int) and 1 <= raw_slot <= 96:
+        out["slot"] = raw_slot
+    if isinstance(ctx.get("metric"), str) and ctx["metric"].strip():
+        out["metric"] = ctx["metric"].strip()
+    if isinstance(ctx.get("page"), str) and ctx["page"].strip():
+        out["page"] = ctx["page"].strip()
+    return out
+
+
+def _slots_to_dict(s: ExtractedSlots) -> dict[str, Any]:
+    return {
+        "district": s.district,
+        "street": s.street,
+        "metric": s.metric,
+        "slot": s.slot,
+        "data_date": s.data_date,
+        "threshold": s.threshold,
+        "top_n": s.top_n,
+        "grid_id": s.grid_id,
+        "compare_districts": list(s.compare_districts),
+        "date_out_of_range": s.date_out_of_range,
+        "slot_window": list(s.slot_window) if s.slot_window else None,
+        "time_explicit": s.time_explicit,
+        "metric_ambiguous": s.metric_ambiguous,
+        "street_candidates": list(s.street_candidates),
+        "count_of": s.count_of,
+        "op": s.op,
+    }
+
+
+def _extract_number(text: str, pattern: str, default: int) -> int:
     match = re.search(pattern, text)
     if not match:
         return default
-    value = match.group(1)
-    return int(value) if value.isdecimal() else "零一二三四五六七八九十".index(value.replace("两", "二"))
+    raw = match.group(1)
+    if raw.isdecimal():
+        return int(raw)
+    cn = "零一二三四五六七八九十"
+    normalized = raw.replace("两", "二")
+    if normalized in cn:
+        return cn.index(normalized)
+    return default
 
 
-def propose(state, explicit, slots, decision):
-    """Bind explicit temporal terms before consulting a structured model suggestion."""
-    message = re.sub(r"\s", "", state["message"])
-    parent = state.get("parent_output") or {}
-    snap = state.get("parent_snapshot") or {}
-    cached = snap.get("window_evidence", {})
-    selected = parent.get("output_id")
-    prior = snap.get("window_request") or {}
-    model = decision.proposal if decision.route == "plan" else {}
-    if decision.route == "plan" and not isinstance(model.get("tasks"), list):
-        return {"error": "模型未提供可校验的任务清单，请分别说明要对比的窗口或预测时段。"}
-    if model.get("reference") and model["reference"] not in ("comparison", "risk", "current", "curve", "main"):
-        return {"error": "计划引用了无法识别的结果，请重新选择追问目标。"}
-    if model.get("reference") and selected and model["reference"] != selected:
-        return {"error": "计划引用与选中的结果不一致，请重新选择追问目标。"}
-    common = bool(re.search("共同网格|共同样本|同一批网格|相同网格|交集|都有(有效)?(记录|数据)|排除.*缺测|剔除.*缺测|排除.*缺失|可比网格|固定样本", message))
-    recent = bool(re.search("最新|刚刚|当前|实时|最近.*(窗口|一段)|刚结束|已完成|刚过去", message))
-    same = bool(re.search("同期|同一?时段|同一?时间|历史.*(差|变化|相比|偏差)|过去.*天|前[0-9一二两三四五六七八九十]+天|前几天", message))
-    future = bool(re.search("下个|下一|未来|接下来|下[一1]?段|后[一二两三四1-4]", message))
-    risk = bool(re.search("风险|预警|过载|超载|超容|超标|超限", message))
-    fixed = bool(re.search("原窗口|这个窗口|该窗口|原时段|不更新|这次对比|刚才的|刚才那|同一窗口", message))
-    refer = bool(re.search("这里|该街道|这个街道|这片|该区|这个区|那里|同一地点|该网格", message))
-    historical = bool(same and explicit.get("slot") and not recent and not future)
-    comparison = common or (same and (recent or fixed or future or bool(prior) or historical))
-    want_risk = risk and (recent or future or fixed or bool(prior))
-    want_current = recent and not (comparison or want_risk) and (
-        "窗口" in message or "负荷" in message and "最新" in message
-        and not any(k in message.lower() for k in ("快照", "hbase", "全天", "曲线", "预测", "告警")))
-    want_curve = "全天" in message and ("曲线" in message or "负荷" in message)
-    replace_scope = bool(prior and re.search("换成|换到|改成|改看|换个区|全市呢", message)
-                         and (scope_of(explicit) or "全市" in message) and
-                         explicit.get("metric") in (None, "charge_load_kw"))
-    if replace_scope:
-        comparison |= selected == "comparison"
-        want_risk |= selected == "risk"
-        want_current |= selected == "current"
-        if parent.get("ambiguous"):
-            return {"choose": True, "replace": True, "date": explicit.get("data_date")}
-    if not (comparison or want_risk or want_current or model or
-            (parent.get("ambiguous") and re.search("这(项|个|份)|刚才|继续|它|上一项", message))):
-        return {}
-    if not model and want_risk and not (recent or comparison or prior or fixed or re.search("下个|下一|下段", message)):
-        # Keep existing explicitly dated forecast-only queries independent of realtime.
-        return {}
-    if not model and not common and any(k in message for k in ("排队", "流量", "车辆数", "缺口")):
-        return {}
-    goals = {item.get("goal") for item in model.get("tasks", []) if isinstance(item, dict) and isinstance(item.get("goal"), str)}
-    if comparison and re.search("工作日|周末|节假日", message):
-        return {"error": "当前同期对比按连续自然日计算，无法按工作日或节假日筛选。"}
-    if len(explicit.get("compare_districts") or []) > 1:
-        return {"error": "跨源窗口对比每次只支持一个地区，请选定地区后再查询。"}
-    if "街道" in message and not explicit.get("street") and not re.search("该街道|这个街道|原街道|同一街道", message):
-        return {"missing_scope": True, "error": "请确认街道名称及所属行政区。"}
-    if explicit.get("metric") not in (None, "charge_load_kw") and not (
-        common and explicit["metric"] == "missing_rate" or want_risk and explicit["metric"] == "grid_count"
+def _ends_with_ne(message: str) -> bool:
+    stripped = message.strip().rstrip("？?！!。.,， ")
+    return stripped.endswith("呢")
+
+
+def _contains_forbidden(obj: Any) -> bool:
+    if isinstance(obj, str):
+        return bool(_FORBIDDEN_OBJECT_RE.search(obj))
+    if isinstance(obj, dict):
+        return any(_contains_forbidden(k) or _contains_forbidden(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_forbidden(x) for x in obj)
+    return False
+
+
+def check_hard_boundary(
+    message: str,
+    slots: dict[str, Any] | ExtractedSlots,
+) -> tuple[str, list[str]] | None:
+    """Zero-DB, Zero-LLM security & date/scope hard boundary checks."""
+    q = (message or "").strip()
+    s = _slots_to_dict(slots) if isinstance(slots, ExtractedSlots) else dict(slots or {})
+
+    if _FORBIDDEN_OBJECT_RE.search(q):
+        return (
+            "安全边界限制：系统仅允许通过受控只读通道分析 18 张业务数据表，已拒绝访问系统表或危险操作。",
+            ["上海市总共有多少根充电桩？", "18点全市充电负荷是多少？", "9月7日傍晚负荷为何异常？"],
+        )
+
+    if s.get("date_out_of_range"):
+        return (
+            f"数据范围边界：请求日期 {s['date_out_of_range']} 超出系统覆盖范围（仅支持 {VALID_DATE_MIN} 至 {VALID_DATE_MAX}）。",
+            ["2026-09-07 浦东新区充电量排名前 5 的街道有哪些？", "9月7日傍晚负荷为何异常？"],
+        )
+
+    street = s.get("street")
+    district = s.get("district")
+    if street and district:
+        canonical = STATIC_STREET_TO_DISTRICT.get(str(street))
+        if canonical and canonical != str(district):
+            return (
+                f"地区范围校验未通过：{street}属于{canonical}，与请求的{district}不匹配，请核实后重试。",
+                [f"{canonical}{street} 9月7日全天负荷曲线", f"{district}充电量前五街道"],
+            )
+
+    q_low = q.casefold()
+    has_same = bool(re.search(r"同期|同一?时段|前[0-9一二两三四五六七八九十]+天|过去.*天", q))
+    has_recent = bool(re.search(r"最新.*窗口|实时窗口|已完成窗口", q))
+    if "hbase" in q_low and has_same:
+        return (
+            "指定的数据源不支持历史同期窗口对比：HBase 仅用于街道 96 段曲线、街道日汇总与网格快照，历史同期对比请使用 Hive/MySQL。",
+            ["看长海路街道 9 月 7 日全天负荷", "长海路街道最新负荷比前五天同期怎样？"],
+        )
+    if "hive" in q_low and has_recent and not has_same:
+        return (
+            "指定的数据源不支持最新实时窗口查询：实时已完成窗口来自实时监控表（realtime_stats），Hive 仅存放离线历史面板。",
+            ["长海路街道最新负荷是多少？", "用 Hive 查长海路街道 9 月 7 日 19:30 比前五天同期怎样？"],
+        )
+
+    return None
+
+
+def is_chitchat(message: str, slots: dict[str, Any] | ExtractedSlots) -> bool:
+    q = (message or "").strip()
+    if not q or _FORBIDDEN_OBJECT_RE.search(q):
+        return False
+    s = _slots_to_dict(slots) if isinstance(slots, ExtractedSlots) else dict(slots or {})
+    if any(
+        s.get(k) is not None
+        for k in ("district", "street", "grid_id", "data_date", "date_out_of_range", "slot", "threshold", "top_n")
     ):
-        return {"error": "当前窗口分析支持充电负荷和过载风险，请单独查询所需指标。"}
-    requested = message.lower()
-    if ("hbase" in requested and not (want_curve or "curve" in goals)
-            or "hive" in requested and not (comparison or "history" in goals)
-            or "mysql" in requested):
-        return {"error": "指定的数据源不支持该窗口查询。请用 HBase 查询街道日曲线，或用 Hive 查询历史同期。"}
-    if explicit.get("slot_window") and not want_curve:
-        return {"error": "已指定时间范围，不能用单个最新窗口替代。请按一个时段查询。"}
-    if "common" in goals and not common and not re.search("样本|缺测|完整记录|可比|缺失|剔除|齐全|无遗漏|都有值", message):
-        return {"error": "未要求改用共同样本，已停止额外的明细查询。"}
-    common |= "common" in goals
-    if common:
-        comparison = True
-    if (common or fixed or refer or decision.inherit_context or prior and not recent) and not scope_of(explicit) and not (
-            decision.proposal.get("context_action") in ("new", "clear") and not (common or fixed or refer)):
-        if "全市" not in message and not re.search("不限定|清空范围", message):
-            slots.update(scope_of(state.get("inherited") or {}))
-    if "全市" in message:
-        slots.update(district=None, street=None, grid_id=None)
-    elif explicit.get("district"):
-        slots.update({k: explicit.get(k) for k in SCOPE})
-    if explicit.get("slot") and not historical and not recent and not fixed and not common and not prior:
-        return {} if not model else {"error": "已指定固定时段，请按该时段查询，不能替换为最新窗口。"}
-    days = _number(message, r"(?:前|近|过去|往前)([0-9]+|[一二两三四五六七八九十])天", model.get("days", prior.get("days", 5)))
-    if re.search("昨天|昨日|前一天", message) and same:
-        days = 1
-    horizon = _number(message, r"(?:未来|接下来|后|下)([0-9]+|[一二两三四五六七八九十])个?(?:时段|窗|段)",
-                      model.get("horizon", prior.get("horizon", 1) if replace_scope else 1))
-    if re.search(r"下(个|一|段|1)", message):
-        horizon = 1
-    if "一小时" in message or "1小时" in message:
-        horizon = 4
-    if type(days) is not int or type(horizon) is not int:
-        return {"error": "请明确历史天数和预测步长。"}
-    if common:
-        count = _number(message, r"([0-9]+|[一二两三四五六七八九十])天都", days + 1)
-        if count != days + 1:
-            return {"error": f"原窗口包含 {days + 1} 天，不能直接按 {count} 天共同样本复算。请先指定新的对比天数。"}
-    # A fully specified historical comparison needs no live clock. Reuse its
-    # verified window on follow-up without claiming a real-time measurement.
-    if comparison and not (recent or want_risk) and not explicit.get("slot") and prior.get("historical"):
-        historical = True
-    anchor = cached.get("history" if historical else "latest", {})
-    reuse = bool(anchor.get("status") == "ok") and (fixed or not recent) and not re.search(
-        "刷新|重新取|更新到|再看最新", message)
-    if reuse and (scope_of(slots) != anchor["scope"] or
-                  explicit.get("data_date") and explicit["data_date"] != anchor["window"]["date"] or
-                  explicit.get("slot") and explicit["slot"] != anchor["window"]["slot"]):
-        reuse = False
-    need_choice = bool(parent.get("ambiguous")) and not recent and not scope_of(explicit)
-    if common and selected and selected != "comparison" and not recent:
-        need_choice = True
-    if not reuse and (common or fixed) and not recent and not need_choice and not historical:
-        return {"error": "没有可复用的同范围同期对比窗口，请先查询最新完整窗口与历史同期。"}
-    if want_risk and not comparison and selected == "comparison" and not (future or recent):
-        need_choice = True
-    if need_choice and not parent.get("choices"):
-        return {"error": "原轮没有与该追问匹配的结果，请先查询需要对比的窗口或预测风险。"}
-    if need_choice and not common and not comparison and not want_risk:
-        return {"choose": True, "error": "请明确要对所选结果执行的操作。"}
-    if refer and not scope_of(slots):
-        return {"missing_scope": True, "error": "未找到可引用的地区，请指定街道、网格或行政区。"}
-    target = anchor.get("window", {}) if reuse else {}
-    slots.update(metric="charge_load_kw", metric_ambiguous=False, top_n=None,
-                 slot=target.get("slot") or (explicit.get("slot") or slots.get("slot") if historical else None))
-    if reuse:
-        slots["data_date"] = target["date"]
-    if historical:
-        if not slots.get("slot") or not slots.get("data_date") or want_curve or want_risk:
-            return {"error": "历史同期对比需要明确日期与单个时段，请将预测和日曲线分开查询。"}
-        method = "common" if common else "compare"
-        return dict(tasks=[dict(task_id="B", goal="history"), dict(task_id="D", goal=method, depends_on=["B"])],
-                    days=days, horizon=1, reuse=reuse, choose=need_choice, required=[method], source="template",
-                    historical=True, date=slots["data_date"], slot=slots["slot"], selected=selected)
-    tasks = model.get("tasks") if model else []
-    if not model:
-        tasks.append(dict(task_id="A", goal="latest", depends_on=[]))
-        if comparison:
-            tasks.append(dict(task_id="B", goal="history", depends_on=["A"]))
-        if want_risk:
-            tasks.append(dict(task_id="C", goal="forecast", depends_on=["A"]))
-        if comparison:
-            tasks.append(dict(task_id="D", goal="common" if common else "compare", depends_on=["A", "B"]))
-        if want_risk:
-            tasks.append(dict(task_id="E", goal="risk", depends_on=["C"]))
-        if want_current:
-            tasks.append(dict(task_id="W", goal="current", depends_on=["A"]))
-        if want_curve:
-            tasks.append(dict(task_id="S", goal="curve", depends_on=[]))
-    # Explicitly selected sample refinement cannot add a new forecast or advance the clock.
-    if reuse and common and not want_risk and not model:
-        tasks = [t for t in tasks if t["goal"] in ("latest", "history", "common")]
-    required = []
-    if comparison:
-        required.append("common" if common else "compare")
-    if want_risk:
-        required.append("risk")
-    if want_current and not model:
-        required.append("current")
-    if want_curve:
-        required.append("curve")
-    return dict(tasks=tasks, days=days, horizon=horizon, reuse=reuse, choose=need_choice,
-                required=required, source="llm" if model else "template",
-                date=explicit.get("data_date"), slot=explicit.get("slot"), selected=selected)
+        return False
+    q_low = q.lower()
+    if any(tok in q_low for tok in _DATA_QUERY_BLOCK_CHITCHAT):
+        return False
+    cleaned = re.sub(r"[？?！!。.,，、~\s]+", "", q_low)
+    if not cleaned:
+        return True
+    if cleaned in _CHITCHAT_PATTERNS:
+        return True
+    return len(cleaned) <= 20 and any(pat in cleaned for pat in _CHITCHAT_PATTERNS)
 
 
-def validate_plan(request, slots, mode, available, remaining):
-    if request.get("error"):
-        raise ValueError(request["error"])
-    if remaining <= 0 or not 1 <= len(request.get("tasks") or []) <= 8:
-        raise ValueError("执行时间不足或任务数超出上限。")
-    if not (1 <= request["days"] <= 6 and 1 <= request["horizon"] <= 4):
-        raise ValueError("历史同期支持前 1 至 6 天，未来预测支持 1 至 4 段。")
-    if mode not in ("strict", "auto"):
-        raise ValueError("未知查询模式。")
-    if slots.get("missing_level"):
-        raise ValueError("尚未确定唯一查询范围，请明确行政区或街道后再查询。")
-    scope = scope_of(slots)
-    if scope.get("street") and (not scope.get("district") or STATIC_STREET_TO_DISTRICT.get(
-            scope["street"], scope["district"]) != scope["district"]):
-        raise ValueError("街道与行政区不匹配，请重新确认。")
+def match_concept_topic(message: str, slots: dict[str, Any] | ExtractedSlots) -> str | None:
+    q = (message or "").strip()
+    s = _slots_to_dict(slots) if isinstance(slots, ExtractedSlots) else dict(slots or {})
+    if not q or _FORBIDDEN_OBJECT_RE.search(q) or s.get("date_out_of_range"):
+        return None
+    q_low = q.lower()
+
+    if "slot" in q_low and any(k in q for k in ("对应", "换算", "第几个", "怎么算", "是什么", "怎么划分")):
+        return "slot_96"
+
+    # Live adjustable rules must query DB tools rather than static concept text
+    if "规则" in q and any(k in q for k in ("预测", "实时", "告警", "预警")):
+        return None
+
+    if any(
+        s.get(k) is not None
+        for k in ("district", "street", "grid_id", "data_date", "threshold", "top_n")
+    ):
+        return None
+
+    if not any(cue in q_low for cue in _CONCEPT_CUES):
+        return None
+
+    has_strong_def = any(
+        k in q_low
+        for k in (
+            "怎么算",
+            "如何计算",
+            "怎么计算",
+            "公式",
+            "口径",
+            "定义",
+            "是什么意思",
+            "怎么划分",
+            "换算",
+            "阈值",
+            "有哪些数据表",
+            "有哪些表",
+            "接入了哪些表",
+            "支持哪些表",
+            "数据范围",
+            "支持哪几天",
+            "覆盖哪几天",
+            "96时段",
+            "slot",
+        )
+    )
+    if not has_strong_def:
+        if any(k in q for k in ("有多少", "多少个", "多少根", "排名", "最高", "最多", "曲线", "对比", "告警列表", "实时负荷")):
+            return None
+        if not ("是什么" in q or "什么是" in q):
+            return None
+
+    for topic, keywords in _CONCEPT_TOPIC_RULES:
+        if any(kw in q_low for kw in keywords):
+            return topic
+    return "general_metrics" if has_strong_def else None
+
+
+def _evidence_id_set(evidence_index: Any) -> set[str]:
+    if not evidence_index:
+        return set()
+    if isinstance(evidence_index, set):
+        return {str(x) for x in evidence_index if x}
+    if isinstance(evidence_index, dict):
+        return {str(k) for k in evidence_index.keys() if k}
+    if isinstance(evidence_index, list):
+        ids: set[str] = set()
+        for item in evidence_index:
+            if isinstance(item, dict) and item.get("evidence_id"):
+                ids.add(str(item["evidence_id"]))
+            elif isinstance(item, str) and item.strip():
+                ids.add(item.strip())
+        return ids
+    return set()
+
+
+def _infer_tool_for_task(item: TaskPlanItem) -> str:
+    if item.role == "analysis":
+        return "analysis"
+    if item.goal in _GOAL_TO_TOOL:
+        return _GOAL_TO_TOOL[item.goal]
+    return _SOURCE_HINT_TO_TOOL.get(item.source_hint, "hive_query")
+
+
+def validate_dag(
+    tasks: list[dict[str, Any]],
+    evidence_index: Any = None,
+    remaining: float = 60.0,
+    *,
+    max_tasks: int = 6,
+) -> list[dict[str, Any]]:
+    """Safety-baseline DAG validator (NO rigid 9-template lock-in).
+
+    Enforces:
+    - remaining > 0
+    - 1 <= len(tasks) <= max_tasks
+    - strict schema (no raw `sql` field, role in {'query','analysis'})
+    - valid registered `operator_id` (or 'auto' / known alias) for analysis tasks
+    - acyclic dependencies via TopologicalSorter
+    - any `reuse_evidence_id` / `reuse_evidence_ids` exists in session `evidence_index`
+    - zero forbidden SQL / system-table payloads
+    """
+    if remaining <= 0:
+        raise ValueError("本轮剩余执行预算不足，已停止调度。")
+    if not isinstance(tasks, list) or not (1 <= len(tasks) <= max(1, int(max_tasks))):
+        raise ValueError(f"任务数量必须在 1 至 {max_tasks} 之间。")
+
+    allowed_evidence_ids = _evidence_id_set(evidence_index)
+
+    parsed_items: list[TaskPlanItem] = []
+    seen_ids: set[str] = set()
+    for raw in tasks:
+        if not isinstance(raw, dict):
+            raise ValueError("任务项必须为对象。")
+        if "sql" in raw and raw["sql"] is not None:
+            raise ValueError("主 Agent 任务计划不允许直接包含 SQL 语句。")
+        try:
+            item = TaskPlanItem.model_validate(raw)
+        except ValidationError as exc:
+            raise ValueError(f"任务结构校验失败：{exc.errors()[0]['msg']}") from exc
+
+        if item.task_id in seen_ids:
+            raise ValueError(f"存在重复的 task_id：{item.task_id}")
+        seen_ids.add(item.task_id)
+
+        if _contains_forbidden(item.question) or _contains_forbidden(item.extra_params) or _contains_forbidden(item.params):
+            raise ValueError("任务内容包含禁止访问的系统表或写操作关键字。")
+
+        # Sanitize/normalize metric, scope, and integer fields in extra_params & params (defense-in-depth)
+        clean_extra = dict(item.extra_params)
+        if "metric" in clean_extra:
+            norm_m = normalize_metric_key(clean_extra.get("metric"))
+            if norm_m:
+                clean_extra["metric"] = norm_m
+            else:
+                clean_extra.pop("metric", None)
+        if "scope" in clean_extra:
+            norm_sc = normalize_scope_value(clean_extra.get("scope"))
+            if norm_sc:
+                clean_extra["scope"] = norm_sc
+            else:
+                clean_extra.pop("scope", None)
+        for int_key, lo, hi in (("slot", 1, 96), ("top_n", 1, 500)):
+            if int_key in clean_extra:
+                coerced = _coerce_optional_int(clean_extra.get(int_key))
+                if coerced is not None and lo <= coerced <= hi:
+                    clean_extra[int_key] = coerced
+                else:
+                    clean_extra.pop(int_key, None)
+        for range_key in ("days", "horizon"):
+            if range_key in clean_extra:
+                raw_val = clean_extra.get(range_key)
+                if raw_val is None:
+                    clean_extra.pop(range_key, None)
+                else:
+                    coerced = _coerce_optional_int(raw_val)
+                    if coerced is not None:
+                        clean_extra[range_key] = coerced
+                    else:
+                        clean_extra.pop(range_key, None)
+
+        clean_params = dict(item.params)
+        if "metric" in clean_params:
+            norm_pm = normalize_metric_key(clean_params.get("metric"))
+            if norm_pm:
+                clean_params["metric"] = norm_pm
+            else:
+                clean_params.pop("metric", None)
+        if "scope" in clean_params:
+            norm_psc = normalize_scope_value(clean_params.get("scope"))
+            if norm_psc:
+                clean_params["scope"] = norm_psc
+            else:
+                clean_params.pop("scope", None)
+        for int_key, lo, hi in (("slot", 1, 96), ("top_n", 1, 500), ("days", 1, 6), ("horizon", 1, 4)):
+            if int_key in clean_params:
+                coerced = _coerce_optional_int(clean_params.get(int_key))
+                if coerced is not None and lo <= coerced <= hi:
+                    clean_params[int_key] = coerced
+                else:
+                    clean_params.pop(int_key, None)
+
+        if clean_extra != item.extra_params or clean_params != item.params:
+            item = item.model_copy(update={"extra_params": clean_extra, "params": clean_params})
+
+        if item.role == "query":
+            if not item.question.strip() and not item.goal and not item.reuse_evidence_id:
+                raise ValueError(f"查询任务 {item.task_id} 缺少问题描述或目标。")
+            if item.reuse_evidence_id and item.reuse_evidence_id not in allowed_evidence_ids:
+                raise ValueError(f"任务 {item.task_id} 引用了不存在或不属于本会话的证据 {item.reuse_evidence_id}。")
+            days = item.extra_params.get("days")
+            if days is not None and (not isinstance(days, int) or not 1 <= days <= 6):
+                raise ValueError("历史同期天数仅支持 1 至 6 天。")
+            horizon = item.extra_params.get("horizon")
+            if horizon is not None and (not isinstance(horizon, int) or not 1 <= horizon <= 4):
+                raise ValueError("预测步长仅支持 1 至 4 个时段。")
+        else:
+            raw_op = str(item.operator_id or item.goal or "auto").strip()
+            if raw_op in _LEGACY_OPERATOR_ALIASES:
+                canon_op, defaults = _LEGACY_OPERATOR_ALIASES[raw_op]
+                merged_params = {**defaults, **item.params}
+                item = item.model_copy(update={"operator_id": canon_op, "params": merged_params})
+            elif raw_op != "auto" and raw_op not in OPERATOR_REGISTRY:
+                raise ValueError(f"任务 {item.task_id} 指定了未注册的分析算子：{raw_op}")
+            else:
+                item = item.model_copy(update={"operator_id": raw_op})
+
+            for eid in item.reuse_evidence_ids:
+                if eid not in allowed_evidence_ids:
+                    raise ValueError(f"分析任务 {item.task_id} 引用了不存在或不属于本会话的证据 {eid}。")
+            if not item.depends_on and not item.optional_depends_on and not item.reuse_evidence_ids:
+                raise ValueError(f"分析任务 {item.task_id} 必须依赖至少一个上游查询任务或会话证据。")
+
+        parsed_items.append(item)
+
+    # Validate dependency targets & acyclicity
+    dep_graph: dict[str, list[str]] = {}
+    for item in parsed_items:
+        all_deps = [*item.depends_on, *item.optional_depends_on]
+        for dep in all_deps:
+            if dep not in seen_ids:
+                raise ValueError(f"任务 {item.task_id} 引用了不存在的上游依赖 {dep}。")
+            if dep == item.task_id:
+                raise ValueError(f"任务 {item.task_id} 不能依赖自身。")
+        dep_graph[item.task_id] = all_deps
+
     try:
-        items = [Proposal.model_validate(item) for item in request["tasks"]]
-    except ValidationError as exc:
-        raise ValueError("任务结构或输入不符合约定，已停止执行。") from exc
-    index = {t.task_id: t.goal for t in items}
-    goals = set(index.values())
-    historical = request.get("historical", False)
-    if historical and (goals not in ({"history", "compare"}, {"history", "common"}) or
-                       request["date"] != slots.get("data_date") or request["slot"] != slots.get("slot")):
-        raise ValueError("历史对比计划与指定的业务窗口不一致。")
-    if len(index) != len(items) or len(goals) != len(items) or "details" in goals:
-        raise ValueError("任务重复，或计划试图绕过补查审批。")
-    if "compare" in goals and "common" in goals:
-        raise ValueError("同一对比结果只能选择一种统计方法。")
-    if not set(request["required"]) <= goals or (not historical and request["reuse"] and "common" in request["required"] and
-                                                "risk" not in request["required"] and goals != {"latest", "history", "common"}):
-        raise ValueError("计划与用户明确指定的结果范围不一致。")
-    if "curve" in goals and not scope.get("street"):
-        raise ValueError("街道日曲线需要具体街道。")
-    try:
-        list(TopologicalSorter({t.task_id: t.depends_on for t in items}).static_order())
+        list(TopologicalSorter(dep_graph).static_order())
     except CycleError as exc:
-        raise ValueError("任务依赖存在循环，已停止执行。") from exc
-    referenced = {dep for task in items for dep in task.depends_on}
-    tasks = []
-    for i, item in enumerate(items, 1):
-        if item.goal not in GOALS:
-            raise ValueError("计划包含未授权的任务。")
-        tool, needs, title, out = GOALS[item.goal]
-        if historical:
-            needs = tuple(g for g in needs if g != "latest")
-        role = "analysis" if tool == "analysis" else "query"
-        if (role == "query" and tool not in available or item.tool and item.tool != tool
-                or item.role and item.role != role):
-            raise ValueError("任务角色或工具未获授权。")
-        if sorted(index.get(k, "") for k in item.depends_on) != sorted(needs):
-            raise ValueError("任务依赖缺失或引用错误。")
-        if not out and item.task_id not in referenced:
-            raise ValueError("计划包含未被任何结果使用的数据读取。")
-        inputs: dict[str, Any] = dict(scope=scope, metric="charge_load_kw")
-        if item.goal in ("history", "compare", "common"):
-            inputs["days"] = request["days"]
-            if historical:
-                inputs["window"] = dict(date=request["date"], slot=request["slot"], timezone="Asia/Shanghai")
-        if item.goal in ("forecast", "risk"):
-            inputs["horizon"] = request["horizon"]
-        if item.goal in ("curve", "latest"):
-            inputs["date"] = request["date"] or (slots.get("data_date") if item.goal == "curve" else None)
-        if item.goal == "latest" and request.get("slot"):
-            inputs["slot"] = request["slot"]
-        tasks.append(dict(task_id=item.task_id, role=role, goal=item.goal, step=i, tool=tool, summary=title,
-                          output_id=out, attempt=1, inputs=inputs, depends_on=item.depends_on, status="pending"))
-    return tasks
+        raise ValueError("任务依赖存在循环，已停止调度。") from exc
+
+    # Identify upstream tasks referenced by any downstream task so only DAG leaves auto-become outputs
+    referenced_as_dep: set[str] = set()
+    for item in parsed_items:
+        referenced_as_dep.update(item.depends_on)
+        referenced_as_dep.update(item.optional_depends_on)
+
+    # Determine output_ids cleanly
+    used_output_ids: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed_items, start=1):
+        out_id = item.output_id
+        is_leaf_output = item.role == "analysis" or (item.task_id not in referenced_as_dep)
+        if not out_id and is_leaf_output:
+            if len(parsed_items) == 1:
+                out_id = "main"
+            elif item.role == "analysis":
+                op_map = {
+                    "period_compare": "comparison",
+                    "forecast_risk": "risk",
+                    "fault_missing": "main",
+                    "supply_gap": "main",
+                    "multi_compare": "current" if item.params.get("mode") == "current" else "comparison",
+                }
+                candidate = op_map.get(item.operator_id or "", item.task_id.lower())
+                out_id = candidate if candidate not in used_output_ids else f"{candidate}_{idx}"
+            else:
+                out_id = "curve" if item.goal == "curve" else ("main" if "main" not in used_output_ids else item.task_id.lower())
+        if out_id:
+            if out_id in used_output_ids:
+                out_id = f"{out_id}_{idx}"
+            used_output_ids.add(out_id)
+
+        title = item.title or item.summary or (
+            OPERATOR_REGISTRY[item.operator_id].title
+            if item.role == "analysis" and item.operator_id in OPERATOR_REGISTRY
+            else (item.question[:36] if item.question else item.task_id)
+        )
+        summary = item.summary or title
+        evidence_key = item.evidence_key or _GOAL_TO_EVIDENCE_KEY.get(item.goal) or item.task_id
+
+        normalized.append(
+            {
+                "task_id": item.task_id,
+                "role": item.role,
+                "step": idx,
+                "tool": _infer_tool_for_task(item),
+                "goal": item.goal or (item.operator_id or ""),
+                "title": title,
+                "summary": summary,
+                "question": item.question,
+                "source_hint": item.source_hint,
+                "evidence_key": evidence_key,
+                "operator_id": item.operator_id,
+                "params": dict(item.params),
+                "extra_params": dict(item.extra_params),
+                "window_ref": dict(item.window_ref) if isinstance(item.window_ref, dict) else None,
+                "depends_on": list(item.depends_on),
+                "optional_depends_on": list(item.optional_depends_on),
+                "reuse_evidence_id": item.reuse_evidence_id,
+                "reuse_evidence_ids": list(item.reuse_evidence_ids),
+                "output_id": out_id,
+                "playbook": item.playbook,
+                "attempt": 1,
+                "status": "pending",
+                "inputs": {
+                    **({"scope": item.extra_params["scope"]} if "scope" in item.extra_params else {}),
+                    **({"window": item.window_ref} if item.window_ref else {}),
+                    **({"days": item.extra_params["days"]} if "days" in item.extra_params else {}),
+                    **({"horizon": item.extra_params["horizon"]} if "horizon" in item.extra_params else {}),
+                },
+            }
+        )
+
+    return normalized
 
 
-def plan_node(state: TurnState, config: RunnableConfig):
-    request = state.get("window_request")
-    if not request:
-        return {}
-    cfg = config["configurable"]
-    try:
-        if cfg["settings"].chat_rollout == "single":
-            raise ValueError("当前环境仅开放单项查询，跨源窗口分析暂未启用。")
-        tasks = validate_plan(request, state["slots"], state["mode"], cfg["tools"], cfg["deadline"] - time.monotonic())
-    except ValueError as exc:
-        step = emit_step("plan", "failed", title="校验任务计划", detail=str(exc))
-        return dict(route="boundary", intent="boundary", boundary_reason=str(exc), tasks=[],
-                    steps=upsert_step(state.get("steps"), step))
-    step = emit_step("plan", "ok", title="校验任务计划", detail=f"已核对 {len(tasks)} 项任务的输入、权限和依赖。",
-                     tags=["模型规划" if request["source"] == "llm" else "预设计划", state["mode"]])
-    emit_plan(tasks)
-    return dict(route="dispatch", tasks=tasks, plan=tasks, steps=upsert_step(state.get("steps"), step))
+def find_reusable_evidence(
+    evidence_index: list[dict[str, Any]] | None,
+    *,
+    kind: str,
+    scope: dict[str, Any] | None = None,
+    window: dict[str, Any] | None = None,
+    metric: str | None = None,
+    days: int | None = None,
+) -> dict[str, Any] | None:
+    """Find the most recent `status == 'ok'` evidence entry in session index matching kind/scope/window."""
+    if not evidence_index:
+        return None
+    for item in evidence_index:
+        if not isinstance(item, dict) or item.get("status") != "ok":
+            continue
+        item_scope = item.get("scope") or {}
+        if scope is not None and item_scope != scope:
+            continue
+        item_win = item.get("window") or {}
+        if window:
+            if window.get("date") and item_win.get("date") != window.get("date"):
+                continue
+            if window.get("slot") is not None and item_win.get("slot") != window.get("slot"):
+                continue
+        if metric and item.get("metric") and item.get("metric") != metric:
+            continue
+
+        cov = item.get("coverage") or {}
+        src = str(item.get("expected_source") or "")
+        tid = str(item.get("task_id") or "").lower()
+        qtxt = str(item.get("question") or "")
+
+        if kind == "latest":
+            if src == "realtime" and item_win.get("completed"):
+                return item
+        elif kind == "history":
+            if (
+                src in ("hive", "mysql")
+                and cov.get("days") is not None
+                and "observed_by_day" in cov
+            ):
+                if days is None or int(cov["days"]) == days + 1:
+                    return item
+        elif kind == "details":
+            if (
+                src in ("hive", "mysql")
+                and cov.get("days") is not None
+                and "observed_by_day" not in cov
+                and ("details" in tid or "明细" in qtxt)
+            ):
+                if days is None or int(cov["days"]) == days + 1:
+                    return item
+    return None
 
 
-def after_plan(state: TurnState):
-    return state.get("route") or "query_agent"
+def build_clarify_payload(
+    reason_key: str,
+    slots: dict[str, Any],
+    *,
+    street_candidates: list[str] | None = None,
+    compare_districts: list[str] | None = None,
+) -> dict[str, Any]:
+    scope = (
+        slots.get("grid_id")
+        or (f"{slots.get('district') or ''}{slots.get('street') or ''}" if slots.get("street") else slots.get("district"))
+        or "全市"
+    )
+    if reason_key == "ambiguous_load":
+        return {
+            "reason_key": "ambiguous_load",
+            "question": f"您想查询{scope}哪一种“负荷”口径？",
+            "reason": "“负荷”可对应日均负荷、晚高峰时段瞬时负荷或全天峰值负荷，请明确统计口径。",
+            "slot": "metric",
+            "options": [
+                {"id": "avg_charge_load_kw", "label": "日均充电负荷 (kW)", "hint": "按日充电量 ÷ 24 折算日均负荷"},
+                {"id": "slot_73", "label": "晚高峰 18:00 (slot 73) 负荷", "hint": "查询 18:00（slot 73）分时负荷"},
+                {"id": "curve", "label": "全天 96 时段负荷曲线", "hint": "查询全天各 15 分钟时段变化曲线"},
+            ],
+            "allow_free_text": True,
+        }
+    if reason_key == "duplicate_street":
+        cands = list(street_candidates or ["浦东新区", "杨浦区"])
+        return {
+            "reason_key": "duplicate_street",
+            "question": "检测到街道名称对应多个行政区，请选择所属行政区：",
+            "reason": "同名或简称街道在不同行政区均有分布，需要指定行政区以精确检索。",
+            "slot": "district",
+            "options": [
+                {"id": f"district:{d}", "label": d, "hint": f"限定在 {d} 内查询"}
+                for d in cands[:5]
+            ],
+            "allow_free_text": True,
+        }
+    if reason_key == "missing_district":
+        return {
+            "reason_key": "missing_district",
+            "question": "您指的是哪一个行政区？",
+            "reason": "上一轮结果包含多个行政区，请选择要继续查询的行政区。",
+            "slot": "district",
+            "options": [
+                {"id": f"district:{d}", "label": d, "hint": f"查询 {d}"}
+                for d in ("浦东新区", "杨浦区", "徐汇区", "闵行区")
+            ],
+            "allow_free_text": True,
+        }
+    if reason_key == "missing_lookup_scope":
+        return {
+            "reason_key": "missing_lookup_scope",
+            "question": "点查需要指定具体街道或网格编号，请选择示例或直接输入：",
+            "reason": "街道曲线与网格点查按行政区+街道或网格ID定位，当前缺少具体范围。",
+            "slot": "street",
+            "options": [
+                {"id": "sample_changhai", "label": "杨浦区长海路街道", "hint": "查看长海路街道 96 时段负荷曲线"},
+                {"id": "sample_125_120", "label": "网格 125_120", "hint": "查看杨浦区长海路街道 125_120 网格快照"},
+            ],
+            "allow_free_text": True,
+        }
+    existing = list(compare_districts or [])
+    if not existing and slots.get("district"):
+        existing = [str(slots["district"])]
+    suggestions = [d for d in ("浦东新区", "杨浦区", "徐汇区", "闵行区") if d not in existing][:3]
+    return {
+        "reason_key": "compare_too_few",
+        "question": f"对比分析至少需要两个目标对象（当前已选：{'、'.join(existing) or '无'}），请再选择一个对比区：",
+        "reason": "多对象对比至少需要 2 个行政区。",
+        "slot": "compare_districts",
+        "options": [
+            {"id": f"compare:{d}", "label": d, "hint": f"与 {existing[0] if existing else '目标区'} 对比 {d}"}
+            for d in suggestions
+        ],
+        "allow_free_text": True,
+    }
+
+
+def _metric_cn_label(metric: str | None) -> str:
+    if not metric:
+        return "充电量"
+    if metric in METRIC_REGISTRY:
+        return METRIC_REGISTRY[metric].label
+    return {
+        "energy_kwh": "日充电量",
+        "charge_load_kw": "充电负荷",
+        "avg_charge_load_kw": "日均充电负荷",
+        "load_ratio": "负载率",
+        "pile_count": "充电桩数量",
+        "piled_grid_count": "有桩网格数",
+        "veh_count": "车流量",
+        "charging_veh_count": "充电车辆数",
+    }.get(metric, metric)
+
+
+def _format_threshold_text(threshold: float, metric: str | None, op: str | None) -> str:
+    op_cn = {">": "超过", ">=": "不低于", "<": "低于", "<=": "不超过", "=": "等于"}.get(op or ">", "超过")
+    if metric in ("load_ratio", "missing_rate") and threshold <= 1.0:
+        pct = threshold * 100.0
+        val_txt = f"{pct:g}%"
+    else:
+        val_txt = f"{threshold:g}"
+    return f"{_metric_cn_label(metric)}{op_cn} {val_txt}"
+
+
+def _build_rewritten_question(
+    *,
+    scope: dict[str, str],
+    data_date: str | None,
+    slot: int | None,
+    metric: str | None,
+    intent: str | None,
+    group_by: str | None,
+    top_n: int | None,
+    threshold: float | None,
+    op: str | None,
+    count_of: str | None,
+    direction: str | None,
+    original_message: str,
+) -> str:
+    loc = (
+        f"网格 {scope['grid_id']}"
+        if scope.get("grid_id")
+        else (f"{scope.get('district', '')}{scope.get('street', '')}" if scope.get("street") else (scope.get("district") or "全市"))
+    )
+    date_part = f"{data_date} " if data_date else ""
+    slot_part = f"第 {slot} 时段 " if slot is not None else ""
+
+    if threshold is not None and metric:
+        cond = _format_threshold_text(threshold, metric, op)
+        if count_of == "grid_id" or intent == "filter":
+            return f"{date_part}{slot_part}{loc}{cond}的网格有多少个？".strip()
+        return f"{date_part}{slot_part}{loc}{cond}的记录有哪些？".strip()
+
+    if intent == "ranking" and metric:
+        mlabel = _metric_cn_label(metric)
+        n = top_n or 5
+        adj = "最低" if direction == "ASC" else "最高"
+        if group_by == "street":
+            return f"{date_part}{loc}{mlabel}排名前 {n} 的街道".strip()
+        if group_by == "date":
+            return f"{loc}哪一天{mlabel}{adj}？".strip()
+        if group_by == "slot":
+            return f"{date_part}{loc}{mlabel}{adj}的前 {n} 个时段".strip()
+        if group_by == "grid_id":
+            return f"{date_part}{loc}{mlabel}排名前 {n} 的网格".strip()
+        return f"{date_part}{mlabel}{adj}的前 {n} 个区".strip()
+
+    if metric == "pile_count":
+        return f"{loc}总共有多少根充电桩？"
+    if metric == "piled_grid_count":
+        return f"{loc}有多少个有桩网格？"
+    if metric:
+        mlabel = _metric_cn_label(metric)
+        return f"{date_part}{slot_part}{loc}的{mlabel}是多少？".strip()
+
+    return original_message
+
+
+def _detect_diagnostic_dag(
+    message: str,
+    slots: dict[str, Any],
+    ctx_norm: dict[str, Any],
+) -> dict[str, Any] | None:
+    q = message.strip()
+    target_date = str(slots.get("data_date") or ctx_norm.get("data_date") or VALID_DATE_MAX)
+    district = slots.get("district")
+
+    # 1. Fault window anomaly diagnosis ("9月7日傍晚负荷为何异常？")
+    if (
+        any(k in q for k in ("为何异常", "为什么异常", "异常原因"))
+        or ("故障窗口" in q and any(k in q for k in ("负荷", "异常", "诊断", "原因", "对比", "基线")))
+        or (("傍晚" in q or "晚高峰" in q) and any(k in q for k in ("异常", "骤降", "偏低", "原因", "故障")))
+        or ("负荷" in q and "异常" in q and "最新" not in q)
+    ):
+        tasks = [
+            {
+                "task_id": "Q1",
+                "role": "query",
+                "title": f"读取 {target_date} 全市 96 时段实际负荷",
+                "question": f"查询 {target_date} 全市 96 时段充电负荷曲线",
+                "source_hint": "mysql",
+                "goal": "fault_actual",
+                "evidence_key": "actual",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q2",
+                "role": "query",
+                "title": "读取 09-02~09-06 同时段均值基线",
+                "question": "计算 2026-09-02 至 2026-09-06 同时段负荷均值基线",
+                "source_hint": "mysql",
+                "goal": "fault_baseline",
+                "evidence_key": "baseline",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q3",
+                "role": "query",
+                "title": "统计 slot 69-80 故障窗口缺测数",
+                "question": f"统计 {target_date} slot 69-80 网侧缺测数",
+                "source_hint": "mysql",
+                "goal": "fault_slots",
+                "evidence_key": "slots",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q4",
+                "role": "query",
+                "title": "统计故障窗口各区偏差与缺测",
+                "question": f"统计 {target_date} slot 69-80 各行政区偏差与缺测数",
+                "source_hint": "mysql",
+                "goal": "fault_districts",
+                "evidence_key": "districts",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "A1",
+                "role": "analysis",
+                "title": "负荷异常与故障窗口诊断",
+                "operator_id": "fault_missing",
+                "params": {"fault_slot_from": 69, "fault_slot_to": 80, "full_grid_count": 28110},
+                "depends_on": ["Q3"],
+                "optional_depends_on": ["Q1", "Q2", "Q4"],
+                "output_id": "main",
+                "playbook": "fault_window",
+            },
+        ]
+        return {
+            "action": "execute",
+            "tasks": tasks,
+            "active_state": {"data_date": target_date, "metric": "charge_load_kw", "last_kind": "fault_window"},
+            "intent_tag": "故障窗口诊断",
+        }
+
+    # 2. Data quality & missing rate / dual capacity diagnosis ("数据缺测情况如何？")
+    if (
+        any(k in q for k in ("缺测情况", "数据质量", "三种缺测", "容量双口径", "双口径差异"))
+        or (("缺测" in q or "缺失" in q) and any(k in q for k in ("如何", "情况", "诊断", "分布", "审计")) and "对比" not in q and "同期" not in q and "共同" not in q)
+    ):
+        tasks = [
+            {
+                "task_id": "Q1",
+                "role": "query",
+                "title": f"读取 {target_date} 缺测质量口径汇总",
+                "question": f"查询 {target_date} ads_quality 缺测率指标及分子分母",
+                "source_hint": "mysql",
+                "goal": "quality_summary",
+                "evidence_key": "quality",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q2",
+                "role": "query",
+                "title": f"统计 {target_date} 96 时段缺测分布",
+                "question": f"统计 {target_date} 分时段网侧缺测分布",
+                "source_hint": "mysql",
+                "goal": "slot_missing",
+                "evidence_key": "slots",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q3",
+                "role": "query",
+                "title": f"统计 {target_date} 各区网侧缺测排名",
+                "question": f"统计 {target_date} 各行政区网侧缺测排名",
+                "source_hint": "mysql",
+                "goal": "district_missing",
+                "evidence_key": "districts",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q4",
+                "role": "query",
+                "title": "核对全量桩与正常桩容量双口径",
+                "question": "按桩状态统计全量与正常桩额定容量双口径",
+                "source_hint": "mysql",
+                "goal": "dual_capacity",
+                "evidence_key": "capacity",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "A1",
+                "role": "analysis",
+                "title": "缺测与数据质量诊断",
+                "operator_id": "fault_missing",
+                "params": {"fault_slot_from": 69, "fault_slot_to": 80, "full_grid_count": 28110},
+                "depends_on": ["Q2"],
+                "optional_depends_on": ["Q1", "Q3", "Q4"],
+                "output_id": "main",
+                "playbook": "data_quality",
+            },
+        ]
+        return {
+            "action": "execute",
+            "tasks": tasks,
+            "active_state": {"data_date": target_date, "metric": "missing_rate", "last_kind": "data_quality"},
+            "intent_tag": "缺测质量诊断",
+        }
+
+    # 3. Supply-demand gap & expansion site selection ("哪里最该扩容？")
+    if (
+        any(k in q for k in ("最该扩容", "扩容选址", "哪里扩容", "扩容", "建桩"))
+        or ("供需缺口" in q and any(k in q for k in ("哪里", "选址", "分析", "诊断", "闲置", "推荐", "排名", "前")))
+        or ("缺口" in q and any(k in q for k in ("哪里", "最缺", "闲置", "扩容")))
+    ):
+        top_n = int(slots.get("top_n") or 10)
+        scope = {"district": district} if district else {}
+        tasks = [
+            {
+                "task_id": "Q1",
+                "role": "query",
+                "title": f"查询 {target_date} 供需缺口 Top {top_n} 网格",
+                "question": f"查询 {target_date} {district or '全市'}供需缺口排名前 {top_n} 的网格",
+                "source_hint": "mysql",
+                "goal": "gap_top",
+                "evidence_key": "gap",
+                "extra_params": {"date": target_date, "scope": scope, "top_n": top_n},
+            },
+            {
+                "task_id": "Q2",
+                "role": "query",
+                "title": "统计各行政区高缺口网格数量",
+                "question": f"统计 {target_date} 各行政区高缺口网格数量与平均得分",
+                "source_hint": "mysql",
+                "goal": "gap_districts",
+                "evidence_key": "districts",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "Q3",
+                "role": "query",
+                "title": "筛选有桩闲置候选网格",
+                "question": f"筛选 {target_date} 有桩且低负载率的空闲桩候选网格",
+                "source_hint": "mysql",
+                "goal": "gap_idle",
+                "evidence_key": "idle",
+                "extra_params": {"date": target_date},
+            },
+            {
+                "task_id": "A1",
+                "role": "analysis",
+                "title": "供需缺口与扩容选址",
+                "operator_id": "supply_gap",
+                "params": {"high_gap_threshold": 60.0, "top_n": top_n},
+                "depends_on": ["Q1"],
+                "optional_depends_on": ["Q2", "Q3"],
+                "output_id": "main",
+                "playbook": "supply_gap",
+            },
+        ]
+        return {
+            "action": "execute",
+            "tasks": tasks,
+            "active_state": {**scope, "data_date": target_date, "metric": "gap_score", "last_kind": "supply_gap"},
+            "intent_tag": "供需缺口诊断",
+        }
+
+    return None
+
+
+def _detect_window_or_risk_dag(
+    message: str,
+    cur: dict[str, Any],
+    active_state: dict[str, Any],
+    evidence_index: list[dict[str, Any]],
+    ctx_norm: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Detect cross-source realtime / period_compare / common-grid / forecast_risk / street-curve DAGs."""
+    compact = re.sub(r"\s", "", message)
+    common = bool(
+        re.search(
+            r"共同网格|共同样本|同一批网格|相同网格|交集|都有(有效)?(记录|数据)|排除.*缺测|剔除.*缺测|排除.*缺失|可比网格|固定样本",
+            compact,
+        )
+    )
+    recent = bool(re.search(r"最新|刚刚|当前|现在|实时|最近.*(窗口|一段)|刚结束|已完成|刚过去", compact))
+    same = bool(
+        re.search(
+            r"同期|同一?时段|同一?时间|这个点|历史.*(差|变化|相比|偏差)|过去.*天|前[0-9一二两三四五六七八九十]+天|前几天|昨天|昨日",
+            compact,
+        )
+    )
+    future = bool(re.search(r"下个|下一|未来|接下来|下[一1]?段|后[一二两三四1-4]|往后", compact))
+    risk = bool(re.search(r"风险|预警|过载|超载|超容|超标|超限|排队", compact))
+    fixed = bool(re.search(r"原窗口|这个窗口|该窗口|原时段|不更新|这次对比|刚才的|刚才那|同一窗口", compact))
+    refer = bool(re.search(r"这里|该街道|这个街道|这片|该区|这个区|那里|同一地点|该网格", compact))
+    refresh = bool(re.search(r"刷新|重新取|更新到|再看最新", compact))
+
+    prior_window_kind = str(active_state.get("last_kind") or "")
+    had_prior_window = prior_window_kind in ("period_compare", "forecast_risk", "window_combo", "current")
+    replace_scope = bool(
+        had_prior_window
+        and re.search(r"换成|换到|改成|改看|换个区|全市呢", compact)
+        and (scope_of(cur) or "全市" in compact)
+        and cur.get("metric") is None
+    )
+
+    historical = bool(same and cur.get("slot") is not None and not recent and not future)
+    want_compare = common or (same and (recent or fixed or future or historical))
+    want_risk = risk and (recent or future or fixed)
+    want_current = (
+        recent
+        and not (want_compare or want_risk)
+        and (
+            "窗口" in compact
+            or ("负荷" in compact and "最新" in compact)
+        )
+        and not any(k in compact.lower() for k in ("快照", "hbase", "全天", "曲线", "预测", "告警", "规则"))
+    )
+    want_curve = "全天" in compact and ("曲线" in compact or "负荷" in compact) and bool(cur.get("street") or active_state.get("street"))
+
+    if replace_scope:
+        if prior_window_kind in ("period_compare", "window_combo"):
+            want_compare = True
+        if prior_window_kind == "forecast_risk":
+            want_risk = True
+        if prior_window_kind == "current":
+            want_current = True
+
+    if not (want_compare or want_risk or want_current):
+        return None
+
+    # Explicit dated/slotted forecast-only queries without realtime clock stay single forecast query
+    if want_risk and not want_compare and not recent and not fixed and (
+        cur.get("slot") is not None or not (future or had_prior_window)
+    ):
+        return None
+
+    # Weekday/holiday filter not supported in continuous calendar-day period compare
+    if want_compare and re.search(r"工作日|周末|节假日", compact):
+        return {
+            "action": "direct",
+            "direct_intent": "boundary",
+            "direct_reply": "当前同期对比按连续自然日计算，无法按工作日或节假日筛选。",
+            "follow_ups": ["长海路街道最新负荷比前五天同期怎样？"],
+            "active_state": active_state,
+        }
+
+    # Resolve scope cleanly
+    explicit_scope = scope_of(cur)
+    if "全市" in compact or re.search(r"不限定|清空范围", compact):
+        scope: dict[str, str] = {}
+    elif explicit_scope:
+        scope = dict(explicit_scope)
+    elif re.search(r"该区|这个区", compact):
+        if active_state.get("district"):
+            scope = {"district": str(active_state["district"])}
+        else:
+            return {
+                "action": "clarify",
+                "clarify": build_clarify_payload("missing_district", cur),
+                "active_state": active_state,
+            }
+    elif common or fixed or refer or had_prior_window or (not explicit_scope and active_state.get("street") and (recent or future)):
+        scope = scope_of(active_state)
+    else:
+        scope = {}
+
+    if "街道" in compact and not scope.get("street") and not re.search(r"该街道|这个街道|原街道|同一街道|哪些街道|哪个街道|各街道", compact):
+        return {
+            "action": "clarify",
+            "clarify": build_clarify_payload("missing_lookup_scope", cur),
+            "active_state": active_state,
+        }
+    if refer and not scope:
+        return {
+            "action": "clarify",
+            "clarify": build_clarify_payload("missing_lookup_scope", cur),
+            "active_state": active_state,
+        }
+
+    # Resolve metric (supports ANY numeric metric: charge_load_kw, energy_kwh, veh_count, charging_veh_count, load_ratio...)
+    metric = cur.get("metric")
+    # In common-grid follow-ups ("排除缺测影响后还在下降吗？"), "缺测" selects common_only rather than missing_rate!
+    if common and metric == "missing_rate":
+        metric = None
+    if not metric:
+        if "充电量" in compact or "电量" in compact:
+            metric = "energy_kwh"
+        elif "充电车" in compact:
+            metric = "charging_veh_count"
+        elif "车流" in compact or "车辆" in compact:
+            metric = "veh_count"
+        elif "负载率" in compact:
+            metric = "load_ratio"
+        elif common or fixed:
+            metric = str(active_state.get("metric") or "charge_load_kw")
+        else:
+            metric = "charge_load_kw"
+
+    prior_days = int(active_state.get("days") or 5)
+    days = _extract_number(compact, r"(?:前|近|过去|往前)([0-9]+|[一二两三四五六七八九十])天", prior_days)
+    if re.search(r"昨天|昨日|前一天", compact) and same:
+        days = 1
+    if not 1 <= days <= 6:
+        return {
+            "action": "direct",
+            "direct_intent": "boundary",
+            "direct_reply": f"历史同期对比仅支持前 1 至 6 天，请求的 {days} 天超出支持范围。",
+            "follow_ups": ["长海路街道最新负荷比前五天同期怎样？"],
+            "active_state": active_state,
+        }
+
+    horizon = _extract_number(
+        compact,
+        r"(?:未来|接下来|往后|后|下)([0-9]+|[一二两三四五六七八九十])个?(?:时段|窗|段)",
+        1,
+    )
+    if re.search(r"下(个|一|段|1)(?!.*(?:四|4|三|3|两|二|2))", compact):
+        horizon = 1
+    if "一小时" in compact or "1小时" in compact:
+        horizon = 4
+    if not 1 <= horizon <= 4:
+        return {
+            "action": "direct",
+            "direct_intent": "boundary",
+            "direct_reply": f"未来风险预判仅支持未来 1 至 4 个时段，请求的 {horizon} 段超出支持范围。",
+            "follow_ups": ["同一窗口往后四个时段有过载风险吗？"],
+            "active_state": active_state,
+        }
+
+    # Check common-grid day-count consistency
+    if common:
+        req_count = _extract_number(compact, r"([0-9]+|[一二两三四五六七八九十])天都", days + 1)
+        if req_count != days + 1:
+            return {
+                "action": "direct",
+                "direct_intent": "boundary",
+                "direct_reply": f"原窗口包含 {days + 1} 天，不能直接按 {req_count} 天共同样本复算。请先指定新的对比天数。",
+                "follow_ups": [f"只比较这 {days + 1} 天都有记录的网格呢？"],
+                "active_state": active_state,
+            }
+
+    # Check if we should reuse session evidence pool (e.g. "只比较六天都有记录的网格呢？" or "同一窗口往后四个时段...")
+    can_reuse = (fixed or common or (not recent and not replace_scope)) and not refresh
+    reused_latest = (
+        find_reusable_evidence(evidence_index, kind="latest", scope=scope, metric=metric)
+        if can_reuse
+        else None
+    )
+    if reused_latest is None and can_reuse and want_risk and not want_compare:
+        reused_latest = find_reusable_evidence(evidence_index, kind="latest", scope=scope)
+
+    reused_history = (
+        find_reusable_evidence(
+            evidence_index,
+            kind="history",
+            scope=scope,
+            window=(reused_latest.get("window") if reused_latest else None),
+            metric=metric,
+            days=days,
+        )
+        if can_reuse
+        else None
+    )
+
+    # Historical follow-up without realtime clock
+    if not recent and not want_risk and not cur.get("slot") and active_state.get("historical") and reused_history:
+        historical = True
+
+    if common and not recent and not historical and not reused_history:
+        return {
+            "action": "direct",
+            "direct_intent": "boundary",
+            "direct_reply": "当前会话没有可复用的同范围同期对比窗口，请先查询最新完整窗口与历史同期。",
+            "follow_ups": ["长海路街道最新负荷比前五天同期怎样？"],
+            "active_state": active_state,
+        }
+
+    loc_name = scope.get("grid_id") or (f"{scope.get('district', '')}{scope.get('street', '')}" if scope.get("street") else (scope.get("district") or "全市"))
+    mlabel = _metric_cn_label(metric)
+    tasks: list[dict[str, Any]] = []
+
+    if historical:
+        anchor_date = str(
+            cur.get("data_date")
+            or (reused_history.get("window", {}).get("date") if reused_history else None)
+            or active_state.get("data_date")
+            or ctx_norm.get("data_date")
+            or VALID_DATE_MAX
+        )
+        anchor_slot = (
+            cur.get("slot")
+            if cur.get("slot") is not None
+            else (reused_history.get("window", {}).get("slot") if reused_history else active_state.get("slot"))
+        )
+        if not anchor_slot:
+            return None
+        win_ref = {"date": anchor_date, "slot": int(anchor_slot), "timezone": "Asia/Shanghai"}
+        hist_task: dict[str, Any] = {
+            "task_id": "B",
+            "role": "query",
+            "title": "查询目标日与历史同期",
+            "question": f"查询 {loc_name} {anchor_date} 第 {anchor_slot} 时段及前 {days} 天同期 {mlabel}",
+            "source_hint": "hive",
+            "goal": "history",
+            "evidence_key": "history",
+            "window_ref": win_ref,
+            "extra_params": {
+                "scope": scope,
+                "days": days,
+                "metric": metric,
+                "require_hive": "hive" in compact.lower(),
+            },
+        }
+        if reused_history and reused_history.get("window", {}).get("date") == anchor_date and reused_history.get("window", {}).get("slot") == int(anchor_slot):
+            hist_task["reuse_evidence_id"] = reused_history["evidence_id"]
+        tasks.append(hist_task)
+        tasks.append(
+            {
+                "task_id": "D",
+                "role": "analysis",
+                "title": "共同网格对比" if common else "同期对比",
+                "operator_id": "period_compare",
+                "params": {"common_only": common, "days": days, "metric": metric},
+                "depends_on": ["B"],
+                "output_id": "comparison",
+            }
+        )
+        next_active = {
+            **scope,
+            "data_date": anchor_date,
+            "slot": int(anchor_slot),
+            "metric": metric,
+            "days": days,
+            "horizon": horizon,
+            "historical": True,
+            "last_kind": "period_compare",
+        }
+        return {"action": "execute", "tasks": tasks, "active_state": next_active, "intent_tag": "历史同期对比"}
+
+    # Live / completed-window flow (starts with A: latest realtime window)
+    latest_extra: dict[str, Any] = {"scope": scope, "metric": metric}
+    if cur.get("data_date") and not replace_scope:
+        latest_extra["date"] = cur["data_date"]
+    if cur.get("slot") is not None and recent:
+        latest_extra["slot"] = int(cur["slot"])
+
+    latest_task: dict[str, Any] = {
+        "task_id": "A",
+        "role": "query",
+        "title": "确认已完成窗口",
+        "question": f"读取 {loc_name} 最新已完成实时窗口的 {mlabel}",
+        "source_hint": "realtime",
+        "goal": "latest",
+        "evidence_key": "latest",
+        "extra_params": latest_extra,
+    }
+    if reused_latest:
+        latest_task["reuse_evidence_id"] = reused_latest["evidence_id"]
+    tasks.append(latest_task)
+
+    if want_compare:
+        hist_task = {
+            "task_id": "B",
+            "role": "query",
+            "title": "查询目标日与历史同期",
+            "question": f"查询 {loc_name} 目标窗口及前 {days} 天同期 {mlabel}",
+            "source_hint": "hive",
+            "goal": "history",
+            "evidence_key": "history",
+            "depends_on": ["A"],
+            "extra_params": {"scope": scope, "days": days, "metric": metric},
+        }
+        if reused_history:
+            hist_task["reuse_evidence_id"] = reused_history["evidence_id"]
+        tasks.append(hist_task)
+
+    if want_risk:
+        tasks.append(
+            {
+                "task_id": "C",
+                "role": "query",
+                "title": "读取目标时段的预测批次",
+                "question": f"查询 {loc_name} 未来 {horizon} 个时段的已发布预测与过载排队阈值",
+                "source_hint": "forecast",
+                "goal": "forecast",
+                "evidence_key": "forecast",
+                "depends_on": ["A"],
+                "extra_params": {"scope": scope, "horizon": horizon, "query": "published"},
+            }
+        )
+
+    if want_compare:
+        tasks.append(
+            {
+                "task_id": "D",
+                "role": "analysis",
+                "title": "共同网格对比" if common else "同期对比",
+                "operator_id": "period_compare",
+                "params": {"common_only": common, "days": days, "metric": metric},
+                "depends_on": ["A", "B"],
+                "output_id": "comparison",
+            }
+        )
+
+    if want_risk:
+        risk_params: dict[str, Any] = {}
+        if "排队" in compact and "过载" not in compact and "风险" not in compact:
+            risk_params["queue_enabled"] = True
+        tasks.append(
+            {
+                "task_id": "E",
+                "role": "analysis",
+                "title": "预测风险",
+                "operator_id": "forecast_risk",
+                "params": risk_params,
+                "depends_on": ["C"],
+                "output_id": "risk",
+                "playbook": "realtime_risk",
+            }
+        )
+
+    if want_current:
+        tasks.append(
+            {
+                "task_id": "W",
+                "role": "analysis",
+                "title": "已完成窗口",
+                "operator_id": "multi_compare",
+                "params": {"mode": "current", "metric": metric},
+                "depends_on": ["A"],
+                "output_id": "current",
+            }
+        )
+
+    if want_curve and scope.get("street"):
+        c_date = str(cur.get("data_date") or ctx_norm.get("data_date") or VALID_DATE_MAX)
+        tasks.append(
+            {
+                "task_id": "S",
+                "role": "query",
+                "title": "街道全天负荷",
+                "question": f"查询 {loc_name} {c_date} 全天 96 时段充电负荷曲线",
+                "source_hint": "hbase",
+                "goal": "curve",
+                "evidence_key": "curve",
+                "extra_params": {"scope": scope, "date": c_date, "lookup_type": "street_15min"},
+                "output_id": "curve",
+            }
+        )
+
+    last_kind = (
+        "window_combo"
+        if (want_compare and want_risk)
+        else ("period_compare" if want_compare else ("forecast_risk" if want_risk else "current"))
+    )
+    next_active = {
+        **scope,
+        "data_date": str(cur.get("data_date") or active_state.get("data_date") or ctx_norm.get("data_date") or VALID_DATE_MAX),
+        "metric": metric,
+        "days": days,
+        "horizon": horizon,
+        "historical": False,
+        "last_kind": last_kind,
+    }
+    return {"action": "execute", "tasks": tasks, "active_state": next_active, "intent_tag": "跨源协同分析"}
+
+
+def fallback_plan(
+    message: str,
+    memory: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+    *,
+    street_cache: Any = None,
+) -> dict[str, Any]:
+    """Deterministic offline planner used when LLM is disabled/unavailable & for fast checks."""
+    q = (message or "").strip()
+    mem = memory if isinstance(memory, dict) else {}
+    active_state = dict(mem.get("active_state") or {})
+    evidence_index = list(mem.get("evidence_index") or [])
+    ctx_norm = normalize_context(context)
+
+    eff_cache = street_cache or get_default_street_cache()
+    extracted = extract_slots(q, street_cache=eff_cache)
+    cur = _slots_to_dict(extracted)
+
+    # Disambiguate whole-day load curves ("全市一天充电负荷怎么变化？")
+    if (
+        "负荷" in q
+        and any(k in q for k in _WHOLE_DAY_CURVE_CUES)
+        and cur["slot"] is None
+        and not cur["slot_window"]
+    ):
+        cur["metric"] = "charge_load_kw"
+        cur["time_explicit"] = True
+        cur["metric_ambiguous"] = False
+
+    # 1. Hard zero-DB security / date / scope boundary checks
+    boundary = check_hard_boundary(q, cur)
+    if boundary is not None:
+        reason, hints = boundary
+        return {
+            "action": "direct",
+            "direct_intent": "boundary",
+            "direct_reply": reason,
+            "concept_topic": None,
+            "follow_ups": hints,
+            "clarify": None,
+            "tasks": [],
+            "active_state": active_state,
+            "intent_tag": "边界护栏",
+        }
+
+    # 2. Chitchat & certified concept definitions (0 DB)
+    if is_chitchat(q, cur):
+        return {
+            "action": "direct",
+            "direct_intent": "chitchat",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": None,
+            "tasks": [],
+            "active_state": active_state,
+            "intent_tag": "闲聊直答",
+        }
+
+    concept_topic = match_concept_topic(q, cur)
+    if concept_topic is not None:
+        return {
+            "action": "direct",
+            "direct_intent": "concept",
+            "direct_reply": "",
+            "concept_topic": concept_topic,
+            "follow_ups": [],
+            "clarify": None,
+            "tasks": [],
+            "active_state": active_state,
+            "intent_tag": "概念口径",
+        }
+
+    # 3. Reset session active_state on explicit topic switch
+    explicit_reset = q.lstrip().startswith(_TOPIC_RESET_PREFIXES)
+    if explicit_reset:
+        active_state = {}
+
+    # 4. Diagnostic multi-task DAGs (fault_window / data_quality / supply_gap)
+    diag = _detect_diagnostic_dag(q, cur, ctx_norm)
+    if diag is not None:
+        return {
+            "direct_intent": "",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": None,
+            **diag,
+        }
+
+    # 5. Cross-source realtime / period_compare / common-grid / forecast_risk DAGs
+    win_dag = _detect_window_or_risk_dag(q, cur, active_state, evidence_index, ctx_norm)
+    if win_dag is not None:
+        return {
+            "direct_intent": "",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": None,
+            "tasks": [],
+            **win_dag,
+        }
+
+    # 6. Conversational follow-up & scope resolution via `memory.active_state`
+    compact = re.sub(r"\s", "", q)
+    has_active = bool(active_state)
+    is_clear_scope = bool(re.search(r"清空范围|不限定范围|看全部", compact))
+    is_locked_pronoun = bool(re.search(r"它们|这些街道|这几个街道", compact))
+    has_deictic = any(cue in q for cue in _DEICTIC_FOLLOWUP_CUES) or _ends_with_ne(q)
+    is_open_sql = any(cue.lower() in q.lower() for cue in _OPEN_SQL_CUES)
+
+    # Determine whether this turn is a follow-up to active_state or a clean topic switch
+    is_city_switch_only = any(c in q for c in _CITY_WIDE_CUES) and (
+        _ends_with_ne(q) or len(compact) <= 6
+    ) and cur.get("metric") is None
+    is_fresh_city_topic = any(c in q for c in _CITY_WIDE_CUES) and not is_city_switch_only
+    is_fresh_multi_compare = len(cur.get("compare_districts") or []) >= 2
+    is_fresh_self_contained = (
+        is_fresh_city_topic
+        or is_fresh_multi_compare
+        or is_open_sql
+        or (bool(cur.get("district")) and bool(cur.get("metric")) and not has_deictic)
+        or (bool(cur.get("street")) and (bool(cur.get("metric")) or any(k in q for k in _WHOLE_DAY_CURVE_CUES)))
+        or (bool(cur.get("grid_id")) and not has_deictic)
+    )
+
+    is_followup = False
+    if has_active and not explicit_reset and not is_fresh_self_contained:
+        if is_clear_scope or is_locked_pronoun or is_city_switch_only or has_deictic:
+            is_followup = True
+        elif (
+            not cur.get("district")
+            and not cur.get("street")
+            and not cur.get("grid_id")
+            and cur.get("top_n") is None
+            and not any(k in q for k in ("哪天", "哪一天", "哪个区", "哪些区", "多少根", "有多少"))
+            and (cur.get("slot") is not None or cur.get("data_date") is not None)
+        ):
+            is_followup = True
+
+    # Handle "该区..." referring to ambiguous multi-district result
+    if re.search(r"该区|这个区", compact) and not cur.get("district"):
+        if not active_state.get("district"):
+            return {
+                "action": "clarify",
+                "direct_intent": "",
+                "direct_reply": "",
+                "concept_topic": None,
+                "follow_ups": [],
+                "clarify": build_clarify_payload("missing_district", cur),
+                "tasks": [],
+                "active_state": active_state,
+                "intent_tag": "待澄清",
+            }
+
+    # Resolve merged scope & attributes
+    merged_scope: dict[str, str] = {}
+    default_date = ctx_norm.get("data_date") or VALID_DATE_MAX
+    merged_date: str | None = cur.get("data_date")
+    merged_slot: int | None = cur.get("slot")
+    merged_metric: str | None = cur.get("metric")
+    merged_intent: str | None = None
+    merged_group_by: str | None = None
+    merged_top_n: int | None = cur.get("top_n")
+    merged_threshold: float | None = cur.get("threshold")
+    merged_op: str | None = cur.get("op")
+    merged_count_of: str | None = cur.get("count_of")
+    merged_direction: str | None = "ASC" if any(k in q for k in ("最低", "最少", "最小", "谷值")) else "DESC"
+    street_keys_param: list[list[str]] | None = None
+    locked_entities: list[dict[str, str]] | None = None
+
+    if is_followup:
+        # Handle relative yesterday ("昨天"/"昨日") against previous active date
+        if not merged_date and re.search(r"昨天|昨日|前一天", compact):
+            base_d = str(active_state.get("data_date") or default_date)
+            try:
+                prev_d = (dt_date.fromisoformat(base_d) - timedelta(days=1)).isoformat()
+                if VALID_DATE_MIN <= prev_d <= VALID_DATE_MAX:
+                    merged_date = prev_d
+            except ValueError:
+                pass
+        if not merged_date:
+            merged_date = active_state.get("data_date") or default_date
+
+        if is_clear_scope or is_city_switch_only:
+            merged_scope = {}
+        elif re.search(r"该区|这个区", compact) and active_state.get("district"):
+            merged_scope = {"district": str(active_state["district"])}
+        elif cur.get("district"):
+            merged_scope = {"district": str(cur["district"])}
+            if cur.get("street"):
+                merged_scope["street"] = str(cur["street"])
+            if cur.get("grid_id"):
+                merged_scope["grid_id"] = str(cur["grid_id"])
+        elif cur.get("street"):
+            merged_scope = scope_of(cur)
+        elif cur.get("grid_id"):
+            merged_scope = {"grid_id": str(cur["grid_id"])}
+        else:
+            merged_scope = scope_of(active_state)
+
+        # Locked entities follow-up ("它们昨天呢", "再看 9 月 5 日呢")
+        prior_entities = active_state.get("locked_entities") or (active_state.get("entities") if is_locked_pronoun else None)
+        if not is_clear_scope and not cur.get("district") and not cur.get("street") and prior_entities:
+            valid_streets = [
+                [str(e["district"]), str(e["street"])]
+                for e in prior_entities
+                if isinstance(e, dict) and e.get("district") and e.get("street")
+            ]
+            if valid_streets and (is_locked_pronoun or bool(active_state.get("locked_entities"))):
+                street_keys_param = valid_streets
+                locked_entities = [{"district": p[0], "street": p[1]} for p in valid_streets]
+                merged_scope = {}
+
+        if merged_metric is None:
+            merged_metric = active_state.get("metric")
+            merged_intent = active_state.get("intent")
+            merged_group_by = active_state.get("group_by")
+            if merged_top_n is None:
+                merged_top_n = active_state.get("top_n")
+            if merged_threshold is None:
+                merged_threshold = active_state.get("threshold")
+                merged_op = active_state.get("op")
+                merged_count_of = active_state.get("count_of")
+            merged_direction = active_state.get("direction") or merged_direction
+            # Switching to a specific 15-min slot ("18点呢？") after a daily ranking/energy query
+            # queries that slot's charge_load_kw for the active scope cleanly.
+            if cur.get("slot") is not None and (merged_metric in (None, "energy_kwh", "avg_charge_load_kw") or merged_intent == "ranking"):
+                merged_metric = "charge_load_kw"
+                merged_intent = "time"
+                merged_group_by = None
+                merged_top_n = None
+        if merged_slot is None and cur.get("metric") is None and not re.search(r"日均|每日|全天|前|最高|最多|该区", compact):
+            merged_slot = active_state.get("slot")
+        if re.search(r"该区", compact) and cur.get("slot") is None:
+            merged_slot = None
+    else:
+        merged_scope = scope_of(cur)
+        if not merged_date and re.search(r"昨天|昨日", compact):
+            try:
+                prev_d = (dt_date.fromisoformat(default_date) - timedelta(days=1)).isoformat()
+                if VALID_DATE_MIN <= prev_d <= VALID_DATE_MAX:
+                    merged_date = prev_d
+            except ValueError:
+                pass
+        if not merged_date:
+            merged_date = default_date
+
+    # 7. True ambiguities -> clarify
+    duplicate_street = len(cur.get("street_candidates") or []) > 1 and not merged_scope.get("district")
+    if duplicate_street:
+        return {
+            "action": "clarify",
+            "direct_intent": "",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": build_clarify_payload(
+                "duplicate_street",
+                {**cur, **merged_scope},
+                street_candidates=cur.get("street_candidates"),
+            ),
+            "tasks": [],
+            "active_state": {**merged_scope, "data_date": merged_date, "original_message": q},
+            "intent_tag": "待澄清",
+        }
+
+    ambiguous_load = bool(cur.get("metric_ambiguous")) and not is_open_sql and merged_slot is None and not is_followup
+    if ambiguous_load:
+        return {
+            "action": "clarify",
+            "direct_intent": "",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": build_clarify_payload("ambiguous_load", {**cur, **merged_scope}),
+            "tasks": [],
+            "active_state": {**merged_scope, "data_date": merged_date, "original_message": q},
+            "intent_tag": "待澄清",
+        }
+
+    asks_grid_lookup = any(k in q for k in ("网格最新", "最新快照", "该网格", "这个网格", "点查"))
+    asks_street_lookup = (
+        "街道" in q
+        and any(k in q for k in ("曲线", "点查", "负荷", "电量"))
+        and not any(k in q for k in ("哪些街道", "哪个街道", "前", "最高", "最多", "排名", "排行"))
+    )
+    if (asks_grid_lookup and not merged_scope.get("grid_id")) or (
+        asks_street_lookup and not merged_scope.get("street") and not merged_scope.get("grid_id")
+    ):
+        return {
+            "action": "clarify",
+            "direct_intent": "",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": build_clarify_payload("missing_lookup_scope", {**cur, **merged_scope}),
+            "tasks": [],
+            "active_state": {**merged_scope, "data_date": merged_date, "original_message": q},
+            "intent_tag": "待澄清",
+        }
+
+    has_compare_cue = any(cue in q for cue in ("对比", "比较", "相比"))
+    compare_too_few = (
+        has_compare_cue
+        and len(cur.get("compare_districts") or []) < 2
+        and not any(k in q.casefold() for k in ("差多少", "实时", "最新", "预测", "回测", "wape", "mae", "rmse", "同期", "前"))
+    )
+    if compare_too_few:
+        return {
+            "action": "clarify",
+            "direct_intent": "",
+            "direct_reply": "",
+            "concept_topic": None,
+            "follow_ups": [],
+            "clarify": build_clarify_payload(
+                "compare_too_few",
+                {**cur, **merged_scope},
+                compare_districts=cur.get("compare_districts"),
+            ),
+            "tasks": [],
+            "active_state": {**merged_scope, "data_date": merged_date, "original_message": q},
+            "intent_tag": "待澄清",
+        }
+
+    # 8. Build self-contained single Query task (simple queries skip Analysis Sub-Agent!)
+    if is_followup and not street_keys_param:
+        if cur.get("metric") is not None and re.search(r"该区|这个区", compact):
+            # e.g. "该区的充电桩有多少个" or "该区日充电量最高的 3 个街道"
+            query_question = re.sub(r"该区|这个区", merged_scope.get("district", ""), q)
+            if merged_date and not cur.get("data_date") and cur.get("metric") not in ("pile_count", "piled_grid_count"):
+                query_question = f"{merged_date} {query_question}"
+        else:
+            query_question = _build_rewritten_question(
+                scope=merged_scope,
+                data_date=merged_date,
+                slot=merged_slot,
+                metric=merged_metric,
+                intent=merged_intent,
+                group_by=merged_group_by,
+                top_n=merged_top_n,
+                threshold=merged_threshold,
+                op=merged_op,
+                count_of=merged_count_of,
+                direction=merged_direction,
+                original_message=q,
+            )
+    elif street_keys_param:
+        query_question = f"{merged_date} 指定街道的{_metric_cn_label(merged_metric)}"
+    else:
+        query_question = q
+        # Attach explicit page date ONLY if question didn't specify a date AND isn't a date-ranking or static asset query
+        is_date_rank = any(k in q for k in ("哪天", "哪一天", "每天", "分日"))
+        is_static_asset = (
+            cur.get("metric") in ("pile_count", "piled_grid_count", "grid_count")
+            and cur.get("data_date") is None
+            and cur.get("slot") is None
+            and cur.get("threshold") is None
+            and not is_open_sql
+        )
+        if not cur.get("data_date") and ctx_norm.get("data_date") and not is_date_rank and not is_static_asset and not is_open_sql:
+            if not re.search(r"昨日|昨天", q):
+                query_question = f"{merged_date} {q}"
+
+    extra_params: dict[str, Any] = {}
+    if merged_scope:
+        extra_params["scope"] = dict(merged_scope)
+    if street_keys_param:
+        extra_params["street_keys"] = street_keys_param
+    if merged_date and (is_followup or re.search(r"昨日|昨天", compact) or street_keys_param):
+        extra_params["date"] = merged_date
+    if merged_metric and (is_followup or street_keys_param):
+        extra_params["metric"] = merged_metric
+    if merged_slot is not None and is_followup:
+        extra_params["slot"] = merged_slot
+
+    # Infer source_hint for cleaner plan steps
+    source_hint = "auto"
+    goal = ""
+    q_low = query_question.casefold()
+    if any(k in q_low for k in ("预测", "回测", "wape", "mae", "rmse", "误差带", "预警", "过载", "排队")):
+        source_hint = "forecast"
+    elif any(k in q_low for k in ("实时", "断流", "实时告警")):
+        source_hint = "realtime"
+    elif (
+        merged_scope.get("street")
+        and merged_scope.get("district")
+        and merged_slot is None
+        and "hive" not in q_low
+        and any(k in q_low for k in ("全天", "曲线", "点查", "hbase", "96"))
+    ):
+        source_hint = "hbase"
+        goal = "curve"
+    elif merged_scope.get("grid_id") and merged_slot is None and any(k in q_low for k in ("快照", "最新", "点查", "hbase")):
+        source_hint = "hbase"
+        goal = "grid_latest"
+
+    # Compute updated active_state for next turn
+    inferred_intent = merged_intent
+    inferred_group_by = merged_group_by
+    if not inferred_intent:
+        if cur.get("threshold") is not None:
+            inferred_intent = "filter"
+        elif cur.get("top_n") is not None or any(k in q for k in ("最多", "最高", "最大", "最低", "最少", "排名", "排行", "前", "top", "哪天", "哪一天")):
+            inferred_intent = "ranking"
+            if any(k in q for k in ("哪天", "哪一天")):
+                inferred_group_by = "date"
+            elif any(k in q for k in ("街道", "车道", "街镇")) or (merged_scope.get("district") and not any(k in q for k in ("各区", "哪些区", "哪个区", "个区"))):
+                inferred_group_by = "street"
+            elif any(k in q for k in ("网格",)):
+                inferred_group_by = "grid_id"
+            elif any(k in q for k in ("时段", "时刻")):
+                inferred_group_by = "slot"
+            else:
+                inferred_group_by = "district"
+        else:
+            inferred_intent = "aggregate"
+
+    next_active_state: dict[str, Any] = {
+        **merged_scope,
+        "data_date": merged_date,
+        "slot": merged_slot,
+        "metric": merged_metric,
+        "intent": inferred_intent,
+        "group_by": inferred_group_by,
+        "top_n": merged_top_n,
+        "threshold": merged_threshold,
+        "op": merged_op,
+        "count_of": merged_count_of,
+        "direction": merged_direction,
+        "last_kind": "curve" if goal == "curve" else "single",
+    }
+    if locked_entities:
+        next_active_state["locked_entities"] = locked_entities
+
+    task: dict[str, Any] = {
+        "task_id": "Q1",
+        "role": "query",
+        "title": "数据查询",
+        "question": query_question,
+        "source_hint": source_hint,
+        "goal": goal,
+        "extra_params": extra_params,
+        "output_id": "main",
+    }
+    return {
+        "action": "execute",
+        "direct_intent": "",
+        "direct_reply": "",
+        "concept_topic": None,
+        "follow_ups": [],
+        "clarify": None,
+        "tasks": [task],
+        "active_state": next_active_state,
+        "intent_tag": "语义/工具查询",
+    }
+
+
+__all__ = [
+    "SCOPE",
+    "TaskPlanItem",
+    "build_clarify_payload",
+    "check_hard_boundary",
+    "find_reusable_evidence",
+    "fallback_plan",
+    "is_chitchat",
+    "match_concept_topic",
+    "normalize_context",
+    "normalize_metric_key",
+    "normalize_scope_value",
+    "scope_of",
+    "validate_dag",
+]

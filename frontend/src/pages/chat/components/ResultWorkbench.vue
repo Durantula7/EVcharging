@@ -186,7 +186,6 @@ const activeResult = computed<ChatTurnData | null>(() => {
       link: null,
       sources: [],
       trace: [],
-      mode: props.mode === 'strict' ? 'strict' : 'auto',
       table: props.pendingPartial.table ?? null,
       chart_spec: props.pendingPartial.chart_spec ?? null,
     };
@@ -413,7 +412,7 @@ const evidenceFooterText = computed(() => {
   const firstSource = res.sources?.[0];
   const rawTable = res.semantic?.tables?.[0] || firstSource?.name || '';
   const primaryTable = rawTable.replace(/^cpw_app\./, '');
-  const resolvedMode = firstSource?.mode || res.mode || props.mode || '';
+  const resolvedMode = firstSource?.mode || '';
   const rowCount = table.value.row_count || table.value.rows.length;
   const parts = [primaryTable, resolvedMode, rowCount > 0 ? `${rowCount} 行` : ''].filter(Boolean);
   return parts.join(' · ');

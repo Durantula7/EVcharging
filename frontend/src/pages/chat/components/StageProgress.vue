@@ -63,18 +63,24 @@ export const STAGE_ICON_PATHS: Record<StageIconName, string[]> = {
 
 export const STAGE_META: Record<string, StageMeta> = {
   understand: { iconName: 'compass', label: '意图识别与规划', tone: 'teal' },
+  main_plan: { iconName: 'compass', label: '主 Agent 理解与规划', tone: 'teal' },
   plan: { iconName: 'layers', label: '校验任务计划', tone: 'slate' },
   clarify: { iconName: 'compass', label: '口径歧义确认', tone: 'amber' },
   clarify_gate: { iconName: 'compass', label: '歧义检查', tone: 'amber' },
+  dispatch: { iconName: 'layers', label: '任务并发调度', tone: 'slate' },
   route: { iconName: 'grid', label: '路由与数据源', tone: 'slate' },
   compile: { iconName: 'grid', label: '数据源与语义编译', tone: 'slate' },
   playbook: { iconName: 'layers', label: '路由与剧本编排', tone: 'amber' },
   guard: { iconName: 'shield', label: '6 关 AST 安全护栏', tone: 'blue' },
+  repair: { iconName: 'shield', label: 'SQL 自动修复', tone: 'amber' },
   query: { iconName: 'bolt', label: '只读查询执行', tone: 'teal' },
   execute_tools: { iconName: 'bolt', label: '工具执行', tone: 'teal' },
   analyze: { iconName: 'chart', label: '特征提取与自动选图', tone: 'slate' },
+  analysis: { iconName: 'chart', label: '分析子 Agent 计算', tone: 'slate' },
   verify: { iconName: 'check', label: '结果核验', tone: 'green' },
+  verify_and_present: { iconName: 'sparkle', label: '核验与深度解读', tone: 'amber' },
   present: { iconName: 'sparkle', label: '深度解读生成', tone: 'amber' },
+  present_direct: { iconName: 'sparkle', label: '主 Agent 直接回复', tone: 'teal' },
 };
 
 export function getStageMeta(stage: string): StageMeta {
@@ -216,9 +222,13 @@ export function normalizeStageSteps(steps: StageStep[]): NormalizedStep[] {
     }
     prevTags = nextPrev;
 
-    const role = step.role && {main: '主控', query: '查询', analysis: '分析'}[step.role];
-    if (role && step.task_id && step.task_id !== 'query') {
-      finalTags.unshift(`${step.task_id} · ${role}`);
+    const role = step.role && { main: '主 Agent', query: '查询子 Agent', analysis: '分析子 Agent' }[step.role];
+    if (role) {
+      if (step.task_id && step.task_id !== 'query') {
+        finalTags.unshift(`${step.task_id} · ${role}`);
+      } else if (!finalTags.some((t) => t.includes(role))) {
+        finalTags.unshift(role);
+      }
     }
     return {
       key: [step.task_id, step.attempt ?? 1, step.stage, idx].join('-'),

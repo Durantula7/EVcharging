@@ -106,6 +106,8 @@ $LfMountFiles = @(
     "infra\scripts\hdfs_upload.sh",
     "infra\hbase\entrypoint.sh",
     "infra\hbase\Dockerfile",
+    "infra\hbase\conf\hbase-env.sh",
+    "infra\hbase\conf\hbase-site.xml",
     "infra\flink\window.sql",
     "infra\flink\window-compressed.sql",
     "infra\realtime\init_kafka_topics.sh"
@@ -648,7 +650,12 @@ function Get-HBaseProblems {
 }
 function Ensure-HBase {
     Write-Step "HBase 2.6.6 初始化与数据校验（-WithHBase）"
-    Ensure-LfFiles -RelativePaths @("infra\hbase\entrypoint.sh", "infra\hbase\Dockerfile")
+    Ensure-LfFiles -RelativePaths @(
+        "infra\hbase\entrypoint.sh",
+        "infra\hbase\Dockerfile",
+        "infra\hbase\conf\hbase-env.sh",
+        "infra\hbase\conf\hbase-site.xml"
+    )
     $tarballOk = (Test-Path -LiteralPath $HBaseTarball) -and ((Get-Item -LiteralPath $HBaseTarball).Length -gt 100MB)
     if (-not $tarballOk) {
         $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
@@ -662,12 +669,7 @@ function Ensure-HBase {
             throw "HBase tarball 下载失败或文件过小：$HBaseTarball"
         }
     }
-    $img = Invoke-Capture -Exe "docker" -Arguments @("image", "inspect", "evcharging-hbase:2.6.6")
-    if ($img.ExitCode -ne 0) {
-        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "up", "-d", "--build", "hbase") -Label "构建并启动 evcharging-hbase"
-    } else {
-        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "up", "-d", "hbase") -Label "启动 evcharging-hbase"
-    }
+    Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "up", "-d", "--build", "hbase") -Label "构建并启动 evcharging-hbase"
     $healthy = $false
     for ($i = 0; $i -lt 120; $i++) {
         $state = Get-ContainerState "evcharging-hbase"

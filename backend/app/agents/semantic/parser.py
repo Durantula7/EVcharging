@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -95,7 +96,143 @@ _SPATIAL_RANK_TARGET_CUES: tuple[str, ...] = (
     "哪天",
 )
 
+_DISTRICT_RANK_CUES: tuple[str, ...] = (
+    "各区",
+    "各个区",
+    "按区",
+    "哪些区",
+    "哪个区",
+    "个区",
+    "行政区",
+)
+
+_STREET_RANK_CUES: tuple[str, ...] = (
+    "各街道",
+    "各个街道",
+    "按街道",
+    "哪些街道",
+    "哪个街道",
+    "个街道",
+)
+
+_GRID_RANK_CUES: tuple[str, ...] = (
+    "各网格",
+    "各个网格",
+    "按网格",
+    "哪些网格",
+    "哪个网格",
+    "个网格",
+)
+
+_DATE_RANK_CUES: tuple[str, ...] = (
+    "哪一天",
+    "哪天",
+    "每天",
+    "分日",
+)
+
 _ASC_CUES: tuple[str, ...] = ("最低", "最少", "最小", "谷值", "低谷", "波谷")
+
+# Entity nouns recognized by deterministic ranking rules (longest-first).
+_KNOWN_RANK_ENTITY_PREFIXES: tuple[str, ...] = (
+    "行政区",
+    "街道",
+    "街镇",
+    "乡镇",
+    "网格",
+    "时段",
+    "时刻",
+    "日期",
+    "一天",
+    "区",
+    "镇",
+    "乡",
+    "格",
+    "天",
+    "日",
+    "名",
+    "位",
+    "项",
+    "条",
+)
+
+# Neutral grammatical continuations after TopN / superlative cues (not entity nouns).
+_RANK_FILLER_PREFIXES: tuple[str, ...] = (
+    "分别是",
+    "分别",
+    "有哪些",
+    "是哪些",
+    "是什么",
+    "是哪个",
+    "是哪",
+    "多少",
+    "排名",
+    "排行",
+    "榜单",
+    "情况",
+    "数据",
+    "结果",
+    "列表",
+    "明细",
+    "统计",
+    "对比",
+    "比较",
+    "汇总",
+    "按日",
+    "按区",
+    "按街道",
+    "按",
+    "各",
+    "哪",
+    "什么",
+    "谁",
+    "是",
+    "有",
+    "为",
+    "在",
+    "中",
+    "里",
+    "内",
+    "的",
+    "呢",
+    "吗",
+    "啊",
+    "呀",
+    "吧",
+)
+
+_RANK_ENTITY_TAIL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:top\s*[0-9]+|前\s*[一二两三四五六七八九十0-9]+)(?:\s*(?:个|条|家))?\s*(?:的)?\s*([\u4e00-\u9fffA-Za-z_]{1,8})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:最多|最高|最大|最低|最少|最小)的\s*(?:(?:[一二两三四五六七八九十0-9]+|几)\s*(?:个|条|家)?)?\s*([\u4e00-\u9fffA-Za-z_]{1,8})"
+    ),
+    re.compile(r"(?:哪个|哪些|哪几个)\s*([\u4e00-\u9fffA-Za-z_]{1,8})"),
+)
+
+
+def _has_unknown_ranking_entity(question: str) -> bool:
+    """Detect typos or unsupported entity nouns immediately following ranking/topN cues.
+
+    Examples that return True (lower rule confidence below 0.65):
+    - "浦东新区充电量前五车道" ("车道")
+    - "浦东新区充电量前五街到" ("街到")
+    - "充电桩最多的运营商" ("运营商")
+    - "哪个建成年份的充电桩总额定功率最大" ("建成年份")
+    """
+    for pat in _RANK_ENTITY_TAIL_PATTERNS:
+        for match in pat.finditer(question):
+            tail = (match.group(1) or "").strip()
+            if not tail:
+                continue
+            if tail.startswith(_KNOWN_RANK_ENTITY_PREFIXES):
+                continue
+            if tail.startswith(_RANK_FILLER_PREFIXES):
+                continue
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -174,6 +311,8 @@ def parse_rule_based(
 
     # 3. Measure filter + count / filter ("负载率超过1%的网格有多少个？")
     if slots.threshold is not None and slots.op is not None and slots.metric:
+        if slots.metric not in METRIC_REGISTRY:
+            return None, 0.4
         is_grid_count = slots.count_of == "grid_id" or "网格" in q or "格数" in q
         target_metrics = ["grid_count"] if is_grid_count else [slots.metric]
         group_by = [] if is_grid_count else (["grid_id"] if "网格" in q else [])
@@ -194,6 +333,8 @@ def parse_rule_based(
     # 4. Ranking intent (TopN districts/streets/dates/slots)
     is_ranking = slots.top_n is not None or any(cue in q for cue in _RANKING_CUES)
     if is_ranking and slots.metric:
+        if slots.metric not in METRIC_REGISTRY:
+            return None, 0.4
         has_spatial_rank_target = any(k in q for k in _SPATIAL_RANK_TARGET_CUES)
         asks_slot_group = slots.slot is None and not has_spatial_rank_target and (
             any(k in q for k in _SLOT_GROUP_CUES)
@@ -203,15 +344,28 @@ def parse_rule_based(
             )
             or ("时段" in q and any(k in q for k in ("集中", "最低", "最高", "最多", "最少", "最大", "最小")))
         )
+        asks_date_rank = any(k in q for k in _DATE_RANK_CUES)
+        asks_district_rank = any(k in q for k in _DISTRICT_RANK_CUES)
+        asks_street_rank = any(k in q for k in _STREET_RANK_CUES) or ("街道" in q and not slots.street)
+        asks_grid_rank = any(k in q for k in _GRID_RANK_CUES) or (
+            "网格" in q and not asks_street_rank and not asks_district_rank
+        )
+        single_district_scoped = bool(slots.district) and len(slots.compare_districts) < 2
+
         if asks_slot_group:
             group_by = ["slot"]
-        elif "街道" in q or slots.street:
-            group_by = ["district", "street"]
-        elif any(k in q for k in ("哪一天", "哪天", "每天", "分日")):
+        elif asks_date_rank:
             group_by = ["date"]
-        elif "网格" in q:
+        elif asks_grid_rank:
             group_by = ["grid_id"]
-        elif "区" in q or slots.district:
+        elif asks_street_rank:
+            group_by = ["district", "street"]
+        elif slots.street:
+            group_by = ["grid_id"]
+        elif single_district_scoped and not asks_district_rank:
+            # Never silently drop a single district filter and query all 16 districts.
+            group_by = ["district", "street"]
+        elif asks_district_rank or "区" in q:
             group_by = ["district"]
         else:
             group_by = ["district"]
@@ -225,11 +379,11 @@ def parse_rule_based(
             limit = 1
         else:
             limit = 10
-        filters = (
-            _build_spatial_filters(slots)
-            if ("街道" in q or "网格" in q or group_by == ["slot"])
-            else []
-        )
+
+        if group_by in (["date"], ["slot"], ["district", "street"], ["grid_id"]):
+            filters = _build_spatial_filters(slots)
+        else:
+            filters = []
         date_val = None if group_by == ["date"] else (slots.data_date or default_date)
 
         spec = QuerySpec(
@@ -242,7 +396,8 @@ def parse_rule_based(
             order=OrderSpec(field=slots.metric, direction=direction),
             limit=limit,
         )
-        return spec, 0.93
+        confidence = 0.55 if _has_unknown_ranking_entity(q) else 0.93
+        return spec, confidence
 
     # 5. Time-slotted intent ("18点全市充电负荷是多少？")
     if slots.slot is not None or (
@@ -250,6 +405,8 @@ def parse_rule_based(
         and slots.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "load_ratio", "missing_rate")
     ):
         metric = slots.metric or "charge_load_kw"
+        if metric not in METRIC_REGISTRY:
+            return None, 0.4
         group_by: list[str] = []
         if slots.slot is None:
             group_by = ["slot"]
@@ -265,6 +422,8 @@ def parse_rule_based(
 
     # 6. Aggregate intent ("上海市有多少根充电桩？", "杨浦区的日均负载率是多少？")
     if slots.metric:
+        if slots.metric not in METRIC_REGISTRY:
+            return None, 0.25
         filters = _build_spatial_filters(slots)
         agg_groups: list[str] = []
         if slots.grid_id:
