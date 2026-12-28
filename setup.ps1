@@ -528,6 +528,7 @@ Ensure-MySQLAndData -MysqlPort $mysqlPort
 
 Write-Step "首次初始化与数据完整性校验完成"
 Write-Ok "setup 不会自动启动应用；请接下来手动启动："
-Write-Host "  默认完整实时链路：.\start.bat" -ForegroundColor Green
+Write-Host "  默认完整实时链路（真实 1x，全天约 24h）：.\start.bat" -ForegroundColor Green
+Write-Host "  快速演示启动（压缩回放，全天约 16 分钟，约 1 分钟出首窗）：.\start.bat -RealtimeSlotSeconds 10" -ForegroundColor Green
 Write-Host "  仅 MySQL + 前后端：.\start.bat -NoRealtime" -ForegroundColor DarkGray
 Write-Host "  指定页面：.\start.bat -NoRealtime -Page history（页面可选 chat/history/realtime/forecast）" -ForegroundColor DarkGray

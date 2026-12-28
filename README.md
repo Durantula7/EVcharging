@@ -192,7 +192,7 @@ docker compose --profile all config -q
 8. 导入/校验预测快照（`import_bundle.py` 已有批次默认跳过不覆盖；校验 `ads_forecast` 至少 480,000 行）；
 9. 完成后仅输出后续启动命令，**不自动调用 `start.ps1`**；请手动双击 `start.bat` / 运行 `start.bat` 启动默认完整链路。
 
-> `start.bat` 默认启动：MySQL + Kafka/Flink 实时栈 + 后端 :8000 + 前端 :5173；如果只想启动 MySQL + 前后端用 `start.bat -NoRealtime`。
+> `start.bat` 默认启动：MySQL + Kafka/Flink 实时栈 + 后端 :8000 + 前端 :5173；快速演示用 `start.bat -RealtimeSlotSeconds 10`（压缩回放，全天约 16 分钟，约 1 分钟出首窗）；只启动 MySQL + 前后端用 `start.bat -NoRealtime`。
 
 常用选项：
 
