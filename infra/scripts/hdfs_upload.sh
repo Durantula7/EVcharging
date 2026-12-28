@@ -15,7 +15,9 @@ hdfs dfs -mkdir -p /cpw/dim /cpw/ods/power /cpw/ods/pile /cpw/ods/vehicle \
 
 echo "[hdfs] uploading DIM csv..."
 for f in sh_grid_500m pile_info station_info grid_pile_profile; do
-  hdfs dfs -put -f "/data/dim/${f}.csv" "/cpw/dim/${f}.csv"
+  # Hive 外部表 LOCATION 指向 /cpw/dim/<name> 目录，文件需放在目录内
+  hdfs dfs -mkdir -p "/cpw/dim/${f}"
+  hdfs dfs -put -f "/data/dim/${f}.csv" "/cpw/dim/${f}/${f}.csv"
 done
 
 for d in $DATES; do
@@ -31,9 +33,14 @@ for d in $DATES; do
   hdfs dfs -put -f "$vsrc" "/cpw/ods/vehicle/dt=${d}/vehicle_15min.csv"
 done
 
-echo "[hdfs] uploading Tez 0.10.5 jars..."
-hdfs dfs -put -f /tez/*.jar /cpw/tez/tez-0.10.5/
-hdfs dfs -put -f /tez/lib/*.jar /cpw/tez/tez-0.10.5/lib/
+TEZ_SRC="${TEZ_SRC:-/tez}"
+if [ -d "$TEZ_SRC" ] && ls "$TEZ_SRC"/*.jar >/dev/null 2>&1; then
+  echo "[hdfs] uploading Tez 0.10.5 jars from $TEZ_SRC ..."
+  hdfs dfs -put -f "$TEZ_SRC"/*.jar /cpw/tez/tez-0.10.5/
+  hdfs dfs -put -f "$TEZ_SRC"/lib/*.jar /cpw/tez/tez-0.10.5/lib/
+else
+  echo "[hdfs] $TEZ_SRC has no Tez jars; skip Tez upload (setup.ps1 uploads Tez from the Hive image)"
+fi
 
 echo "[hdfs] chmod + summary..."
 hdfs dfs -chmod -R 777 /cpw

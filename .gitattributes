@@ -2,5 +2,9 @@
 # keep LF line endings in the working tree even on Windows with core.autocrlf=true.
 *.sh text eol=lf
 *.bat text eol=crlf
+infra/hadoop/conf/* text eol=lf
+infra/hive/conf-cluster/* text eol=lf
+infra/hbase/entrypoint.sh text eol=lf
+infra/flink/*.sql text eol=lf
 artifacts/forecast/*.npz binary
 artifacts/forecast/lightgbm.txt text eol=lf

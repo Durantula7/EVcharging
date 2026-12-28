@@ -13,6 +13,8 @@
       7. 校验 MySQL 中 2026-09-01 ~ 2026-09-07 全部 7 天 dws_panel + ADS 完整性；
          只补齐缺失/不完整的日期，完整日期已有数据不覆写；除非显式传入 -Force
       8. 导入/校验预测快照（已有批次不覆盖），完成后提示手动运行 start.bat（本脚本不启动服务）
+      9. 可选 -WithHBase：启动 HBase + 导入/校验 7 天三张表
+      10. 可选 -WithHive：启动 Hadoop/Hive + HDFS 数据/Tez + Hive ODS→DWD→DWS→ADS 全量校验/导入
 
 .EXAMPLE
     .\setup.bat
@@ -26,15 +28,29 @@
     .\setup.bat -Force
     强制重新灌入全部 7 天离线数据（会删除并重写这些日期的 dws/ADS 分区；不修改 .env）。
 
+.EXAMPLE
+    .\setup.bat -WithHBase
+    额外启动 HBase 容器、导入/校验 cpw:street_daily / street_15min / grid_latest（三张表 7 天数据）。
+
+.EXAMPLE
+    .\setup.bat -WithHive
+    额外启动 Hadoop/Hive 容器、上传/校验 HDFS 7 天 ODS+Tez、导入/校验 Hive ODS/DWD/DWS/ADS/视图。
+
+.EXAMPLE
+    .\setup.bat -WithHBase -WithHive
+    同时完成 MySQL + HBase + Hive 全部历史数据初始化与容器状态复查（首次耗时较长）。
+
 .NOTES
-    - HBase / Hive 属于可选数据源，不在本脚本中初始化；默认 .env 为关闭状态，
-      需要时按 README §2.6 准备。
+    - 默认只初始化 MySQL；HBase 需显式 -WithHBase，Hive 需显式 -WithHive。
+    - 可选大数据初始化只补充/校验缺失表，不覆盖已有完整 Hive 表；已有 .env 不修改。
     - 默认不会修改已存在的 .env，也不会在数据完整时重跑 ETL 覆写已有日期数据。
 #>
 [CmdletBinding()]
 param(
     [switch]$Force,
     [switch]$DryRun,
+    [switch]$WithHBase,
+    [switch]$WithHive,
     [string]$RawDataDir = "",
     [string]$PythonExe = "python"
 )
@@ -73,6 +89,60 @@ $DimRules = [ordered]@{
     "dim_station_info" = 11401
     "dim_grid_pile_profile" = 24416
 }
+$HBaseTarball = Join-Path $RepoRoot "infra\hbase\hbase-2.6.6-bin.tar.gz"
+$HBaseTarballUrl = "https://archive.apache.org/dist/hbase/2.6.6/hbase-2.6.6-bin.tar.gz"
+$JdbcHiveJar = Join-Path $RepoRoot "infra\hive\lib\mysql-connector-j-8.4.0.jar"
+$JdbcSparkJar = Join-Path $RepoRoot "infra\spark\jars\mysql-connector-j-8.4.0.jar"
+$JdbcJarUrl = "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/8.4.0/mysql-connector-j-8.4.0.jar"
+$LfMountFiles = @(
+    "infra\hadoop\conf\hadoop-env.sh",
+    "infra\hadoop\conf\yarn-env.sh",
+    "infra\hadoop\conf\core-site.xml",
+    "infra\hadoop\conf\hdfs-site.xml",
+    "infra\hadoop\conf\yarn-site.xml",
+    "infra\hadoop\conf\mapred-site.xml",
+    "infra\hive\conf-cluster\hive-site.xml",
+    "infra\hive\conf-cluster\tez-site.xml",
+    "infra\scripts\hdfs_upload.sh",
+    "infra\hbase\entrypoint.sh",
+    "infra\hbase\Dockerfile",
+    "infra\flink\window.sql",
+    "infra\flink\window-compressed.sql",
+    "infra\realtime\init_kafka_topics.sh"
+)
+$HiveExpectedTables = @{
+    "cpw_dim" = @("dim_grid", "dim_grid_pile_profile", "dim_pile_info", "dim_slot", "dim_station_info")
+    "cpw_ods" = @("ods_pile_15min", "ods_power_15min", "ods_vehicle_15min")
+    "cpw_dwd" = @("dwd_pile_long", "dwd_power_15min", "dwd_vehicle_15min", "tri_aligned")
+    "cpw_dws" = @("dws_panel")
+    "cpw_ads" = @("ads_district_supply", "ads_grid_gap", "ads_grid_heatmap", "ads_kpi", "ads_pile_structure", "ads_quality", "ads_street_daily", "stg_outage", "stg_pile_stats", "stg_power_slot", "stg_power_stats", "stg_vehicle_stats")
+    "cpw_app" = @("ads_district_supply", "ads_grid_gap", "ads_grid_heatmap", "ads_kpi", "ads_pile_structure", "ads_quality", "ads_street_daily", "dim_grid", "dim_grid_pile_profile", "dim_pile_info", "dim_station_info", "dws_panel")
+}
+$HiveExpectedPartitionTables = @(
+    "cpw_ods.ods_power_15min", "cpw_ods.ods_vehicle_15min", "cpw_ods.ods_pile_15min",
+    "cpw_dwd.dwd_power_15min", "cpw_dwd.dwd_vehicle_15min", "cpw_dwd.dwd_pile_long", "cpw_dwd.tri_aligned",
+    "cpw_dws.dws_panel",
+    "cpw_ads.stg_power_slot", "cpw_ads.stg_outage", "cpw_ads.stg_power_stats", "cpw_ads.stg_pile_stats", "cpw_ads.stg_vehicle_stats",
+    "cpw_ads.ads_kpi", "cpw_ads.ads_district_supply", "cpw_ads.ads_street_daily", "cpw_ads.ads_grid_heatmap",
+    "cpw_ads.ads_grid_gap", "cpw_ads.ads_pile_structure", "cpw_ads.ads_quality"
+)
+$HiveExpectedCounts = [ordered]@{
+    "dws_panel" = 3360000
+    "ads_kpi" = 7
+    "ads_district_supply" = 112
+    "ads_street_daily" = 1582
+    "ads_grid_heatmap" = 196770
+    "ads_grid_gap" = 196770
+    "ads_pile_structure" = 28
+    "ads_quality" = 112
+    "dim_grid" = 28110
+}
+$HiveAppViews = @(
+    "dim_grid", "dim_pile_info", "dim_station_info", "dim_grid_pile_profile",
+    "dws_panel", "ads_kpi", "ads_district_supply", "ads_street_daily",
+    "ads_grid_heatmap", "ads_grid_gap", "ads_pile_structure", "ads_quality"
+)
+$script:EnvFileCreated = $false
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -253,6 +323,7 @@ function Ensure-EnvFile {
     if (-not (Test-Path -LiteralPath $EnvFile)) {
         Copy-Item -LiteralPath $EnvExample -Destination $EnvFile
         $created = $true
+        $script:EnvFileCreated = $true
         Write-Ok "已从 .env.example 创建 .env（本地开发可直接使用默认值；正式使用前请修改数据库密码与模型配置）"
     } else {
         Write-Ok ".env 已存在，原样保留（脚本不会修改已有 .env）"
@@ -494,8 +565,395 @@ function Ensure-MySQLAndData {
         Pop-Location
     }
 }
+function Get-ContainerState {
+    param([string]$Name)
+    $cap = Invoke-Capture -Exe "docker" -Arguments @(
+        "inspect", "--format", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", $Name
+    )
+    if ($cap.ExitCode -ne 0) { return "missing" }
+    return $cap.Output.Trim()
+}
+function Enable-OptionalEnvFlag {
+    param([string]$Key)
+    $value = Get-DotEnvValue -Path $EnvFile -Key $Key -Default "false"
+    if ($value -eq "true") {
+        Write-Ok ".env 已启用 $Key=true"
+        return
+    }
+    if ($script:EnvFileCreated) {
+        Set-DotEnvValue -Path $EnvFile -Key $Key -Value "true"
+        Write-Ok "新建 .env 已设置 $Key=true"
+    } else {
+        Write-WarnMsg "已有 .env 中 $Key=$value（脚本不修改已有 .env）；请手动改为 $Key=true 后重启后端以启用该数据源"
+    }
+}
+function Ensure-LfFiles {
+    param([string[]]$RelativePaths)
+    $changed = @()
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    foreach ($rel in $RelativePaths) {
+        $path = Join-Path $RepoRoot $rel
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        if ($hasBom) { $text = $text.Substring(1) }
+        $normalized = $text.Replace("`r`n", "`n").Replace("`r", "`n")
+        if ($hasBom -or $normalized -ne $text) {
+            [System.IO.File]::WriteAllText($path, $normalized, $utf8)
+            $changed += $rel
+        }
+    }
+    if ($changed.Count -gt 0) {
+        Write-Ok ("已将容器挂载配置统一为 LF 行尾：" + ($changed -join ", "))
+    }
+}
+function Get-HBaseCounts {
+    $probe = @'
+import json, sys
+sys.path.insert(0, 'backend')
+from app.config import get_settings
+import happybase
+s = get_settings()
+conn = happybase.Connection(s.hbase_thrift_host, port=int(s.hbase_thrift_port), timeout=30000)
+conn.open()
+try:
+    tables = sorted(t.decode() for t in conn.tables())
+    out = {'tables': tables}
+    for key, name in [('street_daily', 'cpw:street_daily'), ('street_15min', 'cpw:street_15min'), ('grid_latest', 'cpw:grid_latest')]:
+        out[key] = sum(1 for _ in conn.table(name).scan()) if name in tables else -1
+    print(json.dumps(out))
+finally:
+    conn.close()
+'@
+    $capture = Invoke-Capture -Exe $VenvPython -Arguments @("-B", "-c", $probe)
+    if ($capture.ExitCode -ne 0) {
+        throw "读取 HBase 数据失败：$($capture.Output.Trim())"
+    }
+    return ($capture.Output | ConvertFrom-Json)
+}
+function Get-HBaseProblems {
+    param($Counts)
+    $expected = [ordered]@{ "street_daily" = 1582; "street_15min" = 151872; "grid_latest" = 28110 }
+    $problems = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $expected.Keys) {
+        $value = 0
+        $prop = $Counts.PSObject.Properties[$k]
+        if ($null -ne $prop -and $null -ne $prop.Value) { $value = [int64]$prop.Value }
+        if ($value -lt [int64]$expected[$k]) {
+            $problems.Add("$k=$value（期望 >= $($expected[$k])）")
+        }
+    }
+    return @($problems)
+}
+function Ensure-HBase {
+    Write-Step "HBase 2.6.6 初始化与数据校验（-WithHBase）"
+    Ensure-LfFiles -RelativePaths @("infra\hbase\entrypoint.sh", "infra\hbase\Dockerfile")
+    $tarballOk = (Test-Path -LiteralPath $HBaseTarball) -and ((Get-Item -LiteralPath $HBaseTarball).Length -gt 100MB)
+    if (-not $tarballOk) {
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if (-not $curl) {
+            throw "缺少 infra\hbase\hbase-2.6.6-bin.tar.gz 且未找到 curl.exe；请手动下载 HBase 2.6.6 tarball 到 $HBaseTarball"
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $HBaseTarball) | Out-Null
+        Remove-Item -LiteralPath $HBaseTarball -Force -ErrorAction SilentlyContinue
+        Invoke-Checked -Exe $curl.Source -Arguments @("--ssl-no-revoke", "-L", "--fail", "-o", $HBaseTarball, $HBaseTarballUrl) -Label "下载 HBase 2.6.6 官方 tarball（约 342MB）"
+        if (-not (Test-Path -LiteralPath $HBaseTarball) -or ((Get-Item -LiteralPath $HBaseTarball).Length -le 100MB)) {
+            throw "HBase tarball 下载失败或文件过小：$HBaseTarball"
+        }
+    }
+    $img = Invoke-Capture -Exe "docker" -Arguments @("image", "inspect", "evcharging-hbase:2.6.6")
+    if ($img.ExitCode -ne 0) {
+        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "up", "-d", "--build", "hbase") -Label "构建并启动 evcharging-hbase"
+    } else {
+        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "up", "-d", "hbase") -Label "启动 evcharging-hbase"
+    }
+    $healthy = $false
+    for ($i = 0; $i -lt 120; $i++) {
+        $state = Get-ContainerState "evcharging-hbase"
+        if ($state -eq "running|healthy") { $healthy = $true; break }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $healthy) {
+        throw "等待 evcharging-hbase healthy 超时（当前状态：$(Get-ContainerState 'evcharging-hbase')）；请查看 docker logs --tail 50 evcharging-hbase"
+    }
+    Write-Ok "evcharging-hbase 正在运行且 healthy"
+
+    $counts = Get-HBaseCounts
+    $problems = Get-HBaseProblems -Counts $counts
+    if ($problems.Count -gt 0) {
+        Write-Step "HBase 数据不完整，执行 infra\etl\load_hbase.py 灌入全部 7 天数据"
+        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\load_hbase.py") -Label "load_hbase.py（MySQL ADS/dws → HBase 三张表）"
+        $counts = Get-HBaseCounts
+        $problems = Get-HBaseProblems -Counts $counts
+        if ($problems.Count -gt 0) {
+            throw "HBase 灌数后仍不完整：$($problems -join '; ')"
+        }
+    } else {
+        Write-Ok "HBase 已包含完整 7 天数据，跳过重灌"
+    }
+    Write-Ok "HBase 行数校验通过：street_daily=$($counts.street_daily), street_15min=$($counts.street_15min), grid_latest=$($counts.grid_latest)"
+    Enable-OptionalEnvFlag "HBASE_ENABLED"
+}
+function Ensure-JdbcJars {
+    $needHive = (-not (Test-Path -LiteralPath $JdbcHiveJar)) -or ((Get-Item -LiteralPath $JdbcHiveJar).Length -lt 500000)
+    if ($needHive) {
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if (-not $curl) {
+            throw "缺少 $JdbcHiveJar 且未找到 curl.exe；请手动下载 MySQL JDBC 8.4.0 到该路径"
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $JdbcHiveJar) | Out-Null
+        Remove-Item -LiteralPath $JdbcHiveJar -Force -ErrorAction SilentlyContinue
+        Invoke-Checked -Exe $curl.Source -Arguments @("--ssl-no-revoke", "-L", "--fail", "-o", $JdbcHiveJar, $JdbcJarUrl) -Label "下载 MySQL JDBC 驱动（Hive）"
+        if (-not (Test-Path -LiteralPath $JdbcHiveJar) -or ((Get-Item -LiteralPath $JdbcHiveJar).Length -lt 500000)) {
+            throw "MySQL JDBC 驱动下载失败：$JdbcHiveJar"
+        }
+    }
+    $needSpark = (-not (Test-Path -LiteralPath $JdbcSparkJar)) -or ((Get-Item -LiteralPath $JdbcSparkJar).Length -lt 500000)
+    if ($needSpark) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $JdbcSparkJar) | Out-Null
+        Copy-Item -LiteralPath $JdbcHiveJar -Destination $JdbcSparkJar -Force
+    }
+    Write-Ok "MySQL JDBC 驱动已就绪（infra\hive\lib 与 infra\spark\jars）"
+}
+function Test-HdfsPath {
+    param([string]$Path)
+    $cap = Invoke-Capture -Exe "docker" -Arguments @("exec", "evcharging-namenode", "hdfs", "dfs", "-test", "-e", $Path)
+    return $cap.ExitCode -eq 0
+}
+function Wait-HiveContainers {
+    $required = @(
+        "evcharging-namenode", "evcharging-datanode", "evcharging-resourcemanager", "evcharging-nodemanager",
+        "evcharging-hive-metastore", "evcharging-hive"
+    )
+    $needHealthy = @(
+        "evcharging-namenode", "evcharging-datanode", "evcharging-resourcemanager",
+        "evcharging-hive-metastore", "evcharging-hive"
+    )
+    for ($i = 0; $i -lt 180; $i++) {
+        $ready = $true
+        foreach ($name in $required) {
+            $state = Get-ContainerState $name
+            $parts = $state -split '\|'
+            $status = $parts[0]
+            $health = if ($parts.Length -gt 1) { $parts[1] } else { "none" }
+            if ($status -ne "running") { $ready = $false; break }
+            if (($needHealthy -contains $name) -and ($health -ne "healthy")) { $ready = $false; break }
+        }
+        if ($ready) { return }
+        Start-Sleep -Seconds 2
+    }
+    $summary = @()
+    foreach ($name in $required) { $summary += "$name=$(Get-ContainerState $name)" }
+    throw "等待 Hadoop/Hive 容器就绪超时（$($summary -join ', ')）；请检查 docker compose --profile hive logs"
+}
+function Get-HiveProbe {
+    $probe = @'
+import json, sys
+sys.path.insert(0, 'backend')
+from app.config import get_settings
+from pyhive import hive
+s = get_settings()
+conn = hive.Connection(host=s.hive_host, port=int(s.hive_port), username='root', database='default', auth='NOSASL')
+try:
+    cur = conn.cursor()
+    out = {'tables': {}, 'parts': {}, 'counts': {}}
+    cur.execute('SHOW DATABASES')
+    dbs = set(r[0] for r in cur.fetchall())
+    for db in ['cpw_dim', 'cpw_ods', 'cpw_dwd', 'cpw_dws', 'cpw_ads', 'cpw_app']:
+        if db in dbs:
+            cur.execute(f'SHOW TABLES IN {db}')
+            out['tables'][db] = sorted(r[0] for r in cur.fetchall())
+        else:
+            out['tables'][db] = []
+    parts_tables = [
+        'cpw_ods.ods_power_15min', 'cpw_ods.ods_vehicle_15min', 'cpw_ods.ods_pile_15min',
+        'cpw_dwd.dwd_power_15min', 'cpw_dwd.dwd_vehicle_15min', 'cpw_dwd.dwd_pile_long', 'cpw_dwd.tri_aligned',
+        'cpw_dws.dws_panel',
+        'cpw_ads.stg_power_slot', 'cpw_ads.stg_outage', 'cpw_ads.stg_power_stats', 'cpw_ads.stg_pile_stats', 'cpw_ads.stg_vehicle_stats',
+        'cpw_ads.ads_kpi', 'cpw_ads.ads_district_supply', 'cpw_ads.ads_street_daily', 'cpw_ads.ads_grid_heatmap',
+        'cpw_ads.ads_grid_gap', 'cpw_ads.ads_pile_structure', 'cpw_ads.ads_quality',
+    ]
+    for full in parts_tables:
+        db, table = full.split('.', 1)
+        if db in dbs and table in out['tables'].get(db, []):
+            cur.execute(f'SHOW PARTITIONS {full}')
+            out['parts'][full] = sorted(r[0] for r in cur.fetchall())
+        else:
+            out['parts'][full] = []
+    needed = [
+        ('cpw_app', 'dws_panel'), ('cpw_app', 'ads_kpi'), ('cpw_app', 'ads_district_supply'),
+        ('cpw_app', 'ads_street_daily'), ('cpw_app', 'ads_grid_heatmap'), ('cpw_app', 'ads_grid_gap'),
+        ('cpw_app', 'ads_pile_structure'), ('cpw_app', 'ads_quality'), ('cpw_dim', 'dim_grid'),
+    ]
+    if all(table in out['tables'].get(db, []) for db, table in needed):
+        sql = (
+            '''SELECT 'dws_panel' AS t, COUNT(*) AS n FROM cpw_app.dws_panel '''
+            '''UNION ALL SELECT 'ads_kpi', COUNT(*) FROM cpw_app.ads_kpi '''
+            '''UNION ALL SELECT 'ads_district_supply', COUNT(*) FROM cpw_app.ads_district_supply '''
+            '''UNION ALL SELECT 'ads_street_daily', COUNT(*) FROM cpw_app.ads_street_daily '''
+            '''UNION ALL SELECT 'ads_grid_heatmap', COUNT(*) FROM cpw_app.ads_grid_heatmap '''
+            '''UNION ALL SELECT 'ads_grid_gap', COUNT(*) FROM cpw_app.ads_grid_gap '''
+            '''UNION ALL SELECT 'ads_pile_structure', COUNT(*) FROM cpw_app.ads_pile_structure '''
+            '''UNION ALL SELECT 'ads_quality', COUNT(*) FROM cpw_app.ads_quality '''
+            '''UNION ALL SELECT 'dim_grid', COUNT(*) FROM cpw_dim.dim_grid'''
+        )
+        cur.execute(sql)
+        out['counts'] = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+    print(json.dumps(out))
+finally:
+    conn.close()
+'@
+    $capture = Invoke-Capture -Exe $VenvPython -Arguments @("-B", "-c", $probe)
+    if ($capture.ExitCode -ne 0) {
+        throw "查询 Hive 数据完整性失败：$($capture.Output.Trim())"
+    }
+    return ($capture.Output | ConvertFrom-Json)
+}
+function Get-HiveProblems {
+    param($Probe)
+    $problems = New-Object System.Collections.Generic.List[string]
+    foreach ($db in $HiveExpectedTables.Keys) {
+        $actual = @()
+        $dbProp = $Probe.tables.PSObject.Properties[$db]
+        if ($null -ne $dbProp -and $null -ne $dbProp.Value) { $actual = @($dbProp.Value) }
+        foreach ($table in $HiveExpectedTables[$db]) {
+            if ($actual -notcontains $table) { $problems.Add("缺少表 $db.$table") }
+        }
+    }
+    $expectedParts = @()
+    foreach ($d in $ExpectedDates) { $expectedParts += "dt=$($d.Replace('-', ''))" }
+    foreach ($full in $HiveExpectedPartitionTables) {
+        $actualParts = @()
+        $partProp = $Probe.parts.PSObject.Properties[$full]
+        if ($null -ne $partProp -and $null -ne $partProp.Value) { $actualParts = @($partProp.Value) }
+        foreach ($p in $expectedParts) {
+            if ($actualParts -notcontains $p) { $problems.Add("分区缺失 $full/$p") }
+        }
+    }
+    foreach ($key in $HiveExpectedCounts.Keys) {
+        $count = 0
+        $countProp = $Probe.counts.PSObject.Properties[$key]
+        if ($null -ne $countProp -and $null -ne $countProp.Value) { $count = [int64]$countProp.Value }
+        if ($count -lt [int64]$HiveExpectedCounts[$key]) {
+            $problems.Add("行数不足 $key=$count（期望 >= $($HiveExpectedCounts[$key])）")
+        }
+    }
+    return @($problems)
+}
+function Ensure-Hive {
+    Write-Step "Hadoop + Hive on Tez 初始化与数据校验（-WithHive）"
+    Ensure-LfFiles -RelativePaths $LfMountFiles
+    Ensure-JdbcJars
+    $hiveSite = Join-Path $RepoRoot "infra\hive\conf-cluster\hive-site.xml"
+    $siteText = [System.IO.File]::ReadAllText($hiveSite, [System.Text.Encoding]::UTF8)
+    $sitePassword = ""
+    if ($siteText -match '(?s)<name>\s*javax\.jdo\.option\.ConnectionPassword\s*</name>\s*<value>\s*(.*?)\s*</value>') {
+        $sitePassword = $matches[1].Trim()
+    }
+    $envRootPassword = Get-DotEnvValue -Path $EnvFile -Key "MYSQL_ROOT_PASSWORD" -Default "change_me_dev"
+    if ($sitePassword -and $envRootPassword -ne $sitePassword) {
+        throw ".env 的 MYSQL_ROOT_PASSWORD 与 infra\hive\conf-cluster\hive-site.xml 的 javax.jdo.option.ConnectionPassword 不一致，Hive Metastore 无法连接 MySQL；请将两者设为一致后重试（脚本不会修改已有 .env/配置）。"
+    }
+    $hadoopImg = Invoke-Capture -Exe "docker" -Arguments @("image", "inspect", "evcharging-hadoop:3.4.1-java17")
+    if ($hadoopImg.ExitCode -ne 0) {
+        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hadoop", "build") -Label "构建 evcharging-hadoop:3.4.1-java17 镜像"
+    }
+    Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hive", "up", "-d") -Label "启动 Hadoop + Hive 容器（--profile hive）"
+    Start-Sleep -Seconds 3
+    $hiveState = Get-ContainerState "evcharging-hive"
+    if (-not $hiveState.StartsWith("running")) {
+        Write-WarnMsg "evcharging-hive 未正常启动（$hiveState），强制重建该容器..."
+        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hive", "up", "-d", "--no-deps", "--force-recreate", "hive") -Label "重建 evcharging-hive"
+    }
+    Wait-HiveContainers
+    Write-Ok "evcharging-namenode/datanode/resourcemanager/nodemanager/hive-metastore/hive 均已运行"
+
+    $networkCap = Invoke-Capture -Exe "docker" -Arguments @("inspect", "--format", "{{range `$k,`$v := .NetworkSettings.Networks}}{{`$k}}{{end}}", "evcharging-namenode")
+    if ($networkCap.ExitCode -ne 0 -or -not $networkCap.Output.Trim()) {
+        throw "无法获取 evcharging-namenode 所在 Docker 网络名称"
+    }
+    $dockerNetwork = $networkCap.Output.Trim()
+    $repoPosix = $RepoRoot.Replace("\", "/")
+    $rawPosix = $RawDir.Replace("\", "/")
+
+    $missingHdfs = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @("sh_grid_500m", "pile_info", "station_info", "grid_pile_profile")) {
+        if (-not (Test-HdfsPath "/cpw/dim/$f/$f.csv")) { $missingHdfs.Add("dim/$f") }
+    }
+    foreach ($dateIso in $ExpectedDates) {
+        $dt = $dateIso.Replace("-", "")
+        foreach ($pair in @(@("power", "power_15min.csv"), @("pile", "charge_15min.csv"), @("vehicle", "vehicle_15min.csv"))) {
+            $dom = $pair[0]
+            $fname = $pair[1]
+            if (-not (Test-HdfsPath "/cpw/ods/$dom/dt=$dt/$fname")) {
+                $missingHdfs.Add("ods/$dom@dt=$dt")
+            }
+        }
+    }
+    if ($missingHdfs.Count -gt 0) {
+        Write-Step "HDFS 缺少 $($missingHdfs.Count) 项历史数据，上传 01-数据 到 HDFS（约 3.4GB，耗时数分钟）"
+        Invoke-Checked -Exe "docker" -Arguments @(
+            "run", "--rm", "--network", $dockerNetwork, "--user", "0:0", "--entrypoint", "bash",
+            "-v", "${repoPosix}/infra/hadoop/conf:/conf:ro",
+            "-v", "${rawPosix}:/data:ro",
+            "-v", "${repoPosix}/infra/scripts:/scripts:ro",
+            "evcharging-hadoop:3.4.1-java17", "/scripts/hdfs_upload.sh"
+        ) -Label "hdfs_upload.sh 上传 DIM + 7 天 ODS"
+    } else {
+        Write-Ok "HDFS 已包含完整 DIM + 7 天 ODS 历史数据"
+    }
+    $needTez = -not (Test-HdfsPath "/cpw/tez/tez-0.10.5/tez-dag-0.10.5.jar")
+    if ($needTez) {
+        Write-Step "上传 Tez 0.10.5 到 HDFS（使用 apache/hive:4.1.0 镜像内置 /opt/tez）"
+        $tezCmd = 'export HADOOP_CONF_DIR=/conf; export PATH=/opt/hadoop/bin:$PATH; hdfs dfs -mkdir -p /cpw/tez/tez-0.10.5/lib; hdfs dfs -put -f /opt/tez/*.jar /cpw/tez/tez-0.10.5/; hdfs dfs -put -f /opt/tez/lib/*.jar /cpw/tez/tez-0.10.5/lib/; hdfs dfs -chmod -R 777 /cpw/tez'
+        Invoke-Checked -Exe "docker" -Arguments @(
+            "run", "--rm", "--network", $dockerNetwork,
+            "-v", "${repoPosix}/infra/hadoop/conf:/conf:ro",
+            "--entrypoint", "bash", "apache/hive:4.1.0", "-c", $tezCmd
+        ) -Label "上传 Tez 0.10.5 jars 到 HDFS"
+    } else {
+        Write-Ok "HDFS 已包含 Tez 0.10.5"
+    }
+    $stillMissingHdfs = New-Object System.Collections.Generic.List[string]
+    foreach ($dateIso in $ExpectedDates) {
+        $dt = $dateIso.Replace("-", "")
+        foreach ($pair in @(@("power", "power_15min.csv"), @("pile", "charge_15min.csv"), @("vehicle", "vehicle_15min.csv"))) {
+            if (-not (Test-HdfsPath "/cpw/ods/$($pair[0])/dt=$dt/$($pair[1])")) { $stillMissingHdfs.Add("$($pair[0])/dt=$dt") }
+        }
+    }
+    if (-not (Test-HdfsPath "/cpw/tez/tez-0.10.5/tez-dag-0.10.5.jar")) { $stillMissingHdfs.Add("tez") }
+    if ($stillMissingHdfs.Count -gt 0) {
+        throw "HDFS 数据校验失败，仍缺少：$($stillMissingHdfs -join ', ')"
+    }
+    Write-Ok "HDFS 7 天 ODS + DIM + Tez 校验通过"
+
+    $probe = Get-HiveProbe
+    $problems = Get-HiveProblems -Probe $probe
+    if ($problems.Count -gt 0) {
+        Write-Step "Hive 数据不完整，执行 ODS→DWD→DWS→ADS→视图 全量初始化（首次耗时约 15 分钟，请耐心等待）"
+        foreach ($file in @("03_ods_hdfs.sql", "04_dwd.sql", "05_dws.sql", "06_ads.sql")) {
+            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\hive_bootstrap.py", "--files", $file) -Label "hive_bootstrap.py --files $file"
+        }
+        foreach ($view in $HiveAppViews) {
+            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\hive_bootstrap.py", "--query", "DROP VIEW IF EXISTS cpw_app.$view") -Label "DROP VIEW IF EXISTS cpw_app.$view"
+        }
+        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\hive_bootstrap.py", "--files", "07_cpw_app_views.sql") -Label "hive_bootstrap.py --files 07_cpw_app_views.sql"
+        $probe = Get-HiveProbe
+        $problems = Get-HiveProblems -Probe $probe
+        if ($problems.Count -gt 0) {
+            throw "Hive 初始化后校验仍失败：$($problems -join '; ')"
+        }
+    } else {
+        Write-Ok "Hive 已包含完整 7 天 ODS/DWD/DWS/ADS 与 cpw_app 视图，跳过重算"
+    }
+    Write-Ok "Hive 数据校验通过：6 个库表齐全、20 张分区表各 7 天、dws_panel=$($probe.counts.dws_panel) 行"
+    Enable-OptionalEnvFlag "HIVE_ENABLED"
+}
+
+
 if ($DryRun) {
-    Write-Host "[DryRun] 首次初始化脚本将执行（只准备环境与数据，不启动系统）：" -ForegroundColor Cyan
+    Write-Host "[DryRun] 首次初始化脚本将执行（只准备环境与数据，不启动后端/前端）：" -ForegroundColor Cyan
     Write-Host "  1) 检查/挂载 01-数据（4 DIM + 7 天 ODS 完整，可传 -RawDataDir）"
     Write-Host "  2) 创建/检查 .venv 与后端依赖（保留已有 .venv）"
     Write-Host "  3) 缺失时才创建 .env；已有 .env 原样保留（仅在新建 .env 时自动处理端口冲突）"
@@ -504,8 +962,14 @@ if ($DryRun) {
     Write-Host "  6) docker compose up -d mysql + bootstrap_db.py（非破坏性）"
     Write-Host "  7) 校验全部 7 天（2026-09-01 ~ 2026-09-07）dws_panel + 7 ADS + 4 DIM 完整性；只补齐缺失日期，不覆写完整日期；-Force 才全量重灌"
     Write-Host "  8) 导入/校验预测快照（已有批次不覆盖）"
-    Write-Host "  9) 完成后仅打印后续启动命令，不自动调用 start.ps1"
-    Write-Host "  RepoRoot=$RepoRoot  Force=$Force"
+    if ($WithHBase) {
+        Write-Host "  9) -WithHBase：检查/下载 HBase tarball，启动 evcharging-hbase，校验/灌入 3 张表并确认容器 healthy"
+    }
+    if ($WithHive) {
+        Write-Host "  9) -WithHive：检查 JDBC 驱动，启动 Hadoop/Hive 容器，校验/上传 HDFS 7 天 ODS + DIM + Tez，校验/构建 Hive ODS→DWD→DWS→ADS→视图 并确认容器运行"
+    }
+    Write-Host "  10) 完成后检查数据容器状态并打印后续启动命令，不自动调用 start.ps1"
+    Write-Host "  RepoRoot=$RepoRoot  Force=$Force  WithHBase=$WithHBase  WithHive=$WithHive"
     exit 0
 }
 
@@ -525,6 +989,46 @@ $mysqlPort = Ensure-EnvFile
 Ensure-Frontend
 Ensure-FlinkJar
 Ensure-MySQLAndData -MysqlPort $mysqlPort
+
+if ($WithHBase) {
+    Ensure-HBase
+}
+if ($WithHive) {
+    Ensure-Hive
+}
+
+if ($WithHBase -or $WithHive) {
+    Write-Step "启动其余项目容器（Kafka/Flink 实时栈 + Spark）"
+    Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "realtime", "--profile", "spark", "up", "-d") -Label "启动 Kafka/Flink 实时栈与 Spark 容器"
+    $brokerHealthy = $false
+    for ($i = 0; $i -lt 45; $i++) {
+        if ((Get-ContainerState "evcharging-broker") -eq "running|healthy") { $brokerHealthy = $true; break }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $brokerHealthy) {
+        throw "等待 evcharging-broker healthy 超时（当前状态：$(Get-ContainerState 'evcharging-broker')）"
+    }
+    Start-Sleep -Seconds 3
+    Write-Step "项目全部容器运行状态复查"
+    $requiredContainers = @(
+        "evcharging-mysql", "evcharging-broker", "evcharging-jobmanager", "evcharging-taskmanager", "evcharging-spark"
+    )
+    if ($WithHBase) { $requiredContainers += "evcharging-hbase" }
+    if ($WithHive) {
+        $requiredContainers += @(
+            "evcharging-namenode", "evcharging-datanode", "evcharging-resourcemanager", "evcharging-nodemanager",
+            "evcharging-hive-metastore", "evcharging-hive"
+        )
+    }
+    foreach ($containerName in $requiredContainers) {
+        $state = Get-ContainerState $containerName
+        Write-Host "  $containerName : $state"
+        if (-not $state.StartsWith("running")) {
+            throw "容器 $containerName 未正常运行：$state"
+        }
+    }
+    Write-Ok "项目常驻容器全部运行中（evcharging-kafka-init-1 为一次性初始化任务，退出码 0 属正常）"
+}
 
 Write-Step "首次初始化与数据完整性校验完成"
 Write-Ok "setup 不会自动启动应用；请接下来手动启动："
