@@ -110,7 +110,7 @@
   - `timeseries` / `alerts` 路由接入 `RealtimeService.get_connection_state()`（复用 `_connection()` 的 `rt_stream_state` 心跳判定），与 overview/heatmap 一致输出 `meta.status=stale`、`meta.stale=true`、`data_time=最后真实心跳/窗口时间`；消费者停止后实测 overview/heatmap/timeseries/alerts 均为 stale。
   - `backend/app/data_sources/ports.py`：`realtime_read` 返回 `mode="replay"`、alerts `source="kafka-flink.rt_alert"`；`select` 的 MySQL `MAX_EXECUTION_TIME` 改为读取 `MYSQL_MAX_EXECUTION_TIME_MS`（与调用方 `timeout_s` 取较小值）。
   - `backend/app/api/v1/health.py`：Kafka/Flink 可达时 `connected=true, mode=replay`（`detail` 含 `pipeline=...; data=course replay`），不可达时 `connected=false, mode=mock`；`MYSQL/HIVE/HBASE/LLM` 语义不变。`REALTIME_SOURCE_MODE=kafka_flink` 仍决定是否把 Kafka/Flink 计入 health 必需源。
-- **遗留/如实记录**：`backend/app/cache.py` 的 TTL 缓存工具与 `CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 目前**未接入任何读接口**（`health.cache_entries` 恒为 0），不宣称已缓存；`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未读取（脚本/C 侧配置）。ADS 7 张表总行数修正为 **395,381**（7+112+1,582+196,770+196,770+28+112），此前文档误写 394,371。
+- **遗留/如实记录**：`CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 读缓存与 `MySQLRepository` 连接池已由 ADR-17 接入（原“未接入缓存”记录作废）；`KAFKA_TOPIC_*`、`FLINK_JOBMANAGER_RPC`、`LLM_*`、`NL2SQL_*`、`FORECAST_*` 在 B 侧代码中未读取（脚本/C 侧配置）。ADS 7 张表总行数修正为 **395,381**（7+112+1,582+196,770+196,770+28+112），此前文档误写 394,371。
 - **验证**：根 9/9、后端 20/20 通过；TestClient 实测 health 为 `mysql/hive/hbase connected=true mode=real`、`kafka/flink connected=true mode=replay`、`data.status=ok`；realtime overview/timeseries/alerts 为 `mode=replay, status=stale, stale=true`，rules 为 `mode=real, status=ok`，history overview 为 `mode=real, status=ok`。
 
 ## ADR-15：补齐实时链路待办（cpw-alert / Flink checkpoint / 回放哨兵）（B）
@@ -157,3 +157,18 @@
   - API 发布：`POST /api/v1/realtime/alerts/R-OVERLOAD:202609071945:100_134/ack`（`acknowledged_by=ops-verify`）HTTP 200 → `cpw-alert` p0 offset 2737 新增 1 条 `acknowledged`（key=alert_id，window 19:45–20:00，含 `acknowledged_at`）；`PUT /api/v1/realtime/rules/R-UTIL-LOW` 0.0143→0.015→0.0143（enabled=false）两次均 HTTP 200，分别产生 1 条 `rule_updated`（p0 offset 2738/2739，previous_threshold 0.0143/0.015，threshold 0.015/0.0143，window 19:45–20:00），重算未产生多余告警事件（`updated` 仅在字段实际变化时发布），规则已恢复原值。
   - 测试：新增 `backend/tests/realtime/test_realtime_alert_events.py`（ack 事件字段/幂等/404/发布异常不影响 MySQL、`rule_updated` 仅变更时发、p0 固定），`test_realtime_api.py` 对 API 发布器打桩并断言 `acknowledged` 事件；`pytest tests backend/tests -q` → 95 passed（根 9 + 后端 86）。
 - **限制/约定**：API 发布与消费者一样是 best-effort（Kafka 不可用/超时只记日志，HTTP 仍 200/MySQL 为准）；`cpw-alert` 分区数扩容后，同一 `rule_id`/`alert_id` 的旧消息仍在旧分区，新事件按新分区数哈希；`REALTIME_ALERT_PUBLISH_ENABLED=false` 可完全关闭 API 发布（窗口告警仍由消费者发布）。
+
+
+## ADR-17：历史实时回看提速（连接池 / 读缓存 / GZip / 前端渐进渲染）（Shared Base + A + B）
+
+- **背景**：实时监测页回看旧窗口时，前端先清空当前数据再等 overview/heatmap/timeseries/alerts 四个接口全部返回才渲染；后端每个请求新建 MySQL 连接（无池），热力图每次重查 5000 网格并返回约 720KB JSON，且旧窗口不缓存；实时页还会同时发出离线历史接口。历史总览首屏的 `history/timeseries` 在 480k 行 `dws_panel` 上 city scope 也做 `dim_grid` join，单接口约 0.5–1.1 秒。
+- **后端**：
+  - `backend/app/data_sources/mysql_repo.py`：新增进程内线程安全连接池（`MYSQL_POOL_SIZE` 默认 16，按 rw/ro 账号隔离；每次事务后归还，异常丢弃重连；启动预热 rw 4 + ro 2 条），`DatabaseManager.close_pools` 优雅关闭；不再每请求握手。
+  - `backend/app/cache.py` + `backend/app/api/v1/{history,realtime}.py`：历史读按参数缓存 `CACHE_TTL_HISTORY_SEC`（默认 60s）；实时仅缓存显式 `date+slot` 且 `window.phase=final` 的 overview/heatmap（`CACHE_TTL_REALTIME_SEC` 默认 5s），latest/provisional/告警/时序不缓存；命中时用 `RealtimeService.get_connection_state()` 重新计算 `connection/meta.stale`，缓存对象不被改写；`ack`/`PUT rules` 失效 `realtime:` 命名空间；`health.cache_entries` 实时反映条目数。
+  - `history/timeseries` 在 city/grid scope 去掉无用的 `dim_grid` join；`realtime/timeseries` 在 city scope 去掉 `dim_grid` join 且非 `load_ratio` 跳过容量子查询；`realtime/overview` city scope 去掉 `dim_grid` join、heatmap 非 `load_ratio` 跳过容量子查询。
+  - `backend/app/main.py`：加入 `GZipMiddleware`（>=1KB JSON，热力图 720KB/日快照 4MB 压缩传输；不改变响应 schema）。
+- **前端**：
+  - `frontend/src/pages/realtime/useLive.ts`：切换旧窗口时不再清空上一窗口的 overview/告警/热力图；四个资源各自返回即更新各自切片（先 KPI 后地图，不再被最慢接口阻塞）；slot 切换不重复请求与 slot 无关的 `/realtime/timeseries`；完成过的旧窗口热力图按 `date+slot+metric+mode` 做实例内 LRU 缓存（8 条）即时显示并后台重验；保留轮询/取消/错误语义与 `meta.stale` 透传。
+  - `frontend/src/pages/history/useHistory.ts`：实时页首帧完成后再激活离线日级基线资源（9 个历史/元数据请求），避免与实时首屏争抢连接；历史页不受影响。
+- **验证（本地，2026-12-28）**：实时旧窗口 4 并发由约 0.5–0.8s 降到约 0.19s（单 overview ~30–50ms、heatmap ~47–183ms），缓存命中约 30ms；`history/timeseries` 热数据约 0.1–0.25s、冷页约 0.7s（原约 0.5–1.1s），历史总览 10 并发首屏约 0.7–1.0s（冷）或缓存命中约 42ms；热力图 GZip 后实时窗口约 0.74MB→48KB、全天快照约 3.97MB→227KB（实际随内容变化）；`pytest tests backend/tests -q` → 139 passed, 10 skipped；`npm test` → 68 passed；`npm run typecheck`/`npm run build` 通过。
+- **边界/约定**：缓存为进程内、非跨 worker 共享；实时 `stale` 永远以当次心跳查询为准，不被缓存延迟；回放重置/重跑最多在 TTL 内看到旧缓存后自动更新；批量写入/ETL 后如页面仍看到旧值，等待 TTL 或重启后端清空缓存。

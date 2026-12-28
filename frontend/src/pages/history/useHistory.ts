@@ -22,10 +22,41 @@ export function useHistory(live: boolean) {
     router = useRouter(),
     route = useRoute();
   const active = ref(true);
+  // On the live dashboard the realtime requests go first; the offline day-level
+  // baseline widgets hydrate right after the first live frame instead of competing
+  // for database connections during initial paint.
+  const hydrated = ref(!live);
+  const resourcesEnabled = ref(!live);
+  watch(
+    [active, hydrated],
+    ([pageActive, ready]) => {
+      resourcesEnabled.value = pageActive && ready;
+    },
+    { immediate: true },
+  );
+  let hydrateTimer: number | undefined;
+  function enableDayResources() {
+    if (hydrated.value) return;
+    hydrated.value = true;
+  }
   function resource<T>(input: () => AsyncResourceRequest | null, keepPrevious = true) {
-    return useAsyncResource<T>(input, { keepPrevious, enabled: active });
+    return useAsyncResource<T>(input, { keepPrevious, enabled: resourcesEnabled });
   }
   const stream = reactive(useLive(!live));
+  if (live && getCurrentInstance()) {
+    watch(
+      () => stream.loading,
+      (busy) => {
+        if (!busy && !hydrated.value) {
+          clearTimeout(hydrateTimer);
+          hydrateTimer = window.setTimeout(enableDayResources, 0);
+        }
+      },
+      { immediate: true },
+    );
+    // Safety net when the live endpoint is slow/unavailable: day widgets still load.
+    hydrateTimer = window.setTimeout(enableDayResources, 600);
+  }
   const playing = ref(false),
     supplyKind = ref<'gap' | 'idle'>('gap');
   const liveStreet = ref(live ? String(route.query.street || '') : '');
@@ -253,7 +284,10 @@ export function useHistory(live: boolean) {
       clearTimeout(timer);
     });
   }
-  onUnmounted(() => clearTimeout(timer));
+  onUnmounted(() => {
+    clearTimeout(timer);
+    clearTimeout(hydrateTimer);
+  });
   return {
     s,
     stream,

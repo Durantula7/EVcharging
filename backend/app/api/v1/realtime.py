@@ -6,6 +6,8 @@ from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.cache import app_cache, invalidate_namespace
+from app.config import get_settings
 from app.schemas.common import (
     AlertAckRequest,
     ApiResponse,
@@ -74,6 +76,16 @@ def _wrap(
     )
 
 
+def _is_final_window(data: dict[str, Any]) -> bool:
+    window = data.get("window")
+    return isinstance(window, dict) and window.get("phase") == "final"
+
+
+def _fresh_connection() -> dict[str, Any]:
+    """Always read the live heartbeat state fresh; cached data never carries stale flags."""
+    return _run(lambda: RealtimeService().get_connection_state())[0]
+
+
 @router.get("/overview")
 def get_realtime_overview(
     request: Request,
@@ -82,8 +94,25 @@ def get_realtime_overview(
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: RealtimeService().get_overview(date, slot, scope, id))
-    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=data.get("connection"))
+    # Only explicit completed windows are immutable enough to cache; latest/provisional
+    # requests always hit the database so new windows and stale transitions are immediate.
+    use_cache = bool(date and slot)
+    cache_key = (
+        app_cache.make_key("realtime:overview", date=date, slot=slot, scope=scope, id=id)
+        if use_cache
+        else ""
+    )
+    cached = app_cache.get(cache_key) if use_cache else None
+    if cached is not None:
+        data = dict(cached)
+        conn = _fresh_connection()
+        data["connection"] = conn
+    else:
+        data = _run(lambda: RealtimeService().get_overview(date, slot, scope, id))
+        if use_cache and _is_final_window(data):
+            app_cache.set(cache_key, data, get_settings().cache_ttl_realtime_sec)
+        conn = data.get("connection")
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
 
 
 @router.get("/heatmap")
@@ -97,8 +126,32 @@ def get_realtime_heatmap(
     bbox: str | None = Query(default=None),
     limit: int = Query(default=28110, ge=1, le=28110),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: RealtimeService().get_heatmap(date, slot, metric, mode, zoom, bbox, limit))
-    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=data.get("connection"))
+    use_cache = bool(date and slot)
+    cache_key = (
+        app_cache.make_key(
+            "realtime:heatmap",
+            date=date,
+            slot=slot,
+            metric=metric,
+            mode=mode,
+            zoom=zoom,
+            bbox=bbox,
+            limit=limit,
+        )
+        if use_cache
+        else ""
+    )
+    cached = app_cache.get(cache_key) if use_cache else None
+    if cached is not None:
+        data = dict(cached)
+        conn = _fresh_connection()
+        data["connection"] = conn
+    else:
+        data = _run(lambda: RealtimeService().get_heatmap(date, slot, metric, mode, zoom, bbox, limit))
+        if use_cache and _is_final_window(data):
+            app_cache.set(cache_key, data, get_settings().cache_ttl_realtime_sec)
+        conn = data.get("connection")
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
 
 
 @router.get("/timeseries")
@@ -134,6 +187,7 @@ def get_realtime_alerts(
 @router.post("/alerts/{alert_id}/ack")
 def ack_realtime_alert(request: Request, alert_id: str, payload: AlertAckRequest) -> ApiResponse[Any]:
     data = _run(lambda: _write_service().ack_alert(alert_id, payload.acknowledged_by))
+    invalidate_namespace("realtime")
     return _wrap(request, data, "kafka-flink.rt_alert")
 
 
@@ -152,4 +206,5 @@ def update_realtime_rule(
     slot: int | None = Query(default=None, ge=1, le=96),
 ) -> ApiResponse[Any]:
     data = _run(lambda: _write_service().update_rule(rule_id, payload.threshold, payload.enabled, date, slot))
+    invalidate_namespace("realtime")
     return _wrap(request, data, "mysql.rt_rule_config", mode="real")

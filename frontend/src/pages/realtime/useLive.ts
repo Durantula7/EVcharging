@@ -13,6 +13,8 @@ import {
 } from '@/api/live';
 import type { Heat } from '@/api/models';
 
+const HEAT_CACHE_LIMIT = 8;
+
 function isAbortError(cause: unknown): boolean {
   if (!cause || typeof cause !== 'object') return false;
   const err = cause as { name?: string; code?: string };
@@ -46,6 +48,10 @@ export function useLive(embedded = false) {
   const query = computed(() => (slot.value ? { slot: slot.value, date: day.value } : {}));
   const streamLost = ref(false);
   const stale = computed(() => streamLost.value || data.value?.connection.state === 'stale');
+  // Completed old windows are immutable; keep their map payloads for instant revisits.
+  // Fresh requests always revalidate in the background so reset/replay changes still appear.
+  const heatCache = new Map<string, Heat>();
+  let hasSeries = false;
   let disposed = false,
     active = true,
     syncing = false,
@@ -73,6 +79,20 @@ export function useLive(embedded = false) {
       nextTick(() => {
         syncing = false;
       });
+    }
+  }
+
+  function heatKey(params: Record<string, unknown>) {
+    return [String(params.date ?? ''), String(params.slot ?? ''), metric.value, mode.value].join('|');
+  }
+  function cacheHeat(key: string, value: Heat) {
+    if (!key || !value?.points?.length) return;
+    if (heatCache.has(key)) heatCache.delete(key);
+    heatCache.set(key, value);
+    while (heatCache.size > HEAT_CACHE_LIMIT) {
+      const oldest = heatCache.keys().next().value;
+      if (oldest === undefined) break;
+      heatCache.delete(oldest);
     }
   }
 
@@ -106,7 +126,7 @@ export function useLive(embedded = false) {
     q.metric = metric.value;
     router.replace({ path: '/realtime', query: q });
   }
-  async function refresh() {
+  async function refresh(options: { series?: boolean } = {}) {
     if (disposed) return;
     clearTimeout(timer);
     activeController?.abort();
@@ -114,72 +134,156 @@ export function useLive(embedded = false) {
     activeController = controller;
     const task = ++version;
     const params = query.value;
+    const explicitHistory = Boolean(!embedded && slot.value && day.value);
+    const mapKey = explicitHistory
+      ? heatKey({ date: day.value, slot: slot.value })
+      : '';
+    const seriesNeeded = options.series ?? (!hasSeries || !slot.value);
     loading.value = true;
-    try {
-      const [summary, map, trend, events] = await Promise.allSettled([
-        request<LiveOverview>('/realtime/overview', params, 'GET', undefined, {
-          signal: controller.signal,
-        }),
-        embedded
-          ? Promise.resolve(null)
-          : request<Heat>(
+    error.value = '';
+
+    // Paint a previously viewed historical window immediately while revalidating it.
+    if (mapKey) {
+      const cached = heatCache.get(mapKey);
+      if (cached) heat.value = cached;
+    }
+
+    let summary: LiveOverview | null = null;
+    let summaryReady = false;
+    let summaryFailed = false;
+    let summaryError = '';
+    let mapData: Heat | null = null;
+    let mapReady = false;
+    let mapFailed = false;
+    let mapApplied = false;
+    let trendReady = false;
+    let trendFailed = false;
+    let eventsReady = false;
+    let eventsFailed = false;
+
+    const applyMapIfReady = () => {
+      if (embedded || mapFailed || !mapReady || !mapData || !summaryReady) return;
+      if (!summary || !summary.window || mapData.slot === summary.window.slot) {
+        heat.value = mapData;
+        mapApplied = true;
+        if (mapKey) cacheHeat(mapKey, mapData);
+      }
+    };
+
+    const tasks: Promise<void>[] = [];
+    tasks.push(
+      (async () => {
+        try {
+          const res = await request<LiveOverview>('/realtime/overview', params, 'GET', undefined, {
+            signal: controller.signal,
+          });
+          if (task !== version || controller.signal.aborted) return;
+          summary = res.data;
+          summaryReady = true;
+          data.value = res.data;
+          const meta = res.meta;
+          streamLost.value = meta.stale;
+          source.value =
+            meta.mode === 'mock' ? '本地 CSV 回放' : (meta.mode === 'replay' ? '回放 · ' : '') + meta.source;
+          if (embedded) heat.value = null;
+          else applyMapIfReady();
+        } catch (cause) {
+          if (task !== version || controller.signal.aborted || isAbortError(cause)) return;
+          summaryFailed = true;
+          summaryError = (cause as Error).message;
+          streamLost.value = true;
+        }
+      })(),
+    );
+
+    if (!embedded) {
+      tasks.push(
+        (async () => {
+          try {
+            const res = await request<Heat>(
               '/realtime/heatmap',
               { ...params, metric: metric.value, mode: mode.value },
               'GET',
               undefined,
               { signal: controller.signal },
-            ),
-        request<{ points: Reading[] }>(
-          '/realtime/timeseries',
-          { metric: 'charge_load_kw', limit: 12 },
-          'GET',
-          undefined,
-          { signal: controller.signal },
-        ),
-        request<AlertList>(
-          '/realtime/alerts',
-          { ...params, state: status.value, limit: 200 },
-          'GET',
-          undefined,
-          { signal: controller.signal },
-        ),
-      ]);
+            );
+            if (task !== version || controller.signal.aborted) return;
+            mapData = res.data;
+            mapReady = true;
+            applyMapIfReady();
+          } catch (cause) {
+            if (task !== version || controller.signal.aborted || isAbortError(cause)) return;
+            mapFailed = true;
+          }
+        })(),
+      );
+    }
+
+    if (seriesNeeded) {
+      tasks.push(
+        (async () => {
+          try {
+            const res = await request<{ points: Reading[] }>(
+              '/realtime/timeseries',
+              { metric: 'charge_load_kw', limit: 12 },
+              'GET',
+              undefined,
+              { signal: controller.signal },
+            );
+            if (task !== version || controller.signal.aborted) return;
+            series.value = res.data.points;
+            hasSeries = true;
+            trendReady = true;
+          } catch (cause) {
+            if (task !== version || controller.signal.aborted || isAbortError(cause)) return;
+            trendFailed = true;
+          }
+        })(),
+      );
+    } else {
+      trendReady = true;
+    }
+
+    tasks.push(
+      (async () => {
+        try {
+          const res = await request<AlertList>(
+            '/realtime/alerts',
+            { ...params, state: status.value, limit: 200 },
+            'GET',
+            undefined,
+            { signal: controller.signal },
+          );
+          if (task !== version || controller.signal.aborted) return;
+          alerts.value = res.data;
+          eventsReady = true;
+        } catch (cause) {
+          if (task !== version || controller.signal.aborted || isAbortError(cause)) return;
+          eventsFailed = true;
+        }
+      })(),
+    );
+
+    try {
+      // Each resource above updates its own slice as soon as it resolves; only the
+      // final status flags and loading indicator wait for the slowest request.
+      await Promise.allSettled(tasks);
       if (task !== version || controller.signal.aborted) return;
-      if (summary.status === 'rejected') throw summary.reason;
-      data.value = summary.value.data;
-      const meta = summary.value.meta;
-      streamLost.value = meta.stale;
-      source.value =
-        meta.mode === 'mock' ? '本地 CSV 回放' : (meta.mode === 'replay' ? '回放 · ' : '') + meta.source;
-      error.value = '';
-      const missing = [];
-      if (embedded) {
-        heat.value = null;
-      } else if (
-        map.status === 'fulfilled' &&
-        map.value &&
-        (!data.value.window || map.value.data.slot === data.value.window.slot)
-      ) {
-        heat.value = map.value.data;
+      if (summaryFailed) {
+        error.value = summaryError || '数据暂不可用';
       } else {
-        heat.value = null;
-        missing.push('地图');
+        const missing: string[] = [];
+        if (!embedded && (!mapReady || mapFailed || !mapApplied)) {
+          missing.push('地图');
+        }
+        if (!trendReady || trendFailed) missing.push('趋势');
+        if (!eventsReady || eventsFailed) missing.push('告警');
+        error.value = missing.length ? missing.join('、') + ' 数据暂不可用' : '';
       }
-      if (trend.status === 'fulfilled') series.value = trend.value.data.points;
-      else {
-        series.value = [];
-        missing.push('趋势');
-      }
-      if (events.status === 'fulfilled') alerts.value = events.value.data;
-      else {
-        alerts.value = { items: [], total: 0 };
-        missing.push('告警');
-      }
-      if (missing.length) error.value = missing.join('、') + ' 数据暂不可用';
-    } catch (e) {
-      if (task === version && !controller.signal.aborted && !isAbortError(e)) {
+    } catch (cause) {
+      if (task === version && !controller.signal.aborted && !isAbortError(cause)) {
         streamLost.value = true;
-        error.value = (e as Error).message;
+        error.value = (cause as Error).message;
       }
     } finally {
       if (task === version) {
@@ -238,10 +342,8 @@ export function useLive(embedded = false) {
       if (!embedded && route.fullPath === lastSyncedPath && data.value) return;
       if (!embedded) lastSyncedPath = route.fullPath;
       syncFromUrl();
-      if (day.value !== data.value?.date || slot.value !== data.value?.window?.slot) {
-        data.value = undefined;
-        alerts.value = { items: [], total: 0 };
-      }
+      // Keep the previous window/KPIs/map visible while the new slot loads; the map
+      // footer shows "更新中" until fresh data arrives.
       refresh();
     },
     { immediate: true },
@@ -257,10 +359,6 @@ export function useLive(embedded = false) {
       if (!embedded && (route.name === 'realtime' || route.path === '/realtime') && route.fullPath !== lastSyncedPath) {
         lastSyncedPath = route.fullPath;
         syncFromUrl();
-        if (day.value !== data.value?.date || slot.value !== data.value?.window?.slot) {
-          data.value = undefined;
-          alerts.value = { items: [], total: 0 };
-        }
         refresh();
         return;
       }
@@ -285,6 +383,7 @@ export function useLive(embedded = false) {
     clearTimeout(timer);
     activeController?.abort();
     activeController = null;
+    heatCache.clear();
   });
   return {
     data,
