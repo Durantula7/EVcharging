@@ -95,6 +95,14 @@ class SupervisorFakePorts:
             )
 
         if "from `dws_panel`" in sql_l or "from dws_panel" in sql_l:
+            if "sum(`veh_count`)" in sql_l or "sum(veh_count)" in sql_l:
+                return PortQueryResult(
+                    rows=[{"veh_count": 20761632.0}],
+                    source="cpw_app.dws_panel",
+                    data_time="2026-09-07",
+                    mode="real",
+                    elapsed_ms=2.5,
+                )
             if "group by" in sql_l and "slot" in sql_l:
                 return PortQueryResult(
                     rows=[{"slot": s, "charge_load_kw": 9000.0 + s * 15.0} for s in range(1, 97)],
@@ -196,6 +204,7 @@ class SupervisorRoutingTests(unittest.TestCase):
             ("高负载阈值是多少？", "90%"),
             ("系统有哪些数据表？", "dim_pile_info"),
             ("供需缺口得分公式是什么？", "0.45"),
+            ("车流量怎么算？", "SUM(veh_count)"),
         ]
         for msg, expected_snippet in concept_cases:
             before = ports.total_db_calls
@@ -236,6 +245,130 @@ class SupervisorRoutingTests(unittest.TestCase):
         r_open = asyncio.run(orc.handle_turn(ChatTurnRequest(session_id="off-open", message="哪个建成年份总功率最大？")))
         self.assertEqual(r_open.data.status, "boundary")
         self.assertIn("开放探索 SQL", {s.stage: s for s in r_open.data.steps}["understand"].tags)
+
+    def test_veh_count_data_query_is_not_misrouted_to_concept(self) -> None:
+        # Offline: deterministic rule route compiles a real dws_panel SUM(veh_count) query.
+        ports = SupervisorFakePorts()
+        orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+        question = "2026-09-07 全市车流量是多少？"
+        res = asyncio.run(orc.handle_turn(ChatTurnRequest(session_id="veh-off", message=question)))
+        self.assertEqual(res.data.status, "answered")
+        self.assertEqual(res.data.intent, "aggregate")
+        self.assertIsNotNone(res.data.semantic)
+        self.assertEqual(res.data.semantic.tables, ["dws_panel"])
+        self.assertIn("SUM(`veh_count`)", res.data.sql or "")
+        self.assertIn("20,761,632", res.data.answer)
+        stages = {s.stage: s for s in res.data.steps}
+        self.assertIn("受控语义层", stages["compile"].tags)
+        self.assertNotIn("概念口径", stages["understand"].tags)
+
+        # LLM supervisor wrongly picks concept + fabricates "no 车流量 metric": backend must reject it.
+        llm_ports = SupervisorFakePorts()
+        llm_orc = AgentOrchestrator(
+            ports=llm_ports,
+            llm_client=LLMClient(enabled=True, api_key="sk-test-deepseek", model="deepseek-chat"),
+            settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test-deepseek", llm_model="deepseek-chat"),
+        )
+        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+        sup_wrong = AsyncMock(
+            return_value={
+                "route": "concept",
+                "inherit_context": False,
+                "reason": "误判为概念口径",
+                "direct_reply": "平台现有 18 张授权只读表中没有“车流量”这一指标，无法给出数值。",
+                "follow_ups": [],
+            }
+        )
+        synth_none = AsyncMock(return_value=None)
+        with (
+            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=sup_wrong),
+            patch("app.agents.graph.nodes.present.generate_json", new=synth_none),
+        ):
+            fixed = asyncio.run(llm_orc.handle_turn(ChatTurnRequest(session_id="veh-llm", message=question)))
+        self.assertEqual(sup_wrong.await_count, 1)
+        self.assertEqual(fixed.data.status, "answered")
+        self.assertEqual(fixed.data.intent, "aggregate")
+        self.assertEqual(fixed.data.semantic.tables, ["dws_panel"])
+        self.assertIn("SUM(`veh_count`)", fixed.data.sql or "")
+        self.assertIn("20,761,632", fixed.data.answer)
+        self.assertNotIn("没有", fixed.data.answer)
+        self.assertNotIn("概念口径", {s.stage: s for s in fixed.data.steps}["understand"].tags)
+        self.assertGreater(llm_ports.total_db_calls, 0)
+
+        # LLM supervisor trying to route the covered template to open_sql is also reconciled.
+        sup_open = AsyncMock(
+            return_value={
+                "route": "open_sql",
+                "inherit_context": False,
+                "reason": "误判为开放探索",
+                "direct_reply": "",
+                "follow_ups": [],
+            }
+        )
+        sql_gen_unused = AsyncMock(return_value={"sql": "SELECT 1", "explanation": "unused"})
+        with (
+            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=sup_open),
+            patch("app.agents.graph.nodes.execute_tools.generate_json", new=sql_gen_unused),
+            patch("app.agents.graph.nodes.present.generate_json", new=synth_none),
+        ):
+            fixed_open = asyncio.run(
+                llm_orc.handle_turn(ChatTurnRequest(session_id="veh-llm-open", message=question))
+            )
+        self.assertEqual(sql_gen_unused.await_count, 0)
+        self.assertEqual(fixed_open.data.status, "answered")
+        self.assertEqual(fixed_open.data.intent, "aggregate")
+        self.assertTrue(fixed_open.data.semantic.certified)
+        self.assertEqual(fixed_open.data.semantic.tables, ["dws_panel"])
+        self.assertIn("20,761,632", fixed_open.data.answer)
+
+    def test_concept_replies_are_grounded_and_cannot_deny_registered_metrics(self) -> None:
+        ports = SupervisorFakePorts()
+        orc = AgentOrchestrator(
+            ports=ports,
+            llm_client=LLMClient(enabled=True, api_key="sk-test-deepseek", model="deepseek-chat"),
+            settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test-deepseek", llm_model="deepseek-chat"),
+        )
+        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+        bad_reply = AsyncMock(
+            return_value={
+                "route": "concept",
+                "inherit_context": False,
+                "reason": "概念口径",
+                "direct_reply": "平台没有车流量这一指标，无法回答。",
+                "follow_ups": [],
+            }
+        )
+        with (
+            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=bad_reply),
+        ):
+            # Known topic: certified KB wins even if the supervisor LLM hallucinates.
+            before = ports.total_db_calls
+            r_veh = asyncio.run(
+                orc.handle_turn(ChatTurnRequest(session_id="veh-concept", message="车流量怎么算？"))
+            )
+        self.assertEqual(ports.total_db_calls, before)
+        self.assertEqual(r_veh.data.intent, "concept")
+        self.assertIn("SUM(veh_count)", r_veh.data.answer)
+        self.assertNotIn("没有车流量", r_veh.data.answer)
+        self.assertIn("认证口径直答", {s.stage: s for s in r_veh.data.steps}["present"].tags)
+
+        # Generic concept topic: an ungrounded reply denying a registered metric is rejected.
+        with (
+            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
+            patch("app.agents.graph.nodes.understand.generate_json", new=bad_reply),
+        ):
+            before = ports.total_db_calls
+            r_generic = asyncio.run(
+                orc.handle_turn(ChatTurnRequest(session_id="veh-concept-generic", message="平台指标怎么定义？"))
+            )
+        self.assertEqual(ports.total_db_calls, before)
+        self.assertEqual(r_generic.data.intent, "concept")
+        self.assertIn("车流量（veh_count）", r_generic.data.answer)
+        self.assertNotIn("没有车流量", r_generic.data.answer)
+        self.assertIn("认证口径直答", {s.stage: s for s in r_generic.data.steps}["present"].tags)
 
     def test_conditional_context_inheritance_and_anti_pollution(self) -> None:
         ports = SupervisorFakePorts()

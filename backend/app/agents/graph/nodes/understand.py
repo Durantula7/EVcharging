@@ -27,6 +27,7 @@ from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, e
 from app.agents.llm import LLMClient, generate_json
 from app.agents.playbooks import match_playbook
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
+from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.semantic.parser import parse_rule_based
 from app.agents.semantic.synonyms import COMPARE_CUES
 
@@ -285,6 +286,20 @@ _CONCEPT_TOPIC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("gap_score", ("缺口得分", "供需缺口", "gap_score", "闲置得分", "idle_score")),
     ("missing_rate", ("缺测率", "缺失率", "missing_rate", "缺测口径")),
     ("forecast_metrics", ("wape", "mae", "rmse", "误差指标", "评估指标")),
+    (
+        "veh_count",
+        (
+            "车流量",
+            "车流",
+            "车辆数",
+            "充电车辆数",
+            "充电车数",
+            "veh_count",
+            "charging_veh_count",
+            "avg_veh_count",
+            "avg_charging_veh_count",
+        ),
+    ),
     ("energy_load", ("充电量", "日均负荷", "日均充电负荷", "峰值负荷", "充电负荷", "额定容量")),
 )
 
@@ -307,7 +322,7 @@ _SUPERVISOR_SYSTEM_PROMPT = (
     "2. concept：指标口径/公式/规则/数据表/96时段换算等概念解释（如「负载率怎么算」「96时段是什么」「高负载阈值」「有哪些数据表」）。0 查库直出，inherit_context 必须为 false。\n"
     "3. clarify：用户问题存在必须澄清的歧义（如仅问某区“负荷是多少”未说明日均/分时/曲线，或同名街道未指区，或对比仅给出1个区）。\n"
     "4. playbook：命中4套专题剧本（负荷异常与故障窗口诊断、缺测与数据质量诊断、供需缺口与扩容选址、实时偏差与未来四窗风险预判）。\n"
-    "5. semantic：受控认证语义查询（区/街道/网格/全市充电量、负荷、负载率、桩数、排名、对比、分时曲线）、HBase点查、实时监控或未来预测查询。\n"
+    "5. semantic：受控认证语义查询（区/街道/网格/全市充电量、负荷、负载率、车流量、充电车辆数、桩数、排名、对比、分时曲线）、HBase点查、实时监控或未来预测查询。\n"
     "6. open_sql：受控语义未覆盖的合法开放数据分析（如按建成年份、运营商、充电站V2G、设备条数、单桩功率、网格密度、光伏/站负荷等自由维度聚合）。\n\n"
     "上下文继承规则（inherit_context）：\n"
     "- 仅当当前问题是明确追问/指代上轮对象时才为 true（如「18点呢？」「那张江镇呢？」「改看9月6日」「换个区看」「这里最新完整窗口…」）。\n"
@@ -315,8 +330,9 @@ _SUPERVISOR_SYSTEM_PROMPT = (
     "平台权威事实（用于 chitchat / concept 直答，严禁编造）：\n"
     "- 数据覆盖日期：2026-09-01 至 2026-09-07；18 张授权只读表（dim_grid/dim_pile_info/dim_station_info/dim_grid_pile_profile/dws_panel/ads_kpi/ads_district_supply/ads_street_daily/ads_grid_heatmap/ads_pile_structure/ads_grid_gap/ads_quality/rt_grid_15min/rt_alert/rt_rule_config/ads_forecast/ads_forecast_series/ads_forecast_metrics）。\n"
     "- 96 时段规则：每日每 15 分钟 1 个 slot（1..96），公式 slot = 1 + floor((hour*60 + minute)/15)；00:00=1，17:00=69，17:45=72，18:00=73，23:45=96；故障窗口 2026-09-07 17:00-20:00（slot 69-80）。\n"
-    "- 核心口径：负载率 = SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)；充电量 = SUM(charge_load_kw) * 0.25 (kWh)；日均充电负荷 = energy_kwh / 24.0 (kW)；供需缺口得分 = 0.45*D + 0.25*(100-S) + 0.30*P；闲置得分 = 100 - P；缺测率 = SUM(numerator)/NULLIF(SUM(denominator), 0)。\n"
-    "- 风险阈值：预测过载阈值 load_ratio >= 90% (0.90)，排队预警阈值 charging_veh / pile_count >= 80% (0.80)，实时断流阈值 8 秒。\n\n"
+    "- 核心口径：负载率 = SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)；充电量 = SUM(charge_load_kw) * 0.25 (kWh)；日均充电负荷 = energy_kwh / 24.0 (kW)；车流量（veh_count）= SUM(veh_count)（15 分钟窗口到达车辆合计，来源 dws_panel / rt_grid_15min）；充电车辆数（charging_veh_count）= SUM(charging_veh_count)；日均车辆数（avg_veh_count）与日均充电车辆数（avg_charging_veh_count）来源 ads_grid_heatmap；供需缺口得分 = 0.45*D + 0.25*(100-S) + 0.30*P；闲置得分 = 100 - P；缺测率 = SUM(numerator)/NULLIF(SUM(denominator), 0)。\n"
+    f"- 已注册指标清单（key/中文名/单位）：{'；'.join(f'{m.key}/{m.label}/{m.unit}' for m in METRIC_REGISTRY.values())}。\n"
+    "- 风险阈值：预测过载阈值 load_ratio >= 90% (0.90)，排队预警阈值 charging_veh_count / pile_count >= 80% (0.80)，实时断流阈值 8 秒。\n\n"
     "返回 JSON 格式（direct_reply 必须为纯中文自然段，严禁使用 **粗体**、`反引号` 或 # 标题等 Markdown 符号）：\n"
     '{"route": "chitchat|concept|clarify|playbook|semantic|open_sql", "inherit_context": false, "reason": "简短中文理由", '
     '"direct_reply": "仅当 route 为 chitchat 或 concept 时填写自然中文纯文本回答，否则为空字符串", '
@@ -1057,6 +1073,19 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
         )
         if llm_decision is not None:
             decision = llm_decision
+            # A concept route is only valid when deterministic concept cues match.
+            # Never let the supervisor LLM turn a data query (e.g. "全市车流量是多少")
+            # into an ungrounded 0-DB concept answer.
+            if decision.route == "concept" and decision.concept_topic is None:
+                decision = rule_decision
+            # A high-confidence controlled semantic template must not be downgraded to
+            # free-form LLM SQL; open_sql is only for questions the semantic layer cannot cover.
+            if (
+                rule_decision.route == "semantic"
+                and rule_decision.reason == "命中受控语义模板"
+                and decision.route in ("open_sql", "concept")
+            ):
+                decision = rule_decision
             # Reconcile hard safety / anti-pollution / playbook invariants
             if rule_decision.route == "playbook" and decision.route == "semantic":
                 decision.route = "playbook"
@@ -1064,8 +1093,6 @@ async def understand_node(state: TurnState, config: RunnableConfig) -> dict[str,
                 decision.inherit_context = False
             if decision.route in ("chitchat", "concept"):
                 decision.inherit_context = False
-            if decision.route == "concept" and not decision.concept_topic:
-                decision.concept_topic = _match_concept_topic(message, cur_dict) or "general_metrics"
             # Guard against falsely inheriting when neither lineage nor explicit context has scope
             if decision.inherit_context and not inherited and not (
                 ctx_norm.get("district") or ctx_norm.get("street") or ctx_norm.get("grid_id")
