@@ -8,27 +8,19 @@
       2. 创建 Python .venv 并安装后端依赖（已有 .venv 保留，仅缺依赖时安装）
       3. 创建并检查 .env（已有 .env 原样保留，不修改；仅新建 .env 时自动处理端口冲突）
       4. 安装前端依赖并生成前端演示缓存（已有 node_modules / tmp/demo 保留）
-      5. 下载 Flink Kafka Connector JAR（默认实时链路需要；-NoRealtime 时跳过）
+      5. 下载 Flink Kafka Connector JAR（默认 start.bat 实时链路需要）
       6. 启动 Docker MySQL，执行 bootstrap_db.py（CREATE IF NOT EXISTS，非破坏性）
       7. 校验 MySQL 中 2026-09-01 ~ 2026-09-07 全部 7 天 dws_panel + ADS 完整性；
          只补齐缺失/不完整的日期，完整日期已有数据不覆写；除非显式传入 -Force
-      8. 导入/校验预测快照（已有批次不覆盖），完成后自动调用 start.ps1 启动系统
+      8. 导入/校验预测快照（已有批次不覆盖），完成后提示手动运行 start.bat（本脚本不启动服务）
 
 .EXAMPLE
     .\setup.bat
-    默认：初始化/校验全部 7 天数据、下载 Flink JAR、初始化 MySQL，然后自动启动完整实时链路。
+    默认：初始化/校验全部 7 天数据、下载 Flink JAR、初始化 MySQL；完成后不启动应用，另行运行 start.bat。
 
 .EXAMPLE
     .\setup.bat -RawDataDir "D:\course\01-数据"
     首次运行且尚未挂载 01-数据 时，自动创建 junction 挂载到仓库根目录。
-
-.EXAMPLE
-    .\setup.bat -NoRealtime -Page forecast
-    不启动实时链路、不下载 Flink JAR，只初始化 MySQL/离线数据并打开预测页。
-
-.EXAMPLE
-    .\setup.bat -NoStart
-    只完成初始化与校验，不自动启动；随后双击 start.bat 即可。
 
 .EXAMPLE
     .\setup.bat -Force
@@ -41,13 +33,9 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$NoStart,
-    [switch]$NoRealtime,
     [switch]$Force,
     [switch]$DryRun,
     [string]$RawDataDir = "",
-    [ValidateSet("chat", "history", "realtime", "forecast")]
-    [string]$Page = "realtime",
     [string]$PythonExe = "python"
 )
 
@@ -506,33 +494,18 @@ function Ensure-MySQLAndData {
         Pop-Location
     }
 }
-function Invoke-StartApp {
-    $startScript = Join-Path $RepoRoot "start.ps1"
-    $startArgs = @()
-    if ($Page) {
-        $startArgs += "-Page"
-        $startArgs += $Page
-    }
-    if ($NoRealtime) {
-        $startArgs += "-NoRealtime"
-    }
-    Write-Step "启动 EVcharging（start.ps1）"
-    & $startScript @startArgs
-    exit $LASTEXITCODE
-}
-
 if ($DryRun) {
-    Write-Host "[DryRun] 首次初始化脚本将执行：" -ForegroundColor Cyan
+    Write-Host "[DryRun] 首次初始化脚本将执行（只准备环境与数据，不启动系统）：" -ForegroundColor Cyan
     Write-Host "  1) 检查/挂载 01-数据（4 DIM + 7 天 ODS 完整，可传 -RawDataDir）"
     Write-Host "  2) 创建/检查 .venv 与后端依赖（保留已有 .venv）"
     Write-Host "  3) 缺失时才创建 .env；已有 .env 原样保留（仅在新建 .env 时自动处理端口冲突）"
-    Write-Host "  4) npm ci + 生成 frontend\tmp\demo 演示缓存（保留已有 node_modules/tmp）"
-    Write-Host "  5) 下载 Flink Kafka Connector JAR（-NoRealtime 时跳过；已有则保留）"
+    Write-Host "  4) npm ci + 生成 frontend\tmp\demo 演示缓存（保留完整已有缓存）"
+    Write-Host "  5) 下载 Flink Kafka Connector JAR（默认 start.bat 实时链路需要；已有则保留）"
     Write-Host "  6) docker compose up -d mysql + bootstrap_db.py（非破坏性）"
-    Write-Host "  7) 校验全部 7 天（2026-09-01 ~ 2026-09-07）dws_panel/ADS 完整性；只补齐缺失日期，不覆写完整日期；-Force 才全量重灌"
+    Write-Host "  7) 校验全部 7 天（2026-09-01 ~ 2026-09-07）dws_panel + 7 ADS + 4 DIM 完整性；只补齐缺失日期，不覆写完整日期；-Force 才全量重灌"
     Write-Host "  8) 导入/校验预测快照（已有批次不覆盖）"
-    Write-Host "  9) 完成后调用 start.ps1（-NoStart 时跳过）"
-    Write-Host "  RepoRoot=$RepoRoot  NoRealtime=$NoRealtime  NoStart=$NoStart  Force=$Force"
+    Write-Host "  9) 完成后仅打印后续启动命令，不自动调用 start.ps1"
+    Write-Host "  RepoRoot=$RepoRoot  Force=$Force"
     exit 0
 }
 
@@ -550,21 +523,11 @@ Ensure-RawData
 Ensure-Venv
 $mysqlPort = Ensure-EnvFile
 Ensure-Frontend
-if (-not $NoRealtime) {
-    Ensure-FlinkJar
-} else {
-    Write-WarnMsg "已指定 -NoRealtime：跳过 Flink Connector JAR 下载（使用 start.ps1 -NoRealtime 不启动实时链路）"
-}
+Ensure-FlinkJar
 Ensure-MySQLAndData -MysqlPort $mysqlPort
 
 Write-Step "首次初始化与数据完整性校验完成"
-if ($NoStart) {
-    Write-Ok "现在可以双击 start.bat 或运行 .\start.ps1 启动系统"
-    if ($NoRealtime) {
-        Write-Host "  仅 MySQL + 前后端：.\start.ps1 -NoRealtime -Page $Page" -ForegroundColor DarkGray
-    } else {
-        Write-Host "  默认完整实时链路：.\start.ps1 -Page $Page" -ForegroundColor DarkGray
-    }
-    exit 0
-}
-Invoke-StartApp
+Write-Ok "setup 不会自动启动应用；请接下来手动启动："
+Write-Host "  默认完整实时链路：.\start.bat" -ForegroundColor Green
+Write-Host "  仅 MySQL + 前后端：.\start.bat -NoRealtime" -ForegroundColor DarkGray
+Write-Host "  指定页面：.\start.bat -NoRealtime -Page history（页面可选 chat/history/realtime/forecast）" -ForegroundColor DarkGray

@@ -5,8 +5,8 @@
 **只 clone 仓库还不能直接双击 `start.bat`**：原始数据 `01-数据`、`.env`、`.venv`、`frontend/node_modules`、Flink Connector JAR 等大文件/环境文件被 `.gitignore` 隔离。新环境只需执行一次：
 
 1. 准备 Docker Desktop 和课程原始数据目录（含 `dim/`、`ods/`）；
-2. 双击根目录 **`setup.bat`**（或 PowerShell 运行 `.\setup.bat`），首次初始化脚本会自动完成环境、依赖、`.env`、Flink JAR、Docker MySQL 启动、MySQL 建表，并校验/补齐 **全部 7 天（2026-09-01 ~ 2026-09-07）** 的 CSV 处理后数据与预测快照，随后自动调用 `start.ps1` 启动默认完整链路；
-3. 以后日常启动只需双击 **`start.bat`**。
+2. 双击根目录 **`setup.bat`**（或 PowerShell 运行 `.\setup.bat`），首次初始化脚本会自动完成环境、依赖、`.env`、Flink JAR、启动 Docker MySQL 做初始化、MySQL 建表，并校验/补齐 **全部 7 天（2026-09-01 ~ 2026-09-07）** 的 CSV 处理后数据与预测快照；**`setup.bat` 只负责初始化与校验，只启动 Docker MySQL，不会启动后端/前端/实时链路**；
+3. 初始化完成后，双击 **`start.bat`** 启动默认完整链路（或 `start.bat -NoRealtime` 轻量启动）；以后日常启动都只需 `start.bat`。
 
 > 保护策略：已存在的 `.env`、`.venv`、`frontend/node_modules`、Flink JAR、完整日期的 MySQL 数据和已有预测批次都会被原样保留，不会覆盖；`frontend/tmp/demo` 仅在 7 天缓存完整时保留，不完整会重新生成（它是可再生的 Mock 缓存）。只有缺失/不完整的日期才会 ETL 补齐，不会只灌演示日数据。
 
@@ -19,8 +19,6 @@
 > 注意：`一键加载预测.bat` 实际调用 `start.bat -Page forecast`，而 `start.ps1` 默认会启动完整实时链路（依赖 Flink Connector JAR，首次 `setup.bat` 已自动下载）。如果只想启动 MySQL + 前后端并打开预测页，请使用：
 
 ```powershell
-.\setup.bat -NoRealtime -Page forecast
-# 或已完成首次初始化后：
 .\start.ps1 -NoRealtime -Page forecast
 ```
 
@@ -45,7 +43,7 @@ d:\EVcharging/
 ├── 开发与协作指南.md                       # v1.2 最终指南（唯一 API 契约 §10 + 内部接口 §7 + 口径 §11）
 ├── README.md                              # 仓库总览与快速自检/启动说明
 ├── start.ps1 / start.bat                  # Windows 日常一键启停脚本（默认 MySQL + Kafka/Flink 实时栈 + 后端 + 前端；HBase/Hive 可选）
-├── setup.ps1 / setup.bat                  # Windows 首次初始化一键脚本（环境/依赖/.env/JAR/MySQL/ETL/预测 + 自动启动）
+├── setup.ps1 / setup.bat                  # Windows 首次初始化一键脚本（环境/依赖/.env/JAR/MySQL/ETL/预测；不自动启动应用）
 ├── docker-compose.yml                     # [B] mysql + broker(Kafka 双 listener) + jobmanager/taskmanager(挂 infra/flink) + hbase 2.6.6 + Hadoop 3.4.1(HDFS/YARN) + Hive 4.1/Tez + spark profile
 ├── .env.example / .gitignore / pytest.ini
 ├── docs/
@@ -179,35 +177,28 @@ docker compose --profile all config -q
 .\setup.bat
 ```
 
-脚本会自动完成以下步骤并随后调用 `start.ps1` 启动系统：
+脚本会自动完成以下步骤，**只做初始化与完整性校验，不会启动应用**：
 
 1. 检查/挂载 `01-数据`（要求 4 个 DIM + 20260901~20260907 每天 power/pile/vehicle ODS 完整，兼容 vehicle 双层目录；`cmd /c mklink /J` 只在缺失时创建）；
 2. 创建 `.venv` 并安装 `backend/requirements.txt`（已有且依赖完整则跳过，保留现有环境）；
 3. 缺失时从 `.env.example` 创建 `.env`；**已有 `.env` 原样保留、不修改**。只有脚本新建 `.env` 时若端口被占用才自动改用空闲端口并写入；已有 `.env` 端口冲突时报错提示手动修改；
 4. 执行 `npm ci` 并生成 `frontend/tmp/demo` 演示缓存（`node_modules` 完整、7 天 `day.data` + `preview.data` 都齐全时跳过，否则补齐）；
-5. 下载 `infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar`（默认完整实时链路需要；已有合法 JAR 保留；`-NoRealtime` 时跳过）；
+5. 下载 `infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar`（默认 `start.bat` 完整实时链路需要；已有合法 JAR 保留）；
 6. 启动 Docker MySQL（等待 healthy）→ `infra/etl/bootstrap_db.py`（`CREATE TABLE IF NOT EXISTS` 非破坏性建表/种子/只读账号，不删除已有表数据）；
 7. 查询 MySQL 校验 **全部 7 天（2026-09-01 ~ 2026-09-07）** 的 `dws_panel` + 7 张 ADS + 4 张 DIM 是否完整：
    - 已完整：跳过 ETL，不覆写已有数据；
    - 有缺失/不完整日期：只对缺失日期执行 `build_all_tables.py --dates <缺失日期 YYYYMMDD 列表>`，完整日期保留不动；
    - 随后再次校验全部 7 天完整性，不完整则报错退出；
 8. 导入/校验预测快照（`import_bundle.py` 已有批次默认跳过不覆盖；校验 `ads_forecast` 至少 480,000 行）；
-9. 自动调用 `start.ps1` 启动默认完整链路（MySQL + Kafka/Flink 实时栈 + 后端 :8000 + 前端 :5173）。
+9. 完成后仅输出后续启动命令，**不自动调用 `start.ps1`**；请手动双击 `start.bat` / 运行 `start.bat` 启动默认完整链路。
+
+> `start.bat` 默认启动：MySQL + Kafka/Flink 实时栈 + 后端 :8000 + 前端 :5173；如果只想启动 MySQL + 前后端用 `start.bat -NoRealtime`。
 
 常用选项：
 
 ```powershell
 # 原始数据不在默认位置时自动挂载
 .\setup.bat -RawDataDir "D:\path\to\01-数据"
-
-# 不启动 Kafka/Flink 实时链路（也不下载 Flink JAR），只准备 MySQL + 前后端
-.\setup.bat -NoRealtime
-
-# 只初始化/校验不自动启动；初始化后自行运行 start.bat
-.\setup.bat -NoStart
-
-# 初始化后打开指定页面（chat / history / realtime / forecast）
-.\setup.bat -Page history
 
 # 强制重新灌入全部 7 天离线数据（删除并重写 7 天的 dws/ADS 分区；不修改 .env，已有预测批次仍不覆盖）
 .\setup.bat -Force
@@ -287,7 +278,7 @@ cd backend; ..\.venv\Scripts\python.exe -m app.agents.hive.probe --json ..\tmp\p
 #### 常见启动提示
 - **切换真实后端模式**：前端开发模式下顶栏默认可能处于「本地演示（Mock）」，点击顶栏开关切到「后端」即可直连 `127.0.0.1:8000` 与 Docker MySQL 查真数据。
 - **端口冲突（3306）**：若本机已安装 Windows `MySQL80`，在 `.env` 同时配置 `MYSQL_HOST_PORT=3307` 与 `MYSQL_PORT=3307`；如容器已按旧端口创建，运行 `docker compose up -d --force-recreate mysql` 重建即可（`start.ps1` 会自动检测并处理）。
-- **缺少 Flink Connector JAR（默认 `start.bat` 实时失败）**：确认 `infra\flink\lib\flink-sql-connector-kafka-3.3.0-1.20.jar` 存在；直接重新运行 `.\setup.bat`（缺少时自动下载，已完成初始化则加 `-Force` 或按 §2.4 手动下载）；或先用 `.\start.bat -NoRealtime` 只启动 MySQL/前后端。
+- **缺少 Flink Connector JAR（默认 `start.bat` 实时失败）**：确认 `infra\flink\lib\flink-sql-connector-kafka-3.3.0-1.20.jar` 存在；重新运行 `.\setup.bat`（会检查并下载缺失 JAR）；或先用 `.\start.bat -NoRealtime` 只启动 MySQL/前后端。
 - **预测结果导入失败 / 历史页无数据**：说明尚未完成首次初始化（`bootstrap_db.py` / `build_all_tables.py` 未执行，或 `.env` 指向的 MySQL 端口/密码不对）。运行 `.\setup.bat` 重新初始化（若数据卷被清空/数据不完整会自动补齐，必要时加 `-Force`）。
 - **密码报错（1045）**：Docker Compose 与 Pydantic 均优先读取 Windows 系统环境变量而非 `.env`。若系统存在同名 `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD`，请在当前终端执行 `Remove-Item Env:MYSQL_PASSWORD, Env:MYSQL_ROOT_PASSWORD -ErrorAction SilentlyContinue` 后再启动（`start.ps1` 已内置清理 `MYSQL_PASSWORD`）。若 MySQL 数据卷曾用旧系统环境变量里的密码初始化，`cpw_rw` 的实际密码可能与 `.env` 不一致：把 `.env` 的 `MYSQL_PASSWORD` 改成库里的实际密码，或用 root 对齐：`docker compose exec mysql mysql -uroot -pchange_me_dev -e "ALTER USER 'cpw_rw'@'%' IDENTIFIED BY '<与 .env 一致的新密码>'; FLUSH PRIVILEGES;"`。
 - **彻底重置全部 Docker 数据卷（慎用）**：`docker compose down -v` 会删除本项目所有 Compose 数据卷（MySQL、HBase、Hadoop/Hive 数据都可能丢失），不是只清 MySQL；只有确认不需保留任何数据时才使用，之后重新运行 `.\setup.bat -Force`（会补齐全部 7 天离线数据并校验；可选数据源再按 §2.6 初始化）。
