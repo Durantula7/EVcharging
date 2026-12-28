@@ -3,26 +3,24 @@
     EVcharging 首次启动一键初始化脚本（Windows PowerShell 5.1+）。
 
 .DESCRIPTION
-    自动完成新 clone 环境所需的一次性准备：
+    自动完成新 clone 环境所需的一次性准备，并始终确保 MySQL 中具备全部 7 天离线数据：
       1. 挂载/检查原始数据 01-数据
-      2. 创建 Python .venv 并安装后端依赖
-      3. 创建并检查 .env（自动处理 3306 端口冲突）
-      4. 安装前端依赖并生成前端演示缓存
-      5. 下载 Flink Kafka Connector JAR（默认实时链路需要）
-      6. 启动 Docker MySQL、执行 bootstrap_db / build_all_tables / forecast import
-      7. 完成后自动调用 start.ps1 启动完整默认链路（可用 -NoStart 关闭）
+      2. 创建 Python .venv 并安装后端依赖（已有 .venv 保留，仅缺依赖时安装）
+      3. 创建并检查 .env（已有 .env 原样保留，不修改；仅新建 .env 时自动处理端口冲突）
+      4. 安装前端依赖并生成前端演示缓存（已有 node_modules / tmp/demo 保留）
+      5. 下载 Flink Kafka Connector JAR（默认实时链路需要；-NoRealtime 时跳过）
+      6. 启动 Docker MySQL，执行 bootstrap_db.py（CREATE IF NOT EXISTS，非破坏性）
+      7. 校验 MySQL 中 2026-09-01 ~ 2026-09-07 全部 7 天 dws_panel + ADS 完整性；
+         只补齐缺失/不完整的日期，完整日期已有数据不覆写；除非显式传入 -Force
+      8. 导入/校验预测快照（已有批次不覆盖），完成后自动调用 start.ps1 启动系统
 
 .EXAMPLE
     .\setup.bat
-    默认：初始化 7 天数据、下载 Flink JAR、初始化 MySQL，然后自动启动完整实时链路。
+    默认：初始化/校验全部 7 天数据、下载 Flink JAR、初始化 MySQL，然后自动启动完整实时链路。
 
 .EXAMPLE
     .\setup.bat -RawDataDir "D:\course\01-数据"
     首次运行且尚未挂载 01-数据 时，自动创建 junction 挂载到仓库根目录。
-
-.EXAMPLE
-    .\setup.bat -Dates 20260907
-    只灌演示日 2026-09-07（约 1 分钟），默认 all 为 7 天全量（约 5-6 分钟）。
 
 .EXAMPLE
     .\setup.bat -NoRealtime -Page forecast
@@ -30,15 +28,16 @@
 
 .EXAMPLE
     .\setup.bat -NoStart
-    只完成初始化，不自动启动；随后双击 start.bat 即可。
+    只完成初始化与校验，不自动启动；随后双击 start.bat 即可。
 
 .EXAMPLE
     .\setup.bat -Force
-    忽略已完成标记，重新执行建表/灌数/导入预测。
+    强制重新灌入全部 7 天离线数据（会删除并重写这些日期的 dws/ADS 分区；不修改 .env）。
 
 .NOTES
-    HBase / Hive 属于可选数据源，不在本脚本中初始化；默认 .env 为关闭状态，
-    需要时按 README §2.6 准备。
+    - HBase / Hive 属于可选数据源，不在本脚本中初始化；默认 .env 为关闭状态，
+      需要时按 README §2.6 准备。
+    - 默认不会修改已存在的 .env，也不会在数据完整时重跑 ETL 覆写已有日期数据。
 #>
 [CmdletBinding()]
 param(
@@ -46,7 +45,6 @@ param(
     [switch]$NoRealtime,
     [switch]$Force,
     [switch]$DryRun,
-    [string]$Dates = "all",
     [string]$RawDataDir = "",
     [ValidateSet("chat", "history", "realtime", "forecast")]
     [string]$Page = "realtime",
@@ -58,7 +56,6 @@ $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $EnvFile = Join-Path $RepoRoot ".env"
 $EnvExample = Join-Path $RepoRoot ".env.example"
 $TmpDir = Join-Path $RepoRoot "tmp"
-$Marker = Join-Path $TmpDir "setup-complete.flag"
 $VenvDir = Join-Path $RepoRoot ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $FrontendDir = Join-Path $RepoRoot "frontend"
@@ -68,6 +65,21 @@ $JarPath = Join-Path $JarDir "flink-sql-connector-kafka-3.3.0-1.20.jar"
 $JarUrl = "https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.3.0-1.20/flink-sql-connector-kafka-3.3.0-1.20.jar"
 $DemoDate = "2026-09-07"
 $DemoDir = Join-Path $FrontendDir "tmp\demo\$DemoDate"
+$ExpectedDates = @(
+    "2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04",
+    "2026-09-05", "2026-09-06", "2026-09-07"
+)
+# 每个日期必须达到的最少行数；缺任意一项即视为该日期未完整灌入。
+$CoverageRules = [ordered]@{
+    "dws_panel" = 480000
+    "ads_kpi" = 1
+    "ads_district_supply" = 16
+    "ads_street_daily" = 226
+    "ads_grid_heatmap" = 28110
+    "ads_grid_gap" = 28110
+    "ads_pile_structure" = 4
+    "ads_quality" = 16
+}
 
 function Write-Step([string]$Message) {
     Write-Host ""
@@ -90,6 +102,21 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) {
         throw "$Label 失败（退出码 $LASTEXITCODE）"
     }
+}
+function Invoke-Capture {
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $Exe @Arguments 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return [pscustomobject]@{ Output = $out; ExitCode = $code }
 }
 function Test-PortListening([int]$Port) {
     $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
@@ -119,6 +146,7 @@ function Get-DotEnvValue {
 }
 function Set-DotEnvValue {
     param([string]$Path, [string]$Key, [string]$Value)
+    # 只在脚本刚新建的 .env 上调用（端口冲突自动改端口）；已存在的 .env 绝不重写。
     $lines = @()
     if (Test-Path -LiteralPath $Path) {
         $lines = [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)
@@ -209,15 +237,17 @@ function Ensure-Venv {
         $requirements = Join-Path $RepoRoot "backend\requirements.txt"
         Invoke-Checked -Exe $VenvPython -Arguments @("-m", "pip", "install", "-r", $requirements) -Label "安装后端依赖"
     } else {
-        Write-Ok "Python 依赖已就绪"
+        Write-Ok "Python 依赖已就绪（保留已有 .venv）"
     }
 }
 function Ensure-EnvFile {
+    $created = $false
     if (-not (Test-Path -LiteralPath $EnvFile)) {
         Copy-Item -LiteralPath $EnvExample -Destination $EnvFile
+        $created = $true
         Write-Ok "已从 .env.example 创建 .env（本地开发可直接使用默认值；正式使用前请修改数据库密码与模型配置）"
     } else {
-        Write-Ok ".env 已存在，保留现有配置"
+        Write-Ok ".env 已存在，原样保留（脚本不会修改已有 .env）"
     }
     $hostPortText = Get-DotEnvValue -Path $EnvFile -Key "MYSQL_HOST_PORT" -Default "3306"
     $clientPortText = Get-DotEnvValue -Path $EnvFile -Key "MYSQL_PORT" -Default "3306"
@@ -227,12 +257,20 @@ function Ensure-EnvFile {
         throw ".env 中 MYSQL_HOST_PORT / MYSQL_PORT 不是合法端口号"
     }
     if ($hostPort -ne $clientPort) {
-        throw ".env 中 MYSQL_HOST_PORT ($hostPort) 与 MYSQL_PORT ($clientPort) 不一致；请改为相同端口后重试。"
+        if ($created) {
+            Set-DotEnvValue -Path $EnvFile -Key "MYSQL_PORT" -Value "$hostPort"
+            $clientPort = $hostPort
+        } else {
+            throw ".env 中 MYSQL_HOST_PORT ($hostPort) 与 MYSQL_PORT ($clientPort) 不一致；脚本不会修改已有 .env，请手动改为相同端口后重试。"
+        }
     }
     if ((Test-PortListening $hostPort) -and -not (Test-ContainerRunning "evcharging-mysql")) {
+        if (-not $created) {
+            throw "检测到 .env 配置的 MySQL 端口 $hostPort 已被占用，但脚本不会修改已有 .env。请释放该端口，或手动修改 .env 的 MYSQL_HOST_PORT/MYSQL_PORT 后重试。"
+        }
         $newPort = $hostPort + 1
         while (Test-PortListening $newPort) { $newPort++ }
-        Write-WarnMsg "检测到端口 $hostPort 被占用，已自动将 .env 的 MYSQL_HOST_PORT / MYSQL_PORT 改为 $newPort"
+        Write-WarnMsg "检测到端口 $hostPort 被占用，已自动将新建 .env 的 MYSQL_HOST_PORT / MYSQL_PORT 改为 $newPort"
         Set-DotEnvValue -Path $EnvFile -Key "MYSQL_HOST_PORT" -Value "$newPort"
         Set-DotEnvValue -Path $EnvFile -Key "MYSQL_PORT" -Value "$newPort"
         $hostPort = $newPort
@@ -260,7 +298,7 @@ function Ensure-Frontend {
             Pop-Location
         }
     } else {
-        Write-Ok "前端依赖已就绪（frontend\node_modules）"
+        Write-Ok "前端依赖已就绪（保留已有 frontend\node_modules）"
     }
     if (-not (Test-Path -LiteralPath $DemoDir)) {
         Push-Location $FrontendDir
@@ -271,7 +309,7 @@ function Ensure-Frontend {
             Pop-Location
         }
     } else {
-        Write-Ok "前端演示缓存已就绪（frontend\tmp\demo）"
+        Write-Ok "前端演示缓存已就绪（保留已有 frontend\tmp\demo）"
     }
 }
 function Ensure-FlinkJar {
@@ -289,6 +327,68 @@ function Ensure-FlinkJar {
     if (-not (Test-Path -LiteralPath $JarPath) -or (Get-Item -LiteralPath $JarPath).Length -le 0) {
         throw "Flink Kafka Connector JAR 下载失败或文件为空：$JarPath"
     }
+}
+function Get-DataCoverage {
+    $probe = @'
+import json, sys
+sys.path.insert(0, 'backend')
+from app.data_sources.mysql_repo import MySQLRepository
+TABLES = [
+    'dws_panel', 'ads_kpi', 'ads_district_supply', 'ads_street_daily',
+    'ads_grid_heatmap', 'ads_grid_gap', 'ads_pile_structure', 'ads_quality',
+]
+out = {}
+repo = MySQLRepository()
+try:
+    for table in TABLES:
+        rows = repo.fetch_all(f'SELECT date, COUNT(*) AS n FROM {table} GROUP BY date')
+        out[table] = {str(r['date'])[:10]: int(r['n']) for r in rows}
+    out['dim_grid'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM dim_grid') or {}).get('n') or 0)
+    out['dim_pile_info'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM dim_pile_info') or {}).get('n') or 0)
+    out['ads_forecast'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM ads_forecast WHERE data_date = %s', ('2026-09-07',)) or {}).get('n') or 0)
+finally:
+    repo.close()
+print(json.dumps(out, ensure_ascii=False))
+'@
+    $capture = Invoke-Capture -Exe $VenvPython -Arguments @("-B", "-c", $probe)
+    if ($capture.ExitCode -ne 0) {
+        throw "读取 MySQL 数据完整性失败：$($capture.Output.Trim())"
+    }
+    try {
+        return ($capture.Output | ConvertFrom-Json)
+    } catch {
+        throw "解析 MySQL 数据完整性结果失败：$($capture.Output.Trim())"
+    }
+}
+function Get-MissingDates {
+    param($Coverage)
+    $missing = New-Object System.Collections.Generic.List[string]
+    $dimGrid = 0
+    $dimPile = 0
+    $gridProp = $Coverage.PSObject.Properties["dim_grid"]
+    if ($null -ne $gridProp) { $dimGrid = [int64]$gridProp.Value }
+    $pileProp = $Coverage.PSObject.Properties["dim_pile_info"]
+    if ($null -ne $pileProp) { $dimPile = [int64]$pileProp.Value }
+    if ($dimGrid -lt 28110 -or $dimPile -lt 56708) {
+        return @($ExpectedDates)
+    }
+    foreach ($date in $ExpectedDates) {
+        $incomplete = $false
+        foreach ($table in $CoverageRules.Keys) {
+            $count = 0
+            $tableProp = $Coverage.PSObject.Properties[$table]
+            if ($null -ne $tableProp -and $null -ne $tableProp.Value) {
+                $dateProp = $tableProp.Value.PSObject.Properties[$date]
+                if ($null -ne $dateProp) { $count = [int64]$dateProp.Value }
+            }
+            if ($count -lt [int64]$CoverageRules[$table]) {
+                $incomplete = $true
+                break
+            }
+        }
+        if ($incomplete) { $missing.Add($date) }
+    }
+    return @($missing)
 }
 function Ensure-MySQLAndData {
     param([int]$MysqlPort)
@@ -317,19 +417,48 @@ function Ensure-MySQLAndData {
         }
         Write-Ok "evcharging-mysql 已就绪（127.0.0.1:$MysqlPort）"
 
-        Write-Step "初始化 MySQL 库表（bootstrap_db.py）"
-        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\bootstrap_db.py") -Label "bootstrap_db.py（建库/建表/规则/只读账号）"
-        if ($Force -or -not (Test-Path -LiteralPath $Marker)) {
-            Write-Step "灌入离线数据并导入预测（dates=$Dates）"
-            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\build_all_tables.py", "--dates", $Dates) -Label "build_all_tables.py --dates $Dates（处理 CSV → dws_panel/ADS）"
-            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "scripts\forecast\import_bundle.py") -Label "导入预测快照 import_bundle.py"
-            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "scripts\forecast\import_bundle.py", "--verify-only") -Label "校验预测快照"
-            New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
-            Set-Content -LiteralPath $Marker -Value ("dates=$Dates") -Encoding ASCII
-            Write-Ok "首次数据初始化完成（标记文件：tmp\setup-complete.flag）"
+        Write-Step "确保 MySQL 库表/只读账号（bootstrap_db.py，非破坏性）"
+        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\bootstrap_db.py") -Label "bootstrap_db.py（建库/建表/规则种子/只读账号）"
+
+        $coverage = Get-DataCoverage
+        $missingDates = Get-MissingDates -Coverage $coverage
+        $forceRun = [bool]$Force
+        if ($forceRun) {
+            Write-Step "强制重灌全部 7 天离线数据（-Force，会覆盖这些日期的 dws/ADS 分区）"
+            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\build_all_tables.py", "--dates", "all") -Label "build_all_tables.py --dates all"
+        } elseif ($missingDates.Count -gt 0) {
+            # build_all_tables.py 的 --dates 接受 YYYYMMDD（或 all），这里转换后只补缺失日期
+            $missingBuildDates = @()
+            foreach ($d in $missingDates) { $missingBuildDates += $d.Replace("-", "") }
+            $missingCsv = $missingBuildDates -join ","
+            Write-Step "检测到缺失/不完整日期，仅补齐这些日期（完整日期已有数据不覆写）：$($missingDates -join ', ')"
+            Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\build_all_tables.py", "--dates", $missingCsv) -Label "build_all_tables.py --dates $missingCsv"
         } else {
-            Write-Ok "检测到已完成初始化标记 tmp\setup-complete.flag，跳过重复灌数（重灌请加 -Force）"
+            Write-Ok "MySQL 已包含全部 7 天完整离线数据（2026-09-01 ~ 2026-09-07），跳过 ETL，不覆写已有数据"
         }
+
+        if ($forceRun -or $missingDates.Count -gt 0) {
+            $coverage = Get-DataCoverage
+            $stillMissing = Get-MissingDates -Coverage $coverage
+            if ($stillMissing.Count -gt 0) {
+                throw "灌数后数据仍不完整，缺失/不完整日期：$($stillMissing -join ', ')"
+            }
+            Write-Ok "MySQL 全部 7 天离线数据完整性校验通过（dws_panel + 7 张 ADS + 4 张 DIM）"
+        }
+
+        Write-Step "导入/校验预测快照（已有批次不覆盖）"
+        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "scripts\forecast\import_bundle.py") -Label "导入预测快照 import_bundle.py"
+        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "scripts\forecast\import_bundle.py", "--verify-only") -Label "校验预测快照"
+        $after = Get-DataCoverage
+        $forecastCount = 0
+        $forecastProp = $after.PSObject.Properties["ads_forecast"]
+        if ($null -ne $forecastProp -and $null -ne $forecastProp.Value) {
+            $forecastCount = [int64]$forecastProp.Value
+        }
+        if ($forecastCount -lt 480000) {
+            throw "预测数据不完整（ads_forecast 仅 $forecastCount 行，期望 >= 480000）；如库中已有不完整旧批次，请手动运行 .\.venv\Scripts\python.exe scripts\forecast\import_bundle.py --replace"
+        }
+        Write-Ok "预测数据已就绪（ads_forecast $forecastCount 行）"
     } finally {
         Pop-Location
     }
@@ -352,38 +481,25 @@ function Invoke-StartApp {
 if ($DryRun) {
     Write-Host "[DryRun] 首次初始化脚本将执行：" -ForegroundColor Cyan
     Write-Host "  1) 检查/挂载 01-数据（可传 -RawDataDir）"
-    Write-Host "  2) 创建/检查 .venv 与后端依赖"
-    Write-Host "  3) 创建/检查 .env（端口冲突自动改用空闲端口）"
-    Write-Host "  4) npm ci + 生成 frontend\tmp\demo 演示缓存"
-    Write-Host "  5) 下载 Flink Kafka Connector JAR（-NoRealtime 时跳过）"
-    Write-Host "  6) docker compose up -d mysql + bootstrap_db.py + build_all_tables.py --dates $Dates + import_bundle.py"
-    Write-Host "  7) 写入 tmp\setup-complete.flag 并调用 start.ps1（-NoStart 时跳过）"
-    Write-Host "  RepoRoot=$RepoRoot  Dates=$Dates  NoRealtime=$NoRealtime  NoStart=$NoStart  Force=$Force"
+    Write-Host "  2) 创建/检查 .venv 与后端依赖（保留已有 .venv）"
+    Write-Host "  3) 缺失时才创建 .env；已有 .env 原样保留（仅在新建 .env 时自动处理端口冲突）"
+    Write-Host "  4) npm ci + 生成 frontend\tmp\demo 演示缓存（保留已有 node_modules/tmp）"
+    Write-Host "  5) 下载 Flink Kafka Connector JAR（-NoRealtime 时跳过；已有则保留）"
+    Write-Host "  6) docker compose up -d mysql + bootstrap_db.py（非破坏性）"
+    Write-Host "  7) 校验全部 7 天（2026-09-01 ~ 2026-09-07）dws_panel/ADS 完整性；只补齐缺失日期，不覆写完整日期；-Force 才全量重灌"
+    Write-Host "  8) 导入/校验预测快照（已有批次不覆盖）"
+    Write-Host "  9) 完成后调用 start.ps1（-NoStart 时跳过）"
+    Write-Host "  RepoRoot=$RepoRoot  NoRealtime=$NoRealtime  NoStart=$NoStart  Force=$Force"
     exit 0
 }
 
 Set-Location -LiteralPath $RepoRoot
 
-$alreadyPrepared = (
-    (Test-Path -LiteralPath $Marker) -and
-    (Test-Path -LiteralPath $VenvPython) -and
-    (Test-Path -LiteralPath (Join-Path $FrontendDir "node_modules")) -and
-    (Test-Path -LiteralPath $EnvFile)
-)
-if ($alreadyPrepared -and -not $Force) {
-    Write-Step "检测到已完成首次初始化"
-    Write-Ok "跳过环境/数据准备；如需重新初始化请加 -Force"
-    if ($NoStart) {
-        Write-Ok "未指定启动（-NoStart）；后续双击 start.bat 或运行 .\start.ps1"
-        exit 0
-    }
-    Invoke-StartApp
-}
-
 Write-Host "============================================================" -ForegroundColor DarkCyan
 Write-Host "  EVcharging 首次初始化（一键脚本）" -ForegroundColor White
 Write-Host "  仓库: $RepoRoot" -ForegroundColor Gray
-Write-Host "  数据范围: $Dates（all = 7 天全量；20260907 = 演示日）" -ForegroundColor Gray
+Write-Host "  数据范围: 全部 7 天（2026-09-01 ~ 2026-09-07）" -ForegroundColor Gray
+Write-Host "  安全策略: 已存在 .env 不修改；完整已有数据不覆写，只补缺失日期" -ForegroundColor Gray
 Write-Host "============================================================" -ForegroundColor DarkCyan
 
 Start-DockerIfNeeded
@@ -398,7 +514,7 @@ if (-not $NoRealtime) {
 }
 Ensure-MySQLAndData -MysqlPort $mysqlPort
 
-Write-Step "首次初始化全部完成"
+Write-Step "首次初始化与数据完整性校验完成"
 if ($NoStart) {
     Write-Ok "现在可以双击 start.bat 或运行 .\start.ps1 启动系统"
     if ($NoRealtime) {
