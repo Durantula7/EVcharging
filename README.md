@@ -8,7 +8,7 @@
 2. 双击根目录 **`setup.bat`**（或 PowerShell 运行 `.\setup.bat`），首次初始化脚本会自动完成环境、依赖、`.env`、Flink JAR、Docker MySQL 启动、MySQL 建表，并校验/补齐 **全部 7 天（2026-09-01 ~ 2026-09-07）** 的 CSV 处理后数据与预测快照，随后自动调用 `start.ps1` 启动默认完整链路；
 3. 以后日常启动只需双击 **`start.bat`**。
 
-> 保护策略：已存在的 `.env`、`.venv`、`frontend/node_modules`、`frontend/tmp/demo`、Flink JAR、完整日期的 MySQL 数据和已有预测批次都会被原样保留，不会覆盖；只有缺失/不完整的日期才会 ETL 补齐。不会只灌演示日数据。
+> 保护策略：已存在的 `.env`、`.venv`、`frontend/node_modules`、Flink JAR、完整日期的 MySQL 数据和已有预测批次都会被原样保留，不会覆盖；`frontend/tmp/demo` 仅在 7 天缓存完整时保留，不完整会重新生成（它是可再生的 Mock 缓存）。只有缺失/不完整的日期才会 ETL 补齐，不会只灌演示日数据。
 
 如果原始数据不在仓库或同级目录，首次执行时传路径即可：`.\setup.bat -RawDataDir "D:\path\to\01-数据"`。完整选项与脚本行为见 [§2.4 首次启动（新环境一键脚本）](#首次启动新环境一键脚本)。
 
@@ -181,10 +181,10 @@ docker compose --profile all config -q
 
 脚本会自动完成以下步骤并随后调用 `start.ps1` 启动系统：
 
-1. 检查/挂载 `01-数据`（`cmd /c mklink /J`，只在缺失时创建）；
+1. 检查/挂载 `01-数据`（要求 4 个 DIM + 20260901~20260907 每天 power/pile/vehicle ODS 完整，兼容 vehicle 双层目录；`cmd /c mklink /J` 只在缺失时创建）；
 2. 创建 `.venv` 并安装 `backend/requirements.txt`（已有且依赖完整则跳过，保留现有环境）；
 3. 缺失时从 `.env.example` 创建 `.env`；**已有 `.env` 原样保留、不修改**。只有脚本新建 `.env` 时若端口被占用才自动改用空闲端口并写入；已有 `.env` 端口冲突时报错提示手动修改；
-4. 执行 `npm ci` 并生成 `frontend/tmp/demo` 演示缓存（已有 `node_modules` / `tmp/demo` 则跳过）；
+4. 执行 `npm ci` 并生成 `frontend/tmp/demo` 演示缓存（`node_modules` 完整、7 天 `day.data` + `preview.data` 都齐全时跳过，否则补齐）；
 5. 下载 `infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar`（默认完整实时链路需要；已有合法 JAR 保留；`-NoRealtime` 时跳过）；
 6. 启动 Docker MySQL（等待 healthy）→ `infra/etl/bootstrap_db.py`（`CREATE TABLE IF NOT EXISTS` 非破坏性建表/种子/只读账号，不删除已有表数据）；
 7. 查询 MySQL 校验 **全部 7 天（2026-09-01 ~ 2026-09-07）** 的 `dws_panel` + 7 张 ADS + 4 张 DIM 是否完整：

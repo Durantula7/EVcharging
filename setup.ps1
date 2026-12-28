@@ -63,8 +63,7 @@ $RawDir = Join-Path $RepoRoot "01-数据"
 $JarDir = Join-Path $RepoRoot "infra\flink\lib"
 $JarPath = Join-Path $JarDir "flink-sql-connector-kafka-3.3.0-1.20.jar"
 $JarUrl = "https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.3.0-1.20/flink-sql-connector-kafka-3.3.0-1.20.jar"
-$DemoDate = "2026-09-07"
-$DemoDir = Join-Path $FrontendDir "tmp\demo\$DemoDate"
+$DemoRoot = Join-Path $FrontendDir "tmp\demo"
 $ExpectedDates = @(
     "2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04",
     "2026-09-05", "2026-09-06", "2026-09-07"
@@ -79,6 +78,12 @@ $CoverageRules = [ordered]@{
     "ads_grid_gap" = 28110
     "ads_pile_structure" = 4
     "ads_quality" = 16
+}
+$DimRules = [ordered]@{
+    "dim_grid" = 28110
+    "dim_pile_info" = 56708
+    "dim_station_info" = 11401
+    "dim_grid_pile_profile" = 24416
 }
 
 function Write-Step([string]$Message) {
@@ -190,10 +195,25 @@ function Start-DockerIfNeeded {
     }
     throw "Docker 引擎未运行，请先打开 Docker Desktop 等待就绪后重试。"
 }
+function Test-RawDataset {
+    param([string]$Root)
+    if (-not (Test-Path -LiteralPath $Root)) { return $false }
+    foreach ($f in @("sh_grid_500m.csv", "pile_info.csv", "station_info.csv", "grid_pile_profile.csv")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Root "dim\$f"))) { return $false }
+    }
+    foreach ($dateIso in $ExpectedDates) {
+        $dt = $dateIso.Replace("-", "")
+        if (-not (Test-Path -LiteralPath (Join-Path $Root "ods\power\dt=$dt\power_15min.csv"))) { return $false }
+        if (-not (Test-Path -LiteralPath (Join-Path $Root "ods\pile\dt=$dt\charge_15min.csv"))) { return $false }
+        $vehFlat = Join-Path $Root "ods\vehicle\dt=$dt\vehicle_15min.csv"
+        $vehNested = Join-Path $Root "ods\vehicle\dt=$dt\dt=$dt\vehicle_15min.csv"
+        if (-not (Test-Path -LiteralPath $vehFlat) -and -not (Test-Path -LiteralPath $vehNested)) { return $false }
+    }
+    return $true
+}
 function Ensure-RawData {
-    $probeFile = Join-Path $RawDir "dim\sh_grid_500m.csv"
-    if (Test-Path -LiteralPath $probeFile) {
-        Write-Ok "原始数据已就绪：$RawDir"
+    if (Test-RawDataset -Root $RawDir) {
+        Write-Ok "原始数据已就绪（4 个 DIM + 7 天 power/pile/vehicle ODS）：$RawDir"
         return
     }
     $candidate = $RawDataDir
@@ -204,21 +224,21 @@ function Ensure-RawData {
             (Join-Path $parent "01-数据")
         )
         foreach ($guess in $guesses) {
-            if (Test-Path -LiteralPath (Join-Path $guess "dim\sh_grid_500m.csv")) {
+            if (Test-RawDataset -Root $guess) {
                 $candidate = $guess
                 break
             }
         }
     }
-    if (-not $candidate -or -not (Test-Path -LiteralPath (Join-Path $candidate "dim\sh_grid_500m.csv"))) {
-        throw "未找到原始数据 01-数据。请先获取课程原始数据目录，然后运行：.\setup.ps1 -RawDataDir '<原始数据目录>'（目录内应包含 dim\sh_grid_500m.csv 等 4 个 DIM 与 ods\power|pile|vehicle）"
+    if (-not $candidate -or -not (Test-RawDataset -Root $candidate)) {
+        throw "未找到完整原始数据 01-数据。需要 4 个 DIM（sh_grid_500m/pile_info/station_info/grid_pile_profile.csv）以及 20260901~20260907 每天的 power_15min.csv、charge_15min.csv、vehicle_15min.csv（vehicle 兼容 dt=dt 双层目录）。请运行：.\setup.ps1 -RawDataDir '<原始数据目录>'"
     }
     if (Test-Path -LiteralPath $RawDir) {
-        throw "仓库根目录已存在 01-数据，但缺少 dim\sh_grid_500m.csv；请检查该目录/联接是否完整，或删除后重试。"
+        throw "仓库根目录已存在 01-数据，但内容不完整（缺少 DIM 或某天 ODS CSV）；请检查该目录/联接是否完整，或删除后重试。"
     }
     $rawFull = (Resolve-Path -LiteralPath $candidate).Path
     & cmd.exe /c mklink /J "$RawDir" "$rawFull" | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $probeFile)) {
+    if ($LASTEXITCODE -ne 0 -or -not (Test-RawDataset -Root $RawDir)) {
         throw "创建 01-数据 junction 失败；请手动执行：cmd /c mklink /J `"$RawDir`" `"$rawFull`""
     }
     Write-Ok "已挂载原始数据：$RawDir -> $rawFull"
@@ -290,7 +310,11 @@ function Ensure-Frontend {
     if (-not $npm) {
         throw "未找到 npm，请先安装 Node.js 并加入 PATH。"
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $FrontendDir "node_modules"))) {
+    $frontendReady = (
+        (Test-Path -LiteralPath (Join-Path $FrontendDir "node_modules")) -and
+        (Test-Path -LiteralPath (Join-Path $FrontendDir "node_modules\vite\bin\vite.js"))
+    )
+    if (-not $frontendReady) {
         Push-Location $FrontendDir
         try {
             Invoke-Checked -Exe $npm.Source -Arguments @("ci") -Label "安装前端依赖（npm ci）"
@@ -300,16 +324,26 @@ function Ensure-Frontend {
     } else {
         Write-Ok "前端依赖已就绪（保留已有 frontend\node_modules）"
     }
-    if (-not (Test-Path -LiteralPath $DemoDir)) {
+    $demoComplete = (Test-Path -LiteralPath (Join-Path $DemoRoot "2026-09-07\preview.data"))
+    if ($demoComplete) {
+        foreach ($d in $ExpectedDates) {
+            if (-not (Test-Path -LiteralPath (Join-Path $DemoRoot "$d\day.data"))) {
+                $demoComplete = $false
+                break
+            }
+        }
+    }
+    if (-not $demoComplete) {
         Push-Location $FrontendDir
         try {
-            Invoke-Checked -Exe $VenvPython -Arguments @("scripts\prepare_demo.py", "--days", "7", "1", "2", "3", "4", "5", "6") -Label "生成前端演示缓存 (prepare_demo.py)"
+            # prepare_demo.py 需要全部 7 天源数据；输出到 frontend\tmp\demo
+            Invoke-Checked -Exe $VenvPython -Arguments @("scripts\prepare_demo.py", "--days", "7", "1", "2", "3", "4", "5", "6") -Label "生成前端演示缓存 (prepare_demo.py，7 天)"
             Invoke-Checked -Exe $VenvPython -Arguments @("scripts\forecast_preview.py") -Label "生成预测预览缓存 (forecast_preview.py)"
         } finally {
             Pop-Location
         }
     } else {
-        Write-Ok "前端演示缓存已就绪（保留已有 frontend\tmp\demo）"
+        Write-Ok "前端演示缓存已就绪（7 天 day.data + preview.data 完整，保留已有 frontend\tmp\demo）"
     }
 }
 function Ensure-FlinkJar {
@@ -345,7 +379,11 @@ try:
         out[table] = {str(r['date'])[:10]: int(r['n']) for r in rows}
     out['dim_grid'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM dim_grid') or {}).get('n') or 0)
     out['dim_pile_info'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM dim_pile_info') or {}).get('n') or 0)
+    out['dim_station_info'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM dim_station_info') or {}).get('n') or 0)
+    out['dim_grid_pile_profile'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM dim_grid_pile_profile') or {}).get('n') or 0)
     out['ads_forecast'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM ads_forecast WHERE data_date = %s', ('2026-09-07',)) or {}).get('n') or 0)
+    out['ads_forecast_series'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM ads_forecast_series') or {}).get('n') or 0)
+    out['ads_forecast_metrics'] = int((repo.fetch_one('SELECT COUNT(*) AS n FROM ads_forecast_metrics') or {}).get('n') or 0)
 finally:
     repo.close()
 print(json.dumps(out, ensure_ascii=False))
@@ -363,14 +401,13 @@ print(json.dumps(out, ensure_ascii=False))
 function Get-MissingDates {
     param($Coverage)
     $missing = New-Object System.Collections.Generic.List[string]
-    $dimGrid = 0
-    $dimPile = 0
-    $gridProp = $Coverage.PSObject.Properties["dim_grid"]
-    if ($null -ne $gridProp) { $dimGrid = [int64]$gridProp.Value }
-    $pileProp = $Coverage.PSObject.Properties["dim_pile_info"]
-    if ($null -ne $pileProp) { $dimPile = [int64]$pileProp.Value }
-    if ($dimGrid -lt 28110 -or $dimPile -lt 56708) {
-        return @($ExpectedDates)
+    foreach ($dimTable in $DimRules.Keys) {
+        $dimCount = 0
+        $dimProp = $Coverage.PSObject.Properties[$dimTable]
+        if ($null -ne $dimProp -and $null -ne $dimProp.Value) { $dimCount = [int64]$dimProp.Value }
+        if ($dimCount -lt [int64]$DimRules[$dimTable]) {
+            return @($ExpectedDates)
+        }
     }
     foreach ($date in $ExpectedDates) {
         $incomplete = $false
@@ -455,10 +492,16 @@ function Ensure-MySQLAndData {
         if ($null -ne $forecastProp -and $null -ne $forecastProp.Value) {
             $forecastCount = [int64]$forecastProp.Value
         }
-        if ($forecastCount -lt 480000) {
-            throw "预测数据不完整（ads_forecast 仅 $forecastCount 行，期望 >= 480000）；如库中已有不完整旧批次，请手动运行 .\.venv\Scripts\python.exe scripts\forecast\import_bundle.py --replace"
+        $forecastSeries = 0
+        $seriesProp = $after.PSObject.Properties["ads_forecast_series"]
+        if ($null -ne $seriesProp -and $null -ne $seriesProp.Value) { $forecastSeries = [int64]$seriesProp.Value }
+        $forecastMetrics = 0
+        $metricsProp = $after.PSObject.Properties["ads_forecast_metrics"]
+        if ($null -ne $metricsProp -and $null -ne $metricsProp.Value) { $forecastMetrics = [int64]$metricsProp.Value }
+        if ($forecastCount -lt 480000 -or $forecastSeries -lt 1 -or $forecastMetrics -lt 1) {
+            throw "预测数据不完整（ads_forecast=$forecastCount/期望>=480000, ads_forecast_series=$forecastSeries/期望>=1, ads_forecast_metrics=$forecastMetrics/期望>=1）；如库中已有不完整旧批次，请手动运行 .\.venv\Scripts\python.exe scripts\forecast\import_bundle.py --replace"
         }
-        Write-Ok "预测数据已就绪（ads_forecast $forecastCount 行）"
+        Write-Ok "预测数据已就绪（ads_forecast $forecastCount 行，series $forecastSeries 行，metrics $forecastMetrics 行）"
     } finally {
         Pop-Location
     }
@@ -480,7 +523,7 @@ function Invoke-StartApp {
 
 if ($DryRun) {
     Write-Host "[DryRun] 首次初始化脚本将执行：" -ForegroundColor Cyan
-    Write-Host "  1) 检查/挂载 01-数据（可传 -RawDataDir）"
+    Write-Host "  1) 检查/挂载 01-数据（4 DIM + 7 天 ODS 完整，可传 -RawDataDir）"
     Write-Host "  2) 创建/检查 .venv 与后端依赖（保留已有 .venv）"
     Write-Host "  3) 缺失时才创建 .env；已有 .env 原样保留（仅在新建 .env 时自动处理端口冲突）"
     Write-Host "  4) npm ci + 生成 frontend\tmp\demo 演示缓存（保留已有 node_modules/tmp）"
