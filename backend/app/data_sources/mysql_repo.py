@@ -8,7 +8,9 @@ internal `ports.py` adapter. C's Agent must execute SELECTs through the read-onl
 from __future__ import annotations
 
 from contextlib import contextmanager
+import queue
 import re
+import threading
 from typing import Any, Iterator, Sequence
 
 from app.config import Settings, get_settings
@@ -53,63 +55,175 @@ def is_forecast_table_sql(sql: str) -> bool:
     return bool(_FORECAST_TABLE_RE.search(sql or ""))
 
 
+_POOL_TIMEOUT_SEC = 10.0
+_pools: dict[tuple[Any, ...], "_ConnectionPool"] = {}
+_pools_lock = threading.Lock()
+
+
+def _safe_close(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _open_connection(settings: Settings, readonly: bool, *, use_root: bool = False) -> Any:
+    """Open one PyMySQL connection for the rw/ro account (or root when explicitly requested)."""
+    import pymysql
+    from pymysql.cursors import DictCursor
+
+    s = settings
+    if use_root:
+        import os
+        from dotenv import dotenv_values
+
+        env_file = s.model_config.get("env_file") or []
+        file_values = dotenv_values(env_file) if env_file else {}
+        pwd = os.environ.get("MYSQL_ROOT_PASSWORD") or str(file_values.get("MYSQL_ROOT_PASSWORD") or "change_me_dev")
+        user = "root"
+    elif readonly:
+        user, pwd = s.mysql_ro_user, s.mysql_ro_password
+    else:
+        user, pwd = s.mysql_user, s.mysql_password
+    return pymysql.connect(
+        host=s.mysql_host,
+        port=int(s.mysql_port),
+        user=user,
+        password=pwd,
+        database=s.mysql_database,
+        charset="utf8mb4",
+        cursorclass=DictCursor,
+        autocommit=True,
+        connect_timeout=5,
+        read_timeout=300,
+        write_timeout=300,
+    )
+
+
+class _ConnectionPool:
+    """Small bounded pool: reuse authenticated connections and avoid per-request handshakes."""
+
+    def __init__(self, settings: Settings, readonly: bool, max_size: int) -> None:
+        self._settings = settings
+        self._readonly = readonly
+        self._idle: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=max_size)
+        self._slots = threading.BoundedSemaphore(max_size)
+        self._closed = False
+
+    def acquire(self) -> Any:
+        if self._closed:
+            raise RuntimeError("MySQL connection pool is closed")
+        if not self._slots.acquire(timeout=_POOL_TIMEOUT_SEC):
+            raise TimeoutError("MySQL connection pool exhausted")
+        try:
+            while True:
+                try:
+                    conn = self._idle.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    # ping(reconnect=False) only verifies liveness; stale idle sockets are
+                    # replaced below with a fresh connection without PyMySQL's deprecated reconnect.
+                    conn.ping(reconnect=False)
+                    return conn
+                except Exception:  # noqa: BLE001 - stale idle connection, replace it
+                    _safe_close(conn)
+            return _open_connection(self._settings, self._readonly)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def release(self, conn: Any, *, healthy: bool) -> None:
+        if not healthy or self._closed:
+            _safe_close(conn)
+            self._slots.release()
+            return
+        try:
+            self._idle.put_nowait(conn)
+        except queue.Full:
+            _safe_close(conn)
+        finally:
+            self._slots.release()
+
+    def close_idle(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            _safe_close(conn)
+
+
+def _pool_key(settings: Settings, readonly: bool) -> tuple[Any, ...]:
+    if readonly:
+        user, password = settings.mysql_ro_user, settings.mysql_ro_password
+    else:
+        user, password = settings.mysql_user, settings.mysql_password
+    return (
+        settings.mysql_host,
+        int(settings.mysql_port),
+        settings.mysql_database,
+        user,
+        password,
+    )
+
+
+def _acquire_pooled(settings: Settings, readonly: bool) -> tuple[_ConnectionPool, Any]:
+    key = _pool_key(settings, readonly)
+    with _pools_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            size = max(1, int(getattr(settings, "mysql_pool_size", 16)))
+            pool = _ConnectionPool(settings, readonly, size)
+            _pools[key] = pool
+    return pool, pool.acquire()
+
+
+def warm_mysql_pool(settings: Settings | None = None, *, readonly: bool = False, count: int = 4) -> int:
+    """Pre-open a few pooled connections so the first burst of dashboard reads skips handshakes."""
+    s = settings or get_settings()
+    key = _pool_key(s, readonly)
+    with _pools_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            size = max(1, int(getattr(s, "mysql_pool_size", 16)))
+            pool = _ConnectionPool(s, readonly, size)
+            _pools[key] = pool
+    held: list[Any] = []
+    opened = 0
+    try:
+        for _ in range(max(0, int(count))):
+            try:
+                held.append(pool.acquire())
+                opened += 1
+            except Exception:  # noqa: BLE001 - warmup is best effort
+                break
+    finally:
+        for conn in held:
+            pool.release(conn, healthy=True)
+    return opened
+
+
+def close_mysql_pools() -> None:
+    """Close all idle pooled connections (called from FastAPI shutdown / tests)."""
+    with _pools_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        pool.close_idle()
+
+
 class MySQLRepository:
-    """Parameterized repository with rw/ro account separation and lazy reconnect."""
+    """Parameterized repository with rw/ro account separation and a shared per-process pool."""
 
     def __init__(self, settings: Settings | None = None, *, readonly: bool = False) -> None:
         self.settings = settings or get_settings()
         self.readonly = readonly
         self.last_error: str | None = None
-        self._conn: Any = None
-
-    def _credentials(self) -> tuple[str, str]:
-        s = self.settings
-        if self.readonly:
-            return s.mysql_ro_user, s.mysql_ro_password
-        return s.mysql_user, s.mysql_password
 
     def _new_conn(self, *, use_root: bool = False) -> Any:
-        import pymysql
-        from pymysql.cursors import DictCursor
-
-        s = self.settings
-        if use_root:
-            import os
-            from dotenv import dotenv_values
-
-            env_file = s.model_config.get("env_file") or []
-            file_values = dotenv_values(env_file) if env_file else {}
-            pwd = os.environ.get("MYSQL_ROOT_PASSWORD") or str(file_values.get("MYSQL_ROOT_PASSWORD") or "change_me_dev")
-            user = "root"
-        else:
-            user, pwd = self._credentials()
-        return pymysql.connect(
-            host=s.mysql_host,
-            port=int(s.mysql_port),
-            user=user,
-            password=pwd,
-            database=s.mysql_database,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=True,
-            connect_timeout=5,
-            read_timeout=300,
-            write_timeout=300,
-        )
-
-    def _ensure_conn(self) -> Any:
-        if self._conn is not None:
-            try:
-                self._conn.ping(reconnect=True)
-                return self._conn
-            except Exception:  # noqa: BLE001
-                try:
-                    self._conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._conn = None
-        self._conn = self._new_conn()
-        return self._conn
+        return _open_connection(self.settings, self.readonly, use_root=use_root)
 
     @contextmanager
     def _connect(self, *, use_root: bool = False, autocommit: bool = True) -> Iterator[Any]:
@@ -118,27 +232,19 @@ class MySQLRepository:
             try:
                 yield conn
             finally:
-                conn.close()
+                _safe_close(conn)
             return
-        conn = self._ensure_conn()
+        pool, conn = _acquire_pooled(self.settings, self.readonly)
+        healthy = False
         try:
             yield conn
-        except Exception:
-            # Drop the connection so the next call reconnects cleanly.
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-            raise
+            healthy = True
+        finally:
+            pool.release(conn, healthy=healthy)
 
     def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
+        """Compatibility no-op: pooled connections are returned after every query."""
+        return None
 
     def fetch_all(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         try:

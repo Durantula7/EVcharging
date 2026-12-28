@@ -263,13 +263,14 @@ class RealtimeService:
         miss_power_expr = "0" if provisional else "SUM(r.missing_power)"
         miss_veh_expr = "0" if provisional else "SUM(r.missing_vehicle)"
         scope_sql, scope_params = self._scope_filter(scope, id, "g")
+        scope_join = " JOIN dim_grid g ON g.grid_id=r.grid_id" if scope != "city" else ""
         row = self.repo.fetch_one(
             f"SELECT COUNT(*) AS n, COUNT(r.charge_load_kw) AS n_power, {miss_power_expr} AS miss_power,"
             f" SUM(r.charge_load_kw) AS charge_load_kw, COUNT(r.veh_count) AS n_veh, {miss_veh_expr} AS miss_veh,"
             " SUM(r.veh_count) AS veh_count, COUNT(r.charging_veh_count) AS n_chg,"
             " SUM(r.charging_veh_count) AS charging_veh_count, COUNT(r.online_pile_count) AS n_online,"
             " SUM(r.online_pile_count) AS online_pile_count"
-            f" FROM {table} r JOIN dim_grid g ON g.grid_id=r.grid_id"
+            f" FROM {table} r{scope_join}"
             f" WHERE r.window_start=%s{scope_sql}",
             (ws, *scope_params),
         ) or {}
@@ -337,10 +338,11 @@ class RealtimeService:
         metrics["charge_ratio"] = {"value": ratio_val, "unit": "ratio", "quality": ratio_q}
 
         # offline same window (all-grid dws_panel; scoped)
+        off_join = " JOIN dim_grid g ON g.grid_id=p.grid_id" if scope != "city" else ""
         off = self.repo.fetch_one(
             "SELECT SUM(p.charge_load_kw) AS charge_load_kw, SUM(p.veh_count) AS veh_count,"
             " SUM(p.charging_veh_count) AS charging_veh_count"
-            " FROM dws_panel p JOIN dim_grid g ON g.grid_id=p.grid_id"
+            f" FROM dws_panel p{off_join}"
             f" WHERE p.date=%s AND p.slot=%s{scope_sql}",
             (ws.date().isoformat(), _slot_from_dt(ws), *scope_params),
         ) or {}
@@ -368,15 +370,23 @@ class RealtimeService:
     def _capacity_subquery(self) -> str:
         return "(SELECT grid_id, SUM(rated_power_kw) AS cap FROM dim_pile_info GROUP BY grid_id) c"
 
-    def _window_grid_rows(self, ws: datetime, *, partial: bool = False) -> list[dict[str, Any]]:
+    def _window_grid_rows(
+        self, ws: datetime, *, partial: bool = False, need_capacity: bool = False
+    ) -> list[dict[str, Any]]:
         table = "rt_grid_15min_partial" if partial else "rt_grid_15min"
         miss_cols = "0 AS missing_power, 0 AS missing_vehicle" if partial else "r.missing_power, r.missing_vehicle"
+        capacity_expr = "COALESCE(c.cap, 0) AS capacity_kw" if need_capacity else "NULL AS capacity_kw"
+        capacity_join = (
+            f" LEFT JOIN {self._capacity_subquery()} ON c.grid_id=r.grid_id"
+            if need_capacity
+            else ""
+        )
         return self.repo.fetch_all(
             "SELECT r.grid_id, r.charge_load_kw, r.veh_count, r.charging_veh_count, r.online_pile_count,"
             f" {miss_cols}, g.lng, g.lat, g.district, g.street,"
-            f" COALESCE(c.cap, 0) AS capacity_kw"
+            f" {capacity_expr}"
             f" FROM {table} r JOIN dim_grid g ON g.grid_id=r.grid_id"
-            f" LEFT JOIN {self._capacity_subquery()} ON c.grid_id=r.grid_id"
+            f"{capacity_join}"
             " WHERE r.window_start=%s ORDER BY r.grid_id",
             (ws,),
         )
@@ -422,7 +432,9 @@ class RealtimeService:
             }
         phase = self._window_phase(ws) or "final"
         provisional = phase == "provisional"
-        rows = self._window_grid_rows(ws, partial=provisional)
+        rows = self._window_grid_rows(
+            ws, partial=provisional, need_capacity=(metric == "load_ratio")
+        )
 
         def prov_q(q: str) -> str:
             return "partial" if (provisional and q == "ok") else q
@@ -523,11 +535,18 @@ class RealtimeService:
             miss_expr = "SUM(r.missing_vehicle)" if is_vehicle else "SUM(r.missing_power)"
 
         ph = ",".join(["%s"] * len(windows))
+        from_clause = " FROM rt_grid_15min r"
+        if scope != "city":
+            from_clause += " JOIN dim_grid g ON g.grid_id=r.grid_id"
+        capacity_join = (
+            f" LEFT JOIN {self._capacity_subquery()} ON c.grid_id=r.grid_id"
+            if metric == "load_ratio"
+            else ""
+        )
         rows = self.repo.fetch_all(
             f"SELECT r.window_start, MAX(r.window_end) AS window_end, {val_expr} AS value,"
             f" {valid_expr} AS valid_count, {miss_expr} AS miss_count, COUNT(*) AS total_rows"
-            " FROM rt_grid_15min r JOIN dim_grid g ON g.grid_id=r.grid_id"
-            f" LEFT JOIN {self._capacity_subquery()} ON c.grid_id=r.grid_id"
+            f"{from_clause}{capacity_join}"
             f" WHERE r.window_start IN ({ph}){scope_sql}"
             " GROUP BY r.window_start ORDER BY r.window_start",
             (*windows, *scope_params),

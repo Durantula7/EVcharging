@@ -83,17 +83,17 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | 路径 | 作用 | 入口/命令 |
 |---|---|---|
 | `docker-compose.yml` | 全部服务与 profile：默认 `mysql`；`realtime`（`broker`/`jobmanager`/`taskmanager`）；`hbase`；`hadoop`/`hive`（`namenode`/`datanode`/`resourcemanager`/`nodemanager`/`hive-metastore`/`hive`）；`spark`（一次性） | `docker compose --profile all config -q` |
-| `.env` / `.env.example` | 端口、账号、Hive/HBase/Kafka/Flink 开关与地址、缓存 TTL（预留）、`REALTIME_SOURCE_MODE` 等（`.env` 不入库） | 复制 `.env.example` 后按本机端口修改 |
+| `.env` / `.env.example` | 端口、账号、Hive/HBase/Kafka/Flink 开关与地址、连接池大小、缓存 TTL、`REALTIME_SOURCE_MODE` 等（`.env` 不入库） | 复制 `.env.example` 后按本机端口修改 |
 | `backend/app/main.py` | FastAPI 工厂、统一错误体/请求头中间件、lifespan 初始化连接池与 ports | `uvicorn app.main:app --app-dir backend --reload --port 8000` |
 | `backend/app/api/v1/{health,meta,history,realtime}.py` | B 的 18 个操作路由（C 的 `forecast.py`/`chat.py` 同目录） | OpenAPI `/docs` |
 | `backend/app/services/history/__init__.py` | 历史 9 接口业务实现（MySQL SQL 聚合） | `HistoryService` |
 | `backend/app/services/realtime/__init__.py` | 实时 7 接口 + 窗口落库 `process_window_rows` / `process_partial_rows` / `process_pile_rows` + 告警重算 `recompute_alerts` | `RealtimeService` |
 | `backend/app/services/realtime/alert_publisher.py` | `cpw-alert` Kafka 发布器 `AlertPublisher`（消费者与 API 共用；key=`alert_id`/`rule_id`；API 侧 `publish_api_events` 懒加载单例，失败只记日志） | `AlertPublisher` / `publish_api_events` |
 | `backend/app/data_sources/ports.py` | 公共执行器协议 `DataSourcePorts` 与实现 `LocalDataSourcePorts`；`get_default_ports()` | 供 C 的 Agent 工具调用 |
-| `backend/app/data_sources/mysql_repo.py` | MySQL 连接封装（读写账号/只读 `cpw_ro`） | `MySQLRepository` |
+| `backend/app/data_sources/mysql_repo.py` | MySQL 连接封装（读写账号/只读 `cpw_ro`；进程内连接池 `MYSQL_POOL_SIZE`，生命周期随 FastAPI 启停） | `MySQLRepository` |
 | `backend/app/data_sources/hbase_repo.py` | HBase happybase 客户端（namespace `cpw`，列族 `d`） | `HBaseRepository` |
 | `backend/app/data_sources/path_resolver.py` | 解析 4 DIM + 21 ODS 文件（兼容 `vehicle` 双层 `dt=dt=` 目录） | `resolve_ods_file` / `resolve_dim_files` |
-| `backend/app/db.py`、`cache.py`、`config.py` | 连接池管理、Pydantic Settings；`cache.py` 为进程内 TTL 缓存工具类（读接口尚未接入，`cache_entries` 恒为 0） | — |
+| `backend/app/db.py`、`cache.py`、`config.py` | 连接池生命周期、Pydantic Settings；`cache.py` 为进程内 TTL 缓存（历史读与已完成实时窗口已接入，`health.cache_entries` 实时反映条目数；写作接口失效 `realtime:` 命名空间） | — |
 | `sql/serving/01_schema_cpw_app.sql` | 01–15 表 + 3 张内部表（18 张 `CREATE TABLE`） | `infra/etl/bootstrap_db.py` |
 | `sql/serving/02_seed_rt_rules.sql` | 4 条实时规则种子（R-OVERLOAD/R-CITY-PEAK/R-MISSING/R-UTIL-LOW） | 同上 |
 | `sql/warehouse/03_ods_hdfs.sql` | HDFS ODS/DIM 外部表 + 7 天分区 + `cpw_dim.dim_slot`（96 slot 小表） | `infra/etl/hive_bootstrap.py --files 03_ods_hdfs.sql` |
@@ -320,7 +320,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 | Spark | apache/spark:3.5.0 | 无（一次性 `run --rm`） | 读 HDFS ORC 写 MySQL |
 | FastAPI | 本地 `.venv`（Python 3.13） | 8000 | `--app-dir backend` |
 
-> Compose 不包含 `redis`；本机 `docker ps` 里的 `redis` 容器不是本项目的一部分。`backend/app/cache.py` 是进程内 TTL 缓存工具类，但历史/实时读接口目前**未接入**（`CACHE_TTL_*` 为预留配置，`health.cache_entries` 恒为 0）。
+> Compose 不包含 `redis`；本机 `docker ps` 里的 `redis` 容器不是本项目的一部分。读接口使用 `backend/app/cache.py` 的进程内 TTL 缓存：历史读按 `CACHE_TTL_HISTORY_SEC`（默认 60s），仅显式 `date+slot` 且窗口为 `final` 的实时 overview/heatmap 按 `CACHE_TTL_REALTIME_SEC`（默认 5s）；缓存只存数据，连接/`stale` 元数据每次实时重算，告警确认与规则更新会失效 `realtime:` 命名空间。
 
 ### 6.2 数据/接口实测
 
@@ -428,7 +428,7 @@ Hive 全量耗时参考（7 天，7.5GB Docker VM）：DWD vehicle 575–611s、
 13. **实时测试流量规模**：`cpw-window-partial` 每 30s step 每网格每侧一行，2 个 slot 可产出 ~100 万条；调试时尽量 `--no-partial` 或只发 `--limit-ticks 1` 的桩/单侧。
 14. **HBase 版本说明**：早期用社区 `harisekhon/hbase:2.1` 仅作演示，现已替换为自建 Apache HBase 2.6.6（ADR-13）；`hbase_repo.py`/`load_hbase.py` 注释已同步更新。
 15. **`logs/`、`01-数据`、`.env`、`cpw_app_pyref`**：均属本地运行物，不入库；`cpw_app_pyref` 是本次对账临时库，已删除（重建方法见 runbook §3.4.3 说明）。
-16. **未接入的缓存**：`backend/app/cache.py` 的 TTL 缓存与 `.env` 的 `CACHE_TTL_HISTORY_SEC/CACHE_TTL_REALTIME_SEC` 目前只是预留；历史/实时读接口没有缓存，`health.data.cache_entries` 恒为 0。若后续接入缓存，必须同时对 `ack`/`PUT rules` 做失效，并注意实时 `stale` 判定不能被缓存延迟。
+16. **读缓存与连接池（ADR-17 已接入）**：历史读与显式 `date+slot` 的 `final` 实时窗口使用 `backend/app/cache.py` 的 TTL 缓存，连接/`stale` 元数据每次实时重算，`ack`/`PUT rules` 失效 `realtime:` 命名空间；`MySQLRepository` 通过进程内连接池复用连接（`MYSQL_POOL_SIZE`，默认 16），健康检查的 `cache_entries` 实时反映缓存条目数。
 17. **参考图分区数（已对齐）**：任务书 PPT 标注 `cpw-vehicle/power/window-agg` 6 分区、`cpw-alert` 3 分区；本地已由 `kafka-init`（`infra/realtime/init_kafka_topics.sh`）对齐为 6/6/6/3（另 3 个 topic 1 分区），`start.ps1 -WithRealtime` 自动执行，可重复运行但只增不减。单机单 broker 下多分区仍由 1 个 Flink source subtask / 1 个消费者实例处理，但 key 分布与并行扩展已和参考图一致；哨兵按 topic 元数据向每个分区各发一条。
 
 ---

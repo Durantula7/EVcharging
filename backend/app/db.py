@@ -62,9 +62,22 @@ class DatabaseManager:
         self.hbase_ready = bool(self.settings.hbase_enabled) and _probe_tcp(
             self.settings.hbase_thrift_host, self.settings.hbase_thrift_port
         )
+        if self.rw_pool_ready or self.ro_pool_ready:
+            try:
+                from app.data_sources.mysql_repo import warm_mysql_pool
+
+                if self.rw_pool_ready:
+                    warm_mysql_pool(self.settings, readonly=False, count=4)
+                if self.ro_pool_ready:
+                    warm_mysql_pool(self.settings, readonly=True, count=2)
+            except Exception:  # noqa: BLE001 - warmup is best effort, never block startup
+                pass
 
     def close_pools(self) -> None:
         """Close open pools gracefully on FastAPI shutdown."""
+        from app.data_sources.mysql_repo import close_mysql_pools
+
+        close_mysql_pools()
         self.rw_pool_ready = False
         self.ro_pool_ready = False
         self.hbase_ready = False

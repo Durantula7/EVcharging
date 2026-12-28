@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     mysql_ro_user: str = "cpw_ro"
     mysql_ro_password: str = "CHANGE_ME"
     mysql_max_execution_time_ms: int = 10000
+    mysql_pool_size: int = 16
 
     # [Role B] Hive 4.x (optional local Docker or course cluster; fallback MySQL)
     hive_enabled: bool = False
@@ -72,7 +73,8 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_allow_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
-    # Reserved: TTL cache helper exists (app/cache.py) but read endpoints are not wired to it yet.
+    # TTL cache for immutable history reads and completed realtime windows; stale/connection
+    # metadata is always recomputed fresh and writes invalidate the realtime namespace.
     cache_ttl_history_sec: int = 60
     cache_ttl_realtime_sec: int = 5
     realtime_stale_threshold_sec: int = 8

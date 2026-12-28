@@ -1,9 +1,9 @@
 """Thread-safe in-memory parameterized TTL cache utility.
 
 Owned by: Shared Base (A / B / C co-maintained).
-NOTE: history/realtime read endpoints are currently NOT wired to this cache, so
-`health.data.cache_entries` stays 0. CACHE_TTL_HISTORY_SEC / CACHE_TTL_REALTIME_SEC
-are reserved settings until endpoint-level caching (and invalidation) is enabled.
+History reads and completed realtime windows use this cache; live connection/stale
+metadata is never cached. Writes (alert ack / rule updates) invalidate the realtime
+namespace so dashboards never serve stale alert/rule state.
 """
 
 from __future__ import annotations
@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, TypeVar
+
+T = TypeVar("T")
 
 
 class TTLCache:
@@ -45,6 +47,13 @@ class TTLCache:
         with self._lock:
             self._store[key] = (expires_at, value)
 
+    def delete_prefix(self, prefix: str) -> int:
+        with self._lock:
+            victims = [key for key in self._store if key.startswith(prefix)]
+            for key in victims:
+                del self._store[key]
+            return len(victims)
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
@@ -60,3 +69,22 @@ class TTLCache:
 
 
 app_cache = TTLCache()
+
+
+def cached_call(namespace: str, params: dict[str, Any], ttl_sec: float, loader: Callable[[], T]) -> T:
+    """Return a cached value or compute and store it under a normalized parameter key."""
+    if ttl_sec <= 0:
+        return loader()
+    key = app_cache.make_key(namespace, **params)
+    hit = app_cache.get(key)
+    if hit is not None:
+        return hit
+    value = loader()
+    if value is not None:
+        app_cache.set(key, value, ttl_sec)
+    return value
+
+
+def invalidate_namespace(namespace: str) -> int:
+    """Invalidate every cache entry in a namespace (keys are ``namespace:json``)."""
+    return app_cache.delete_prefix(f"{namespace}:")

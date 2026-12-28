@@ -656,6 +656,128 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
+  it('useLive keeps the previous window visible, renders progressively, skips slot-independent series refetch and reuses cached heatmaps', async () => {
+    setActivePinia(createPinia());
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/realtime', component: { template: '<div />' } }],
+    });
+    await router.push('/realtime?metric=charge_load_kw&slot=72&date=2026-09-07');
+    await router.isReady();
+
+    const overview = (slot: number) =>
+      makeEnvelope({
+        date: '2026-09-07',
+        window: { slot, start: `2026-09-07T0${slot === 72 ? '17:45' : '18:00'}:00+08:00`, end: '', phase: 'final' },
+        connection: { state: 'running', message: 'ok', last_update: '2026-09-07T18:00:05+08:00' },
+        metrics: {},
+        comparison: [],
+      });
+    const heatmap = (slot: number) =>
+      makeEnvelope({
+        points: [
+          { grid_id: '125_120', lng: 121.5, lat: 31.3, district: '杨浦区', street: '长海路街道', value: slot, unit: 'kW', quality: 'ok' },
+        ],
+        color_domain: { max: 100 },
+        unit: 'kW',
+        metric: 'charge_load_kw',
+        mode: 'grid',
+        slot,
+      });
+
+    let resolve73Overview!: (value: unknown) => void;
+    let resolve73Heat!: (value: unknown) => void;
+    let slot73Requested = false;
+    let holdRevisit = false;
+    const held: Array<() => void> = [];
+    const paths: string[] = [];
+    mockRequest.mockImplementation((path: string, params: { slot?: number; metric?: string }) => {
+      paths.push(path);
+      if (path === '/realtime/overview') {
+        if (params?.slot === 73 && !slot73Requested) {
+          slot73Requested = true;
+          return new Promise((resolve) => {
+            resolve73Overview = resolve;
+          });
+        }
+        if (holdRevisit && params?.slot === 72) {
+          return new Promise((resolve) => held.push(() => resolve(overview(72))));
+        }
+        return Promise.resolve(overview(Number(params?.slot || 72)));
+      }
+      if (path === '/realtime/heatmap') {
+        if (params?.slot === 73 && !resolve73Heat) {
+          return new Promise((resolve) => {
+            resolve73Heat = resolve;
+          });
+        }
+        if (holdRevisit && params?.slot === 72) {
+          return new Promise((resolve) => held.push(() => resolve(heatmap(72))));
+        }
+        return Promise.resolve(heatmap(Number(params?.slot || 72)));
+      }
+      if (path === '/realtime/timeseries') return Promise.resolve(makeEnvelope({ points: [] }));
+      return Promise.resolve(makeEnvelope({ items: [], total: 0 }));
+    });
+
+    let live!: ReturnType<typeof useLive>;
+    const mounted = mountComp(
+      defineComponent({
+        setup() {
+          live = useLive(false);
+          return () => h('div');
+        },
+      }),
+      {},
+      [createPinia(), router],
+    );
+
+    await vi.waitFor(() => {
+      expect(live.data.value?.window?.slot).toBe(72);
+      expect(live.heat.value?.slot).toBe(72);
+      expect(live.loading.value).toBe(false);
+    });
+    const seriesCalls = () => mockRequest.mock.calls.filter((c) => c[0] === '/realtime/timeseries').length;
+    expect(seriesCalls()).toBe(1);
+
+    // Switch to another historical slot: old KPIs/map stay painted while requests run.
+    await router.push('/realtime?metric=charge_load_kw&slot=73&date=2026-09-07');
+    await vi.waitFor(() => expect(resolve73Overview).toBeTypeOf('function'));
+    expect(live.loading.value).toBe(true);
+    expect(live.data.value?.window?.slot).toBe(72);
+    expect(live.heat.value?.slot).toBe(72);
+    expect(seriesCalls()).toBe(1);
+
+    // Overview arrives first: KPIs update before the slower heatmap is applied.
+    resolve73Overview(overview(73));
+    await vi.waitFor(() => expect(live.data.value?.window?.slot).toBe(73));
+    expect(live.loading.value).toBe(true);
+    expect(live.heat.value?.slot).toBe(72);
+
+    await vi.waitFor(() => expect(typeof resolve73Heat).toBe('function'));
+    resolve73Heat(heatmap(73));
+    await vi.waitFor(() => {
+      expect(live.heat.value?.slot).toBe(73);
+      expect(live.loading.value).toBe(false);
+      expect(live.error.value).toBe('');
+    });
+
+    // Revisiting slot 72 paints its cached heatmap immediately even while revalidating.
+    holdRevisit = true;
+    await router.push('/realtime?metric=charge_load_kw&slot=72&date=2026-09-07');
+    await vi.waitFor(() => expect(live.heat.value?.slot).toBe(72));
+    expect(live.loading.value).toBe(true);
+    expect(held.length).toBeGreaterThanOrEqual(2);
+    held.forEach((resolve) => resolve());
+    await vi.waitFor(() => {
+      expect(live.data.value?.window?.slot).toBe(72);
+      expect(live.loading.value).toBe(false);
+    });
+    expect(seriesCalls()).toBe(1);
+
+    mounted.unmount();
+  });
+
   it('useLive URL sync does not double-trigger duplicate refresh() calls', async () => {
     setActivePinia(createPinia());
     const router = createRouter({

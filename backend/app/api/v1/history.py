@@ -6,6 +6,8 @@ from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.cache import cached_call
+from app.config import get_settings
 from app.schemas.common import ApiResponse, MapMode, Meta, ScopeType, new_request_id
 from app.services.history import HistoryService
 
@@ -46,6 +48,12 @@ def _run(fn: Callable[[], Any]) -> Any:
         raise HTTPException(status_code=503, detail="数据源不可用") from exc
 
 
+def _cached(name: str, params: dict[str, Any], loader: Callable[[], Any]) -> Any:
+    """Serve immutable history reads through the process-local TTL cache."""
+    ttl = get_settings().cache_ttl_history_sec
+    return cached_call(f"history:{name}", params, ttl, lambda: _run(loader))
+
+
 @router.get("/overview")
 def get_history_overview(
     request: Request,
@@ -53,7 +61,11 @@ def get_history_overview(
     district: str | None = Query(default=None),
     slot: int = Query(default=0, ge=0, le=96),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_overview(date, district, slot))
+    data = _cached(
+        "overview",
+        {"date": date, "district": district, "slot": slot},
+        lambda: HistoryService().get_overview(date, district, slot),
+    )
     return _wrap(request, data, "mysql.ads_kpi", f"{date}T23:45:00+08:00")
 
 
@@ -68,7 +80,19 @@ def get_history_heatmap(
     bbox: str | None = Query(default=None, description="min_lng,min_lat,max_lng,max_lat"),
     limit: int = Query(default=28110, ge=1, le=28110),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_heatmap(date, metric, slot, mode, zoom, bbox, limit))
+    data = _cached(
+        "heatmap",
+        {
+            "date": date,
+            "metric": metric,
+            "slot": slot,
+            "mode": mode,
+            "zoom": zoom,
+            "bbox": bbox,
+            "limit": limit,
+        },
+        lambda: HistoryService().get_heatmap(date, metric, slot, mode, zoom, bbox, limit),
+    )
     source = "mysql.ads_grid_heatmap" if slot == 0 else "mysql.dws_panel"
     data_time = f"{date}T23:45:00+08:00" if slot == 0 else f"{date}T{_slot_time(slot)}:00+08:00"
     return _wrap(request, data, source, data_time)
@@ -84,7 +108,11 @@ def get_history_rankings(
     limit: int | None = Query(default=None, ge=1, le=50),
 ) -> ApiResponse[Any]:
     effective_limit = limit if limit is not None else (16 if kind == "district" else 10)
-    data = _run(lambda: HistoryService().get_rankings(date, kind, district, metric, effective_limit))
+    data = _cached(
+        "rankings",
+        {"date": date, "kind": kind, "district": district, "metric": metric, "limit": effective_limit},
+        lambda: HistoryService().get_rankings(date, kind, district, metric, effective_limit),
+    )
     source = "mysql.ads_district_supply" if kind == "district" else "mysql.ads_street_daily"
     return _wrap(request, data, source, f"{date}T23:45:00+08:00")
 
@@ -97,7 +125,11 @@ def get_history_daily_trend(
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_daily_trend(from_date, to_date, scope, id))
+    data = _cached(
+        "daily-trend",
+        {"from_date": from_date, "to_date": to_date, "scope": scope, "id": id},
+        lambda: HistoryService().get_daily_trend(from_date, to_date, scope, id),
+    )
     return _wrap(request, data, "mysql.ads_kpi", f"{to_date}T23:45:00+08:00")
 
 
@@ -106,7 +138,11 @@ def get_history_pile_structure(
     request: Request,
     date: str = Query(...),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_pile_structure(date))
+    data = _cached(
+        "pile-structure",
+        {"date": date},
+        lambda: HistoryService().get_pile_structure(date),
+    )
     return _wrap(request, data, "mysql.ads_pile_structure", f"{date}T23:45:00+08:00")
 
 
@@ -117,7 +153,11 @@ def get_history_supply(
     kind: Literal["gap", "idle"] = Query(...),
     limit: int = Query(default=50, ge=1, le=50),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_supply(date, kind, limit))
+    data = _cached(
+        "supply",
+        {"date": date, "kind": kind, "limit": limit},
+        lambda: HistoryService().get_supply(date, kind, limit),
+    )
     return _wrap(request, data, "mysql.ads_grid_gap", f"{date}T23:45:00+08:00")
 
 
@@ -129,7 +169,11 @@ def get_history_timeseries(
     scope: ScopeType = Query(default="city"),
     id: str | None = Query(default=None),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_timeseries(date, metric, scope, id))
+    data = _cached(
+        "timeseries",
+        {"date": date, "metric": metric, "scope": scope, "id": id},
+        lambda: HistoryService().get_timeseries(date, metric, scope, id),
+    )
     return _wrap(request, data, "mysql.dws_panel", f"{date}T23:45:00+08:00")
 
 
@@ -140,7 +184,11 @@ def get_history_grid_detail(
     date: str = Query(...),
     slot: int = Query(default=0, ge=0, le=96),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_grid_detail(grid_id, date, slot))
+    data = _cached(
+        "grid",
+        {"grid_id": grid_id, "date": date, "slot": slot},
+        lambda: HistoryService().get_grid_detail(grid_id, date, slot),
+    )
     return _wrap(request, data, "mysql.ads_grid_heatmap", f"{date}T23:45:00+08:00")
 
 
@@ -149,7 +197,11 @@ def get_history_quality(
     request: Request,
     date: str = Query(default="2026-09-07"),
 ) -> ApiResponse[Any]:
-    data = _run(lambda: HistoryService().get_quality(date))
+    data = _cached(
+        "quality",
+        {"date": date},
+        lambda: HistoryService().get_quality(date),
+    )
     return _wrap(request, data, "mysql.ads_quality", f"{date}T23:45:00+08:00")
 
 
