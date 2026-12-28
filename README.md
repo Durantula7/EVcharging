@@ -200,12 +200,30 @@ docker compose --profile all config -q
 # 原始数据不在默认位置时自动挂载
 .\setup.bat -RawDataDir "D:\path\to\01-数据"
 
+# 额外初始化/校验 HBase（并启动/复查全部项目容器）
+.\setup.bat -WithHBase
+
+# 额外初始化/校验 Hadoop + Hive on Tez 全链路（并启动/复查全部项目容器；首次约 15 分钟）
+.\setup.bat -WithHive
+
+# 同时准备 MySQL + HBase + Hive，并确保所有常驻容器运行
+.\setup.bat -WithHBase -WithHive
+
 # 强制重新灌入全部 7 天离线数据（删除并重写 7 天的 dws/ADS 分区；不修改 .env，已有预测批次仍不覆盖）
 .\setup.bat -Force
 
 # 仅打印将执行步骤，不改动任何文件或容器
 .\setup.bat -DryRun
 ```
+
+**可选大数据初始化参数**（不会影响默认 MySQL 流程；只补缺失数据，已有完整数据不覆盖）：
+
+| 参数 | 行为 | 校验/产出 |
+|---|---|---|
+| `-WithHBase` | 必要时下载 HBase 2.6.6 tarball、构建/启动 `evcharging-hbase`，启动 MySQL + Kafka/Flink/Spark 等其余项目容器并复查全部常驻容器运行 | 校验/补齐 `cpw:street_daily`(1,582)、`cpw:street_15min`(151,872)、`cpw:grid_latest`(28,110) 全部 7 天数据；新建 `.env` 自动 `HBASE_ENABLED=true`（已有 `.env` 不改，只提示） |
+| `-WithHive` | 检查 JDBC 驱动、构建/启动 Hadoop 4 节点 + `hive-metastore` + `hive`；必要时通过 `hdfs_upload.sh` 上传 01-数据 DIM + 7 天 ODS 到 HDFS，并从 Hive 镜像上传 Tez 0.10.5；启动其余项目容器并复查全部常驻容器 | 校验 HDFS 7 天 ODS+DIM+Tez；校验 Hive 6 个库全部表、20 张分区表各 7 天分区、`dws_panel` 3,360,000 行与全部 ADS 行数；缺失才执行 03→07 SQL（首次约 15 分钟）；新建 `.env` 自动 `HIVE_ENABLED=true`（已有 `.env` 不改，只提示） |
+
+> 说明：`-WithHBase` / `-WithHive` 会额外启动 `broker`/`jobmanager`/`taskmanager`/`spark` 等常驻容器并检查状态（`kafka-init` 为一次性任务，正常退出 0 不算异常）；默认不带这两个参数时只启动 Docker MySQL，不启动 Kafka/Flink/HBase/Hive。Hive/Spark/HBase 的详细手动命令仍见 §2.6。
 
 > **关于覆盖与完整性**：默认路径下，脚本不会修改已存在的 `.env`，不会删除/覆写已完整的 7 天数据，也不会覆盖已有预测批次；如果数据库已有部分日期数据（例如只有某一天），会自动识别缺失日期并只补缺失日期，最终保证 2026-09-01 ~ 2026-09-07 全部 7 天完整。只有显式 `-Force` 才会重新写入全部 7 天离线数据分区。
 >
@@ -290,7 +308,7 @@ cd backend; ..\.venv\Scripts\python.exe -m app.agents.hive.probe --json ..\tmp\p
 
 ### 2.6 可选大数据离线链路（HBase / Hadoop + Hive on Tez + Spark）
 
-> 默认首次准备与 `start.bat` 只需要 MySQL + Kafka/Flink；HBase 与 Hadoop/Hive/Spark **可选**，默认不启动（`.env.example` 中 `HBASE_ENABLED=false`、`HIVE_ENABLED=false`）。启用前必须先按本节初始化对应数据和容器；它们不会被默认 `start.bat` 自动拉起。详见 **[`docs/runbook.md`](docs/runbook.md)** §3.3 / §3.4 与 **[`docs/decisions.md`](docs/decisions.md)** ADR-12 / ADR-13。
+> 默认首次准备与 `start.bat` 只需要 MySQL + Kafka/Flink；HBase 与 Hadoop/Hive/Spark **可选**，默认不启动（`.env.example` 中 `HBASE_ENABLED=false`、`HIVE_ENABLED=false`）。可以直接用 `.\setup.bat -WithHBase`、`.\setup.bat -WithHive` 或 `.\setup.bat -WithHBase -WithHive` 自动完成本节的数据导入、校验与容器启动（会保持所有常驻容器运行）；也可以按本节手动命令执行。注意 Hive Metastore 的 `hive-site.xml` 中 `javax.jdo.option.ConnectionPassword` 需与 `.env` 的 `MYSQL_ROOT_PASSWORD` 一致（默认模板均已对齐为 `change_me_dev`），否则 `-WithHive` 会直接报错提示。详见 **[`docs/runbook.md`](docs/runbook.md)** §3.3 / §3.4 与 **[`docs/decisions.md`](docs/decisions.md)** ADR-12 / ADR-13。
 
 #### 2.6.1 HBase 2.6.6（点查链路，可选）
 
