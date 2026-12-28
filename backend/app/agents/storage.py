@@ -49,6 +49,29 @@ CREATE INDEX IF NOT EXISTS idx_chat_turns_session_order
 
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated
     ON chat_sessions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_session_memory (
+    session_id        TEXT PRIMARY KEY,
+    summary           TEXT NOT NULL DEFAULT '',
+    active_state_json TEXT NOT NULL DEFAULT '{}',
+    messages_json     TEXT NOT NULL DEFAULT '[]',
+    pause_json        TEXT NOT NULL DEFAULT '{}',
+    updated_at        TEXT NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_evidence (
+    evidence_id  TEXT PRIMARY KEY,
+    session_id   TEXT NOT NULL,
+    turn_id      TEXT NOT NULL,
+    task_id      TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_evidence_session_created
+    ON chat_evidence(session_id, created_at DESC);
 """
 
 
@@ -78,6 +101,16 @@ def _loads_json_dict(raw: str | None) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
+
+
+def _loads_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
 
 
 def _derive_session_title(question: str, max_len: int = 36) -> str:
@@ -489,6 +522,282 @@ class ChatHistoryStore:
                 (sid, eff_limit),
             ).fetchall()
         return [self._row_to_turn(r) for r in rows]
+
+    @staticmethod
+    def _ensure_session_row(
+        conn: sqlite3.Connection,
+        session_id: str,
+        now: str,
+        *,
+        title_hint: str = "",
+    ) -> None:
+        existing = conn.execute(
+            "SELECT session_id FROM chat_sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions (session_id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id, _derive_session_title(title_hint), now, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?",
+                (now, session_id),
+            )
+
+    @staticmethod
+    def _row_to_session_memory(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "session_id": str(row["session_id"]),
+            "summary": str(row["summary"] or ""),
+            "active_state": _loads_json_dict(row["active_state_json"]),
+            "messages": _loads_json_list(row["messages_json"]),
+            "pause": _loads_json_dict(row["pause_json"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def get_session_memory(self, session_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT session_id, summary, active_state_json, messages_json, pause_json, updated_at
+                FROM chat_session_memory
+                WHERE session_id = ?
+                """,
+                (sid,),
+            ).fetchone()
+        return self._row_to_session_memory(row) if row is not None else None
+
+    def upsert_session_memory(
+        self,
+        session_id: str,
+        *,
+        summary: str | None = None,
+        active_state: dict[str, Any] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        pause: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id must be non-empty")
+        now = _now_iso()
+
+        with self._connect() as conn:
+            self._ensure_session_row(conn, sid, now)
+            existing = conn.execute(
+                """
+                SELECT summary, active_state_json, messages_json, pause_json
+                FROM chat_session_memory
+                WHERE session_id = ?
+                """,
+                (sid,),
+            ).fetchone()
+
+            if existing is not None:
+                next_summary = str(summary) if summary is not None else str(existing["summary"] or "")
+                next_active_json = (
+                    _dumps_json(dict(active_state))
+                    if active_state is not None
+                    else str(existing["active_state_json"] or "{}")
+                )
+                next_messages_json = (
+                    _dumps_json(list(messages))
+                    if messages is not None
+                    else str(existing["messages_json"] or "[]")
+                )
+                next_pause_json = (
+                    _dumps_json(dict(pause))
+                    if pause is not None
+                    else str(existing["pause_json"] or "{}")
+                )
+            else:
+                next_summary = str(summary) if summary is not None else ""
+                next_active_json = _dumps_json(dict(active_state) if active_state is not None else {})
+                next_messages_json = _dumps_json(list(messages) if messages is not None else [])
+                next_pause_json = _dumps_json(dict(pause) if pause is not None else {})
+
+            conn.execute(
+                """
+                INSERT INTO chat_session_memory (
+                    session_id, summary, active_state_json, messages_json, pause_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    active_state_json = excluded.active_state_json,
+                    messages_json = excluded.messages_json,
+                    pause_json = excluded.pause_json,
+                    updated_at = excluded.updated_at
+                """,
+                (sid, next_summary, next_active_json, next_messages_json, next_pause_json, now),
+            )
+            saved_row = conn.execute(
+                """
+                SELECT session_id, summary, active_state_json, messages_json, pause_json, updated_at
+                FROM chat_session_memory
+                WHERE session_id = ?
+                """,
+                (sid,),
+            ).fetchone()
+
+        assert saved_row is not None
+        return self._row_to_session_memory(saved_row)
+
+    def save_evidence(
+        self,
+        session_id: str,
+        turn_id: str,
+        task_id: str,
+        evidence_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        eid = str(evidence_id or "").strip()
+        tid = str(turn_id or "").strip()
+        task = str(task_id or "").strip()
+        if not sid:
+            raise ValueError("session_id must be non-empty")
+        if not eid:
+            raise ValueError("evidence_id must be non-empty")
+
+        now = _now_iso()
+        stored_payload = dict(payload) if isinstance(payload, dict) else {}
+        stored_payload["evidence_id"] = eid
+        stored_payload["session_id"] = sid
+        if tid:
+            stored_payload.setdefault("turn_id", tid)
+        if task:
+            stored_payload.setdefault("task_id", task)
+        payload_json = _dumps_json(stored_payload)
+
+        with self._connect() as conn:
+            self._ensure_session_row(conn, sid, now)
+            existing = conn.execute(
+                "SELECT session_id FROM chat_evidence WHERE evidence_id = ?",
+                (eid,),
+            ).fetchone()
+            if existing is not None and str(existing["session_id"]) != sid:
+                raise ValueError("不能跨会话覆盖证据记录")
+
+            conn.execute(
+                """
+                INSERT INTO chat_evidence (
+                    evidence_id, session_id, turn_id, task_id, payload_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(evidence_id) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    task_id = excluded.task_id,
+                    payload_json = excluded.payload_json,
+                    created_at = excluded.created_at
+                """,
+                (eid, sid, tid, task, payload_json, now),
+            )
+            saved_row = conn.execute(
+                """
+                SELECT evidence_id, session_id, turn_id, task_id, payload_json, created_at
+                FROM chat_evidence
+                WHERE session_id = ? AND evidence_id = ?
+                """,
+                (sid, eid),
+            ).fetchone()
+
+        assert saved_row is not None
+        out = _loads_json_dict(saved_row["payload_json"])
+        out.setdefault("evidence_id", str(saved_row["evidence_id"]))
+        out.setdefault("session_id", str(saved_row["session_id"]))
+        out.setdefault("turn_id", str(saved_row["turn_id"]))
+        out.setdefault("task_id", str(saved_row["task_id"]))
+        out["created_at"] = str(saved_row["created_at"])
+        return out
+
+    def get_evidence(self, session_id: str, evidence_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        eid = str(evidence_id or "").strip()
+        if not sid or not eid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT evidence_id, session_id, turn_id, task_id, payload_json, created_at
+                FROM chat_evidence
+                WHERE session_id = ? AND evidence_id = ?
+                """,
+                (sid, eid),
+            ).fetchone()
+        if row is None:
+            return None
+        out = _loads_json_dict(row["payload_json"])
+        out.setdefault("evidence_id", str(row["evidence_id"]))
+        out.setdefault("session_id", str(row["session_id"]))
+        out.setdefault("turn_id", str(row["turn_id"]))
+        out.setdefault("task_id", str(row["task_id"]))
+        out["created_at"] = str(row["created_at"])
+        return out
+
+    def list_session_evidence_index(self, session_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Return lightweight evidence metadata summaries for a session WITHOUT raw `rows`."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return []
+        eff_limit = max(1, min(int(limit), 200))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT evidence_id, turn_id, task_id, payload_json, created_at
+                FROM chat_evidence
+                WHERE session_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (sid, eff_limit),
+            ).fetchall()
+
+        index: list[dict[str, Any]] = []
+        for r in rows:
+            payload = _loads_json_dict(r["payload_json"])
+            scope = payload.get("scope") if isinstance(payload.get("scope"), dict) else {}
+            window = payload.get("window") if isinstance(payload.get("window"), dict) else {}
+            coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else {}
+            raw_rows = payload.get("rows")
+            if isinstance(raw_rows, list):
+                row_count = len(raw_rows)
+            elif isinstance(payload.get("row_count"), int):
+                row_count = int(payload["row_count"])
+            elif isinstance(coverage.get("row_count"), int):
+                row_count = int(coverage["row_count"])
+            else:
+                row_count = 0
+
+            status_val = str(payload.get("status") or ("error" if payload.get("error") else "ok"))
+            index.append(
+                {
+                    "evidence_id": str(r["evidence_id"]),
+                    "turn_id": str(r["turn_id"]),
+                    "task_id": str(r["task_id"]),
+                    "question": str(payload.get("question") or ""),
+                    "actual_source": str(payload.get("actual_source") or ""),
+                    "expected_source": str(payload.get("expected_source") or ""),
+                    "mode": str(payload.get("mode") or ""),
+                    "strategy": str(payload.get("strategy") or ""),
+                    "scope": scope,
+                    "window": window,
+                    "coverage": coverage,
+                    "unit": str(payload.get("unit") or ""),
+                    "metric": str(payload.get("metric") or ""),
+                    "status": status_val,
+                    "row_count": row_count,
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return index
 
 
 _STORE_LOCK = threading.Lock()

@@ -85,6 +85,8 @@ const GRID_125_120_CURVE_KW: readonly number[] = [
   41.5, 39.2, 37.0, 35.2,
 ];
 
+const seenMockSessions = new Set<string>();
+
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}-${crypto.randomUUID()}`;
@@ -311,7 +313,6 @@ function buildDirectChatFallback(
     session_id: req.session_id,
     turn_id: turnId,
     intent,
-    parent_turn_id: req.parent_turn_id ?? null,
     mode: 'mock',
     status: 'answered',
     answer,
@@ -397,7 +398,6 @@ function buildOpenSqlFallback(
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'open_sql',
-    parent_turn_id: req.parent_turn_id ?? null,
     mode: 'mock',
     status: 'answered',
     answer:
@@ -596,13 +596,12 @@ async function buildGridCurveFallback(
     ? `网格 ${gridId}（${district} · ${street}）全天呈典型的“凌晨低谷—日间爬坡—晚高峰冲高”形态：00:00–06:00 维持低位（均值 ${nightAvgStr}），06:15 起显著攀升，全天峰值 ${peakStr} 出现在 ${stats.peak.time}，达全天均值 ${avgStr} 的 ${stats.ratio.toFixed(1)} 倍。17:00–20:00 故障窗口内负荷出现 4 次超 250 kW 的剧烈冲高与骤降，建议优先联动大屏核查该网格变压器容量与周边分流能力。`
     : `网格 ${gridId}（${district} · ${street}）在 ${date} 整体走势平稳：00:00–06:00 保持低位（均值 ${nightAvgStr}），日间有序攀升，全天峰值 ${peakStr} 出现在 ${stats.peak.time}，全天均值 ${avgStr}（峰均比 ${ratioStr}）。晚高峰未见故障窗口剧烈波动，建议作为同网格正常基线用于异常对比。`;
 
-  const isFollowUp = Boolean(req.parent_turn_id) && /(对比|同网格|改看|换成)/.test(q);
+  const isFollowUp = seenMockSessions.has(req.session_id) && /(对比|同网格|改看|换成)/.test(q);
 
   const data: ChatTurnData = {
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'time',
-    parent_turn_id: req.parent_turn_id ?? null,
     mode: 'mock',
     status: 'answered',
     answer,
@@ -825,7 +824,6 @@ async function buildStreetRankingFallback(
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'ranking',
-    parent_turn_id: req.parent_turn_id ?? null,
     mode: 'mock',
     status: 'answered',
     answer,
@@ -980,7 +978,6 @@ async function buildPlaybookFallback(
       session_id: req.session_id,
       turn_id: turnId,
       intent: 'playbook',
-      parent_turn_id: req.parent_turn_id ?? null,
       mode: 'mock',
       status: 'answered',
       answer:
@@ -1099,7 +1096,6 @@ async function buildPlaybookFallback(
       session_id: req.session_id,
       turn_id: turnId,
       intent: 'playbook',
-      parent_turn_id: req.parent_turn_id ?? null,
       mode: 'mock',
       status: 'answered',
       answer:
@@ -1200,7 +1196,6 @@ async function buildPlaybookFallback(
       session_id: req.session_id,
       turn_id: turnId,
       intent: 'playbook',
-      parent_turn_id: req.parent_turn_id ?? null,
       mode: 'mock',
       status: 'answered',
       answer:
@@ -1304,7 +1299,6 @@ function buildClarifyFallback(
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'clarify',
-    parent_turn_id: req.parent_turn_id ?? null,
     mode: 'mock',
     status: 'clarify',
     answer: '“杨浦区的负荷”可能指全天日均充电功率，或某一特定时段的瞬时负荷，请先确认统计口径。',
@@ -1404,7 +1398,6 @@ async function buildResumeFallback(
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'aggregate',
-    parent_turn_id: req.parent_turn_id ?? null,
     mode: 'mock',
     status: 'answered',
     answer:
@@ -1783,7 +1776,7 @@ function buildRefinedSteps(
   const markLabel = mark ? MARK_LABELS[mark] || mark : '';
   const isFollowUp =
     Boolean(req.resume) ||
-    (Boolean(req.parent_turn_id) && /(呢|改看|换成|再看|同时段|该网格|这个街道|对比)/.test(req.message));
+    (seenMockSessions.has(req.session_id) && /(呢|改看|换成|再看|同时段|该网格|这个街道|对比)/.test(req.message));
   const contextTag = buildContextTag(data, date, req.message);
   const hasFaultHighlight = Boolean(data.chart_spec?.highlights?.length);
   const isTimeSeries = Boolean(data.table?.columns?.some((c) => c.key === 'slot' || c.role === 'time') && rowCount >= 6);
@@ -1982,7 +1975,6 @@ function upgradeMockTurnData(
     ...data,
     session_id: data.session_id || req.session_id,
     turn_id: turnId,
-    parent_turn_id: data.parent_turn_id ?? req.parent_turn_id ?? null,
     mode: data.mode ?? 'mock',
     status: data.status ?? 'answered',
     answer,
@@ -2080,13 +2072,7 @@ export async function streamMockChatTurn(
 
   const turnId = data.turn_id || generatedTurnId;
   const enriched = preview ?? upgradeMockTurnData(data, req, date, turnId);
-  enriched.mode = req.mode === 'strict' ? 'strict' : 'auto';
-  enriched.parent_output_id = req.parent_output_id;
-  if (enriched.mode === 'strict' && enriched.semantic?.certified === false && enriched.sql) {
-    Object.assign(enriched, {status: 'boundary', answer: '严格模式未覆盖该分组，可用自动模式重问。',
-      sql: null, chart: null, chart_type: 'none', table: null, chart_spec: null, semantic: null,
-      link: null, checks: [], sources: [], steps: [], plan: [], trace: [], highlights: []});
-  }
+  enriched.mode = 'auto';
   const steps = enriched.steps ?? [];
 
   onEvent({
@@ -2094,10 +2080,17 @@ export async function streamMockChatTurn(
     request_id: meta.request_id,
     session_id: req.session_id,
     turn_id: turnId,
-    parent_turn_id: req.parent_turn_id ?? null,
-    parent_output_id: req.parent_output_id,
     mode: enriched.mode,
   });
+
+  const emitAnswerDeltas = async (text?: string) => {
+    if (!text) return;
+    const chunkSize = Math.max(12, Math.ceil(text.length / 4));
+    for (let i = 0; i < text.length; i += chunkSize) {
+      if (stepDelayMs > 0) await delayWithSignal(Math.min(stepDelayMs, 20), signal);
+      onEvent({ type: 'answer_delta', delta: text.slice(i, i + chunkSize) });
+    }
+  };
 
   if (preview) {
     onEvent({type: 'plan', plan: (preview.plan ?? []).map(t => ({...t, status: 'pending'}))});
@@ -2108,7 +2101,9 @@ export async function streamMockChatTurn(
       const output = preview.outputs?.find(o => o.output_id === step.task_id);
       if (output) onEvent({type: 'partial', output});
     }
+    await emitAnswerDeltas(preview.answer);
     await delayWithSignal(stepDelayMs, signal);
+    seenMockSessions.add(req.session_id);
     onEvent({type: 'final', meta, data: preview});
     return preview;
   }
@@ -2149,7 +2144,12 @@ export async function streamMockChatTurn(
     });
   }
 
+  if (enriched.status !== 'clarify') {
+    await emitAnswerDeltas(enriched.answer);
+  }
+
   await delayWithSignal(stepDelayMs, signal);
+  seenMockSessions.add(req.session_id);
 
   onEvent({
     type: 'final',

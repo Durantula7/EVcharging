@@ -50,6 +50,7 @@ class AgentSettings(BaseSettings):
     llm_session_id: str | None = None
     llm_user_agent: str | None = None
     llm_timeout_sec: int = 15
+    llm_probe_failure_ttl_sec: float = 30.0
 
     # Docker-compatible MySQL read-only connection (cpw_ro only)
     mysql_host: str = "127.0.0.1"
@@ -80,11 +81,14 @@ class AgentSettings(BaseSettings):
         "truncated", "no_forecast", "overload", "forecast_timeout", "hbase_timeout",
         "hive_timeout", "mysql_timeout", "realtime_timeout",
     ] = "normal"
-    chat_graph_version: Literal["v1", "v2"] = "v2"
+    chat_graph_version: Literal["v1", "v2", "unified"] = "v2"
     chat_rollout: Literal["single", "multi", "full"] = "full"
     chat_history_db_path: str = ""
     chat_turn_timeout_sec: int = 60
     chat_max_concurrency: int = 4
+    chat_max_tasks: int = 6
+    chat_memory_window: int = 8
+    chat_evidence_index_limit: int = 20
     chat_default_mode: Literal["auto", "strict", "explore"] = "auto"
     nl2sql_max_rows: int = 500
     forecast_overload_ratio: float = 0.9

@@ -1,11 +1,19 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import type { StageStep } from '@/api/models';
-import { isVisualTurn, projectOutput, type TurnNode } from '@/stores/chatThread';
+import {
+  isVisualResult,
+  isVisualTurn,
+  projectOutput,
+  selectedOutput,
+  type TurnNode,
+} from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
+import { MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
+import InlineCompactTable from './InlineCompactTable.vue';
 import MiniChartThumb from './MiniChartThumb.vue';
 import {
   formatStepDuration,
@@ -41,15 +49,37 @@ const isStepsExpanded = computed(() => manualExpanded.value);
 const rawSteps = computed<StageStep[]>(() => props.turn.result.steps ?? []);
 const normalizedSteps = computed(() => normalizeStageSteps(rawSteps.value));
 const selected = computed(() => projectOutput(props.turn));
-const visual = computed(() => isVisualTurn(selected.value));
+const hasMultiOutputs = computed(() => (props.turn.result.outputs?.length ?? 0) > 1);
+const selectedVisual = computed(() => isVisualTurn(selected.value));
+const visual = computed(
+  () =>
+    isVisualTurn(props.turn) ||
+    selectedVisual.value ||
+    Boolean(props.turn.result.outputs?.some((o) => isVisualResult(o))) ||
+    hasMultiOutputs.value,
+);
 const normalized = computed(() => normalizeSpec(selected.value.result));
+const activeOutputId = computed(
+  () =>
+    props.turn.view?.selectedOutputId ??
+    props.turn.result.primary_output_id ??
+    props.turn.result.outputs?.[0]?.output_id ??
+    '',
+);
 
 const isUncertified = computed(() => isUncertifiedResult(selected.value.result));
 
 const cardTitle = computed(() => {
   const title = normalized.value.spec.title?.trim();
   if (title) return humanizeClockText(title);
+  const outputTitle = selectedOutput(props.turn)?.title?.trim();
+  if (outputTitle) return humanizeClockText(outputTitle);
   return humanizeClockText(props.turn.question);
+});
+
+const visualChartLabel = computed(() => {
+  const mark = selected.value.view?.mark ?? resolveDefaultMark(normalized.value.table, normalized.value.spec);
+  return MARK_LABELS[mark] || '图表预览';
 });
 
 const totalElapsedMs = computed(() =>
@@ -131,47 +161,13 @@ const capsuleSource = computed<{ text: string; isTable: boolean } | null>(() => 
   return null;
 });
 
-const META_SUB_RE = /^(?:\d+\s*(?:时段|行|项|个|天|日)|共\s*\d+|前\s*\d+)|·|\d{2}-\d{2}/;
+const fullAnswer = computed(() =>
+  humanizeClockText(props.turn.result.answer || selected.value.result.answer || '').trim(),
+);
 
-const cardTakeaway = computed(() => {
-  const hl = props.turn.result.highlights;
-  if (Array.isArray(hl) && hl.length > 0 && hl[0]?.value && hl[0].value !== '—') {
-    const first = hl[0];
-    const cleanLabel = first.label.replace(/^全天/, '');
-    const subSuffix = first.sub && !first.value.includes(first.sub) ? ` (${first.sub})` : '';
-    const primary =
-      cleanLabel.startsWith('榜首') && !first.value.includes('领跑')
-        ? `${first.value}领跑${subSuffix}`
-        : `${cleanLabel} ${first.value}${subSuffix}`;
-    const qualitativeSub = hl
-      .slice(1)
-      .find(
-        (item) =>
-          item.sub &&
-          /[\u4e00-\u9fa5]/.test(item.sub) &&
-          !META_SUB_RE.test(item.sub.trim()),
-      )?.sub;
-    if (qualitativeSub) {
-      return humanizeClockText(`${primary}，${qualitativeSub}`);
-    }
-    const second = hl[1];
-    if (second && second.value && second.value !== '—') {
-      return humanizeClockText(
-        `${primary} · ${second.label.replace(/^全天/, '')} ${second.value}`,
-      );
-    }
-    return humanizeClockText(primary);
-  }
-
-  const cleaned = humanizeClockText(selected.value.result.answer || '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return '';
-  const firstSentence = cleaned.split(/[。；;\n]/)[0]?.trim();
-  return firstSentence || cleaned;
-});
-
-const cleanDirectAnswer = computed(() => humanizeClockText(selected.value.result.answer || ''));
+const cleanDirectAnswer = computed(() =>
+  humanizeClockText(props.turn.result.answer || selected.value.result.answer || ''),
+);
 
 function toggleSteps() {
   manualExpanded.value = !manualExpanded.value;
@@ -195,7 +191,6 @@ function onToggleFavorite() {
   >
     <!-- Stage 1: Right-aligned Apple conversational question bubble -->
     <div class="prompt-row">
-      <small class="turn-mode">{{ turn.mode === 'strict' ? '严格' : '自动' }}</small>
       <div class="prompt-bubble" :title="turn.time ? `提问时间 ${turn.time}` : undefined">
         <p class="prompt-text">{{ turn.question }}</p>
       </div>
@@ -307,16 +302,9 @@ function onToggleFavorite() {
       </div>
     </div>
 
-    <div v-if="(turn.result.outputs?.length ?? 0) > 1" class="item-choices">
-      <button type="button" v-for="o in turn.result.outputs" :key="o.output_id"
-        :disabled="disabled" :aria-pressed="isActive && (turn.view?.selectedOutputId ?? turn.result.primary_output_id) === o.output_id"
-        @click="emit('pick', turn.id, o.output_id)">
-        {{ o.title }}{{ o.status === 'ok' ? '' : ' · 未完成' }}
-      </button>
-    </div>
-    <!-- Stage 3: Output Card -->
+    <!-- Stage 3: Complete Polished Answer + Inline Compact Preview -->
     <div class="output-row">
-      <!-- Visual Result Card -->
+      <!-- Visual / Data Result Card -->
       <div
         v-if="visual"
         role="button"
@@ -328,39 +316,55 @@ function onToggleFavorite() {
         @keydown.enter.prevent="onSelectTurn"
         @keydown.space.prevent="onSelectTurn"
       >
-        <div class="card-body">
+        <div class="card-head">
+          <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
+          <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
+            <span class="trust-dot" aria-hidden="true" />
+            <span>{{ isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录' }}</span>
+          </span>
+          <button
+            type="button"
+            class="fav-btn"
+            :class="{ saved: turn.favorite }"
+            :aria-label="turn.favorite ? '取消收藏' : '收藏'"
+            :aria-pressed="turn.favorite"
+            :title="turn.favorite ? '取消收藏' : '收藏此分析'"
+            @click.stop="onToggleFavorite"
+            @keydown.stop
+          >
+            <Icon name="star" :size="13" />
+          </button>
+        </div>
+
+        <p v-if="fullAnswer" class="card-answer" data-testid="turn-full-answer">
+          {{ fullAnswer }}
+        </p>
+
+        <InlineCompactTable
+          :outputs="turn.result.outputs"
+          :selected-output-id="activeOutputId"
+          :table="normalized.table"
+          :spec="normalized.spec"
+          :disabled="disabled"
+          @select-output="(outputId) => emit('pick', turn.id, outputId)"
+        />
+
+        <div v-if="selectedVisual" class="card-visual-bar">
           <MiniChartThumb
             :table="normalized.table"
             :spec="normalized.spec"
             :view="selected.view"
             :kind="selected.result.chart_type"
-            :width="84"
-            :height="50"
+            :width="72"
+            :height="40"
           />
-
-          <div class="card-summary">
-            <div class="card-head">
-              <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
-              <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
-                <span class="trust-dot" aria-hidden="true" />
-                <span>{{ isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录' }}</span>
-              </span>
-              <button
-                type="button"
-                class="fav-btn"
-                :class="{ saved: turn.favorite }"
-                :aria-label="turn.favorite ? '取消收藏' : '收藏'"
-                :aria-pressed="turn.favorite"
-                :title="turn.favorite ? '取消收藏' : '收藏此分析'"
-                @click.stop="onToggleFavorite"
-                @keydown.stop
-              >
-                <Icon name="star" :size="13" />
-              </button>
-            </div>
-
-            <p class="card-excerpt" :title="cardTakeaway">{{ cardTakeaway }}</p>
+          <div class="visual-meta">
+            <span class="visual-kind">{{ visualChartLabel }}</span>
+            <span v-if="rowCount > 0" class="visual-rows">{{ rowCount }} 行数据</span>
           </div>
+          <span class="visual-cta" :class="{ active: isActive }">
+            {{ isActive ? '已在右侧展开' : '右侧查看图表 →' }}
+          </span>
         </div>
       </div>
 
@@ -392,10 +396,6 @@ function onToggleFavorite() {
 </template>
 
 <style scoped>
-.turn-mode { margin: auto 8px auto 0; color: var(--ink-muted); white-space: nowrap; }
-.item-choices { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0; }
-.item-choices button { padding:6px 10px; font-size:12px; border-radius:6px; background:var(--surface-subtle); }
-.item-choices button[aria-pressed=true] { color: white; background:var(--teal); }
 .timeline-turn {
   display: grid;
   gap: 8px;
@@ -788,9 +788,11 @@ function onToggleFavorite() {
   color: var(--fault-ink, #d93829);
 }
 
-/* Stage 3A: Visual Result Card */
+/* Stage 3A: Visual / Data Result Card */
 .result-card {
-  padding: 10px 12px;
+  display: grid;
+  gap: 10px;
+  padding: 12px 13px;
   border-radius: var(--radius-subcard, 14px);
   border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
   background: var(--card-bg, #fffefa);
@@ -811,7 +813,7 @@ function onToggleFavorite() {
 
 .result-card.selected {
   border: 2px solid var(--teal, #087c78);
-  padding: 9px 11px;
+  padding: 11px 12px;
   background: var(--card-bg, #fffefa);
   box-shadow:
     0 0 0 3px var(--teal-ring, rgba(8, 124, 120, 0.16)),
@@ -823,25 +825,62 @@ function onToggleFavorite() {
   opacity: 0.85;
 }
 
-.card-body {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.card-summary {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  gap: 4px;
-}
-
 .card-head {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
+}
+
+.card-answer {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink, #173d46);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.card-visual-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--rule-soft, rgba(25, 47, 50, 0.06));
+  background: var(--surface-subtle, #edf4f4);
+  min-width: 0;
+}
+
+.visual-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.visual-kind {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink, #173d46);
+}
+
+.visual-rows {
+  font-size: 11px;
+  color: var(--ink-muted, #586e75);
+}
+
+.visual-cta {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-sub, #385961);
+  white-space: nowrap;
+}
+
+.visual-cta.active {
+  color: var(--teal, #007873);
 }
 
 .card-title {
@@ -933,16 +972,6 @@ function onToggleFavorite() {
 
 .fav-btn.saved :deep(svg) {
   fill: #f4c65d;
-}
-
-.card-excerpt {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--ink-muted, #617575);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Stage 3B: Direct Reply / Concept / Boundary Card */

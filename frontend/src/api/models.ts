@@ -35,7 +35,7 @@ export type Catalog = {
 };
 export type Screen = 'history' | 'forecast' | 'realtime';
 
-export type ChatTurnStatus = 'answered' | 'clarify' | 'boundary';
+export type ChatTurnStatus = 'answered' | 'clarify' | 'boundary' | 'partial';
 export type ChatMode = 'auto' | 'strict' | 'explore';
 
 export type ChatResume = {
@@ -194,12 +194,9 @@ export type ChatTurnContext = {
 };
 
 export type ChatTurnRequest = {
-  parent_output_id?: string | null;
   session_id: string;
   message: string;
   context?: ChatTurnContext | Record<string, unknown> | null;
-  parent_turn_id?: string | null;
-  mode?: ChatMode;
   resume?: ChatResume | null;
 };
 
@@ -250,13 +247,17 @@ export type Evidence = {
   unit?: string;
   rows_ref?: string;
   error?: string;
+  metric?: string | null;
+  strategy?: string | null;
+  certified?: boolean | null;
+  question?: string | null;
 };
 
 export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_output_id'> & {
   output_id: string;
   title: string;
   status: 'ok' | 'empty' | 'unavailable' | 'out_of_range' | 'insufficient';
-  query_method: 'template' | 'semantic' | 'model_sql' | 'lookup' | 'analysis' | 'unknown';
+  query_method: 'template' | 'semantic' | 'model_sql' | 'lookup' | 'tool_lookup' | 'analysis' | 'unknown';
   window?: Record<string, unknown>;
   evidence_ids?: string[];
   evidence?: Evidence[];
@@ -270,7 +271,7 @@ export type ChatTurnData = {
     question?: string;
     model_usage?: {calls: number; stages: string[]; tokens: number; tokens_reported: boolean};
   };
-  graph_version?: 'v1' | 'v2';
+  graph_version?: string | null;
   parent_output_id?: string | null;
   primary_output_id?: string | null;
   elapsed_ms?: number | null;
@@ -315,7 +316,7 @@ export type ChatStreamEvent =
       turn_id: string;
       parent_turn_id?: string | null;
       parent_output_id?: string | null;
-      mode: ChatMode | 'mock';
+      mode?: ChatMode | 'mock';
     }
   | ({
       type: 'step';
@@ -335,6 +336,14 @@ export type ChatStreamEvent =
       table?: ResultTable | null;
       chart_spec?: ChartSpec | null;
       answer?: string;
+    }
+  | {
+      type: 'answer_delta';
+      delta: string;
+    }
+  | {
+      type: 'answer_replace';
+      answer: string;
     }
   | {
       type: 'heartbeat';

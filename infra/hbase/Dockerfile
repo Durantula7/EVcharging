@@ -18,7 +18,8 @@ RUN mkdir -p /opt /var/log/hbase /data \
 COPY conf/hbase-site.xml /opt/hbase/conf/hbase-site.xml
 COPY conf/hbase-env.sh /opt/hbase/conf/hbase-env.sh
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN sed -i 's/\r$//' /entrypoint.sh /opt/hbase/conf/hbase-env.sh /opt/hbase/conf/hbase-site.xml \
+ && chmod +x /entrypoint.sh
 
 EXPOSE 9090 16010
 ENTRYPOINT ["/entrypoint.sh"]

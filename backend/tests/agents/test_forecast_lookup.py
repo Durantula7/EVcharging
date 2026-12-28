@@ -101,27 +101,36 @@ class ForecastLookupTests(unittest.TestCase):
 
 class ForecastQuestionTests(unittest.IsolatedAsyncioTestCase):
     async def ask(self, message, rows, source):
-        from app.agents.graph.nodes.analyze import analyze_node
-        from app.agents.graph.nodes.execute_tools import execute_tools_node
-        from app.agents.graph.nodes.present import present_node
-        from app.agents.graph.nodes.route import route_node
-        from app.agents.graph.nodes.understand import understand_node
-        from app.agents.graph.nodes.verify import verify_node
+        import os
+        import tempfile
+        from app.agents.orchestrator import AgentOrchestrator
+        from app.agents.settings import AgentSettings
+        from app.agents.storage import reset_chat_history_store
+        from app.schemas.chat import ChatTurnRequest
 
         forecast_read = AsyncMock(return_value={
             "rows": rows, "source": source, "data_time": "2026-09-07", "mode": "real", "elapsed_ms": 1,
         })
         ports = SimpleNamespace(forecast_read=forecast_read)
-        state = {"message": message, "mode": "strict", "session_id": "test", "turn_id": "turn"}
-        state.update(await understand_node(state, {}))
-        self.assertEqual(state["candidates"]["blocking_reasons"], [])
-        state.update(await route_node(state, {}))
-        self.assertEqual(state["route"], "forecast")
-        for node in (execute_tools_node, analyze_node, verify_node, present_node):
-            state.update(await node(state, {"configurable": {"ports": ports}}))
-        self.assertEqual(state["data"]["sources"][0]["name"], source)
-        self.assertEqual(state["data"]["link"]["page"], "forecast")
-        return state["data"], forecast_read.await_args.args
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev = os.environ.get("CHAT_HISTORY_DB_PATH")
+            os.environ["CHAT_HISTORY_DB_PATH"] = str(Path(tmpdir) / "fc.db")
+            reset_chat_history_store()
+            try:
+                orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+                resp = await orc.handle_turn(ChatTurnRequest(session_id="fc-test", message=message))
+                data = resp.data.model_dump()
+            finally:
+                reset_chat_history_store()
+                if prev is None:
+                    os.environ.pop("CHAT_HISTORY_DB_PATH", None)
+                else:
+                    os.environ["CHAT_HISTORY_DB_PATH"] = prev
+
+        self.assertEqual(data["status"], "answered")
+        self.assertEqual(data["sources"][0]["name"], source)
+        self.assertEqual(data["link"]["page"], "forecast")
+        return data, forecast_read.await_args.args
 
     async def test_compare_predictions_to_actuals_without_district_clarification(self):
         data, (kind, filters) = await self.ask(
