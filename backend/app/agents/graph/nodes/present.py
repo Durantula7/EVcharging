@@ -73,7 +73,34 @@ _CONCEPT_KB: dict[str, str] = {
         "• 分时充电负荷（charge_load_kw）：SUM(charge_load_kw)（单位 kW，按 15 分钟 slot 统计）。\n"
         "• 峰值负荷（peak_load_kw）：MAX(slot_total_charge_load_kw)（单位 kW）。"
     ),
+    "veh_count": (
+        "车辆与车流核心口径：\n"
+        "• 车流量（veh_count）：15 分钟窗口内到达车辆数合计，认证公式 SUM(veh_count)，来源 dws_panel（历史）/ rt_grid_15min（实时），单位 辆。\n"
+        "• 充电车辆数（charging_veh_count）：15 分钟窗口内充电车辆数合计，认证公式 SUM(charging_veh_count)，来源 dws_panel / rt_grid_15min。\n"
+        "• 排队预警阈值：charging_veh_count / pile_count >= 80%（0.80）。\n"
+        "• 日均车辆数（avg_veh_count）与日均充电车辆数（avg_charging_veh_count）为 ads_grid_heatmap 的网格日度平均指标；ads_forecast 提供预测充电车数 predicted_charging_veh_count。\n"
+        "• 全市全天车流量按日期汇总为 SUM(veh_count)（全天 96 个 15 分钟时段、全部网格累计车次，不做跨时段车辆去重）。"
+    ),
 }
+
+
+def _concept_reply_contradicts_registry(reply: str) -> bool:
+    """Reject ungrounded concept replies that deny a registered platform metric."""
+    text = (reply or "").replace("“", '"').replace("”", '"')
+    if not text:
+        return False
+    clauses = re.split(r"[。；;！!\n]", text)
+    negative_re = re.compile(r"(没有|不存在|无此|未定义|未收录|查不到|无法查询|缺少)")
+    metric_ctx_re = re.compile(r"(指标|字段|口径|数据表|表)")
+    for metric in METRIC_REGISTRY.values():
+        tokens = [metric.label, metric.key]
+        for token in tokens:
+            if not token or token not in text:
+                continue
+            for clause in clauses:
+                if token in clause and negative_re.search(clause) and metric_ctx_re.search(clause):
+                    return True
+    return False
 
 
 def _build_tables_concept_answer() -> str:
@@ -118,6 +145,7 @@ def _build_concept_fallback(topic: str | None) -> tuple[str, list[str]]:
             "平台核心指标口径速览：\n"
             "• 负载率：SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)（展示为百分比）。\n"
             "• 日充电量：SUM(charge_load_kw) * 0.25（kWh）；日均充电负荷：energy_kwh / 24.0（kW）。\n"
+            "• 车流量（veh_count）：SUM(veh_count)（15 分钟窗口到达车辆合计）；充电车辆数（charging_veh_count）：SUM(charging_veh_count)。\n"
             "• 96 时段：每 15 分钟 1 格，slot = 1 + floor((hour*60 + minute)/15)（18:00 = slot 73）。\n"
             f"• 数据范围：{VALID_DATE_MIN} 至 {VALID_DATE_MAX}，共 18 张受控只读表。"
         )
@@ -524,8 +552,20 @@ async def present_node(state: TurnState, config: RunnableConfig) -> dict[str, An
             present_tags = ["DeepSeek 直答", "0 查库"] if used_llm else ["规则直答", "0 查库"]
         else:
             fallback_ans, fallback_fups = _build_concept_fallback(state.get("concept_topic"))
-            answer = sup_reply or fallback_ans
-            follow_ups = sup_fups or fallback_fups
+            topic = state.get("concept_topic")
+            known_concept = topic is not None and (topic in _CONCEPT_KB or topic == "tables")
+            if known_concept:
+                # Registered concept definitions come from the certified KB, never an LLM invention.
+                answer = fallback_ans
+                follow_ups = fallback_fups
+                used_llm = False
+            elif sup_reply and not _concept_reply_contradicts_registry(sup_reply):
+                answer = sup_reply
+                follow_ups = sup_fups or fallback_fups
+            else:
+                answer = fallback_ans
+                follow_ups = fallback_fups
+                used_llm = False
             present_tags = ["DeepSeek 直答", "0 查库"] if used_llm else ["认证口径直答", "0 查库"]
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
