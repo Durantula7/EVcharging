@@ -1,4 +1,4 @@
-"""Comprehensive unit tests for Module 3: Extensible Analysis Sub-Agent, 5 deterministic operators & physical tool isolation."""
+"""Deterministic calculation, verification, registry extensibility and data isolation."""
 from __future__ import annotations
 
 import ast
@@ -7,7 +7,6 @@ import copy
 import math
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 
@@ -19,11 +18,9 @@ from app.agents.analysis import (
     list_operators,
     register_operator,
 )
-from app.agents.analysis.graph import (
+from app.agents.analysis.compute import (
     ALLOWED_EVIDENCE_KEYS,
-    AnalysisState,
-    build_analysis_graph,
-    build_unified_analysis_graph,
+    compute_finding,
     sanitize_evidence_map,
 )
 from app.agents.local_ports import DAY, SamplePorts
@@ -554,19 +551,31 @@ def test_forecast_risk_overload_and_queue_dual_thresholds_and_verify():
     assert facts["overload_by_slot"] == {"80": ["g_both", "g_overload"], "81": ["g_overload"]}
     assert facts["queue_by_slot"] == {"80": ["g_queue"], "81": ["g_queue"]}
     assert facts["dual_risk_cells"] == ["80:g_both"]
+    assert facts["queue_trigger_count"] == 3
     assert op.verify(res, ev) is True
 
     # 2. Dynamic thresholds lowered (0.55 overload, 0.35 queue) -> g_normal (300/520=57.7%) becomes overload!
-    res_strict = op.compute(ev, {"overload_ratio": 0.55, "queue_ratio": 0.35})
+    def published(overload, queue):
+        batch = copy.deepcopy(ev)
+        for cell in batch["forecast"]["rows"]:
+            cell.update(overload_threshold=overload, queue_threshold=queue)
+        return batch
+
+    with pytest.raises(ValueError, match="实际规则"):
+        op.compute(ev, {"overload_ratio": 0.55, "queue_ratio": 0.35})
+    strict_batch = published(.55, .35)
+    res_strict = op.compute(strict_batch, {})
     assert res_strict["facts"]["overload_count"] == 6  # g_overload(2), g_both(2), g_normal(2)
     assert res_strict["facts"]["queue_count"] == 2     # g_queue(2)
-    assert op.verify(res_strict, ev) is True
+    assert op.verify(res_strict, strict_batch) is True
+    assert not op.verify(res_strict, ev)
 
     # 3. Dynamic thresholds raised (0.99 overload, 0.99 queue) -> 0 warnings!
-    res_loose = op.compute(ev, {"overload_ratio": 0.99, "queue_ratio": 0.99})
+    loose_batch = published(.99, .99)
+    res_loose = op.compute(loose_batch, {})
     assert res_loose["facts"]["overload_count"] == 0
     assert res_loose["facts"]["queue_count"] == 0
-    assert op.verify(res_loose, ev) is True
+    assert op.verify(res_loose, loose_batch) is True
 
     # 4. Strict coverage check catches mismatch against latest grid count
     bad_cov_ev = _make_dual_forecast_evidence(target_slots=[80], latest_grids=5)
@@ -927,166 +936,21 @@ def test_multi_compare_cross_district_cross_slot_non_additive_and_current():
 # ---------------------------------------------------------------------------
 
 
-def test_unified_analysis_graph_auto_selection_need_data_without_llm():
-    graph = build_unified_analysis_graph()
-
-    async def run() -> None:
-        # 1. Auto-select period_compare + LLM suggests common_only ONLY when question mentions sample/missing cues
-        ev_no_det = await _load_changhai_sample_evidence(include_details=False)
-        # Inject forbidden fields to verify physical stripping!
-        poisoned = copy.deepcopy(ev_no_det)
-        poisoned["history"]["sql"] = "SELECT secret_password FROM mysql.user"
-        poisoned["history"]["ports"] = object()
-        poisoned["history"]["tools"] = {"hive_query": object()}
-        poisoned["history"]["credentials"] = "TOP_SECRET"
-
-        class _FakeLLM:
-            is_configured = True
-
-        with patch(
-            "app.agents.llm.generate_json",
-            AsyncMock(return_value={"common_only": True, "need_data": "details"}),
-        ) as mock_gen:
-            # Explicit common_only triggers need_data without any model call.
-            out_need = await graph.ainvoke(
-                {
-                    "question": "排除缺测影响后长海路街道负荷还在下降吗？",
-                    "operator_id": "period_compare", "params": {"common_only": True},
-                    "attempt": 1,
-                    "evidence": poisoned,
-                },
-                config={"configurable": {"llm_client": _FakeLLM(), "ports": object(), "tools": {}}},
-            )
-            finding = out_need["finding"]
-            assert set(finding.keys()) == STANDARD_FINDING_KEYS
-            assert finding["operator_id"] == "period_compare"
-            assert finding["status"] == "insufficient"
-            assert finding["need_data"] is not None
-            assert finding["need_data"]["goal"] == "details"
-            assert finding["need_data"]["days"] == 5
-            assert finding["need_data"]["metric"] == "charge_load_kw"
-            assert out_need["suggested_by"] == "template"
-            mock_gen.assert_not_awaited()
-            assert "sql" not in str(out_need["evidence"]).lower()
-            assert "TOP_SECRET" not in str(out_need["evidence"])
-
-            out_obs = await graph.ainvoke(
-                {
-                    "question": "长海路街道最新负荷比前五天同期怎样？",
-                    "operator_id": "auto",
-                    "attempt": 1,
-                    "evidence": poisoned,
-                },
-                config={"configurable": {"llm_client": _FakeLLM()}},
-            )
-            assert out_obs["finding"]["status"] == "ok"
-            assert out_obs["finding"]["facts"]["change_pct"] == -4.04
-            assert out_obs["finding"]["facts"]["common_only"] is False
-
-        # 2. Attempt 2 with details completes common-grid comparison
-        ev_full = await _load_changhai_sample_evidence(include_details=True)
-        out_common = await graph.ainvoke(
-            {
-                "question": "只比较六天都有记录的网格呢？",
-                "operator_id": "period_compare",
-                "params": {"common_only": True},
-                "attempt": 2,
-                "evidence": ev_full,
-            }
-        )
-        f_com = out_common["finding"]
-        assert set(f_com.keys()) == STANDARD_FINDING_KEYS
-        assert f_com["status"] == "ok"
-        assert f_com["facts"]["common_count"] == 34
-        assert f_com["facts"]["change_pct"] == 1.56
-        assert get_operator("period_compare").verify(f_com, ev_full) is True
-
-        # 3. Auto-select forecast_risk, fault_missing, supply_gap, and multi_compare (multi + current)
-        ev_fc = _make_dual_forecast_evidence(target_slots=[80], latest_grids=4)
-        out_fc = await graph.ainvoke({"question": "下个时段有过载或排队风险吗？", "operator_id": "auto", "evidence": ev_fc})
-        assert set(out_fc["finding"].keys()) == STANDARD_FINDING_KEYS
-        assert out_fc["finding"]["operator_id"] == "forecast_risk"
-        assert out_fc["finding"]["status"] == "ok"
-        assert out_fc["finding"]["facts"]["overload_count"] == 2
-        assert out_fc["finding"]["facts"]["queue_count"] == 1
-        assert get_operator("forecast_risk").verify(out_fc["finding"], ev_fc) is True
-
-        ev_fm = {
-            "capacity": {
-                "evidence_id": "fm.cap",
-                "status": "ok",
-                "rows": [{"all_capacity_kw": 7176144.0, "normal_capacity_kw": 6972965.0}],
-            },
-            "actual": {
-                "evidence_id": "fm.act",
-                "status": "ok",
-                "rows": [{"slot": 69, "charge_load_kw": 120000.0}, {"slot": 70, "charge_load_kw": 130000.0}],
-            },
-            "baseline": {
-                "evidence_id": "fm.base",
-                "status": "ok",
-                "rows": [{"slot": 69, "baseline_load_kw": 150000.0}, {"slot": 70, "baseline_load_kw": 150000.0}],
-            },
-        }
-        out_fm = await graph.ainvoke({"question": "容量双口径和故障窗口偏差如何？", "operator_id": "auto", "evidence": ev_fm})
-        assert set(out_fm["finding"].keys()) == STANDARD_FINDING_KEYS
-        assert out_fm["finding"]["operator_id"] == "fault_missing"
-        assert out_fm["finding"]["status"] == "ok"
-        assert out_fm["finding"]["facts"]["capacity_diff_pct"] == 2.83
-        assert out_fm["finding"]["facts"]["window_deviation_kw"] == -25000.0
-        assert get_operator("fault_missing").verify(out_fm["finding"], ev_fm) is True
-
-        ev_sg = {
-            "gap": {
-                "evidence_id": "sg.1",
-                "status": "ok",
-                "rows": [
-                    {"grid_id": "g1", "district": "浦东新区", "street": "张江镇", "gap_score": 82.0, "pile_count": 0},
-                    {"grid_id": "g2", "district": "杨浦区", "street": "长海路街道", "gap_score": 65.0, "idle_score": 80.0, "pile_count": 12, "load_ratio": 0.008},
-                ],
-            }
-        }
-        out_sg = await graph.ainvoke({"question": "哪里最该扩容？", "operator_id": "auto", "evidence": ev_sg})
-        assert set(out_sg["finding"].keys()) == STANDARD_FINDING_KEYS
-        assert out_sg["finding"]["operator_id"] == "supply_gap"
-        assert out_sg["finding"]["status"] == "ok"
-        assert out_sg["finding"]["facts"]["top_grid"] == "g1"
-        assert get_operator("supply_gap").verify(out_sg["finding"], ev_sg) is True
-
-        ev_cur = {
-            "latest": {
-                "evidence_id": "cur.1",
-                "scope": SCOPE_CHANGHAI,
-                "window": {"date": DAY, "slot": 79},
-                "unit": "kW",
-                "metric": "charge_load_kw",
-                "status": "ok",
-                "rows": [{"date": DAY, "slot": 79, "charge_load_kw": 4728.1}],
-            }
-        }
-        out_cur = await graph.ainvoke({"question": "长海路街道最新负荷是多少？", "operator_id": "auto", "evidence": ev_cur})
-        assert set(out_cur["finding"].keys()) == STANDARD_FINDING_KEYS
-        assert out_cur["finding"]["operator_id"] == "multi_compare"
-        assert out_cur["finding"]["status"] == "ok"
-        assert out_cur["finding"]["facts"]["mode"] == "current"
-        assert out_cur["finding"]["facts"]["current_value"] == 4728.1
-        assert get_operator("multi_compare").verify(out_cur["finding"], ev_cur) is True
-
-        # 4. Unknown operator returns standardized error finding (never crashes)
-        out_err = await graph.ainvoke({"question": "测试", "operator_id": "nonexistent_op", "evidence": ev_fc})
-        assert set(out_err["finding"].keys()) == STANDARD_FINDING_KEYS
-        assert out_err["finding"]["status"] == "error"
-        assert out_err["finding"]["error"]
-
-    asyncio.run(run())
+def test_explicit_operator_selection_has_bounded_inputs_and_missing_data_signal():
+    evidence = asyncio.run(_load_changhai_sample_evidence(include_details=False))
+    missing = compute_finding("period_compare", evidence, {"common_only": True})
+    assert set(missing) == STANDARD_FINDING_KEYS
+    assert missing["status"] == "insufficient" and missing["need_data"]
+    assert compute_finding("period_compare", evidence)["status"] == "ok"
+    assert compute_finding("unknown", evidence)["status"] == "error"
+    for invalid in ({"days": 7}, {"days": True}, {"common_only": 1}):
+        assert compute_finding("period_compare", evidence, invalid)["status"] == "insufficient"
+    for invalid in ({"horizon": 5}, {"queue_threshold": .1}, {"allow_placeholder": True}):
+        assert compute_finding("forecast_risk", _make_dual_forecast_evidence(), invalid)["status"] == "insufficient"
 
 
 def test_physical_tool_isolation_state_sanitization_and_zero_db_imports():
-    # 1. AnalysisState declares NO ports, tools, sql, credentials, db fields
-    forbidden_state_fields = {"ports", "tools", "sql", "credentials", "db", "connection", "engine"}
-    assert forbidden_state_fields.isdisjoint(set(AnalysisState.__annotations__.keys()))
-
-    # 2. sanitize_evidence_map strips all non-whitelisted fields
+    # Strip all non-whitelisted fields.
     dirty = {
         "x": {
             "evidence_id": "e1",
@@ -1112,7 +976,7 @@ def test_physical_tool_isolation_state_sanitization_and_zero_db_imports():
     for bad in ("sql", "ports", "tools", "credentials", "trace"):
         assert bad not in clean["x"]
 
-    # 3. Static AST import audit of EVERY Python file under backend/app/agents/analysis/
+    # Static AST import audit of EVERY Python file under backend/app/agents/analysis/
     analysis_dir = Path(__file__).resolve().parents[2] / "app" / "agents" / "analysis"
     forbidden_prefixes = (
         "app.data_sources",
@@ -1122,6 +986,8 @@ def test_physical_tool_isolation_state_sanitization_and_zero_db_imports():
         "app.agents.realtime",
         "app.agents.query",
         "app.agents.guard",
+        "app.agents.llm",
+        "langgraph",
         "app.services.forecast.service",
         "pymysql",
         "sqlite3",
@@ -1141,19 +1007,3 @@ def test_physical_tool_isolation_state_sanitization_and_zero_db_imports():
                 assert not node.module.startswith(forbidden_prefixes), (
                     f"Physical isolation violated in {py_file.name}: from {node.module} import ..."
                 )
-
-
-def test_legacy_build_analysis_graph_remains_backward_compatible():
-    graph = build_analysis_graph()
-
-    async def run() -> None:
-        ev = await _load_changhai_sample_evidence(include_details=True)
-        res = await graph.ainvoke(
-            {"question": "共同网格对比", "goal": "common", "attempt": 1, "evidence": ev},
-            config={"configurable": {"llm_client": None}},
-        )
-        assert res["finding"]["status"] == "ok"
-        assert res["finding"]["facts"]["common_count"] == 34
-        assert res["finding"]["facts"]["change_pct"] == 1.56
-
-    asyncio.run(run())

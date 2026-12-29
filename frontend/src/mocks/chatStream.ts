@@ -2,56 +2,21 @@ import type { ApiMeta } from '@/api/client';
 import {
   format,
   timeLabel,
-  type ChartMark,
   type ChatStreamEvent,
   type ChatTurnData,
+  type ChatOutput,
   type ChatTurnRequest,
   type Heat,
   type KpiHighlight,
-  type StageStep,
 } from '@/api/models';
 import { fixture } from './index';
+import type { DemoAnswer } from './questions';
 import { p2Preview } from './p2Preview';
 
 export type MockStreamOptions = {
   onEvent?: (ev: ChatStreamEvent) => void;
   signal?: AbortSignal;
   stepDelayMs?: number;
-};
-
-const INTENT_LABELS: Record<string, string> = {
-  ranking: '排名分析',
-  time: '分时趋势',
-  aggregate: '指标汇总',
-  lookup: '网格点查',
-  playbook: '专题诊断',
-  clarify: '歧义澄清',
-  chat: '闲聊直答',
-  chitchat: '闲聊直答',
-  concept: '概念口径',
-  boundary: '边界拦截',
-  explore: '开放探索 SQL',
-  open_sql: '开放探索 SQL',
-  realtime: '实时监测',
-  forecast: '预测预警',
-};
-
-const PLAYBOOK_LABELS: Record<string, string> = {
-  fault_window: '故障窗口诊断',
-  data_quality: '缺测质量诊断',
-  supply_gap: '供需缺口选址',
-  realtime_risk: '实时偏差与风险',
-};
-
-const MARK_LABELS: Record<ChartMark, string> = {
-  kpi: '指标卡',
-  bar_horizontal: '横向条形图',
-  bar: '柱状图',
-  line: '折线图',
-  area: '面积图',
-  scatter: '散点图',
-  pie: '饼环图',
-  table: '数据表',
 };
 
 const ADDITIVE_MEASURE_KEYS = new Set([
@@ -85,7 +50,6 @@ const GRID_125_120_CURVE_KW: readonly number[] = [
   41.5, 39.2, 37.0, 35.2,
 ];
 
-const seenMockSessions = new Set<string>();
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -115,18 +79,6 @@ function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-function uniqueTags(tags: (string | null | undefined)[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags) {
-    const t = raw?.trim();
-    if (!t || seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-  }
-  return out;
 }
 
 function shortDate(date: string): string {
@@ -175,7 +127,7 @@ function toFiniteNumber(val: unknown): number | null {
   return null;
 }
 
-function findPrimaryMeasure(data: ChatTurnData): { key: string; label: string; unit: string } | null {
+function findPrimaryMeasure(data: DemoAnswer): { key: string; label: string; unit: string } | null {
   const cols = data.table?.columns ?? [];
   const yKey = data.chart_spec?.encoding?.y;
   if (yKey) {
@@ -187,7 +139,7 @@ function findPrimaryMeasure(data: ChatTurnData): { key: string; label: string; u
   return null;
 }
 
-function findPrimaryDimension(data: ChatTurnData): { key: string; label: string } | null {
+function findPrimaryDimension(data: DemoAnswer): { key: string; label: string } | null {
   const cols = data.table?.columns ?? [];
   const xKey = data.chart_spec?.encoding?.x;
   if (xKey) {
@@ -247,55 +199,11 @@ function computeSeriesStats(rows: Record<string, unknown>[], valueKey: string) {
   };
 }
 
-function buildContextTag(data: ChatTurnData, fallbackDate: string, question = ''): string | undefined {
-  const filters = (data.semantic?.filters ?? {}) as Record<string, unknown>;
-  const link = data.link;
-  const dateVal =
-    (typeof filters.date === 'string' && filters.date) ||
-    (typeof filters.data_date === 'string' && filters.data_date) ||
-    link?.date ||
-    fallbackDate;
-  const md = dateVal ? shortDate(dateVal) : '';
-
-  const gridId = (typeof filters.grid_id === 'string' && filters.grid_id) || link?.grid_id || '';
-  const street = (typeof filters.street === 'string' && filters.street) || link?.street || '';
-  const questionDistrict = question.match(
-    /(浦东新区|黄浦区|徐汇区|长宁区|静安区|普陀区|虹口区|杨浦区|闵行区|宝山区|嘉定区|金山区|松江区|青浦区|奉贤区|崇明区)/,
-  )?.[1];
-  const district =
-    (typeof filters.district === 'string' && filters.district) ||
-    link?.focus ||
-    questionDistrict ||
-    '';
-  const rawSlot =
-    typeof filters.slot === 'number'
-      ? filters.slot
-      : typeof link?.slot === 'number'
-        ? link.slot
-        : 0;
-
-  if (gridId) {
-    const timePart = rawSlot > 0 && rawSlot <= 96 && data.intent === 'lookup' ? timeLabel(rawSlot) : md;
-    return timePart ? `网格 ${gridId} · ${timePart}` : `网格 ${gridId}`;
-  }
-  if (street) {
-    return md ? `${street} · ${md}` : street;
-  }
-  if (district) {
-    const timePart = rawSlot > 0 && rawSlot <= 96 && data.intent === 'aggregate' ? timeLabel(rawSlot) : md;
-    return timePart ? `${district} · ${timePart}` : district;
-  }
-  if (md) {
-    return `全市 · ${md}`;
-  }
-  return undefined;
-}
-
 function buildDirectChatFallback(
   req: ChatTurnRequest,
   date: string,
   turnId: string,
-): { meta: ApiMeta; data: ChatTurnData } | null {
+): { meta: ApiMeta; data: DemoAnswer } | null {
   const q = req.message.trim();
   const isGreeting = /^(你是谁|你好|您好|谢谢|感谢|你能做什么|介绍一下你自己|hi|hello)[？?！!。]*$/i.test(q);
   const isConcept =
@@ -309,11 +217,10 @@ function buildDirectChatFallback(
     ? '核心口径说明：日均负载率 = 日充电量 ÷ 24 小时 ÷ 总装机容量；时段负载率 = 实测充电负荷 ÷ 总装机容量；车桩比 = 区域车辆数 ÷ 充电桩数。全天按 15 分钟划分为 96 个观测时段（00:00–23:45），9 月 7 日 17:00–20:00 故障窗口的有桩缺测率按缺测格次 ÷ 60,000 统计。'
     : '你好！我是沪电助手，负责上海市车桩网充电服务运行监测平台的智能问数与诊断分析。你可以直接提问全市或单网格负荷曲线、各区/街道充电量排名、充电桩规模，或发起故障窗口诊断、供需缺口选址与开放 SQL 探索。';
 
-  const data: ChatTurnData = {
+  const data: DemoAnswer = {
     session_id: req.session_id,
     turn_id: turnId,
     intent,
-    mode: 'mock',
     status: 'answered',
     answer,
     link: null,
@@ -323,36 +230,9 @@ function buildDirectChatFallback(
     table: null,
     chart_spec: null,
     semantic: null,
-    plan: [],
     trace: [],
     sql: null,
     follow_up_questions: ['全市全天充电负荷曲线', '日充电量最高的 5 个区'],
-    steps: [
-      {
-        stage: 'understand',
-        status: 'ok',
-        elapsed_ms: 6,
-        title: '意图识别与规划',
-        tags: [isConcept ? '概念口径' : '闲聊直答', '独立新问'],
-        detail: isConcept ? '命中平台指标口径说明，无需查库' : '识别为助手介绍与问答引导',
-      },
-      {
-        stage: 'route',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '路由与数据源',
-        tags: ['免查库直答'],
-        detail: '跳过取数与 SQL 护栏，直接输出中文说明',
-      },
-      {
-        stage: 'present',
-        status: 'ok',
-        elapsed_ms: 3,
-        title: '深度解读生成',
-        tags: [isConcept ? '高精模板秒出' : '自然回复'],
-        detail: '生成简洁自然语言回答',
-      },
-    ],
   };
 
   const meta: ApiMeta = {
@@ -373,7 +253,7 @@ function buildOpenSqlFallback(
   req: ChatTurnRequest,
   date: string,
   turnId: string,
-): { meta: ApiMeta; data: ChatTurnData } | null {
+): { meta: ApiMeta; data: DemoAnswer } | null {
   const q = req.message.trim();
   const looksLikeOpenSql = /(建成年份|年份|总功率|设备条数|额定功率|充电桩型号|开放探索|自由查询)/.test(q);
   if (!looksLikeOpenSql) return null;
@@ -394,11 +274,10 @@ function buildOpenSqlFallback(
     { label: '前 5 均值', value: '286,900.3 kW', sub: '按总装机功率统计' },
   ];
 
-  const data: ChatTurnData = {
+  const data: DemoAnswer = {
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'open_sql',
-    mode: 'mock',
     status: 'answered',
     answer:
       '2024 年建成的充电桩装机总功率居首，达 412,650.5 kW（14,820 根），较次席 2023 年领先 15.9%。2022–2024 年投建设备占前 5 年份总容量的 73.5%，新增装机明显向近三年集中；建议持续跟踪 2021 年及以前存量桩的升级改造优先级。',
@@ -435,10 +314,8 @@ function buildOpenSqlFallback(
       filters: {},
       grain: 'custom',
       tables: ['dim_pile_info'],
-      playbook: null,
       certified: false,
     },
-    plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: '开放探索 SQL：按建成年份汇总总功率与设备条数' }],
     trace: [
       {
         step: 1,
@@ -455,64 +332,6 @@ function buildOpenSqlFallback(
     sql,
     highlights,
     follow_up_questions: ['日充电量最高的 5 个区', '全市全天充电负荷曲线'],
-    steps: [
-      {
-        stage: 'understand',
-        status: 'ok',
-        elapsed_ms: 18,
-        title: '意图识别与规划',
-        tags: ['开放探索 SQL', '独立新问'],
-        detail: '自动识别为开放探索分析，路由至受控只读 SQL',
-      },
-      {
-        stage: 'route',
-        status: 'ok',
-        elapsed_ms: 5,
-        title: '路由与数据源',
-        tags: ['AI 生成 SQL', '⊞ dim_pile_info'],
-        detail: '编译建成年份装机功率汇总查询',
-      },
-      {
-        stage: 'guard',
-        status: 'ok',
-        elapsed_ms: 4,
-        title: '6 关 AST 安全护栏',
-        tags: ['只读 SELECT', '18 表白名单', '全部通过'],
-        detail: '通过 6 关 AST 只读安全校验',
-      },
-      {
-        stage: 'query',
-        status: 'ok',
-        elapsed_ms: 14,
-        title: '只读查询执行',
-        tags: ['cpw_ro 只读', '5 行'],
-        detail: '返回 5 行年份聚合结果',
-      },
-      {
-        stage: 'analyze',
-        status: 'ok',
-        elapsed_ms: 4,
-        title: '特征提取与自动选图',
-        tags: ['横向条形图', '头部集中度分析'],
-        detail: '按总功率降序生成条形图与集中度摘要',
-      },
-      {
-        stage: 'verify',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '结果核验',
-        tags: ['2/2 核验通过', '数值复算一致'],
-        detail: '空值与头部占比复算一致',
-      },
-      {
-        stage: 'present',
-        status: 'ok',
-        elapsed_ms: 4,
-        title: '深度解读生成',
-        tags: ['DeepSeek 洞察', '3-KPI 速览'],
-        detail: '生成开放探索分析结论与 3-KPI 速览',
-      },
-    ],
     checks: [
       { name: 'no_nan_or_inf', passed: true, detail: '无 NaN/Inf 异常值' },
       { name: 'facts_match_rows', passed: true, detail: '结论数值与返回行完全一致' },
@@ -537,7 +356,7 @@ async function buildGridCurveFallback(
   req: ChatTurnRequest,
   fallbackDate: string,
   turnId: string,
-): Promise<{ meta: ApiMeta; data: ChatTurnData } | null> {
+): Promise<{ meta: ApiMeta; data: DemoAnswer } | null> {
   const q = req.message.trim();
   const ctx = (req.context ?? {}) as { grid_id?: string };
   const gridMatch = q.match(/\b(\d+_\d+)\b/);
@@ -596,13 +415,11 @@ async function buildGridCurveFallback(
     ? `网格 ${gridId}（${district} · ${street}）全天呈典型的“凌晨低谷—日间爬坡—晚高峰冲高”形态：00:00–06:00 维持低位（均值 ${nightAvgStr}），06:15 起显著攀升，全天峰值 ${peakStr} 出现在 ${stats.peak.time}，达全天均值 ${avgStr} 的 ${stats.ratio.toFixed(1)} 倍。17:00–20:00 故障窗口内负荷出现 4 次超 250 kW 的剧烈冲高与骤降，建议优先联动大屏核查该网格变压器容量与周边分流能力。`
     : `网格 ${gridId}（${district} · ${street}）在 ${date} 整体走势平稳：00:00–06:00 保持低位（均值 ${nightAvgStr}），日间有序攀升，全天峰值 ${peakStr} 出现在 ${stats.peak.time}，全天均值 ${avgStr}（峰均比 ${ratioStr}）。晚高峰未见故障窗口剧烈波动，建议作为同网格正常基线用于异常对比。`;
 
-  const isFollowUp = seenMockSessions.has(req.session_id) && /(对比|同网格|改看|换成)/.test(q);
 
-  const data: ChatTurnData = {
+  const data: DemoAnswer = {
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'time',
-    mode: 'mock',
     status: 'answered',
     answer,
     chart_type: 'line',
@@ -649,7 +466,6 @@ async function buildGridCurveFallback(
       metric: 'charge_load_kw',
     },
     sources: [{ name: `cpw_app.dws_panel · ${date}`, source_type: 'mock', data_time: date, mode: 'mock' }],
-    plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: `查询网格 ${gridId} 在 ${date} 的 96 时段充电负荷` }],
     trace: [
       {
         step: 1,
@@ -668,66 +484,6 @@ async function buildGridCurveFallback(
     follow_up_questions: isFaultDay
       ? ['对比 9 月 6 日同网格曲线', '查看该网格负载率与供需缺口']
       : ['对比 9 月 7 日同网格曲线', '浦东新区前 5 街道充电量'],
-    steps: [
-      {
-        stage: 'understand',
-        status: 'ok',
-        elapsed_ms: 210,
-        title: '意图识别与规划',
-        tags: ['分时趋势', isFollowUp ? '承接上轮' : '独立新问', `网格 ${gridId} · ${shortDate(date)}`],
-        detail: `识别单网格全天分时趋势查询（${district} · ${street}）`,
-      },
-      {
-        stage: 'route',
-        status: 'ok',
-        elapsed_ms: 11,
-        title: '路由与数据源',
-        tags: ['受控语义层', '⊞ dws_panel'],
-        detail: '编译单网格 96 时段受控语义查询',
-      },
-      {
-        stage: 'guard',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '6 关 AST 安全护栏',
-        tags: ['只读 SELECT', '18 表白名单', '全部通过'],
-        detail: '通过 6 关 AST 只读与白名单安全护栏',
-      },
-      {
-        stage: 'query',
-        status: 'ok',
-        elapsed_ms: 92,
-        title: '只读查询执行',
-        tags: ['cpw_ro 只读', '96 行'],
-        detail: '返回全天 96 个 15 分钟时段观测记录',
-      },
-      {
-        stage: 'analyze',
-        status: 'ok',
-        elapsed_ms: 4,
-        title: '特征提取与自动选图',
-        tags: isFaultDay
-          ? ['折线图', '5 时段摘要', '故障窗口 17:00–20:00']
-          : ['折线图', '5 时段摘要'],
-        detail: '完成 5 大业务时段聚合与极值识别',
-      },
-      {
-        stage: 'verify',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '结果核验',
-        tags: ['4/4 核验通过', `峰值 ${stats.peak.time} 校验一致`],
-        detail: `96 时段完整对齐，峰值 ${stats.peak.time}（${peakStr}）复算一致`,
-      },
-      {
-        stage: 'present',
-        status: 'ok',
-        elapsed_ms: 180,
-        title: '深度解读生成',
-        tags: ['DeepSeek 洞察', '3-KPI 速览'],
-        detail: '生成 3-KPI 速览与高管级业务解读',
-      },
-    ],
     checks: [
       { name: 'slot_completeness', passed: true, detail: '96 个 15 分钟时段完整对齐' },
       { name: 'no_nan_or_inf', passed: true, detail: '无 NaN/Inf 异常值' },
@@ -754,7 +510,7 @@ async function buildStreetRankingFallback(
   req: ChatTurnRequest,
   fallbackDate: string,
   turnId: string,
-): Promise<{ meta: ApiMeta; data: ChatTurnData } | null> {
+): Promise<{ meta: ApiMeta; data: DemoAnswer } | null> {
   const q = req.message.trim();
   const wantsStreetRank = /街道/.test(q) && /(前|最高|排名|Top|top|哪些)/.test(q);
   if (!wantsStreetRank) return null;
@@ -820,11 +576,10 @@ async function buildStreetRankingFallback(
     (rows[1] ? `，领先次席${rows[1].street}（${formatCompact(rows[1].energy_kwh, 'kWh', 0)} kWh）${leadPct.toFixed(1)}%。` : '。') +
     `前 3 街道合计占前 ${rows.length} 总电量的 ${top3Share.toFixed(1)}%，头部园区与居住大镇聚集效应明显；建议优先结合晚高峰负载率评估${rows[0].street}及${rows[1]?.street ?? '核心片区'}的快充扩容需求。`;
 
-  const data: ChatTurnData = {
+  const data: DemoAnswer = {
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'ranking',
-    mode: 'mock',
     status: 'answered',
     answer,
     chart_type: 'bar_horizontal',
@@ -862,7 +617,6 @@ async function buildStreetRankingFallback(
     },
     link: { page: 'history', date, slot: 0, focus: district, street: rows[0].street, metric: 'energy_kwh' },
     sources: [{ name: `cpw_app.ads_street_supply · ${date}`, source_type: 'mock', data_time: date, mode: 'mock' }],
-    plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: `按街道汇总 ${district} 日充电量并取前 ${rows.length}` }],
     trace: [
       {
         step: 1,
@@ -879,64 +633,6 @@ async function buildStreetRankingFallback(
     sql,
     highlights,
     follow_up_questions: ['查看 125_120 全天负荷曲线', '日充电量最高的 5 个区'],
-    steps: [
-      {
-        stage: 'understand',
-        status: 'ok',
-        elapsed_ms: 165,
-        title: '意图识别与规划',
-        tags: ['排名分析', '独立新问', `${district} · ${shortDate(date)}`],
-        detail: `识别 ${district} 街道级日充电量 Top ${rows.length} 排名查询`,
-      },
-      {
-        stage: 'route',
-        status: 'ok',
-        elapsed_ms: 8,
-        title: '路由与数据源',
-        tags: ['受控语义层', '⊞ ads_street_supply'],
-        detail: '匹配街道级认证语义汇总表',
-      },
-      {
-        stage: 'guard',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '6 关 AST 安全护栏',
-        tags: ['只读 SELECT', '18 表白名单', '全部通过'],
-        detail: '通过 6 关 AST 只读校验',
-      },
-      {
-        stage: 'query',
-        status: 'ok',
-        elapsed_ms: 48,
-        title: '只读查询执行',
-        tags: ['cpw_ro 只读', `${rows.length} 行`],
-        detail: `返回 ${district} 前 ${rows.length} 街道汇总记录`,
-      },
-      {
-        stage: 'analyze',
-        status: 'ok',
-        elapsed_ms: 3,
-        title: '特征提取与自动选图',
-        tags: ['横向条形图', '头部集中度分析'],
-        detail: '计算头部领先幅度与前 3 集中度',
-      },
-      {
-        stage: 'verify',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '结果核验',
-        tags: ['3/3 核验通过', '数值复算一致'],
-        detail: 'TopN 排序与总量占比复算一致',
-      },
-      {
-        stage: 'present',
-        status: 'ok',
-        elapsed_ms: 140,
-        title: '深度解读生成',
-        tags: ['DeepSeek 洞察', '3-KPI 速览'],
-        detail: '生成 3-KPI 速览与业务解读',
-      },
-    ],
     checks: [
       { name: 'top_n_order', passed: true, detail: `按日充电量降序返回前 ${rows.length} 街道` },
       { name: 'no_nan_or_inf', passed: true, detail: '无空值与异常浮点' },
@@ -958,15 +654,15 @@ async function buildStreetRankingFallback(
   return { meta, data };
 }
 
-async function buildPlaybookFallback(
+async function buildTopicSample(
   req: ChatTurnRequest,
   fallbackDate: string,
   turnId: string,
-): Promise<{ meta: ApiMeta; data: ChatTurnData } | null> {
+): Promise<{ meta: ApiMeta; data: DemoAnswer } | null> {
   const q = req.message.trim();
   const date = extractDateFromText(q, fallbackDate);
 
-  // Playbook: Data Quality Diagnosis
+  // Topic: Data Quality Diagnosis
   if (/缺测|数据质量/.test(q)) {
     const rows = [
       { window: '17:00–17:45', missing_grids: 9820, missing_rate: 0.491 },
@@ -974,11 +670,10 @@ async function buildPlaybookFallback(
       { window: '19:00–19:45', missing_grids: 8940, missing_rate: 0.447 },
       { window: '其他时段均值', missing_grids: 120, missing_rate: 0.006 },
     ];
-    const data: ChatTurnData = {
+    const data: DemoAnswer = {
       session_id: req.session_id,
       turn_id: turnId,
-      intent: 'playbook',
-      mode: 'mock',
+      intent: 'topic',
       status: 'answered',
       answer:
         '9 月 7 日 17:00–20:00 故障窗口内有桩网格合计缺测 30,220 格次，综合缺测率达 50.4%，其中 18:00–18:45 缺测最严重（57.3%）。其余正常时段缺测率仅 0.6%，采集链路整体稳定；建议分析 9 月 7 日晚高峰负荷时叠加 09-02~06 均值基线校正。',
@@ -1013,17 +708,15 @@ async function buildPlaybookFallback(
         filters: { date: '2026-09-07' },
         grain: 'window',
         tables: ['dws_panel'],
-        playbook: 'data_quality',
         certified: true,
       },
       link: { page: 'history', date: '2026-09-07', slot: 73, metric: 'charge_load_kw' },
       sources: [{ name: 'cpw_app.dws_panel · 2026-09-07', mode: 'mock' }],
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: '按观测窗口统计有桩网格缺测率' }],
       trace: [
         {
           step: 1,
           tool: 'hive_query',
-          strategy: 'playbook:data_quality',
+          strategy: 'mock:data_quality',
           status: 'ok',
           elapsed_ms: 42,
           row_count: rows.length,
@@ -1038,15 +731,6 @@ async function buildPlaybookFallback(
         { label: '正常时段缺测', value: '0.6%', sub: '采集链路稳定' },
       ],
       follow_up_questions: ['9月7日傍晚负荷为何异常？', '全市全天充电负荷曲线'],
-      steps: [
-        { stage: 'understand', status: 'ok', elapsed_ms: 140, title: '意图识别与规划', tags: ['专题诊断', '独立新问', '全市 · 09-07'] },
-        { stage: 'playbook', status: 'ok', elapsed_ms: 6, title: '路由与数据源', tags: ['专题剧本 · 缺测质量诊断', '⊞ dws_panel'] },
-        { stage: 'guard', status: 'ok', elapsed_ms: 2, title: '6 关 AST 安全护栏', tags: ['只读 SELECT', '18 表白名单', '全部通过'] },
-        { stage: 'query', status: 'ok', elapsed_ms: 42, title: '只读查询执行', tags: ['cpw_ro 只读', '4 行'] },
-        { stage: 'analyze', status: 'ok', elapsed_ms: 3, title: '特征提取与自动选图', tags: ['柱状图', '故障窗口 17:00–20:00'] },
-        { stage: 'verify', status: 'ok', elapsed_ms: 2, title: '结果核验', tags: ['3/3 核验通过', '口径核验一致'] },
-        { stage: 'present', status: 'ok', elapsed_ms: 120, title: '深度解读生成', tags: ['DeepSeek 洞察', '3-KPI 速览'] },
-      ],
       checks: [{ name: 'ratio_bounds', passed: true, detail: '缺测率区间校验通过' }],
     };
     return {
@@ -1054,7 +738,7 @@ async function buildPlaybookFallback(
         request_id: `mock-req-${turnId}`,
         status: 'ok',
         mode: 'mock',
-        source: 'mock.playbook.quality',
+        source: 'mock.ui.quality',
         data_time: `${date}T23:45:00+08:00`,
         generated_at: new Date().toISOString(),
         stale: false,
@@ -1064,7 +748,7 @@ async function buildPlaybookFallback(
     };
   }
 
-  // Playbook: Supply Gap Site Selection
+  // Topic: Supply Gap Site Selection
   if (/扩容|缺口|选址/.test(q)) {
     let rows = [
       { grid_id: '125_120', district: '浦东新区', street: '张江镇', gap_score: 88.6, pile_count: 18 },
@@ -1092,11 +776,10 @@ async function buildPlaybookFallback(
 
     const avgScore = rows.reduce((s, r) => s + r.gap_score, 0) / rows.length;
     const top = rows[0];
-    const data: ChatTurnData = {
+    const data: DemoAnswer = {
       session_id: req.session_id,
       turn_id: turnId,
-      intent: 'playbook',
-      mode: 'mock',
+      intent: 'topic',
       status: 'answered',
       answer:
         `按“需求 × 0.45 + 供给缺口 × 0.25 + 负载压力 × 0.30”综合评估，网格 ${top.grid_id}（${top.district} · ${top.street}）扩容优先级最高，缺口得分 ${top.gap_score.toFixed(1)}。前 5 候选网格均值 ${avgScore.toFixed(1)} 分，集中在高车流产业园区与大型居住区；建议优先定位大屏核查周边配变余量后启动快充补点。`,
@@ -1133,17 +816,15 @@ async function buildPlaybookFallback(
         filters: { date },
         grain: 'grid_daily',
         tables: ['ads_grid_supply_gap'],
-        playbook: 'supply_gap',
         certified: true,
       },
       link: { page: 'history', date, slot: 0, focus: top.district, street: top.street, grid_id: top.grid_id, metric: 'load_ratio' },
       sources: [{ name: `cpw_app.ads_grid_supply_gap · ${date}`, mode: 'mock' }],
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: '计算有桩/高车流网格供需缺口综合分 Top 5' }],
       trace: [
         {
           step: 1,
           tool: 'hive_query',
-          strategy: 'playbook:supply_gap',
+          strategy: 'mock:supply_gap',
           status: 'ok',
           elapsed_ms: 54,
           row_count: rows.length,
@@ -1158,15 +839,6 @@ async function buildPlaybookFallback(
         { label: '前 5 均值', value: `${avgScore.toFixed(1)} 分`, sub: '高优先级候选题库' },
       ],
       follow_up_questions: [`查看 ${top.grid_id} 全天负荷曲线`, '浦东新区前 5 街道充电量'],
-      steps: [
-        { stage: 'understand', status: 'ok', elapsed_ms: 155, title: '意图识别与规划', tags: ['专题诊断', '独立新问', `全市 · ${shortDate(date)}`] },
-        { stage: 'playbook', status: 'ok', elapsed_ms: 7, title: '路由与数据源', tags: ['专题剧本 · 供需缺口选址', '⊞ ads_grid_supply_gap'] },
-        { stage: 'guard', status: 'ok', elapsed_ms: 2, title: '6 关 AST 安全护栏', tags: ['只读 SELECT', '18 表白名单', '全部通过'] },
-        { stage: 'query', status: 'ok', elapsed_ms: 54, title: '只读查询执行', tags: ['cpw_ro 只读', '5 行'] },
-        { stage: 'analyze', status: 'ok', elapsed_ms: 3, title: '特征提取与自动选图', tags: ['横向条形图', '头部集中度分析'] },
-        { stage: 'verify', status: 'ok', elapsed_ms: 2, title: '结果核验', tags: ['3/3 核验通过', '口径核验一致'] },
-        { stage: 'present', status: 'ok', elapsed_ms: 130, title: '深度解读生成', tags: ['DeepSeek 洞察', '3-KPI 速览'] },
-      ],
       checks: [{ name: 'score_range', passed: true, detail: '综合分位于 0–100 合理区间' }],
     };
     return {
@@ -1174,7 +846,7 @@ async function buildPlaybookFallback(
         request_id: `mock-req-${turnId}`,
         status: 'ok',
         mode: 'mock',
-        source: 'mock.playbook.supply_gap',
+        source: 'mock.ui.supply_gap',
         data_time: `${date}T23:45:00+08:00`,
         generated_at: new Date().toISOString(),
         stale: false,
@@ -1184,7 +856,7 @@ async function buildPlaybookFallback(
     };
   }
 
-  // Playbook: Realtime Deviation & Overload Risk
+  // Topic: Realtime Deviation & Overload Risk
   if (/最新窗口|过载|实时偏差/.test(q)) {
     const rows = [
       { grid_id: '125_120', district: '浦东新区', street: '张江镇', predicted_load_ratio: 0.912, delta_pct: 0.164 },
@@ -1192,11 +864,10 @@ async function buildPlaybookFallback(
       { grid_id: '131_126', district: '浦东新区', street: '康桥镇', predicted_load_ratio: 0.834, delta_pct: 0.112 },
       { grid_id: '104_129', district: '嘉定区', street: '安亭镇', predicted_load_ratio: 0.792, delta_pct: 0.085 },
     ];
-    const data: ChatTurnData = {
+    const data: DemoAnswer = {
       session_id: req.session_id,
       turn_id: turnId,
-      intent: 'playbook',
-      mode: 'mock',
+      intent: 'topic',
       status: 'answered',
       answer:
         '最新 15 分钟窗口全市实测负荷较历史同段均值偏高 11.8%，下一时段共识别 3 个负载率超 80% 的过载预警网格，其中网格 125_120（浦东新区 · 张江镇）预测负载率达 91.2%。建议提前向临近低负载站推送价格引导与分流提示。',
@@ -1233,17 +904,15 @@ async function buildPlaybookFallback(
         filters: { date },
         grain: 'grid_slot',
         tables: ['dws_panel', 'ads_forecast_risk'],
-        playbook: 'realtime_risk',
         certified: true,
       },
       link: { page: 'realtime', date, slot: 72, focus: '浦东新区', street: '张江镇', grid_id: '125_120', metric: 'load_ratio' },
       sources: [{ name: `cpw_app.ads_forecast_risk · ${date}`, mode: 'mock' }],
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: '比对最新窗口偏差并筛选下一时段高负载预警网格' }],
       trace: [
         {
           step: 1,
           tool: 'hive_query',
-          strategy: 'playbook:realtime_risk',
+          strategy: 'mock:realtime_risk',
           status: 'ok',
           elapsed_ms: 46,
           row_count: rows.length,
@@ -1258,15 +927,6 @@ async function buildPlaybookFallback(
         { label: '窗口负荷偏差', value: '+11.8%', sub: '较历史同段均值' },
       ],
       follow_up_questions: ['查看 125_120 全天负荷曲线', '哪里最该扩容？'],
-      steps: [
-        { stage: 'understand', status: 'ok', elapsed_ms: 150, title: '意图识别与规划', tags: ['专题诊断', '独立新问', `全市 · ${shortDate(date)}`] },
-        { stage: 'playbook', status: 'ok', elapsed_ms: 6, title: '路由与数据源', tags: ['专题剧本 · 实时偏差与风险', '⊞ ads_forecast_risk'] },
-        { stage: 'guard', status: 'ok', elapsed_ms: 2, title: '6 关 AST 安全护栏', tags: ['只读 SELECT', '18 表白名单', '全部通过'] },
-        { stage: 'query', status: 'ok', elapsed_ms: 46, title: '只读查询执行', tags: ['cpw_ro 只读', '4 行'] },
-        { stage: 'analyze', status: 'ok', elapsed_ms: 3, title: '特征提取与自动选图', tags: ['横向条形图', '高风险阈值筛查'] },
-        { stage: 'verify', status: 'ok', elapsed_ms: 2, title: '结果核验', tags: ['3/3 核验通过', '预警阈值校验一致'] },
-        { stage: 'present', status: 'ok', elapsed_ms: 125, title: '深度解读生成', tags: ['DeepSeek 洞察', '3-KPI 速览'] },
-      ],
       checks: [{ name: 'risk_threshold', passed: true, detail: '高负载预警阈值 80% 核验通过' }],
     };
     return {
@@ -1274,7 +934,7 @@ async function buildPlaybookFallback(
         request_id: `mock-req-${turnId}`,
         status: 'ok',
         mode: 'mock',
-        source: 'mock.playbook.realtime_risk',
+        source: 'mock.ui.realtime_risk',
         data_time: `${date}T17:45:00+08:00`,
         generated_at: new Date().toISOString(),
         stale: false,
@@ -1293,19 +953,17 @@ function buildClarifyFallback(
   turnId: string,
 ): {
   meta: ApiMeta;
-  data: ChatTurnData;
+  data: DemoAnswer;
 } {
-  const data: ChatTurnData = {
+  const data: DemoAnswer = {
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'clarify',
-    mode: 'mock',
     status: 'clarify',
     answer: '“杨浦区的负荷”可能指全天日均充电功率，或某一特定时段的瞬时负荷，请先确认统计口径。',
     link: null,
     sources: [{ name: `课程 CSV · ${date}`, mode: 'mock' }],
     trace: [],
-    plan: [],
     sql: null,
     clarify: {
       question: '您想查看杨浦区的哪种负荷指标？',
@@ -1317,24 +975,6 @@ function buildClarifyFallback(
       ],
       allow_free_text: true,
     },
-    steps: [
-      {
-        stage: 'understand',
-        status: 'ok',
-        elapsed_ms: 8,
-        title: '意图识别与规划',
-        tags: ['歧义澄清', `杨浦区 · ${shortDate(date)}`],
-        detail: '识别区域：杨浦区；指标“负荷”存在口径歧义',
-      },
-      {
-        stage: 'clarify',
-        status: 'ok',
-        elapsed_ms: 4,
-        title: '口径歧义确认',
-        tags: ['待确认槽位', 'metric'],
-        detail: '等待用户确认统计口径',
-      },
-    ],
   };
 
   const meta: ApiMeta = {
@@ -1355,7 +995,7 @@ async function buildResumeFallback(
   req: ChatTurnRequest,
   date: string,
   turnId: string,
-): Promise<{ meta: ApiMeta; data: ChatTurnData }> {
+): Promise<{ meta: ApiMeta; data: DemoAnswer }> {
   const resumeText = `${req.resume?.choice_id ?? ''} ${req.resume?.text ?? ''} ${req.message}`;
   const isSlot18 = /slot_18|18|晚高峰|时段/.test(resumeText);
   const slot = isSlot18 ? 73 : 0;
@@ -1394,11 +1034,10 @@ async function buildResumeFallback(
   const tableName = isSlot18 ? 'dws_panel' : 'ads_grid_heatmap';
   const valueText = value == null ? '暂无数据' : `${formatCompact(value, 'kW', 1)} kW`;
 
-  const data: ChatTurnData = {
+  const data: DemoAnswer = {
     session_id: req.session_id,
     turn_id: turnId,
     intent: 'aggregate',
-    mode: 'mock',
     status: 'answered',
     answer:
       value == null
@@ -1434,7 +1073,6 @@ async function buildResumeFallback(
       metric,
     },
     sources: [{ name: `cpw_app.${tableName} · ${date}`, mode: 'mock' }],
-    plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: `查询 ${label}` }],
     trace: [
       {
         step: 1,
@@ -1467,62 +1105,12 @@ async function buildResumeFallback(
       { label: '口径状态', value: '认证口径', sub: `⊞ ${tableName}` },
     ],
     follow_up_questions: ['日充电量最高的 5 个区', '全市全天充电负荷曲线'],
-    steps: [
-      {
-        stage: 'understand',
-        status: 'ok',
-        elapsed_ms: 5,
-        title: '意图识别与规划',
-        tags: uniqueTags(['指标汇总', '承接上轮', isSlot18 ? '杨浦区 · 18:00' : `杨浦区 · ${shortDate(date)}`]),
-        detail: `已确认口径：${label}`,
-      },
-      {
-        stage: 'route',
-        status: 'ok',
-        elapsed_ms: 4,
-        title: '路由与数据源',
-        tags: ['受控语义层', `⊞ ${tableName}`],
-        detail: '生成区级聚合查询',
-      },
-      {
-        stage: 'query',
-        status: 'ok',
-        elapsed_ms: 10,
-        title: '只读查询执行',
-        tags: ['cpw_ro 只读', '1 行'],
-        detail: '完成杨浦区负荷汇总',
-      },
-      {
-        stage: 'analyze',
-        status: 'ok',
-        elapsed_ms: 3,
-        title: '特征提取与自动选图',
-        tags: ['指标卡', '单值汇总'],
-        detail: '提取核心单值指标卡规格',
-      },
-      {
-        stage: 'verify',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '结果核验',
-        tags: ['2/2 核验通过', '数值复算一致'],
-        detail: '口径与单位校验通过',
-      },
-      {
-        stage: 'present',
-        status: 'ok',
-        elapsed_ms: 2,
-        title: '深度解读生成',
-        tags: ['高精模板秒出', '3-KPI 速览'],
-        detail: '生成结论与大屏联动定位',
-      },
-    ],
   };
 
   return { meta: metaOut, data };
 }
 
-function buildHighlightsForTurn(data: ChatTurnData, date: string): KpiHighlight[] | undefined {
+function buildHighlightsForTurn(data: DemoAnswer, date: string): KpiHighlight[] | undefined {
   if (data.highlights?.length) return data.highlights;
   if (data.status === 'clarify' || data.status === 'boundary' || data.chart_type === 'none') {
     return undefined;
@@ -1532,9 +1120,8 @@ function buildHighlightsForTurn(data: ChatTurnData, date: string): KpiHighlight[
   const cols = data.table?.columns ?? [];
   if (!rows.length) return undefined;
 
-  // Fault window playbook dual-series comparison
+  // Fault window topic dual-series comparison
   if (
-    data.semantic?.playbook === 'fault_window' &&
     cols.some((c) => c.key === 'actual_kw') &&
     cols.some((c) => c.key === 'baseline_kw')
   ) {
@@ -1671,7 +1258,7 @@ function buildHighlightsForTurn(data: ChatTurnData, date: string): KpiHighlight[
   return undefined;
 }
 
-function polishExecutiveAnswer(data: ChatTurnData, date: string, highlights?: KpiHighlight[]): string {
+function polishExecutiveAnswer(data: DemoAnswer, date: string, highlights?: KpiHighlight[]): string {
   const cleaned = humanizeSlots(data.answer || '');
   if (data.status === 'clarify' || data.status === 'boundary' || data.chart_type === 'none') {
     return cleaned;
@@ -1732,7 +1319,7 @@ function polishExecutiveAnswer(data: ChatTurnData, date: string, highlights?: Kp
   return cleaned;
 }
 
-function refineFollowUps(data: ChatTurnData): string[] | undefined {
+function refineFollowUps(data: DemoAnswer): string[] | undefined {
   if (data.status === 'clarify' || data.status === 'boundary') return data.follow_up_questions;
   const current = (data.follow_up_questions ?? []).map((q) => humanizeSlots(q).trim()).filter(Boolean);
   const allCompact = current.length >= 2 && current.every((q) => q.length >= 5 && q.length <= 18);
@@ -1751,7 +1338,7 @@ function refineFollowUps(data: ChatTurnData): string[] | undefined {
       return data.link?.grid_id
         ? [`查看 ${data.link.grid_id} 全天负荷曲线`, '18:15 同一网格负荷呢？']
         : ['全市全天充电负荷曲线', '日充电量最高的 5 个区'];
-    case 'playbook':
+    case 'topic':
       return ['全市全天充电负荷曲线', '哪里最该扩容？'];
     case 'open_sql':
       return ['日充电量最高的 5 个区', '全市全天充电负荷曲线'];
@@ -1760,190 +1347,14 @@ function refineFollowUps(data: ChatTurnData): string[] | undefined {
   }
 }
 
-function buildRefinedSteps(
-  data: ChatTurnData,
-  req: ChatTurnRequest,
-  date: string,
-  highlights?: KpiHighlight[],
-): StageStep[] {
-  const existing = data.steps ?? [];
-  const intentKey = data.intent || (data.status === 'clarify' ? 'clarify' : 'aggregate');
-  const intentLabel = INTENT_LABELS[intentKey] || '受控语义层';
-  const tables = data.semantic?.tables ?? [];
-  const primaryTableTag = tables[0] ? `⊞ ${tables[0]}` : undefined;
-  const rowCount = data.table?.row_count ?? data.table?.rows?.length ?? data.chart?.rows?.length ?? 0;
-  const mark = data.chart_spec?.mark;
-  const markLabel = mark ? MARK_LABELS[mark] || mark : '';
-  const isFollowUp =
-    Boolean(req.resume) ||
-    (seenMockSessions.has(req.session_id) && /(呢|改看|换成|再看|同时段|该网格|这个街道|对比)/.test(req.message));
-  const contextTag = buildContextTag(data, date, req.message);
-  const hasFaultHighlight = Boolean(data.chart_spec?.highlights?.length);
-  const isTimeSeries = Boolean(data.table?.columns?.some((c) => c.key === 'slot' || c.role === 'time') && rowCount >= 6);
-  const isRanking = intentKey === 'ranking' || mark === 'bar_horizontal';
-  const peakHighlight = highlights?.find((h) => h.label.includes('峰值') && h.sub && /^\d{2}:\d{2}$/.test(h.sub));
-  const checkCount = data.checks?.length ?? 0;
-  const passedCount = data.checks?.filter((c) => c.passed).length ?? 0;
-
-  const baseSteps: StageStep[] = existing.length
-    ? existing
-    : data.status === 'clarify'
-      ? [
-          { stage: 'understand', status: 'ok', elapsed_ms: 8, detail: '解析问题意图与槽位' },
-          { stage: 'clarify', status: 'ok', elapsed_ms: 4, detail: '需确认查询口径' },
-        ]
-      : [
-          { stage: 'understand', status: 'ok', elapsed_ms: 120, detail: '解析问题意图与实体槽位' },
-          { stage: 'route', status: 'ok', elapsed_ms: 8, detail: '匹配受控语义层数据源' },
-          { stage: 'guard', status: 'ok', elapsed_ms: 2, detail: '通过 6 关 AST 安全校验' },
-          { stage: 'query', status: 'ok', elapsed_ms: 42, detail: '执行只读查询' },
-          { stage: 'analyze', status: 'ok', elapsed_ms: 4, detail: '完成指标摘要与自动选图' },
-          { stage: 'verify', status: 'ok', elapsed_ms: 2, detail: '完成数值与口径复核' },
-          { stage: 'present', status: 'ok', elapsed_ms: 95, detail: '生成 3-KPI 速览与业务洞察' },
-        ];
-
-  return baseSteps.map((step) => {
-    const cleanDetail = step.detail ? humanizeSlots(step.detail) : undefined;
-    switch (step.stage) {
-      case 'understand':
-        return {
-          ...step,
-          title: '意图识别与规划',
-          detail: cleanDetail,
-          tags: uniqueTags([
-            intentLabel,
-            isFollowUp ? '承接上轮' : '独立新问',
-            intentKey === 'chitchat' || intentKey === 'chat' || intentKey === 'concept' ? undefined : contextTag,
-          ]),
-        };
-      case 'clarify':
-      case 'clarify_gate':
-        return {
-          ...step,
-          title: '口径歧义确认',
-          detail: cleanDetail,
-          tags: uniqueTags(['待确认槽位', data.clarify?.slot || 'metric']),
-        };
-      case 'playbook': {
-        const pbKey = data.semantic?.playbook || '';
-        const pbLabel = PLAYBOOK_LABELS[pbKey] || '专题诊断';
-        return {
-          ...step,
-          title: '路由与数据源',
-          detail: cleanDetail,
-          tags: uniqueTags([`专题剧本 · ${pbLabel}`, primaryTableTag]),
-        };
-      }
-      case 'route':
-      case 'compile': {
-        const pbKey = data.semantic?.playbook || '';
-        const routeTag =
-          intentKey === 'chat' || intentKey === 'chitchat' || intentKey === 'concept'
-            ? '免查库直答'
-            : pbKey
-              ? `专题剧本 · ${PLAYBOOK_LABELS[pbKey] || pbKey}`
-              : data.semantic?.certified === false
-                ? 'AI 生成 SQL'
-                : '受控语义层';
-        return {
-          ...step,
-          title: '路由与数据源',
-          detail: cleanDetail,
-          tags: uniqueTags([routeTag, primaryTableTag]),
-        };
-      }
-      case 'guard':
-        return {
-          ...step,
-          title: '6 关 AST 安全护栏',
-          detail: cleanDetail,
-          tags:
-            step.status === 'failed'
-              ? ['安全拦截']
-              : ['只读 SELECT', '18 表白名单', '全部通过'],
-        };
-      case 'query':
-      case 'execute_tools': {
-        const sourceTag =
-          intentKey === 'lookup'
-            ? '点查命中'
-            : data.sources?.some((s) => s.mode === 'placeholder')
-              ? '历史均值基线'
-              : 'cpw_ro 只读';
-        return {
-          ...step,
-          title: '只读查询执行',
-          detail: cleanDetail,
-          tags: uniqueTags([sourceTag, rowCount > 0 ? `${rowCount} 行` : undefined]),
-        };
-      }
-      case 'analyze': {
-        const featureTag = isTimeSeries
-          ? '5 时段摘要'
-          : isRanking
-            ? '头部集中度分析'
-            : rowCount === 1
-              ? '单值摘要'
-              : '结构特征提取';
-        return {
-          ...step,
-          title: '特征提取与自动选图',
-          detail: cleanDetail,
-          tags: uniqueTags([
-            markLabel || '表格视图',
-            featureTag,
-            hasFaultHighlight ? '故障窗口 17:00–20:00' : undefined,
-          ]),
-        };
-      }
-      case 'verify': {
-        const ratioTag =
-          checkCount > 0 ? `${passedCount}/${checkCount} 核验通过` : '口径核验通过';
-        const secondTag = peakHighlight?.sub
-          ? `峰值 ${peakHighlight.sub} 校验一致`
-          : '数值复算一致';
-        return {
-          ...step,
-          title: '结果核验',
-          detail: cleanDetail,
-          tags: step.status === 'failed' ? ['核验告警'] : uniqueTags([ratioTag, secondTag]),
-        };
-      }
-      case 'present': {
-        const isDirect = intentKey === 'chat' || intentKey === 'chitchat' || intentKey === 'concept';
-        const isSimpleSingle = rowCount === 1 && !data.semantic?.playbook && data.semantic?.certified !== false;
-        const presentTags = isDirect
-          ? [intentKey === 'concept' ? '高精模板秒出' : '自然回复']
-          : isSimpleSingle
-            ? ['高精模板秒出', highlights?.length ? '3-KPI 速览' : undefined]
-            : ['DeepSeek 洞察', highlights?.length ? '3-KPI 速览' : undefined];
-        return {
-          ...step,
-          title: '深度解读生成',
-          detail: cleanDetail,
-          tags: uniqueTags(presentTags),
-        };
-      }
-      default:
-        return {
-          ...step,
-          title: step.title || step.stage,
-          detail: cleanDetail,
-          tags: step.tags?.map((t) => humanizeSlots(t)),
-        };
-    }
-  });
-}
-
 function upgradeMockTurnData(
-  data: ChatTurnData,
+  data: DemoAnswer,
   req: ChatTurnRequest,
   date: string,
   turnId: string,
-): ChatTurnData {
+): DemoAnswer {
   const highlights = buildHighlightsForTurn(data, date);
   const answer = polishExecutiveAnswer(data, date, highlights);
-  const steps = buildRefinedSteps(data, req, date, highlights);
   const followUps = refineFollowUps(data);
 
   const chartSpec = data.chart_spec
@@ -1975,13 +1386,11 @@ function upgradeMockTurnData(
     ...data,
     session_id: data.session_id || req.session_id,
     turn_id: turnId,
-    mode: data.mode ?? 'mock',
     status: data.status ?? 'answered',
     answer,
     chart_spec: chartSpec,
     clarify,
     checks,
-    steps,
     ...(highlights?.length ? { highlights } : {}),
     ...(followUps?.length ? { follow_up_questions: followUps } : {}),
   };
@@ -2012,7 +1421,7 @@ export async function streamMockChatTurn(
   const preview = p2Preview(req, date, generatedTurnId);
 
   let meta: ApiMeta;
-  let data: ChatTurnData;
+  let data: DemoAnswer;
 
   const looksLikeYangpuClarify =
     !req.resume &&
@@ -2025,7 +1434,7 @@ export async function streamMockChatTurn(
   const preStreetRank = !preview && !req.resume && !preGridCurve ? await buildStreetRankingFallback(req, date, generatedTurnId) : null;
 
   if (preview) {
-    data = preview;
+    data = {...preview.outputs[0], intent: 'preview', status: preview.status, session_id: req.session_id};
     meta = {request_id: 'mock-' + generatedTurnId, source: 'mock.ui', mode: 'mock',
       status: preview.outputs?.some(o => o.status !== 'ok') ? 'partial' : 'ok',
       data_time: date, generated_at: new Date().toISOString(), stale: false, placeholder: false};
@@ -2037,15 +1446,15 @@ export async function streamMockChatTurn(
     data = preStreetRank.data;
   } else {
     try {
-      const env = await fixture<ChatTurnData>('POST', '/chat/turn', { date }, req);
+      const env = await fixture<DemoAnswer>('POST', '/chat/turn', { date }, req);
       meta = env.meta;
       data = env.data;
     } catch (err) {
       const direct = !req.resume ? buildDirectChatFallback(req, date, generatedTurnId) : null;
       const openSql = !req.resume && !direct ? buildOpenSqlFallback(req, date, generatedTurnId) : null;
-      const playbook =
+      const topic =
         !req.resume && !direct && !openSql
-          ? await buildPlaybookFallback(req, date, generatedTurnId)
+          ? await buildTopicSample(req, date, generatedTurnId)
           : null;
       if (direct) {
         meta = direct.meta;
@@ -2053,9 +1462,9 @@ export async function streamMockChatTurn(
       } else if (openSql) {
         meta = openSql.meta;
         data = openSql.data;
-      } else if (playbook) {
-        meta = playbook.meta;
-        data = playbook.data;
+      } else if (topic) {
+        meta = topic.meta;
+        data = topic.data;
       } else if (req.resume) {
         const resumed = await buildResumeFallback(req, date, generatedTurnId);
         meta = resumed.meta;
@@ -2071,91 +1480,30 @@ export async function streamMockChatTurn(
   }
 
   const turnId = req.resume?.turn_id || data.turn_id || generatedTurnId;
-  const enriched = preview ?? upgradeMockTurnData(data, req, date, turnId);
-  enriched.mode = 'auto';
-  const steps = enriched.steps ?? [];
-
-  onEvent({
-    type: 'start',
-    request_id: meta.request_id,
-    session_id: req.session_id,
-    turn_id: turnId,
-    mode: enriched.mode,
-  });
-
-  const emitAnswerDeltas = async (text?: string) => {
-    if (!text) return;
-    const chunkSize = Math.max(12, Math.ceil(text.length / 4));
-    for (let i = 0; i < text.length; i += chunkSize) {
-      if (stepDelayMs > 0) await delayWithSignal(Math.min(stepDelayMs, 20), signal);
-      onEvent({ type: 'answer_delta', delta: text.slice(i, i + chunkSize) });
-    }
+  const ids = {request_id: meta.request_id, session_id: req.session_id, turn_id: turnId};
+  const progress = {call_id: 'demo', actor: 'runtime', title: '读取本地演示样例',
+    detail: '前端演示，未调用后端、模型或实际数据源。'} as const;
+  onEvent({...ids, type: 'start', contract_version: 2});
+  onEvent({...ids, type: 'progress', progress: {...progress, status: 'running'}});
+  if (stepDelayMs > 0) await delayWithSignal(stepDelayMs, signal);
+  const {session_id, turn_id, intent, status, clarify, follow_up_questions, ...content} =
+    upgradeMockTurnData(data, req, date, turnId);
+  const outputs: ChatOutput[] = preview?.outputs ?? (status === 'answered' && content.chart_type !== 'none'
+    ? [{...content, result_id: 'main', title: content.chart_spec?.title || content.chart?.title || question,
+        status: 'ok', query_method: intent === 'open_sql' ? 'model_sql' : 'unknown'}] : []);
+  const result: ChatTurnData = preview ?? {
+    contract_version: 2, session_id, turn_id: turn_id ?? turnId, status, clarify, answer: content.answer,
+    outputs, primary_result_id: outputs[0]?.result_id, follow_up_questions: follow_up_questions ?? [],
+    usage: null, unmet: [], progress: [],
   };
-
-  if (preview) {
-    onEvent({type: 'plan', plan: (preview.plan ?? []).map(t => ({...t, status: 'pending'}))});
-    for (const step of steps) onEvent({type: 'step', ...step, status: 'running'});
-    for (const step of steps) {
-      await delayWithSignal(stepDelayMs, signal);
-      onEvent({type: 'step', ...step});
-      const output = preview.outputs?.find(o => o.output_id === step.task_id);
-      if (output) onEvent({type: 'partial', output});
-    }
-    await emitAnswerDeltas(preview.answer);
-    await delayWithSignal(stepDelayMs, signal);
-    seenMockSessions.add(req.session_id);
-    onEvent({type: 'final', meta, data: preview});
-    return preview;
+  result.progress = [{...progress, status: 'ok'}];
+  onEvent({...ids, type: 'progress', progress: result.progress[0]});
+  for (const output of outputs) {
+    if (output.status !== 'ok') continue;
+    if (stepDelayMs > 0) await delayWithSignal(stepDelayMs, signal);
+    onEvent({...ids, type: 'result', output});
   }
-
-  if (enriched.plan) onEvent({ type: 'plan', plan: enriched.plan });
-  for (const trace of enriched.trace) onEvent({ type: 'trace', trace });
-  for (const output of enriched.outputs ?? []) onEvent({ type: 'partial', output });
-  const emitSteps = steps.slice(0, 4);
-  for (const step of emitSteps) {
-    await delayWithSignal(stepDelayMs, signal);
-    onEvent({
-      type: 'step',
-      stage: step.stage,
-      status: 'running',
-      title: step.title,
-      detail: step.detail,
-    });
-    await delayWithSignal(stepDelayMs, signal);
-    onEvent({
-      type: 'step',
-      ...step,
-    });
-  }
-
-  for (const step of steps.slice(4)) {
-    onEvent({
-      type: 'step',
-      ...step,
-    });
-  }
-
-  if (enriched.status !== 'clarify' && (enriched.table || enriched.chart_spec || enriched.chart)) {
-    onEvent({
-      type: 'partial',
-      table: enriched.table ?? null,
-      chart_spec: enriched.chart_spec ?? null,
-      answer: enriched.answer,
-    });
-  }
-
-  if (enriched.status !== 'clarify') {
-    await emitAnswerDeltas(enriched.answer);
-  }
-
-  await delayWithSignal(stepDelayMs, signal);
-  seenMockSessions.add(req.session_id);
-
-  onEvent({
-    type: 'final',
-    meta,
-    data: enriched,
-  });
-
-  return enriched;
+  if (signal?.aborted) throw toAbortError(signal.reason);
+  onEvent({...ids, type: 'final', meta, data: result});
+  return result;
 }

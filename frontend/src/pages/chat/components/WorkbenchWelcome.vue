@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import Icon from '@/components/layout/Icon.vue';
-import { playbooks, questions } from '../questions';
+import { topicQuestions, questions } from '../questions';
 
 export type WelcomeOverviewItem = {
   key: string;
@@ -93,27 +93,27 @@ const emit = defineEmits<{
         </div>
       </section>
 
-      <section class="starter-group apple-card" aria-label="专题分析剧本">
+      <section class="starter-group apple-card" aria-label="专题分析">
         <div class="group-head">
           <Icon name="layers" :size="15" />
-          <h5>专题分析剧本</h5>
-          <span>多步核验诊断</span>
+          <h5>专题分析</h5>
+          <span>对比、预测与诊断</span>
         </div>
         <div class="starter-list">
           <button
-            v-for="pb in playbooks"
-            :key="pb.key"
+            v-for="topic in topicQuestions"
+            :key="topic.key"
             type="button"
-            class="starter-card playbook"
+            class="starter-card topic"
             :disabled="isStreaming"
-            @click="emit('ask', pb.text)"
+            @click="emit('ask', topic.text)"
           >
             <span class="starter-icon amber">
-              <Icon :name="pb.icon" :size="15" />
+              <Icon :name="topic.icon" :size="15" />
             </span>
             <span class="starter-copy">
-              <strong>{{ pb.label }}</strong>
-              <span>{{ pb.text }}</span>
+              <strong>{{ topic.label }}</strong>
+              <span>{{ topic.text }}</span>
             </span>
             <Icon name="arrow" :size="14" class="starter-arrow" />
           </button>
@@ -331,7 +331,7 @@ const emit = defineEmits<{
   background: var(--teal-soft, rgba(8, 124, 120, 0.09));
 }
 
-.starter-card.playbook:not(:disabled):hover {
+.starter-card.topic:not(:disabled):hover {
   border-color: rgba(178, 106, 30, 0.3);
   background: var(--amber-soft, rgba(178, 106, 30, 0.1));
 }
@@ -389,7 +389,7 @@ const emit = defineEmits<{
   opacity: 1;
 }
 
-.starter-card.playbook:not(:disabled):hover .starter-arrow {
+.starter-card.topic:not(:disabled):hover .starter-arrow {
   color: var(--amber, #b26a1e);
   opacity: 1;
 }

@@ -166,7 +166,6 @@ class HiveQueryTool(BaseAgentTool):
             "params": {"type": ["array", "object"]},
             "engine": {"type": "string", "enum": ["mysql", "hive"]},
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": 10},
-            "mode": {"type": "string", "enum": ["auto", "strict"]},
             "method": {"type": "string", "enum": ["template", "semantic", "model_sql"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
@@ -177,8 +176,6 @@ class HiveQueryTool(BaseAgentTool):
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
         timeout_s = max(1, min(10, int(params.get("timeout_s") or 10)))
-        if params.get("mode") == "strict" and params.get("method") == "model_sql":
-            return {"rows": [], "status": "rejected", "error": "严格模式禁止执行模型 SQL"}
         limit = max(1, min(500, int(params.get("limit") or 500)))
         raw_params = params.get("params")
 
@@ -324,6 +321,55 @@ class HiveQueryTool(BaseAgentTool):
         }
 
 
+async def _point_lookup_mysql(ports: DataSourcePorts, kind: str, params: dict) -> dict:
+    """Read the exact same key through the caller's authorized SQL port when HBase is disabled."""
+    if kind == "grid_latest":
+        sql = (
+            "SELECT h.date, h.grid_id, d.district, d.street, d.lng, d.lat, "
+            "h.energy_kwh, h.avg_charge_load_kw, h.load_ratio, h.avg_veh_count, "
+            "h.avg_charging_veh_count, h.pile_count, h.capacity_kw, h.valid_slots "
+            "FROM ads_grid_heatmap AS h "
+            "JOIN dim_grid AS d ON h.grid_id = d.grid_id "
+            "WHERE h.grid_id = :p1 "
+            "ORDER BY h.date DESC LIMIT 1"
+        )
+        bindings, limit = {"p1": params["grid_id"]}, 1
+    else:
+        bindings = {"p1": params["district"], "p2": params["street"], "p3": params["date"]}
+        if kind == "street_daily":
+            sql = (
+                "SELECT date, district, street, energy_kwh, pile_count, capacity_kw, load_ratio "
+                "FROM ads_street_daily "
+                "WHERE district = :p1 AND street = :p2 AND date = :p3 "
+                "LIMIT 1"
+            )
+            limit = 1
+        else:
+            sql = (
+                "SELECT p.date, p.slot, "
+                "SUM(p.charge_load_kw) AS charge_load_kw, "
+                "SUM(p.station_load_kw) AS station_load_kw, "
+                "SUM(p.pv_gen_kw) AS pv_gen_kw, "
+                "SUM(p.veh_count) AS veh_count, "
+                "SUM(p.charging_veh_count) AS charging_veh_count, "
+                "SUM(p.capacity_kw) AS capacity_kw, "
+                "SUM(p.charge_load_kw) / NULLIF(SUM(p.capacity_kw), 0) AS load_ratio, "
+                "COUNT(DISTINCT p.grid_id) AS grid_count "
+                "FROM dws_panel AS p "
+                "JOIN dim_grid AS d ON p.grid_id = d.grid_id "
+                "WHERE d.district = :p1 AND d.street = :p2 AND p.date = :p3 "
+                "GROUP BY p.date, p.slot "
+                "ORDER BY p.slot ASC LIMIT 96"
+            )
+            limit = 96
+    guard = validate_sql_ast(sql, max_limit=limit)
+    if not guard.allowed or not guard.rewritten_sql:
+        raise PermissionError("回退查询未通过只读校验。")
+    result = await ports.select("mysql", guard.rewritten_sql, bindings, limit=limit)
+    return {**result, "source": f"HBase 未启用，回退 MySQL ({result.get('source') or 'cpw_app'})",
+            "sql": guard.rewritten_sql, "params": bindings, "engine": "mysql"}
+
+
 class HBaseLookupTool(BaseAgentTool):
     tool_name = "hbase_lookup"
     input_schema = {
@@ -399,27 +445,20 @@ class HBaseLookupTool(BaseAgentTool):
             }
 
         ports = self._get_ports()
-        from app.agents.hive.mysql_ro import (
-            DataSourceTimeoutError,
-            DataSourceUnavailableError,
-        )
+        from app.agents.hive.mysql_ro import DataSourceTimeoutError, DataSourceUnavailableError, HBaseDisabled
 
         try:
-            if params.get("require_hbase"):
-                from app.agents.hive.mysql_ro import AgentPorts
-
-                target = ports._port("hbase") if hasattr(ports, "_port") else ports
-                if isinstance(target, AgentPorts) and not target.settings.hbase_enabled:
-                    raise DataSourceUnavailableError("HBase 未启用，未改用其他来源")
-            if lookup_type == "grid_latest":
-                res = await ports.grid_get(grid_id or "")
-            else:
-                res = await ports.street_scan(
-                    district or "",
-                    street or "",
-                    date or "",
-                    daily=(lookup_type == "street_daily"),
-                )
+            try:
+                if lookup_type == "grid_latest":
+                    res = await ports.grid_get(grid_id or "")
+                else:
+                    res = await ports.street_scan(
+                        district or "", street or "", date or "", daily=lookup_type == "street_daily",
+                    )
+            except HBaseDisabled:
+                if params.get("require_hbase"):
+                    raise
+                res = await _point_lookup_mysql(ports, lookup_type, params)
         except DataSourceTimeoutError as exc:
             return {
                 "rows": [],
@@ -471,6 +510,9 @@ class HBaseLookupTool(BaseAgentTool):
             "date": date,
             "source": source,
             "fallback_used": fallback_used,
+            "sql": res.get("sql"),
+            "params": res.get("params"),
+            "engine": res.get("engine"),
             "mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time") or date,
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),

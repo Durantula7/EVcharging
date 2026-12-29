@@ -2,13 +2,20 @@ import {
   format,
   timeLabel,
   type Answer,
-  type ChatMode,
   type ChatResume,
-  type ChatTurnData,
-  type StageStep,
+  type ChatTurnStatus,
+  type ClarifyPayload,
 } from '@/api/models';
 import { questions } from '@/pages/chat/questions';
 import type { Day, Frame } from './index';
+
+export type DemoAnswer = Answer & {
+  session_id: string;
+  turn_id?: string;
+  intent: string;
+  status: ChatTurnStatus;
+  clarify?: ClarifyPayload | null;
+};
 
 export type ChatInput = {
   message: string;
@@ -22,8 +29,6 @@ export type ChatInput = {
     metric?: string;
     page?: string;
   };
-  parent_turn_id?: string | null;
-  mode?: ChatMode;
   resume?: ChatResume | null;
 };
 
@@ -31,24 +36,10 @@ type Load = <T>(date: string, key: string | number) => Promise<T>;
 
 const sessionContext = new Map<string, { date: string; grid?: string; slot?: number }>();
 
-function makeDemoSteps(detailPrefix: string): StageStep[] {
-  return [
-    { stage: 'understand', status: 'ok', elapsed_ms: 5, detail: `解析问题与上下文（${detailPrefix}）` },
-    { stage: 'compile', status: 'ok', elapsed_ms: 4, detail: '匹配本地受控演示路径' },
-    { stage: 'guard', status: 'skipped', elapsed_ms: 1, detail: '本地 CSV 演示模式无需 SQL 护栏' },
-    { stage: 'query', status: 'ok', elapsed_ms: 10, detail: '读取本地课程 CSV 快照' },
-    { stage: 'analyze', status: 'ok', elapsed_ms: 4, detail: '汇总指标与声明式图表规范' },
-    { stage: 'verify', status: 'ok', elapsed_ms: 2, detail: '数值、单位与空值校验通过' },
-    { stage: 'present', status: 'ok', elapsed_ms: 2, detail: '生成结论与大屏联动定位' },
-  ];
-}
-
-function buildClarifyYangpu(input: ChatInput, date: string): ChatTurnData {
+function buildClarifyYangpu(input: ChatInput, date: string): DemoAnswer {
   return {
     session_id: input.session_id,
     intent: 'clarify',
-    parent_turn_id: input.parent_turn_id ?? null,
-    mode: 'mock',
     status: 'clarify',
     answer: '“杨浦区的负荷”可能指全天日均充电功率，或某一特定时段的瞬时负荷，请先确认统计口径。',
     link: null,
@@ -58,7 +49,6 @@ function buildClarifyYangpu(input: ChatInput, date: string): ChatTurnData {
     table: null,
     chart_spec: null,
     semantic: null,
-    plan: [],
     trace: [],
     sql: null,
     clarify: {
@@ -71,10 +61,6 @@ function buildClarifyYangpu(input: ChatInput, date: string): ChatTurnData {
       ],
       allow_free_text: true,
     },
-    steps: [
-      { stage: 'understand', status: 'ok', elapsed_ms: 7, detail: '识别区域：杨浦区；指标“负荷”存在口径歧义' },
-      { stage: 'clarify', status: 'ok', elapsed_ms: 3, detail: '等待用户确认日均功率或具体时段' },
-    ],
     checks: [{ name: '歧义检测', passed: true, detail: '“负荷”需区分日均功率与分时瞬时负荷' }],
   };
 }
@@ -85,7 +71,7 @@ async function buildYangpuLoadAnswer(
   day: Day,
   load: Load,
   examples: string[],
-): Promise<Answer> {
+): Promise<DemoAnswer> {
   const resumeText = `${input.resume?.choice_id ?? ''} ${input.resume?.text ?? ''} ${input.message}`;
   const explicitHour = resumeText.replace(/\s+/g, '').match(/(\d{1,2})(?:点|:|：)(\d{1,2})?/);
   const wantsSlot =
@@ -119,8 +105,6 @@ async function buildYangpuLoadAnswer(
     return {
       session_id: input.session_id,
       intent: 'aggregate',
-      parent_turn_id: input.parent_turn_id ?? null,
-      mode: 'mock',
       status: 'answered',
       answer:
         value == null
@@ -159,7 +143,6 @@ async function buildYangpuLoadAnswer(
       },
       link: { date, page: 'history', slot, focus: '杨浦区', metric: 'charge_load_kw' },
       sources,
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: `查询 ${label}` }],
       trace: [
         {
           step: 1,
@@ -174,7 +157,6 @@ async function buildYangpuLoadAnswer(
       ],
       sql: null,
       follow_up_questions: [examples[0], examples[1]],
-      steps: makeDemoSteps(`杨浦区 ${timeLabel(slot)} 负荷`),
       checks: [
         { name: '时段范围', passed: true, detail: `slot=${slot} (${timeLabel(slot)}) 在 1..96 有效范围内` },
         { name: '空值与精度', passed: true, detail: `有效有桩网格 ${validCount} 个` },
@@ -199,8 +181,6 @@ async function buildYangpuLoadAnswer(
   return {
     session_id: input.session_id,
     intent: 'aggregate',
-    parent_turn_id: input.parent_turn_id ?? null,
-    mode: 'mock',
     status: 'answered',
     answer:
       value == null
@@ -238,7 +218,6 @@ async function buildYangpuLoadAnswer(
     },
     link: { date, page: 'history', slot: 0, focus: '杨浦区', metric: 'avg_charge_load_kw' },
     sources,
-    plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: `查询 ${label}` }],
     trace: [
       {
         step: 1,
@@ -253,12 +232,11 @@ async function buildYangpuLoadAnswer(
     ],
     sql: null,
     follow_up_questions: [examples[1], examples[0]],
-    steps: makeDemoSteps('杨浦区日均功率'),
     checks: [{ name: '日均口径核验', passed: true, detail: `汇总杨浦区 ${validCount} 个有效网格` }],
   };
 }
 
-async function buildFaultWindowPlaybook(input: ChatInput, load: Load, examples: string[]): Promise<Answer> {
+async function buildFaultWindowSample(input: ChatInput, load: Load, examples: string[]): Promise<DemoAnswer> {
   const targetDate = '2026-09-07';
   const baselineDates = ['2026-09-02', '2026-09-03', '2026-09-04', '2026-09-05', '2026-09-06'];
   const [targetDay, ...baselineDays] = await Promise.all([
@@ -316,13 +294,11 @@ async function buildFaultWindowPlaybook(input: ChatInput, load: Load, examples: 
 
   return {
     session_id: input.session_id,
-    intent: 'playbook',
-    parent_turn_id: input.parent_turn_id ?? null,
-    mode: 'mock',
+    intent: 'topic',
     status: 'answered',
     answer:
       pairCount > 0
-        ? `9月7日 17:00–20:00（slot 69–80）全市充电负荷较 09-02~06 均值基线平均下降 ${dropPct.toFixed(1)}%，最大偏差出现在 ${timeLabel(maxDropSlot)}（偏低 ${format(maxDropKw)} kW）；${missingNote}，异常主要由傍晚故障窗口数据缺测导致。`
+        ? `9月7日 17:00–20:00（slot 69–80）全市充电负荷较 09-02~06 均值基线平均下降 ${dropPct.toFixed(1)}%，最大偏差出现在 ${timeLabel(maxDropSlot)}（偏低 ${format(maxDropKw)} kW）；${missingNote}，缺测可能影响比较，无法单凭这些记录判定真实需求下降。`
         : `9月7日 17:00–20:00（slot 69–80）存在异常，${missingNote}。`,
     chart_type: 'line',
     chart: {
@@ -363,20 +339,15 @@ async function buildFaultWindowPlaybook(input: ChatInput, load: Load, examples: 
       filters: { date: targetDate, baseline_dates: baselineDates, fault_window: 'slot 69-80' },
       grain: 'city_slot',
       tables: ['dws_panel'],
-      playbook: 'fault_window',
       certified: true,
     },
     link: { date: targetDate, page: 'history', slot: maxDropSlot, metric: 'charge_load_kw' },
     sources: [{ name: '课程 CSV · 2026-09-07 & 09-02~06', mode: 'mock' }],
-    plan: [
-      { step: 1, tool: 'hive_query', status: 'ok', summary: '读取 2026-09-07 全市 96 时段曲线' },
-      { step: 2, tool: 'hive_query', status: 'ok', summary: '计算 09-02~06 同时段均值基线' },
-    ],
     trace: [
       {
         step: 1,
         tool: 'hive_query',
-        strategy: 'playbook:fault_window',
+        strategy: 'mock:fault_window',
         status: 'ok',
         elapsed_ms: 14,
         row_count: rows.length,
@@ -386,15 +357,6 @@ async function buildFaultWindowPlaybook(input: ChatInput, load: Load, examples: 
     ],
     sql: null,
     follow_up_questions: ['数据缺测情况如何？', examples[0]],
-    steps: [
-      { stage: 'understand', status: 'ok', elapsed_ms: 5, detail: '命中剧本：故障窗口诊断（fault_window）' },
-      { stage: 'playbook', status: 'ok', elapsed_ms: 4, detail: '编排 09-07 曲线与 09-02~06 基线对比' },
-      { stage: 'guard', status: 'skipped', elapsed_ms: 1, detail: '本地 CSV 演示模式无需 SQL 护栏' },
-      { stage: 'query', status: 'ok', elapsed_ms: 14, detail: '加载 6 日全市 96 时段负荷曲线' },
-      { stage: 'analyze', status: 'ok', elapsed_ms: 5, detail: '计算 slot 69-80 偏差并生成双折线 spec' },
-      { stage: 'verify', status: 'ok', elapsed_ms: 2, detail: '96 时段完整对齐，无 NaN/Infinity' },
-      { stage: 'present', status: 'ok', elapsed_ms: 2, detail: '标注 slot 69-80 红色故障窗口' },
-    ],
     checks: [
       { name: '基线窗口对齐', passed: true, detail: '09-02~06 共 5 日 96 时段逐槽位求均值' },
       { name: '故障窗口标注', passed: true, detail: '已标注 slot 69-80（17:00-20:00）' },
@@ -403,15 +365,15 @@ async function buildFaultWindowPlaybook(input: ChatInput, load: Load, examples: 
 }
 
 // Local demonstrations only. Always read values from the same fixtures as the map.
-export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer> {
+export async function sampleAnswer(input: ChatInput, load: Load): Promise<DemoAnswer> {
   const question = input.message.trim();
   const previous = sessionContext.get(input.session_id);
   const date = input.context?.date || previous?.date || '2026-09-07';
   const examples = questions.map((q) => q.text);
 
-  // §4.5 Playbook demo: Fault-window diagnosis (09-07 vs 09-02..09-06)
+  // §4.5 Topic demo: Fault-window diagnosis (09-07 vs 09-02..09-06)
   if (!input.resume && /9月7日.*负荷.*异常|故障窗口/.test(question)) {
-    return buildFaultWindowPlaybook(input, load, examples);
+    return buildFaultWindowSample(input, load, examples);
   }
 
   const day = await load<Day>(date, 'day');
@@ -462,8 +424,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
     return {
       session_id: input.session_id,
       intent: 'time',
-      parent_turn_id: input.parent_turn_id ?? null,
-      mode: 'mock',
       status: 'answered',
       answer: '全市充电负荷在 ' + peak.time_label + ' 达到当日峰值 ' + format(peak.value) + ' kW。',
       chart_type: 'line',
@@ -496,7 +456,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       },
       link: { ...link, slot: peak.slot, metric: 'charge_load_kw' },
       sources,
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: '查询全市 96 时段充电负荷曲线' }],
       trace: [
         {
           step: 1,
@@ -511,7 +470,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       ],
       sql: null,
       follow_up_questions: [examples[1], examples[3]],
-      steps: makeDemoSteps('全市日内充电负荷'),
       checks: [
         { name: '时段完整性', passed: true, detail: `共 ${tableRows.length} 个 15 分钟时段` },
         { name: '峰值核验', passed: true, detail: `峰值出现在 ${peak.time_label} (slot ${peak.slot})` },
@@ -534,8 +492,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
     return {
       session_id: input.session_id,
       intent: 'ranking',
-      parent_turn_id: input.parent_turn_id ?? null,
-      mode: 'mock',
       status: 'answered',
       answer: rows[0].label + ' 的日充电量最高，达到 ' + format(rows[0].value) + ' kWh。',
       chart_type: 'bar_horizontal',
@@ -568,7 +524,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       },
       link: { ...link, focus: rows[0].label },
       sources,
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: `按行政区聚合日充电量并取前 ${topN}` }],
       trace: [
         {
           step: 1,
@@ -583,7 +538,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       ],
       sql: null,
       follow_up_questions: [examples[0], examples[2]],
-      steps: makeDemoSteps('行政区日充电量排名'),
       checks: [{ name: 'TopN 口径', passed: true, detail: `按降序返回前 ${topN} 个行政区` }],
     };
   }
@@ -595,8 +549,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
     return {
       session_id: input.session_id,
       intent: 'aggregate',
-      parent_turn_id: input.parent_turn_id ?? null,
-      mode: 'mock',
       status: 'answered',
       answer: '上海市共有 ' + format(value) + ' 根充电桩。',
       chart_type: 'single',
@@ -629,7 +581,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       },
       link: { ...link, metric: 'pile_count' },
       sources,
-      plan: [{ step: 1, tool: 'hive_query', status: 'ok', summary: '统计上海市充电桩总数' }],
       trace: [
         {
           step: 1,
@@ -644,7 +595,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       ],
       sql: null,
       follow_up_questions: [examples[1], examples[3]],
-      steps: makeDemoSteps('全市充电桩总数'),
       checks: [{ name: '资产去重计数', passed: true, detail: `合计 ${value} 根` }],
     };
   }
@@ -661,8 +611,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
     return {
       session_id: input.session_id,
       intent: 'lookup',
-      parent_turn_id: input.parent_turn_id ?? null,
-      mode: 'mock',
       status: 'answered',
       answer:
         value == null
@@ -706,7 +654,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
         metric: 'charge_load_kw',
       },
       sources,
-      plan: [{ step: 1, tool: 'hbase_lookup', status: 'ok', summary: `点查网格 ${grid} 在 ${timeLabel(slot)} 的负荷` }],
       trace: [
         {
           step: 1,
@@ -721,7 +668,6 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<Answer
       ],
       sql: null,
       follow_up_questions: [timeLabel(slot === 96 ? 95 : slot + 1) + ' 呢？', examples[0]],
-      steps: makeDemoSteps(`网格 ${grid} · ${timeLabel(slot)}`),
       checks: [
         { name: '时段范围', passed: true, detail: `slot=${slot} (${timeLabel(slot)})` },
         { name: '网格位置', passed: true, detail: `${row.district} · ${row.street}` },

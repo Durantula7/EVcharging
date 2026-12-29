@@ -1,10 +1,10 @@
 <script setup lang="ts">
+import { OUTPUT_STATUS_LABELS } from '../resultStatus';
 import { computed } from 'vue';
 import {
   timeLabel,
   type ChartSpec,
   type ChatOutput,
-  type ChatTurnData,
   type ResultTable,
   type TableColumn,
 } from '@/api/models';
@@ -35,43 +35,30 @@ const emit = defineEmits<{
   (e: 'selectOutput', outputId: string): void;
 }>();
 
-const OUTPUT_STATUS_LABELS: Record<ChatOutput['status'], string> = {
-  ok: '已完成',
-  empty: '无记录',
-  unavailable: '不可用',
-  out_of_range: '超出范围',
-  insufficient: '证据不足',
-};
 
 const hasMultiOutputs = computed(() => props.outputs.length > 1);
 
 const activeOutput = computed<ChatOutput | null>(() => {
   if (!props.outputs.length) return null;
   if (props.selectedOutputId) {
-    const matched = props.outputs.find((o) => o.output_id === props.selectedOutputId);
+    const matched = props.outputs.find((o) => o.result_id === props.selectedOutputId);
     if (matched) return matched;
   }
   return props.outputs[0] ?? null;
 });
 
-const activeOutputId = computed(() => activeOutput.value?.output_id ?? '');
+const activeOutputId = computed(() => activeOutput.value?.result_id ?? '');
 
 const resolved = computed<{ table: ResultTable; spec: ChartSpec | null }>(() => {
   if (hasMultiOutputs.value && activeOutput.value) {
-    const normalized = normalizeSpec({
-      ...activeOutput.value,
-      status: undefined,
-    } as ChatTurnData);
+    const normalized = normalizeSpec(activeOutput.value);
     return { table: normalized.table, spec: normalized.spec };
   }
   if (props.table) {
     return { table: props.table, spec: props.spec ?? null };
   }
   if (activeOutput.value) {
-    const normalized = normalizeSpec({
-      ...activeOutput.value,
-      status: undefined,
-    } as ChatTurnData);
+    const normalized = normalizeSpec(activeOutput.value);
     return { table: normalized.table, spec: normalized.spec };
   }
   return {
@@ -99,6 +86,17 @@ const isSingleValue = computed(
 );
 
 const visibleRows = computed(() => effectiveTable.value.rows.slice(0, props.maxRows));
+
+// Slot numbers already render as clocks. Preserve the original data for charting and export.
+const visibleColumns = computed(() => {
+  const { columns } = effectiveTable.value;
+  if (columns.some(c => c.key === 'slot') && visibleRows.value.every(row =>
+    typeof row.slot === 'number' && row.time_label === timeLabel(row.slot),
+  )) {
+    return columns.filter(c => c.key !== 'time_label');
+  }
+  return columns;
+});
 
 const hasMoreRows = computed(() => totalRows.value > visibleRows.value.length);
 
@@ -214,15 +212,15 @@ function onPickOutput(outputId: string) {
     >
       <button
         v-for="item in outputs"
-        :key="item.output_id"
+        :key="item.result_id"
         type="button"
         role="tab"
         class="inline-output-tab"
-        :class="{ active: activeOutputId === item.output_id, warn: item.status !== 'ok' }"
-        :aria-selected="activeOutputId === item.output_id"
+        :class="{ active: activeOutputId === item.result_id, warn: item.status !== 'ok' }"
+        :aria-selected="activeOutputId === item.result_id"
         :disabled="disabled"
-        :data-output-id="item.output_id"
-        @click.stop="onPickOutput(item.output_id)"
+        :data-output-id="item.result_id"
+        @click.stop="onPickOutput(item.result_id)"
         @keydown.stop
       >
         <span>{{ item.title }}</span>
@@ -259,7 +257,7 @@ function onPickOutput(outputId: string) {
           <thead>
             <tr>
               <th
-                v-for="col in effectiveTable.columns"
+                v-for="col in visibleColumns"
                 :key="col.key"
                 :class="{ num: col.role === 'measure' }"
               >
@@ -270,7 +268,7 @@ function onPickOutput(outputId: string) {
           <tbody>
             <tr v-for="(row, rIdx) in visibleRows" :key="rIdx">
               <td
-                v-for="col in effectiveTable.columns"
+                v-for="col in visibleColumns"
                 :key="col.key"
                 :class="{
                   num: col.role === 'measure',

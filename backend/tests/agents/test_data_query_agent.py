@@ -1,0 +1,293 @@
+"""Delegation, isolation, scope, source and retry invariants using actual local data."""
+import asyncio
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.agents.data_agent import run_data
+from app.agents.guard import validate_sql_ast
+from app.agents.hive.mysql_ro import AgentPorts
+from app.agents.local_ports import DAY, SamplePorts
+from app.agents.query.conditions import parse_source_policy
+from app.agents.query.sql import bind_generated_sql
+from app.agents.runtime.execution import Access, AuthorizedPorts, Budget, SourceConstraint
+from app.agents.settings import AgentSettings
+
+
+@pytest.fixture()
+def db():
+    db = SamplePorts()
+    yield db
+    db.db.close()
+
+
+def action(tool="query_standard_metric", **args):
+    return {"tool": tool, "arguments": args}
+
+
+def run(db, args, *responses, **extra):
+    decide = AsyncMock(side_effect=responses)
+    cfg = {"ports": db, **extra}
+    if responses:
+        cfg["decide"] = decide
+    results = asyncio.run(run_data(args, cfg))
+    return results[0], [c.args[2] for c in decide.await_args_list]
+
+
+@pytest.mark.parametrize("text,expected,excluded", [
+    ("不用 HBase，查看全市充电量", None, ["hbase"]),
+    ("别用 HBase，用 MySQL 查", "mysql", ["hbase"]),
+    ("只使用 Hive，不要再访问 MySQL", "hive", ["mysql"]),
+    ("排除 HBase、Hive，使用 mysql", "mysql", ["hbase", "hive"]),
+    ("用 HBase 查长海路街道日汇总", "hbase", []),
+])
+def test_source_constraints(text, expected, excluded):
+    assert parse_source_policy(text) == {"required": expected, "exclude": excluded}
+
+
+@pytest.mark.parametrize("bad", [
+    action(metric="energy_kwh", sql="SELECT pile_id FROM dim_pile_info"),
+    action(metric="energy_kwh", district="闵行区"),
+    action(metric="energy_kwh", date="2026-09-06"),
+    action(metric="energy_kwh", limit=1000),
+    action(metric="energy_kwh", street_keys=[["杨浦区", "长海路街道"]]),
+    action("lookup_hbase", lookup_type="street_daily"),
+    action("submit_read_query", sql="SELECT pile_id FROM dim_pile_info"),
+    action("run_python"),
+    {"tool": "submit_read_query", "arguments": {}, "sql": "SELECT 1"},
+])
+def test_untrusted_actions_cannot_override_delegation_or_pass_executable_sql(db, bad):
+    result, calls = run(db, {"objective": "查询日电量", "scope": {"district": "杨浦区", "date": DAY},
+                             "source": {"exclude": ["hbase"]}}, bad)
+    assert result["status"] == "insufficient"
+    assert not db.calls and calls == ["data_plan"]
+
+
+def test_explicit_source_and_negation_cover_actual_reads(db):
+    result, calls = run(db, {"objective": "别用 HBase，用 MySQL 查长海路街道 9 月 7 日充电量"},
+                        action(metric="energy_kwh", district="杨浦区", street="长海路街道", date=DAY))
+    assert result["status"] == "ok" and calls == ["data_plan"]
+    assert [c["port"] for c in db.calls] == ["mysql"]
+    db.calls.clear()
+    result, _ = run(db, {"objective": "用 Hive 查询 9 月 7 日充电量"}, action(metric="energy_kwh", date=DAY))
+    assert result["required_source"] == "hive" and [c["port"] for c in db.calls] == ["hive"]
+    db.calls.clear()
+    result, _ = run(db, {"objective": "用 HBase 统计全市桩数"}, action(metric="pile_count"))
+    assert result["status"] == "insufficient" and not db.calls
+
+
+@pytest.mark.parametrize("method", ["query_standard_metric", "lookup_hbase"])
+def test_optional_blank_location_fields_keep_the_delegated_street_curve(db, method):
+    req = {"objective": "把长海路街道七号全天每一刻钟的充电功率画成折线",
+           "scope": {"district": "杨浦区", "street": "长海路街道", "date": DAY, "grid_id": ""}}
+    plan = action(method, district="", street="  ", grid_id="", metric="charge_load_kw")
+    if method == "lookup_hbase":
+        plan["arguments"]["lookup_type"] = "street_15min"
+    else:
+        plan["arguments"].update(intent="time", group_by=["slot"])
+    result, _ = run(db, req, plan)
+    assert result["status"] == "ok", result["error"]
+    assert result["scope"] == {"district": "杨浦区", "street": "长海路街道"}
+    assert result["window"]["date"] == DAY
+    assert [row["slot"] for row in result["rows"]] == list(range(1, 97))
+    assert len(db.calls) == 1
+
+
+@pytest.mark.parametrize("invalid", ["网格", "null", "125", "125_", "125-120", 0, [], False])
+def test_invalid_grid_is_not_discarded_as_blank(db, invalid):
+    req = {"objective": "按网格查负荷", "scope": {"date": DAY}}
+    ev, _ = run(db, req, action(metric="charge_load_kw", slot=73, grid_id=invalid))
+    assert ev["status"] == "insufficient" and not db.calls
+
+
+@pytest.mark.parametrize("source", [{"required": "hbase"}, {"exclude": ["mysql"]}, {}])
+def test_disabled_hbase_routes_permitted_fallback_only_through_authorized_ports(db, source):
+    settings = AgentSettings(_env_file=None, hbase_enabled=False, llm_enabled=False)
+    physical = AgentPorts(settings)
+    physical.select = AsyncMock(side_effect=db.select)
+    physical._run_guarded_sql = AsyncMock(side_effect=AssertionError("unbudgeted driver call"))
+    budget = Budget(Access("session", "turn"), settings, {"reads": 0}, time.monotonic() + 10)
+    authorized = AuthorizedPorts(physical, budget, SourceConstraint(**source), "read")
+    req = {"objective": "街道日电量", "scope": {"district": "杨浦区", "street": "长海路街道", "date": DAY},
+           "source": source}
+    ev, _ = run(authorized, req, action("lookup_hbase", lookup_type="street_daily"))
+    if source:
+        assert ev["status"] == "unavailable" and not db.calls
+        physical.select.assert_not_awaited()
+    else:
+        assert ev["status"] == "ok" and ev["trace"]["engine"] == "mysql"
+        assert "回退 MySQL" in ev["actual_source"] and "ads_street_daily" in ev["sql"]
+        assert budget.usage["reads"] == 2
+        physical.select.assert_awaited_once()
+
+
+def test_bound_ordered_entities_are_isolated_from_the_model(db):
+    ranking, _ = run(db, {"objective": "全市充电量前五街镇"}, action(
+        metric="energy_kwh", intent="ranking", group_by=["district", "street"], top_n=5))
+    assert len(ranking["rows"]) == 5
+    ranking["rows"].reverse()
+    decide = AsyncMock(return_value=action(metric="energy_kwh"))
+    req = {"objective": "查昨天沿用原名单", "scope": {"date": "2026-09-06"},
+           "references": [{"result_id": "rank1", "use": "ordered_entities"}],
+           "resolved_refs": [{**ranking, "result_id": "rank1"}]}
+    ev = asyncio.run(run_data(req, {"decide": decide, "ports": db}))[0]
+    keys = lambda rows: [(row["district"], row["street"]) for row in rows]
+    assert keys(ev["rows"]) == keys(ranking["rows"])
+    assert ev["window"]["date"] == "2026-09-06"
+    payload = decide.await_args.args[1]
+    assert payload["ordered_entities"] == 5
+    assert not {"resolved_refs", "rows", "sql", "messages"}.intersection(payload)
+    db.calls.clear()
+    blocked, calls = run(db, {**req, "resolved_refs": []}, action(metric="energy_kwh"))
+    assert blocked["status"] == "insufficient" and not db.calls and not calls
+
+
+def test_bounded_series_and_multi_metric_results(db):
+    req = {"objective": "分时总负荷与车流量", "scope": {
+        "district": "杨浦区", "date_range": ["2026-09-05", DAY], "slot_window": [69, 80],
+    }}
+    calls = [action(metric=m, intent="time", group_by=["date", "slot"])
+             for m in ("charge_load_kw", "veh_count")]
+    rows = asyncio.run(run_data(req, {"ports": db, "decide": AsyncMock(return_value={"calls": calls})}))
+    assert len({ev["evidence_id"] for ev in rows}) == 2
+    assert all(ev["status"] == "ok" and ev["coverage"]["expected_rows"] == 36 for ev in rows)
+    assert all(len(ev["rows"]) == 36 and ev["scope"] == {"district": "杨浦区"} for ev in rows)
+
+
+def test_generated_sql_preserves_interval_and_binds_values():
+    sql = ("SELECT slot, SUM(veh_count) AS veh_count FROM dws_panel "
+           "WHERE date BETWEEN '2026-09-05' AND '2026-09-07' AND slot BETWEEN 69 AND 80 GROUP BY slot")
+    conditions = {"date_range": ["2026-09-05", DAY], "slot_window": [69, 80], "group_by": ["slot"]}
+    query, params = bind_generated_sql(sql, conditions)
+    assert DAY not in query and set(params.values()) == {"2026-09-05", DAY, 69, 80}
+    for other in (sql.replace("69", "68"), sql.replace("2026-09-05", "2026-09-04"),
+                  sql.replace(" AND slot BETWEEN 69 AND 80", "")):
+        with pytest.raises(ValueError):
+            bind_generated_sql(other, conditions)
+
+
+QUESTION = "哪个建成年份的充电桩总额定功率最大？"
+SQL = ("SELECT build_year, SUM(rated_power_kw) AS capacity_kw FROM dim_pile_info "
+       "WHERE build_year > 0 GROUP BY build_year ORDER BY capacity_kw DESC LIMIT 1")
+
+
+def test_prefetched_schema_and_verified_grouped_ranking_requirements(db):
+    plan = {**action("submit_read_query", metric="capacity_kw", group_by=["build_year"],
+                     top_n=1, direction="DESC"),
+            "checks": [{"id": "a", "kind": "grouped", "field": "build_year"},
+                       {"id": "b", "kind": "ranking", "field": "capacity_kw"}]}
+    req = {"objective": QUESTION,
+           "requirements": [{"id": "a", "text": "按年汇总"}, {"id": "b", "text": "找出最大值"}]}
+    decide = AsyncMock(side_effect=[plan, {"sql": SQL}])
+    ev = asyncio.run(run_data(req, {"ports": db, "decide": decide}))[0]
+    payload = decide.await_args_list[0].args[1]
+    assert "build_year" in payload["candidate_schema"]["dim_pile_info"]["columns"]
+    assert "build_year" not in payload["standard_dimensions"]
+    assert ev["semantic"]["group_by"] == ["build_year"]
+    assert ev["semantic"]["aggregates"]["capacity_kw"]["operation"] == "SUM"
+    assert ev["rows"] == [{"build_year": 2017, "capacity_kw": pytest.approx(9406.43, abs=.005)}]
+    assert ev["data_status"] == "ok" and [r["state"] for r in ev["requirements"]] == ["met", "met"]
+
+
+def test_sql_repair_with_shared_budget_and_auditable_ranking(db):
+    budget = {"remaining": 2}
+    ev, calls = run(db, {"objective": QUESTION}, action("submit_read_query"),
+                    {"sql": SQL.replace("DESC", "ASC")}, {"sql": SQL}, sql_budget=budget)
+    assert calls == ["data_plan", "sql", "sql_repair"]
+    assert len(db.calls) == 1 and budget["remaining"] == 0
+    assert ev["status"] == "ok" and ev["semantic"]["ranked_by"]["direction"] == "DESC"
+    assert ev["rows"] == db._rows(SQL) and ev["certified"] is False
+    assert ev["trace"]["attempt"] == 2 and ev["sql"]
+    assert ev["unit"] == "kW" and ev["metric"] == "capacity_kw"
+
+
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM dim_grid", "SELECT * FROM mysql.user", "SELECT unknown FROM dim_pile_info",
+    "SELECT grid_id FROM dim_grid WHERE custom_handler(grid_id) = 1",
+])
+def test_denials_do_not_trigger_repair_or_a_second_draft(db, sql):
+    budget = {"remaining": 2}
+    ev, calls = run(db, {"objective": QUESTION}, action("submit_read_query"), {"sql": sql}, sql_budget=budget)
+    assert not db.calls and calls == ["data_plan", "sql"]
+    assert ev["status"] != "ok" and not ev["sql"] and not ev["rows"]
+    other, calls = run(db, {"objective": QUESTION}, action("submit_read_query"), sql_budget=budget)
+    assert not db.calls and calls == ["data_plan"] and other["status"] != "ok"
+    assert budget["remaining"] == 1
+
+
+def test_no_repair_on_empty_result_and_no_driver_error_disclosure(db):
+    empty = SQL.replace("build_year > 0", "build_year > 3000")
+    ev, calls = run(db, {"objective": QUESTION}, action("submit_read_query"), {"sql": empty})
+    assert ev["status"] == "empty" and not ev["rows"]
+    assert calls == ["data_plan", "sql"]
+
+
+def test_metadata_and_statement_scope_follow_the_same_access_policy(db):
+    permitted = frozenset(["dim_grid"])
+    agent = AsyncMock(side_effect=[action("search_schema", query="充电桩建成年份"),
+                                   action("submit_read_query"), {"sql": SQL}])
+    cfg = {"ports": db, "decide": agent, "access": SimpleNamespace(tables=permitted)}
+    ev = asyncio.run(run_data({"objective": QUESTION}, cfg))[0]
+    assert ev["status"] != "ok" and not db.calls
+    assert set(agent.await_args_list[1].args[1]["search_schema"]) <= permitted
+    assert all("dim_pile_info" not in call.args[0] for call in agent.await_args_list)
+    select = "WITH g AS (SELECT grid_id FROM dim_grid) SELECT grid_id FROM g"
+    assert validate_sql_ast(select).tables == permitted
+
+
+def test_agent_decision_and_tool_bounds(db):
+    req = {"objective": "统计每日充电量"}
+    info = action("get_metric_definition", metric="energy_kwh")
+    ev, calls = run(db, req, info, info, info)
+    assert calls == ["data_plan"] * 3 and ev["status"] != "ok" and not db.calls
+    ev, calls = run(db, req, {"calls": [action(metric="energy_kwh")] * 6})
+    assert calls == ["data_plan"] and ev["status"] != "ok" and not db.calls
+    ev, calls = run(db, req, action("need_clarification", question="查看哪一天？"))
+    assert ev["status"] == "need_clarification" and ev["question"] == "查看哪一天？"
+    assert not db.calls
+
+
+def test_coverage_is_computed_across_reads_and_never_asserted_by_the_model(db):
+    req = {"objective": "当天电量与桩数", "scope": {"date": DAY}, "requirements": [
+        {"id": "a", "text": "日电量"}, {"id": "b", "text": "桩数"},
+    ]}
+    energy = {**action(metric="energy_kwh"), "checks": [{"id": "a", "kind": "metric", "field": "energy_kwh"}]}
+    count = {**action(metric="pile_count"), "checks": [{"id": "b", "kind": "metric", "field": "pile_count"}]}
+    partial, _ = run(db, req, energy)
+    assert partial["status"] == "ok" and partial["data_status"] == "partial"
+    assert [x["state"] for x in partial["requirements"]] == ["met", "unmet"]
+    assert "桩数" in partial["unmet"][0]
+    false_claim, _ = run(db, req, {**energy, "checks": energy["checks"] + count["checks"]})
+    assert false_claim["data_status"] == "partial" and "不一致" in false_claim["unmet"][0]
+    records = asyncio.run(run_data(req, {"ports": db, "decide": AsyncMock(return_value={"calls": [energy, count]})}))
+    assert len(records) == 2 and all(r["data_status"] == "ok" and not r["unmet"] for r in records)
+    assert [x["evidence_ids"][0] for x in records[0]["requirements"]] == [r["evidence_id"] for r in records]
+    db.calls.clear()
+    for invalid in ({"id": "b", "state": "met"}, {"id": "unknown", "kind": "window"}):
+        ev, _ = run(db, req, {**energy, "checks": [invalid]})
+        assert ev["status"] != "ok" and not db.calls
+
+
+def test_bound_list_holds_position_for_missing_day_and_reports_partial(db):
+    ranking, _ = run(db, {"objective": "前五街镇"}, action(
+        metric="energy_kwh", intent="ranking", group_by=["district", "street"], top_n=5))
+    req = {"objective": "按原顺序查昨日各街镇充电量", "scope": {"date": "2026-09-06"},
+           "references": [{"result_id": "r1", "use": "ordered_entities"}], "resolved_refs": [ranking],
+           "requirements": [{"id": "a", "text": "名单及顺序不变"}, {"id": "b", "text": "各街镇充电量"}]}
+    original = db.select
+
+    async def missing(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        result["rows"].pop(2)
+        return result
+
+    db.select = missing
+    plan = {**action(metric="energy_kwh"), "checks": [
+        {"id": "a", "kind": "ordered_entities"}, {"id": "b", "kind": "metric", "field": "energy_kwh"}]}
+    ev, _ = run(db, req, plan)
+    assert [r["street"] for r in ev["rows"]] == [r["street"] for r in ranking["rows"]]
+    assert ev["rows"][2]["energy_kwh"] is None and ev["coverage"]["missing_positions"] == [3]
+    assert [x["state"] for x in ev["requirements"]] == ["met", "partial"]
+    assert ev["data_status"] == "partial" and ev["unmet"]

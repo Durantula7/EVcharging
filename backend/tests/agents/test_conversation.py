@@ -1,0 +1,265 @@
+"""Observation, scoped handoff and restart tests using only synthetic data."""
+import asyncio
+from copy import deepcopy
+
+import pytest
+
+from app.agents.llm import LLMClient
+from app.agents.local_ports import SamplePorts
+from app.agents.orchestrator import AgentOrchestrator, ChatTurnError
+from app.agents.storage import get_chat_history_store, reset_chat_history_store
+from app.schemas.chat import ChatTurnRequest
+
+pytestmark = pytest.mark.anyio
+
+
+def req(message, sid="session", **kwargs):
+    return ChatTurnRequest(contract_version=2, session_id=sid, message=message, **kwargs)
+
+
+def call(tool, goal, **kwargs):
+    return dict(action="call", calls=[dict(tool=tool, arguments=dict(objective=goal, **kwargs))])
+
+
+def agent(ports=None, decide=None):
+    return AgentOrchestrator(ports=ports or SamplePorts(), llm_client=LLMClient(), decide=decide)
+
+
+@pytest.mark.parametrize("override", [
+    {"tool":"select","arguments":{"sql":"anything"}},
+    {"tool":"query_data","arguments":{"objective":"桩数","allow_reads":True}},
+    {"tool":"query_data","arguments":{"objective":"桩数","scope":{"permissions":["all"]}}},
+    {"tool":"query_data","arguments":{"objective":"桩数","resolved_refs":[]}},
+    {"tool":"query_data","arguments":{"objective":"桩数","references":[{"result_id":"foreign"}]}},
+])
+async def test_model_cannot_forge_execution_context(override):
+    async def decide(system,payload,purpose):
+        assert purpose=="main"
+        if payload["observations"]:
+            return dict(action="boundary",answer="无法执行。")
+        return dict(action="call",calls=[override])
+    a = agent(decide=decide)
+    r = await a.handle_turn(req("全市桩数"))
+    assert not a.ports.calls and r.data.status=="boundary"
+    assert r.data.outputs[0].status=="rejected"
+
+
+@pytest.mark.parametrize("message",["先别查，讨论原因。","不要查询数据库。","别重新取数。","为什么不用 HBase？"])
+async def test_no_read_even_on_wrong_decision(message):
+    async def decide(system, payload, purpose):
+        assert purpose=="main"
+        if payload["observations"]:
+            return dict(action="answer", answer="可以先讨论原因。")
+        return call("query_data","全市桩数")
+    a = agent(decide=decide)
+    r = await a.handle_turn(req(message))
+    assert not a.ports.calls and not r.data.usage.reads
+
+
+@pytest.mark.parametrize("question,source", [
+    ("不用 HBase，查全市桩数","mysql"), ("别用 HBase，用 MySQL 查全市桩数","mysql"),
+    ("只用 Hive 查全市桩数","hive"), ("用 MySQL 和 Hive 查全市桩数",None),
+])
+async def test_enforced_sources(question,source):
+    a = agent()
+    r = await a.handle_turn(req(question))
+    assert [c["port"] for c in a.ports.calls]==([source] if source else []), r.data.answer
+    if not source:
+        assert r.data.status=="clarify"
+
+
+async def test_two_agents_have_separate_context_and_no_history_leak():
+    observed = []
+    async def decide(system, payload, purpose):
+        observed.append(purpose)
+        if purpose=="data_plan":
+            assert "recent" not in payload and "summary" not in payload and "observations" not in payload
+            assert payload["objective"]=="全市桩数"
+            return dict(tool="query_standard_metric",arguments={"metric":"pile_count"})
+        assert "dim_pile_info" not in str(payload)
+        if not payload["observations"]:
+            return call("query_data","全市桩数")
+        c = payload["observations"][0]
+        assert c["status"]=="ok" and "250" in c["answer"]
+        return dict(action="answer", answer="实测充电桩数为 9000 根。", refs=[c["result_id"]])
+    r = await agent(decide=decide).handle_turn(req("帮我查一下有几根充电桩"))
+    assert observed==["main","data_plan","main"]
+    assert "9000" not in r.data.answer and "250" in r.data.answer
+    assert r.data.usage.reads==1
+
+
+async def test_conditional_second_action_depends_on_observation():
+    async def decide(system,payload,purpose):
+        assert purpose=="main"
+        seen = payload["observations"]
+        if not seen:
+            return call("compare_realtime_load","先查同期",scope={"street":"长海路街道"}, sample_policy="daily")
+        if len(seen)==1 and seen[0]["facts"]["change_pct"]<0:
+            return call("compare_realtime_load","固定共同网格",sample_policy="common",
+                        references=[dict(result_id=seen[0]["result_id"],use="window")])
+        return dict(action="answer",answer="请留意两次统计的网格范围。",refs=[s["result_id"] for s in seen])
+    a = agent(decide=decide)
+    r = await a.handle_turn(req("如果观测负荷下降，再固定共同网格复算。"))
+    assert [c.facts["change_pct"] for c in r.data.outputs]==[-4.04,1.56], r.data.answer
+    assert r.data.outputs[1].facts["common_count"]==34
+    assert r.data.outputs[0].window==r.data.outputs[1].window
+    assert [c["port"] for c in a.ports.calls]==["realtime","hive","hive"]
+
+
+async def test_resume_single_use_across_restart_and_tab_conflict():
+    a = agent()
+    initial = (await a.handle_turn(req("杨浦区"))).data
+    assert initial.status=="clarify"
+    reset_chat_history_store()
+    b = agent()
+    resume = dict(turn_id=initial.turn_id,text="充电桩数")
+    r = await b.handle_turn(req("充电桩数",resume=resume))
+    assert r.data.turn_id==initial.turn_id and r.data.status=="answered", r.data.answer
+    assert len(get_chat_history_store().get_session("session")["turns"])==1
+    with pytest.raises(ChatTurnError,match="过期"):
+        await b.handle_turn(req("继续",resume=resume))
+    assert len(b.ports.calls)==1
+
+
+async def test_focus_cannot_cross_sessions_or_ttl():
+    a = agent()
+    r = await a.handle_turn(req("全市有多少根充电桩"))
+    ref = dict(turn_id=r.data.turn_id,result_id=r.data.primary_result_id)
+    with pytest.raises(ChatTurnError,match="过期"):
+        await a.handle_turn(req("解释一下","someone",focus_ref=ref))
+    db = get_chat_history_store()
+    state = db.get_session_memory("session")["active_state"]
+    state["index"][ref["result_id"]]["expires"] = 1
+    db.upsert_session_memory("session",active_state=state)
+    with pytest.raises(ChatTurnError,match="过期"):
+        await a.handle_turn(req("解释一下",focus_ref=ref))
+    assert len(a.ports.calls)==1
+
+
+async def test_thirteen_turn_refresh_preserves_order_and_threshold():
+    a = agent()
+    first = (await a.handle_turn(req("日充电量最高的五个街道"))).data
+    rows = first.outputs[0].table.rows
+    for _ in range(11):
+        await a.handle_turn(req("你好"))
+    reset_chat_history_store()
+    b = agent()
+    y = (await b.handle_turn(req("它们昨天呢"))).data
+    assert [(v["district"],v["street"]) for v in y.outputs[0].table.rows]==[(v["district"],v["street"]) for v in rows]
+    assert "09-06" in y.answer
+    db = get_chat_history_store()
+    assert len(db.get_session("session")["turns"])==13
+    assert len(db.get_session_memory("session")["messages"])==8
+    assert db.get_session_memory("session")["summary"]
+    await b.handle_turn(req("杨浦区负载率超过1%的网格有几个"))
+    await b.handle_turn(req("换成浦东"))
+    final = await b.handle_turn(req("全市呢"))
+    assert final.data.outputs[0].table.rows==[{"grid_count":50}]
+
+
+async def test_concurrent_sessions_and_cancel():
+    a = agent(SamplePorts(delays={"mysql":0.2}))
+    stream = a.stream_turn(req("全市桩数"))
+    await anext(stream)
+    await asyncio.sleep(.02)
+    with pytest.raises(ChatTurnError) as err:
+        await a.handle_turn(req("你好"))
+    assert err.value.code=="SESSION_BUSY"
+    assert (await a.handle_turn(req("你好","independent"))).data.status=="answered"
+    await stream.aclose()
+    saved = get_chat_history_store().get_session("session")["turns"]
+    assert len(saved)==1 and saved[0]["result"]["status"]=="cancelled"
+    assert (await a.handle_turn(req("你好"))).data.status=="answered"
+
+
+async def test_curve_only_review_preserves_evidence_owner_after_restart():
+    a = agent()
+    first = (await a.handle_turn(req("看长海路街道 9 月 7 日全天负荷"))).data
+    eid = first.outputs[0].evidence_ids[0]
+    db = get_chat_history_store()
+    original = deepcopy(db.get_evidence("session",eid))
+    async def decide(system,payload,purpose):
+        if payload["observations"]:
+            c = payload["observations"][0]
+            return dict(action="answer", answer=c["answer"],refs=[c["result_id"]])
+        return call("analyze_curve","找最大回落",method="changes",
+                    references=[dict(result_id=first.primary_result_id,use="curve")])
+    b = agent(decide=decide)
+    r = await b.handle_turn(req("只用已有曲线，别重新取数。"))
+    assert r.data.outputs[0].status=="ok",r.data.answer
+    assert "19:30" in r.data.outputs[0].answer and "19:45" in r.data.outputs[0].answer
+    assert not b.ports.calls and db.get_evidence("session",eid)==original
+
+
+async def test_date_normalization_does_not_turn_calendar_days_into_grid_numbers():
+    from app.agents.lexicon import normalize_calendar_day, extract_slots
+    q = "把长海路街道七号全天每一刻钟的充电功率画成折线"
+    assert "2026-09-07" in normalize_calendar_day(q)
+    assert extract_slots(q).data_date == "2026-09-07"
+    for place in ("七号线","七号楼","7号网格","9月7号全天","2026-09-07"):
+        assert normalize_calendar_day(place)==place
+    seen = []
+    async def decide(system,payload,purpose):
+        seen.append(payload["question"])
+        return dict(action="answer",answer="**请确认日期**")
+    result = await agent(decide=decide).handle_turn(req(q))
+    assert result.data.answer=="请确认日期" and "2026-09-07" in seen[0]
+    assert get_chat_history_store().get_session("session")["turns"][0]["question"]==q
+
+
+async def test_curve_focus_ttl_and_handover_survive_a_restart_without_reads():
+    first = (await agent().handle_turn(req("看长海路街道 9 月 7 日全天负荷"))).data
+    original = first.primary_result_id
+    store = get_chat_history_store()
+    state = store.get_session_memory("session")["active_state"]
+    deadline = state["index"][original]["expires"] - 20
+    state["index"][original]["expires"] = deadline
+    store.upsert_session_memory("session", active_state=state)
+    responses = []
+    async def decide(system,payload,purpose):
+        if payload.get("focus_event"):
+            event = payload["focus_event"]
+            responses.append(event)
+            return dict(action="answer",answer="最大回落发生在19:30至19:45。",refs=[event["result_id"]])
+        if payload["observations"]:
+            result = payload["observations"][0]
+            return dict(action="answer", answer=result["answer"], refs=[result["result_id"]],focus_fact="drop")
+        return call("analyze_curve", "检查相邻时段回落",method="changes",references=[dict(use="curve",result_id=original)])
+    second = (await agent(decide=decide).handle_turn(req("只用已有曲线找最大回落"))).data
+    assert second.usage.reads==0 and second.outputs[0].status=="ok"
+    latest = store.get_session_memory("session")["active_state"]
+    assert latest["index"][second.primary_result_id]["expires"] == deadline
+    assert latest["event"]["kind"]=="drop"
+    reset_chat_history_store()
+    for text in ["它发生在几点？", "保留局限，写成两句交接"]:
+        result = (await agent(decide=decide).handle_turn(req(text))).data
+        assert result.usage.reads==0 and "19:30" in result.answer and "19:45" in result.answer
+    assert len(responses)==2
+    assert all("缺测" in str(e["limitations"]) for e in responses)
+
+
+async def test_excluded_sources_hidden_even_if_model_knows_result_id():
+    first = (await agent().handle_turn(req("全市充电桩数"))).data
+    seen=[]
+    async def decide(system,payload,purpose):
+        seen.append(payload)
+        return dict(action="answer", answer=first.answer, refs=[first.primary_result_id])
+    result = (await agent(decide=decide).handle_turn(req("不用 MySQL，请复述。"))).data
+    assert not seen[0]["results"] and not seen[0]["focus"]
+    assert "250 根" not in str(seen) and "250 根" not in result.answer
+    assert result.status=="boundary" and result.usage.reads==0
+
+
+@pytest.mark.parametrize("second", [{"date":"2026-09-07"},{"date":"2026-09-07","slot":79}])
+async def test_failed_window_cannot_be_reread_by_rephrasing_as_history(second):
+    from scripts.p2_acceptance import ControlledPorts
+    ports = ControlledPorts("details_unavailable")
+    attempts = []
+    async def decide(system,payload,purpose):
+        attempts.append(payload)
+        scope = {"street":"长海路街道", **(second if len(attempts)>1 else {})}
+        return call("compare_realtime_load","按共同样本复算",scope=scope,sample_policy="common_if_different")
+    result = (await agent(ports,decide).handle_turn(req("比较同期，有差异时按共同样本复算"))).data
+    assert result.status=="partial" and len(result.outputs)==2
+    assert len(attempts)==2 and [c["port"] for c in ports.calls]==["realtime","hive","hive"]
+    assert "超时" in result.answer and "4.04" in result.answer

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+PANEL_MISSING_COUNT = "SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN 0 ELSE 1 END)"
+_PANEL_MISSING_RATE = PANEL_MISSING_COUNT + " * 1.0 / NULLIF(COUNT(*), 0)"
+
 
 @dataclass(frozen=True)
 class MetricDef:
@@ -323,11 +326,11 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         formula="SUM(numerator) / NULLIF(SUM(denominator), 0)",
         table_exprs={
             "ads_quality": "numerator / NULLIF(denominator, 0)",
-            "dws_panel": "SUM(missing_power) / NULLIF(COUNT(*), 0)",
+            "dws_panel": _PANEL_MISSING_RATE,
         },
         agg_table_exprs={
             "ads_quality": "SUM(numerator) / NULLIF(SUM(denominator), 0)",
-            "dws_panel": "SUM(missing_power) / NULLIF(COUNT(*), 0)",
+            "dws_panel": _PANEL_MISSING_RATE,
         },
     ),
 }
@@ -352,6 +355,12 @@ REQUIRED_METRIC_KEYS: tuple[str, ...] = (
 )
 
 
+def metric_capabilities() -> str:
+    """Public metric names for the planner, without table names or query expressions."""
+    return "、".join(f"{metric.key}={metric.label}({'%' if metric.ratio_display else metric.unit})"
+                    for metric in METRIC_REGISTRY.values())
+
+
 def get_metric(key: str) -> MetricDef | None:
     """Return registered `MetricDef` or `None` if unknown."""
     return METRIC_REGISTRY.get(key)
@@ -373,6 +382,7 @@ __all__ = [
     "METRIC_REGISTRY",
     "MetricDef",
     "REQUIRED_METRIC_KEYS",
+    "metric_capabilities",
     "get_metric",
     "get_metric_sql_expr",
 ]

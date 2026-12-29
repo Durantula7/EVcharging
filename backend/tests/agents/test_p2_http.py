@@ -1,6 +1,5 @@
-"""Exercise the public HTTP contract with the unified Main Agent graph and isolated SQLite persistence."""
+"""Exercise the public HTTP contract with the dual Agent runtime and isolated SQLite persistence."""
 
-import asyncio
 import json
 
 import httpx
@@ -46,7 +45,7 @@ def client():
 
 
 async def ask(http, sid, text, *, stream=False, **options):
-    body = dict(session_id=sid, message=text, **options)
+    body = dict(contract_version=2, session_id=sid, message=text, **options)
     response = await http.post(
         BASE + "/turn",
         json=body,
@@ -70,116 +69,48 @@ async def ask(http, sid, text, *, stream=False, **options):
     return data, envelope["meta"]
 
 
-@pytest.mark.parametrize("scenario", ["normal", "forecast_timeout", "no_forecast"])
-def test_transport_equivalence_and_restart(restart, scenario):
-    async def run():
-        agent = restart(chat_sample_scenario=scenario)
-        results = []
-        async with client() as http:
-            for i, stream in enumerate((False, True)):
-                sid = f"session-{i}"
-                first, meta = await ask(http, sid, FIRST, stream=stream)
-                assert first["graph_version"] == "unified" and meta["mode"] == "mock"
-                # Natural session memory: NO parent_turn_id / mode needed!
-                second, meta = await ask(http, sid, SECOND, stream=stream)
-                assert meta["status"] == ("ok" if scenario == "normal" else "partial")
-                assert meta["mode"] == "mock"
-                assert [o["output_id"] for o in second["outputs"]] == ["comparison", "risk"]
-                assert second["table"] == second["outputs"][0]["table"]
-                assert all(t["status"] not in ("pending", "running") for t in second["plan"])
-                assert "window_evidence" not in second["snapshot"]
-                results.append(
-                    [
-                        {k: o[k] for k in ("answer", "status", "table", "facts", "link", "window")}
-                        for o in second["outputs"]
-                    ]
-                )
-            assert results[0] == results[1]
-            assert {c["port"] for c in agent.ports.calls} == {"realtime", "hive", "forecast", "hbase"}
 
-            tid = second["turn_id"]
-            for output_id, chart in (("comparison", "line"), ("risk", "table")):
-                response = await http.patch(
-                    f"{BASE}/turns/{tid}",
-                    json={"view": {"selected_output_id": output_id, "outputs": {output_id: {"mark": chart}}}},
-                )
-                response.raise_for_status()
-            await http.patch(f"{BASE}/turns/{tid}", json={"favorite": True})
-
-        # Simulate backend restart: session memory + chat_evidence survive in SQLite!
-        agent = restart()
-        async with client() as http:
-            saved = (await http.get(f"{BASE}/sessions/{sid}")).json()["data"]["session"]["turns"][-1]
-            assert saved["favorite"] and saved["view"]["selected_output_id"] == "risk"
-            assert set(saved["view"]["outputs"]) == {"risk", "comparison"}
-            third, _ = await ask(http, sid, THIRD, stream=True)
-            assert third["graph_version"] == "unified"
-            assert third["outputs"][0]["facts"]["change_pct"] == 1.56
-            assert third["outputs"][0]["facts"]["common_count"] == 34
-            # Only 1 hive call for grid details; latest & history were reused from chat_evidence!
-            assert [c["port"] for c in agent.ports.calls] == ["hive"]
-
-            assert (await http.delete(f"{BASE}/sessions/{sid}")).status_code == 200
-            # Session deleted -> no reusable evidence remains
-            no_ev, _ = await ask(http, sid, THIRD)
-            assert no_ev["status"] == "boundary" and len(agent.ports.calls) == 1
-
-    asyncio.run(run())
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream",[True, False])
+async def test_verified_result_round_trip(restart,stream):
+    agent = restart()
+    async with client() as http:
+        result, meta = await ask(http, "count", "上海市总共有多少根充电桩", stream=stream)
+        assert result["status"] == "answered" and meta["mode"] == "mock"
+        card, = result["outputs"]
+        assert card["table"]["rows"] == [{"pile_count":250}] and "250 根" in result["answer"]
+        assert card["sql"] and "dim_pile_info" in card["sql"]
+        assert result["usage"]["reads"] == len(agent.ports.calls) == 1
+        assert card["result_id"] == result["primary_result_id"]
+        assert result["contract_version"] == 2
+        assert not ({"graph_version","plan","mode","steps","snapshot"} & result.keys())
 
 
-def test_legacy_persisted_turns_readable_and_legacy_request_fields_ignored(restart):
-    async def run():
-        restart()
-        store = get_chat_history_store()
-        store.save_turn(
-            session_id="legacy",
-            turn_id="old",
-            date="2026-09-07",
-            question="全市桩数",
-            result={"status": "answered", "intent": "aggregate", "mode": "explore", "answer": "旧回答"},
-        )
-        async with client() as http:
-            # Legacy mode/parent_turn_id/parent_output_id fields are silently ignored without breaking
-            res, _ = await ask(
-                http,
-                "legacy",
-                "上海总共有多少根充电桩",
-                parent_turn_id="old",
-                parent_output_id="main",
-                mode="strict",
-            )
-            assert res["graph_version"] == "unified" and res["table"]["row_count"] == 1
-            turns = (await http.get(BASE + "/sessions/legacy")).json()["data"]["session"]["turns"]
-            assert turns[0]["result"]["answer"] == "旧回答"
-            assert len(turns) == 2
-
-    asyncio.run(run())
+@pytest.mark.anyio
+@pytest.mark.parametrize("old",[{"mode":"strict"},{"mode":"auto"},{"mode":"explore"},{"parent_output_id":"x"},
+                                {"graph_version":"v2"},{"permissions":["mysql"]},{"contract_version":1},
+                                {"context":{"mode":"strict"}},{"parent_turn_id":"x"}])
+async def test_p04_reject_before_execution(restart,old):
+    agent = restart()
+    async with client() as http:
+        body = {"session_id":"x", "message":"全市桩数", "contract_version":2, **old}
+        for fmt in ("application/json","application/x-ndjson"):
+            r = await http.post(BASE+"/turn", json=body, headers={"Accept":fmt})
+            assert r.status_code == 422
+    assert not agent.ports.calls
+    assert not get_chat_history_store().list_sessions()
 
 
-def test_restarted_clarification_recovers_from_sqlite_pause(restart):
-    async def run():
-        restart()
-        async with client() as http:
-            q = "杨浦区的负荷是多少"
-            initial, _ = await ask(http, "paused", q, context={"date": "2026-09-05"})
-            assert initial["status"] == "clarify"
-            tid = initial["turn_id"]
-            reply = {"turn_id": tid, "choice_id": "avg_charge_load_kw"}
-
-            # Simulate full server restart (in-memory checkpointer wiped, SQLite pause preserved)
-            agent = restart()
-            completed, _ = await ask(
-                http,
-                "paused",
-                "日均充电负荷 (kW)",
-                stream=True,
-                resume=reply,
-                context={"date": "2026-09-07"},
-            )
-            assert completed["status"] == "answered"
-            assert completed["turn_id"] == tid
-            assert "2026-09-05" in agent.ports.calls[0]["params"].values()
-            assert "2026-09-05" in completed["answer"]
-            assert len(get_chat_history_store().get_session("paused")["turns"]) == 1
-
-    asyncio.run(run())
+@pytest.mark.anyio
+async def test_archived_history_is_view_only(restart):
+    agent = restart()
+    store = get_chat_history_store()
+    store.save_turn("legacy","old","全市桩数","",dict(status="answered",mode="strict",answer="旧回答"))
+    async with client() as http:
+        summary = (await http.get(BASE+"/sessions")).json()["data"]["sessions"][0]
+        assert summary["archived"]
+        session = (await http.get(BASE+"/sessions/legacy")).json()["data"]["session"]
+        assert session["archived"] and session["turns"][0]["result"]["answer"] == "旧回答"
+        assert "mode" not in session["turns"][0]["result"]
+        r = await http.post(BASE+"/turn", json=dict(contract_version=2, session_id="legacy",message="全市桩数"))
+        assert r.status_code == 409 and not agent.ports.calls

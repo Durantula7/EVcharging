@@ -1,52 +1,27 @@
-"""Unified Main Agent orchestrator for `/api/v1/chat/turn` with continuous session memory & durable persistence."""
-
 from __future__ import annotations
 
 import asyncio
 import logging
 import threading
 import time
-import uuid
+import contextlib
 from collections.abc import AsyncIterator, Iterator
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
-from langgraph.checkpoint.memory import InMemorySaver
-
-import app.agents.hive.mysql_ro as _mysql_ro_preload  # noqa: F401
-from app.agents.graph.builder import build_chat_graph
-from app.agents.graph.events import (
-    build_error_event,
-    build_final_event,
-    build_start_event,
-    build_step_event,
-    upsert_step,
-)
-from app.agents.graph.memory import SessionMemoryManager, data_reference, make_thread_id
-from app.agents.graph.nodes.clarify import MAX_CLARIFY_ROUNDS, clarification_query_message, resume_clarification
-from app.agents.graph.report import build_turn_data_from_outputs, verified_active_state
-from app.agents.llm import LLMClient, probe_json_mode, turn_usage  # noqa: F401 - legacy probe import
+import app.agents.hive.mysql_ro as _mysql_ro_preload
+from app.agents.llm import LLMClient, turn_usage
 from app.agents.semantic.dimensions import StreetCache, get_default_street_cache
 from app.agents.settings import AgentSettings, get_agent_settings
-from app.agents.tools import BaseAgentTool, build_default_tool_registry
+from app.agents.storage import get_chat_history_store
+from app.agents.runtime.execution import Access, Budget, new_id
+from app.agents.conversation.turn import Turn
 from app.data_sources.ports import DataSourcePorts
-from app.schemas.chat import (
-    ChatChartType,
-    ChatLink,
-    ChatTurnContext,
-    ChatTurnData,
-    ChatTurnRequest,
-    ChatTurnResponse,
-    ClarifyPayload,
-    PlanStep,
-    SourceItem,
-    TraceStep,
-)
+from app.schemas.chat import ChatTurnRequest, ChatTurnResponse, ModelUsage
 from app.schemas.common import Meta, new_request_id
 
 logger = logging.getLogger(__name__)
-DEFAULT_TURN_DATE = "2026-09-07"
-
+MAX_CLARIFY_ROUNDS = 2
 
 class ChatTurnError(RuntimeError):
     """Structured error raised by `handle_turn` on terminal `error` stream events."""
@@ -66,16 +41,6 @@ class ChatTurnError(RuntimeError):
         self.request_id = request_id
         self.status_code = status_code
         self.retryable = retryable
-
-
-def _context_to_dict(ctx: ChatTurnContext | dict[str, Any] | None) -> dict[str, Any]:
-    if ctx is None:
-        return {}
-    if isinstance(ctx, ChatTurnContext):
-        return ctx.model_dump(exclude_none=True)
-    if isinstance(ctx, dict):
-        return dict(ctx)
-    return {}
 
 
 _RUNNING: set[str] = set()
@@ -109,380 +74,120 @@ def exclusive_session(session_id: str, request_id: str) -> Iterator[None]:
 def valid_pause(pause: dict[str, Any], turn_id: str) -> bool:
     return bool(
         pause.get("turn_id") == turn_id and pause.get("clarify") and pause.get("original_message")
+        and pause.get("expires", 0) > time.time()
         and int(pause.get("clarify_count") or 0) < MAX_CLARIFY_ROUNDS
     )
 
 
-def _extract_interrupt_payload(interrupt_tuple: Any) -> dict[str, Any]:
-    if isinstance(interrupt_tuple, (list, tuple)) and interrupt_tuple:
-        first = interrupt_tuple[0]
-        val = getattr(first, "value", first)
-        if isinstance(val, dict):
-            return dict(val)
-    if isinstance(interrupt_tuple, dict):
-        return dict(interrupt_tuple)
-    return {
-        "question": "请进一步明确您的查询意图：",
-        "reason": "当前问题存在歧义",
-        "slot": "metric",
-        "options": [],
-        "allow_free_text": True,
-    }
+
+def validate_session(request, rid):
+    store = get_chat_history_store()
+    sid = request.session_id
+    if store.is_archived(sid):
+        raise ChatTurnError(code="SESSION_ARCHIVED", message="历史会话仅供回看，请新建对话。",
+                            request_id=rid, status_code=409)
+    if request.focus_ref or request.resume:
+        memory = store.get_session_memory(sid) or {}
+        if request.focus_ref:
+            ref = request.focus_ref
+            item = memory.get("active_state", {}).get("index", {}).get(ref.result_id) or {}
+            if item.get("turn_id") != ref.turn_id or item.get("expires",0) <= time.time():
+                raise ChatTurnError(code="INVALID_FOCUS", message="所选结果不存在或已过期。",
+                                    request_id=rid, status_code=409)
+        if request.resume:
+            pause = memory.get("pause") or {}
+            r = request.resume
+            ids = {o["id"] for o in (pause.get("clarify") or {}).get("options", [])}
+            if (not valid_pause(pause, r.turn_id) or (r.choice_id and r.choice_id not in ids)
+                    or (r.text and not pause["clarify"].get("allow_free_text", True))):
+                raise ChatTurnError(code="PAUSE_EXPIRED", message=EXPIRED_MESSAGE, request_id=rid, status_code=409)
 
 
-def _extract_turn_date(
-    ctx_dict: dict[str, Any],
-    result: dict[str, Any],
-    meta: dict[str, Any] | None = None,
-) -> str:
-    snapshot = result.get("snapshot") if isinstance(result.get("snapshot"), dict) else {}
-    active = snapshot.get("active_state") if isinstance(snapshot.get("active_state"), dict) else {}
-    for source in (active, snapshot.get("context"), result.get("link")):
-        if isinstance(source, dict):
-            day = source.get("data_date") or source.get("date")
-            if isinstance(day, str) and day.strip():
-                return day.strip()[:10]
-    if isinstance(ctx_dict.get("date"), str) and ctx_dict["date"].strip():
-        return ctx_dict["date"].strip()[:10]
-    semantic = result.get("semantic") if isinstance(result.get("semantic"), dict) else {}
-    filters = semantic.get("filters") if isinstance(semantic.get("filters"), dict) else {}
-    fdate = filters.get("data_date") or filters.get("date")
-    if isinstance(fdate, str) and fdate.strip():
-        return fdate.strip()[:10]
-    if isinstance(meta, dict):
-        dt_val = meta.get("data_time")
-        if isinstance(dt_val, str) and len(dt_val.strip()) >= 10 and dt_val.strip()[4:5] == "-":
-            return dt_val.strip()[:10]
-    return DEFAULT_TURN_DATE
-
-
-def _build_meta_from_state(
-    state: dict[str, Any],
-    *,
-    request_id: str,
-) -> dict[str, Any]:
-    data = state.get("data") if isinstance(state.get("data"), dict) else {}
-    sources = data.get("sources") or []
-    if sources and isinstance(sources[0], dict) and sources[0].get("name"):
-        source_label = ", ".join(str(s["name"]) for s in sources[:3] if isinstance(s, dict) and s.get("name"))
-    else:
-        source_label = "cpw_app"
-
-    meta_status = state.get("meta_status") or "ok"
-    if meta_status not in ("ok", "partial", "unavailable", "stale"):
-        meta_status = "ok"
-
-    meta_mode = state.get("meta_mode") or "real"
-    if meta_mode not in ("real", "replay", "mock", "placeholder"):
-        meta_mode = "real"
-
-    return Meta(
-        request_id=request_id,
-        status=meta_status,  # type: ignore[arg-type]
-        source=source_label or "cpw_app",
-        mode=meta_mode,  # type: ignore[arg-type]
-        data_time=state.get("data_time"),
-        stale=bool(state.get("stale", False)),
-        placeholder=bool(state.get("placeholder", False)),
-    ).model_dump()
-
-
-def _build_turn_memo(turn_data: dict[str, Any], active_state: dict[str, Any] | None) -> str:
-    parts: list[str] = []
-    act = active_state if isinstance(active_state, dict) else {}
-    for k in ("district", "street", "grid_id", "data_date", "metric"):
-        if act.get(k):
-            parts.append(f"{k}={act[k]}")
-    if act.get("slot") is not None:
-        parts.append(f"slot={act['slot']}")
-    if act.get("top_n") is not None:
-        parts.append(f"top={act['top_n']}")
-    outputs = turn_data.get("outputs") or []
-    if outputs:
-        parts.append(f"outputs={','.join(str(o.get('output_id') or '') for o in outputs)}")
-    return " ".join(parts)[:220]
-
-
-def _delete_thread_safe(checkpointer: InMemorySaver, thread_id: str) -> None:
-    try:
-        checkpointer.delete_thread(thread_id)
-    except Exception:
-        pass
+def metadata(data, rid):
+    sources = [s for c in data.outputs for s in c.sources]
+    modes = {s.mode for s in sources}
+    mode = next((m for m in ("mock", "placeholder", "replay") if m in modes), "real")
+    return Meta(request_id=rid, source=",".join(dict.fromkeys(s.name for s in sources)) or "conversation",
+                mode=mode, data_time=next((s.data_time for s in sources if s.data_time), None),
+                status={"partial":"partial", "failed":"unavailable"}.get(data.status, "ok")).model_dump()
 
 
 class AgentOrchestrator:
-    """Unified Main Agent orchestrating continuous session memory, sub-agents, and durable SQLite persistence."""
-
     def __init__(
         self,
         ports: DataSourcePorts | None = None,
-        tools: dict[str, BaseAgentTool] | None = None,
         *,
+        decide=None,
         llm_client: LLMClient | None = None,
         settings: AgentSettings | None = None,
         street_cache: StreetCache | None = None,
     ) -> None:
         self.settings = settings or get_agent_settings()
-        if ports is None and not tools and self.settings.sample_sources:
+        if ports is None and self.settings.sample_sources:
             from app.agents.local_ports import DevelopmentPorts
 
             ports = DevelopmentPorts(self.settings)
-        elif ports is None and not tools:
+        elif ports is None:
             ports = _mysql_ro_preload.AgentPorts(settings=self.settings)
         self.ports = ports
-        self.tools = tools or build_default_tool_registry(ports=ports)
+        self.decide = decide
         self.llm_client = llm_client or LLMClient.from_settings(self.settings)
         self.street_cache = street_cache or get_default_street_cache()
 
-        self.checkpointer = InMemorySaver()
-        self.memory_manager = SessionMemoryManager(
-            window_size=self.settings.chat_memory_window,
-            evidence_index_limit=self.settings.chat_evidence_index_limit,
-        )
-        self.graph = build_chat_graph(checkpointer=self.checkpointer)
 
-    def _save_result(
-        self, data: dict[str, Any], meta: dict[str, Any], *,
-        question: str, context: dict[str, Any],
-        active: dict[str, Any] | None = None,
-        previous: dict[str, Any] | None = None,
-        evidence: list[dict[str, Any]] | None = None,
-        pause: dict[str, Any] | None = None,
-        clarification: dict[str, Any] | None = None,
-    ) -> None:
-        """Keep history, evidence, pause and memory consistent even on disconnect."""
-        sid, tid = data["session_id"], data["turn_id"]
-        anchor = data_reference(data, active, previous)
-        if anchor is not None:
-            data["snapshot"]["active_state"] = anchor
-        store = self.memory_manager.store
-        try:
-            with store.transaction():
-                store.save_turn(sid, tid, question, _extract_turn_date(context, data, meta), data)
-                if pause is not None:
-                    self.memory_manager.save_pause(sid, pause)
-                    return
-                user = clarification_query_message({"message": question, "clarification": clarification})
-                self.memory_manager.append_turn_sync(
-                    sid, tid, user_message=user, assistant_answer=data["answer"],
-                    memo=_build_turn_memo(data, anchor), active_state=anchor,
-                    evidence_records=evidence, mode=data["mode"], clear_pause=True,
-                )
-        except Exception:
-            logger.exception("Could not save chat turn (session=%s turn=%s)", sid, tid)
-            data["answer"] += "（本轮未能保存到历史记录，请稍后重试。）"
-            data["snapshot"]["saved"] = False
-            if data["status"] == "clarify":
-                data.update(status="boundary", clarify=None)
-            meta["status"] = "partial"
-
-    async def stream_turn(
-        self, request: ChatTurnRequest, request_id: str | None = None, *, _reserved: bool = False,
-    ) -> AsyncIterator[dict[str, Any]]:
-        """HTTP reserves before headers. Direct Python calls use the same session guard."""
+    async def stream_turn(self, request: ChatTurnRequest, request_id: str | None = None,
+                          *, _reserved=False) -> AsyncIterator[dict[str, Any]]:
         rid = request_id or new_request_id()
-        terminal = None
-        with nullcontext() if _reserved else exclusive_session(request.session_id, rid):
-            async with aclosing(self._run_turn(request, rid)) as events:
-                async for event in events:
-                    if event["type"] in {"final", "error"}:
-                        terminal = event
-                        break
-                    yield event
-        if terminal:
-            yield terminal
+        sid, tid = request.session_id, request.resume.turn_id if request.resume else new_id()
+        with nullcontext() if _reserved else exclusive_session(sid, rid):
+            validate_session(request, rid)
+            queue = asyncio.Queue()
+            ids = dict(request_id=rid, session_id=sid, turn_id=tid)
+            budget = Budget(Access(sid, tid), self.settings, ModelUsage().model_dump(),
+                            time.monotonic()+self.settings.chat_turn_timeout_sec)
 
-    async def _run_turn(self, request: ChatTurnRequest, rid: str) -> AsyncIterator[dict[str, Any]]:
-        sid = request.session_id.strip()
-        started = time.monotonic()
-        timeout_sec = min(60.0, max(0.05, float(self.settings.chat_turn_timeout_sec)))
-        usage: dict[str, Any] = {"calls": 0, "tokens": 0, "tokens_reported": True, "stages": []}
-        usage_token = turn_usage.set(usage)
-        tid = f"t-{uuid.uuid4().hex[:12]}"
-        question = request.message
-        context = _context_to_dict(request.context)
-        memory: dict[str, Any] = {}
-        clarification = None
-        mode = "auto"
-        collector: dict[str, Any] = {
-            "tasks": [], "outputs": [], "evidence_records": [], "steps": [], "trace": [],
-        }
-        finished = False
+            def emit(kind, **fields):
+                queue.put_nowait(dict(type=kind, **ids, **fields))
 
-        def complete(
-            raw: dict[str, Any], state: dict[str, Any], *,
-            pause: dict[str, Any] | None = None,
-        ) -> dict[str, Any]:
-            nonlocal finished
-            if raw.get("session_id") != sid or raw.get("turn_id") != tid:
-                finished = True  # Do not persist the collector when the owner check failed.
-                raise ValueError("轮次结果身份不一致")
-            raw["mode"] = mode
-            raw["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
-            raw["snapshot"] = {**(raw.get("snapshot") or {}), "model_usage": usage}
-            data = ChatTurnData.model_validate(raw).model_dump()
-            meta = _build_meta_from_state({**state, "data": data}, request_id=rid)
-            self._save_result(
-                data, meta, question=question, context=context, clarification=clarification,
-                active=state.get("active_state"), previous=memory.get("active_state"),
-                evidence=state.get("evidence_records"), pause=pause,
-            )
-            finished = True
-            return build_final_event(meta, data)
+            turn = Turn(self, budget, request, emit)
 
-        def interrupted_result(reason: str) -> dict[str, Any] | None:
-            verified = [o for o in collector["outputs"] if o.get("status") == "ok"]
-            if not verified:
-                return None
-            ids = {eid for output in verified for eid in output.get("evidence_ids") or []}
-            evidence = [e for e in collector["evidence_records"] if e.get("evidence_id") in ids]
-            tasks = [
-                {**task, "status": "failed"} if task.get("status") in {"pending", "running"} else task
-                for task in collector["tasks"]
-            ]
-            steps = [
-                {**step, "status": "skipped", "detail": reason} if step.get("status") == "running" else step
-                for step in collector["steps"]
-            ]
-            active = verified_active_state({
-                "turn_id": tid, "active_state": dict(collector.get("active_state") or {}),
-                "evidence_records": evidence, "outputs": verified, "memory": memory,
-            })
-            data, _, source_mode, data_time, stale, placeholder = build_turn_data_from_outputs(
-                session_id=sid, turn_id=tid, tasks=tasks, outputs=verified,
-                evidence_records=evidence, steps=steps, trace=collector["trace"], active_state=active,
-                answer=" ".join(o["answer"] for o in verified) + f"（{reason}，仅保留已核验的分项。）",
-                status_override="partial",
-            )
-            return complete(data, {
-                "active_state": active, "evidence_records": evidence, "meta_status": "partial",
-                "meta_mode": source_mode, "data_time": data_time, "stale": stale, "placeholder": placeholder,
-            })
-
-        try:
-            async with asyncio.timeout(timeout_sec):
-                memory = self.memory_manager.load(sid)
-                pending = memory.pop("pause", {}) or {}
-                last_message = (memory.get("messages") or [{}])[-1]
-                if "strict" in (request.mode, self.settings.chat_default_mode, last_message.get("mode"),
-                                (pending.get("context") or {}).get("mode")):
-                    mode = "strict"
-                count = 0
-                decisions = 0
-                if request.resume:
-                    if not valid_pause(pending, request.resume.turn_id):
-                        # Non-HTTP callers get the legacy boundary response without writing a phantom turn.
-                        yield build_start_event(request_id=rid, session_id=sid, turn_id=tid, mode=mode)
-                        data = ChatTurnData(
-                            session_id=sid, turn_id=tid, mode=mode, graph_version="unified",
-                            status="boundary", intent="boundary", answer=EXPIRED_MESSAGE,
-                            steps=[{"stage": "main_plan", "status": "failed", "detail": EXPIRED_MESSAGE}],
-                        )
-                        yield build_final_event(_build_meta_from_state({}, request_id=rid), data.model_dump())
-                        return
-                    tid = request.resume.turn_id
-                    question = pending["original_message"]
-                    context = dict(pending.get("context") or {})
-                    count = int(pending.get("clarify_count") or 0) + 1
-                    decisions = int(pending.get("decisions") or 0)
-                    clarification = resume_clarification(
-                        pending, request.resume.choice_id, request.resume.text or request.message,
-                    )
-                elif pending:
-                    self.memory_manager.store.cancel_pause(sid, pending["turn_id"])
-
-                context["mode"] = mode
-                yield build_start_event(request_id=rid, session_id=sid, turn_id=tid, mode=mode)
-                steps: list[dict[str, Any]] = []
-                if clarification:
-                    step = build_step_event(
-                        "clarify_gate", "ok", title="歧义澄清确认", detail="已收到补充条件",
-                        tags=["已确认"],
-                    )
-                    step.update(role="main", task_id=None, attempt=1)
-                    steps = upsert_step(steps, {k: v for k, v in step.items() if k != "type"})
-                    yield step
-
-                config: dict[str, Any] = {"configurable": {
-                    "thread_id": make_thread_id(sid, tid), "ports": self.ports,
-                    "settings": self.settings, "deadline": started + timeout_sec, "tools": self.tools,
-                    "llm_client": self.llm_client, "street_cache": self.street_cache,
-                    "memory_manager": self.memory_manager, "turn_collector": collector, "mode": mode,
-                    "sql_budget": {"remaining": 0 if mode == "strict" else self.settings.chat_sql_budget},
-                }}
-                graph_input = {
-                    "session_id": sid, "turn_id": tid, "request_id": rid, "mode": mode,
-                    "message": question, "context": context, "memory": memory,
-                    "active_state": dict(memory.get("active_state") or {}),
-                    "clarification": clarification, "clarify_count": count, "decisions": decisions,
-                    "tasks": [], "batch": [], "batch_id": 0, "observations": [], "evidence_map": {},
-                    "evidence_records": [], "findings": {}, "outputs": [], "steps": steps, "trace": [],
-                }
-                interrupted = None
-                stream = self.graph.astream(
-                    graph_input, config=config, stream_mode=["custom", "updates"], subgraphs=True,
-                )
-                async with aclosing(stream):
-                    async for namespace, kind, payload in stream:
-                        if not isinstance(payload, dict):
-                            continue
-                        if kind == "custom":
-                            if payload.get("type") == "step":
-                                steps = upsert_step(steps, {k: v for k, v in payload.items() if k != "type"})
-                                collector["steps"] = steps
-                            yield payload
-                        elif not namespace and kind == "updates" and "__interrupt__" in payload:
-                            interrupted = _extract_interrupt_payload(payload["__interrupt__"])
-
-                snapshot = await self.graph.aget_state(config)
-                values = dict(getattr(snapshot, "values", {}) or {})
-                if (values.get("session_id"), values.get("turn_id"), values.get("request_id")) != (sid, tid, rid):
-                    finished = True
-                    raise ValueError("轮次断点身份不一致")
-                if interrupted is not None:
-                    clarify = ClarifyPayload.model_validate(interrupted)
-                    step = build_step_event(
-                        "clarify_gate", "running", detail=clarify.question, title="歧义澄清确认",
-                        tags=["等待确认"],
-                    )
-                    step.update(role="main", task_id=None, attempt=1)
-                    yield step
-                    steps = upsert_step(steps, {k: v for k, v in step.items() if k != "type"})
-                    paused = ChatTurnData(
-                        session_id=sid, turn_id=tid, intent="clarify", status="clarify", mode=mode,
-                        graph_version="unified", answer=clarify.question, clarify=clarify, steps=steps,
-                        snapshot={"context": context, "question": question},
-                    )
-                    yield complete(paused.model_dump(), values, pause={
-                        "turn_id": tid, "original_message": question, "context": context,
-                        "clarify": clarify.model_dump(), "clarify_count": count, "clarification": clarification,
-                        "active_state": values.get("active_state") or {}, "decisions": values.get("decisions", 0),
-                    })
-                else:
-                    raw = dict(values.get("data") or {})
-                    if steps:
-                        raw["steps"] = steps
-                    yield complete(raw, values)
-        except TimeoutError:
-            yield interrupted_result("部分任务执行超时") or build_error_event(
-                code="QUERY_TIMEOUT", message="智能问数执行超时，请缩小查询范围后重试",
-                request_id=rid, retryable=True,
-            )
-        except Exception:
-            logger.exception("Chat turn failed (request_id=%s)", rid)
-            yield build_error_event(
-                code="INTERNAL_ERROR", message="智能问数执行失败，请稍后重试", request_id=rid, retryable=True,
-            )
-        finally:
-            try:
-                if not finished:
-                    interrupted_result("本次回答已中断")
-            finally:
-                _delete_thread_safe(self.checkpointer, make_thread_id(sid, tid))
+            async def drive():
+                token = turn_usage.set(budget.usage)
                 try:
-                    turn_usage.reset(usage_token)
-                except ValueError:
-                    pass  # async generator finalized in a separate context
+                    reason = None
+                    try:
+                        async with asyncio.timeout_at(budget.deadline):
+                            await turn.run()
+                    except asyncio.CancelledError:
+                        budget.cancelled = True
+                        turn.finish("已取消。")
+                        raise
+                    except TimeoutError:
+                        reason = "本轮超时，未完成的部分已停止。"
+                    except Exception:
+                        logger.exception("p2 turn failed request=%s", rid)
+                        reason = "本轮未能完成，请稍后重试。"
+                    data = turn.finish(reason)
+                    emit("final", meta=metadata(data,rid), data=data.model_dump(mode="json"))
+                except Exception:
+                    logger.exception("p2 failed to persist request=%s", rid)
+                    emit("error", error=dict(code="INTERNAL_ERROR", message="保存结果失败。", request_id=rid, retryable=True))
+                finally:
+                    turn_usage.reset(token)
+
+            emit("start", contract_version=2)
+            task = asyncio.create_task(drive())
+            try:
+                while True:
+                    event = await queue.get()
+                    yield event
+                    if event["type"] in {"final","error"}:
+                        return
+            finally:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     async def handle_turn(
         self,
@@ -547,20 +252,3 @@ def reset_default_orchestrator() -> None:
     """Reset module-level singleton (intended for tests)."""
     global _DEFAULT_ORCHESTRATOR
     _DEFAULT_ORCHESTRATOR = None
-
-
-__all__ = [
-    "AgentOrchestrator",
-    "ChatChartType",
-    "ChatLink",
-    "ChatTurnContext",
-    "ChatTurnData",
-    "ChatTurnError",
-    "ChatTurnRequest",
-    "ChatTurnResponse",
-    "PlanStep",
-    "SourceItem",
-    "TraceStep",
-    "get_default_orchestrator",
-    "reset_default_orchestrator",
-]

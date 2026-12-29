@@ -76,15 +76,6 @@ function submitFreeText() {
     </form>
 
     <div class="pause-actions">
-      <button
-        v-if="pause.clarify.slot !== 'parent_output_id'"
-        type="button"
-        class="default-continue"
-        :disabled="busy"
-        @click="emit('resume', {})"
-      >
-        按默认继续
-      </button>
       <button type="button" class="cancel-pause" :disabled="busy" @click="emit('cancel')">
         取消
       </button>
@@ -189,14 +180,6 @@ function submitFreeText() {
   align-items: center;
   gap: 8px;
 }
-.default-continue {
-  font-size: 12px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  border: 1px solid #c8dfd9;
-  background: #fffefa;
-  color: #087c78;
-}
 .cancel-pause {
   font-size: 12px;
   padding: 4px 10px;
@@ -205,7 +188,6 @@ function submitFreeText() {
 }
 .pause-chip,
 .pause-submit,
-.default-continue,
 .cancel-pause {
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
@@ -216,7 +198,6 @@ function submitFreeText() {
 @media (prefers-reduced-motion: reduce) {
   .pause-chip,
   .pause-submit,
-  .default-continue,
   .cancel-pause {
     transition: none;
   }

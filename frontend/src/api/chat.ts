@@ -185,7 +185,6 @@ export async function streamChatTurn(
   req: ChatTurnRequest,
   callbacks: StreamChatCallbacks = {},
 ): Promise<ChatTurnData> {
-  // The server assigns both IDs. Bind every event to this fetch and its first start.
   let responseId: string | null = null;
   let start: Extract<ChatStreamEvent, { type: 'start' }> | undefined;
   const checkIdentity = (matches: boolean) => {
@@ -193,22 +192,42 @@ export async function streamChatTurn(
   };
   const onEvent = (ev: ChatStreamEvent, json = false) => {
     if (callbacks.signal?.aborted) throw toAbortError(callbacks.signal.reason);
+    checkIdentity(!!ev.request_id && ev.session_id === req.session_id && !!ev.turn_id &&
+      (!responseId || ev.request_id === responseId) &&
+      (!req.resume || req.resume.turn_id === ev.turn_id));
     if (ev.type === 'start') {
-      checkIdentity(!start && !!ev.request_id && !!ev.turn_id && ev.session_id === req.session_id &&
-        (!responseId || responseId === ev.request_id) &&
-        (!req.resume || req.resume.turn_id === ev.turn_id));
+      checkIdentity(!start && ev.contract_version === 2);
       start = ev;
-    } else if (!json && ev.type !== 'error' && ev.type !== 'heartbeat') {
-      checkIdentity(!!start &&
-        (!('request_id' in ev) || ev.request_id === start.request_id) &&
-        (!('session_id' in ev) || ev.session_id === start.session_id) &&
-        (!('turn_id' in ev) || ev.turn_id === start.turn_id));
+    } else if (!json) {
+      checkIdentity(start?.request_id === ev.request_id && start.turn_id === ev.turn_id);
     }
-    if (ev.type === 'final') {
-      checkIdentity(ev.data?.session_id === req.session_id && !!ev.data.turn_id &&
-        (!responseId || responseId === ev.meta?.request_id) &&
-        (!req.resume || ev.data.turn_id === req.resume.turn_id) &&
-        (json || (ev.meta?.request_id === start?.request_id && ev.data.turn_id === start?.turn_id)));
+    switch (ev.type) {
+      case 'final': {
+        const data = ev.data;
+        checkIdentity(ev.meta?.request_id === ev.request_id && data?.contract_version === 2 &&
+          data.session_id === ev.session_id && data.turn_id === ev.turn_id);
+        if (!Array.isArray(data.outputs) || !Array.isArray(data.progress) ||
+            !Array.isArray(data.unmet) || typeof data.answer !== 'string' ||
+            !['answered','clarify','partial','boundary','failed','cancelled'].includes(data.status) ||
+            (data.status === 'clarify' && !data.clarify) ||
+            data.outputs.some(o => !o?.result_id) ||
+            new Set(data.outputs.map(o => o.result_id)).size !== data.outputs.length) {
+          throw new Error('问答结果格式异常，请刷新后重试。');
+        }
+        break;
+      }
+      case 'result':
+        if (!ev.output?.result_id) throw new Error('分项结果缺少标识。');
+        break;
+      case 'progress':
+        if (!ev.progress?.call_id) throw new Error('执行记录缺少标识。');
+        break;
+      case 'start':
+      case 'heartbeat':
+      case 'error':
+        break;
+      default:
+        throw new Error('不支持的问答事件，请刷新后重试。');
     }
     callbacks.onEvent?.(ev);
   };
@@ -264,7 +283,9 @@ export async function streamChatTurn(
     if (contentType.includes('application/json')) {
       const envelope = (await resp.json()) as ApiEnvelope<ChatTurnData>;
       if (controller.signal.aborted) throw toAbortError(controller.signal.reason);
-      onEvent({ type: 'final', meta: envelope.meta, data: envelope.data }, true);
+      onEvent({ type: 'final', meta: envelope.meta, data: envelope.data,
+        request_id: envelope.meta?.request_id ?? '', session_id: envelope.data?.session_id,
+        turn_id: envelope.data?.turn_id }, true);
       return envelope.data;
     }
 

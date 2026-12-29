@@ -12,12 +12,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 
 class RoleCAgentContractTests(unittest.TestCase):
-    def test_five_subagent_packages_and_four_tools(self) -> None:
-        from app.agents.forecast import ForecastLookupTool
-        from app.agents.hbase import HBaseLookupTool
-        from app.agents.hive import HiveQueryTool
-        from app.agents.master import AgentOrchestrator
-        from app.agents.realtime import RealtimeStatsTool
+    def test_bounded_registry_of_four_source_adapters(self) -> None:
+        from app.agents.tools import ForecastLookupTool
+        from app.agents.tools import HBaseLookupTool
+        from app.agents.tools import HiveQueryTool
+        from app.agents.orchestrator import AgentOrchestrator
+        from app.agents.tools import RealtimeStatsTool
         from app.agents.tools import build_default_tool_registry
 
         registry = build_default_tool_registry()
@@ -29,7 +29,7 @@ class RoleCAgentContractTests(unittest.TestCase):
         self.assertIsInstance(registry["hbase_lookup"], HBaseLookupTool)
         self.assertIsInstance(registry["realtime_stats"], RealtimeStatsTool)
         self.assertIsInstance(registry["forecast_lookup"], ForecastLookupTool)
-        self.assertEqual(set(AgentOrchestrator().tools.keys()), set(registry.keys()))
+        self.assertFalse(hasattr(AgentOrchestrator(), "tools"))
 
     def test_v12_slot_formula_and_18_whitelist_tables(self) -> None:
         from app.agents.guard import WHITELIST_TABLES, validate_sql_ast
@@ -60,72 +60,3 @@ class RoleCAgentContractTests(unittest.TestCase):
         )
         self.assertTrue(validate_sql_ast("SELECT\n  COUNT(*)\nFROM rt_alert\nWHERE created_at IS NOT NULL").allowed)
         self.assertTrue(validate_sql_ast("SELECT rule_id, updated_at FROM rt_rule_config").allowed)
-
-    def test_chat_turn_response_includes_both_plan_and_trace(self) -> None:
-        from app.schemas.chat import (
-            ChatLink,
-            ChatTurnData,
-            ChatTurnRequest,
-            ChatTurnResponse,
-            PlanStep,
-            SourceItem,
-            TraceStep,
-        )
-        from app.schemas.common import Meta
-
-        req = ChatTurnRequest(
-            session_id="demo-1",
-            message="网格 125_120 在 18 点的充电负荷是多少？",
-            context={"date": "2026-09-07", "page": "history", "slot": 73},
-        )
-        self.assertEqual(req.session_id, "demo-1")
-
-        resp = ChatTurnResponse(
-            meta=Meta(source="cpw_app.dws_panel", mode="mock"),
-            data=ChatTurnData(
-                session_id="demo-1",
-                turn_id="t1",
-                intent="time",
-                answer="该网格在 18:00 的充电负荷为 138.8 kW。",
-                chart_type="single",
-                chart={"title": "18:00 网格负荷", "unit": "kW", "rows": [{"label": "125_120", "value": 138.8}]},
-                sources=[
-                    SourceItem(
-                        name="cpw_app.dws_panel",
-                        source_type="mysql",
-                        data_time="2026-09-07T18:00:00+08:00",
-                        mode="mock",
-                    )
-                ],
-                plan=[PlanStep(step=1, tool="hive_query", status="ok", summary="查询指定网格的分时负荷")],
-                trace=[
-                    TraceStep(
-                        step=1,
-                        tool="hive_query",
-                        strategy="template",
-                        status="ok",
-                        elapsed_ms=12.0,
-                        row_count=1,
-                        source="cpw_app.dws_panel",
-                        summary="命中一条记录",
-                    )
-                ],
-                link=ChatLink(
-                    page="history",
-                    date="2026-09-07",
-                    focus="杨浦区",
-                    street="长海路街道",
-                    grid_id="125_120",
-                    slot=73,
-                    metric="charge_load_kw",
-                ),
-            ),
-        )
-        dumped = resp.model_dump()
-        self.assertEqual(dumped["data"]["plan"][0]["step"], 1)
-        self.assertEqual(dumped["data"]["trace"][0]["strategy"], "template")
-        self.assertEqual(dumped["data"]["link"]["grid_id"], "125_120")
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -47,6 +47,10 @@ class DataSourceUnavailableError(RuntimeError):
     """Raised when MySQL / Hive / HBase is unreachable or refuses credentials."""
 
 
+class HBaseDisabled(DataSourceUnavailableError):
+    """No HBase service configured. Only the authorized caller may choose a different source."""
+
+
 class MissingTableError(DataSourceUnavailableError):
     """Raised when MySQL reports Error 1146 (Table '...' doesn't exist)."""
 
@@ -394,24 +398,7 @@ class AgentPorts:
     async def grid_get(self, grid_id: str) -> PortQueryResult:
         if self.settings.hbase_enabled:
             return await self._hbase("grid_latest", grid_id)
-        sql = (
-            "SELECT h.date, h.grid_id, d.district, d.street, d.lng, d.lat, "
-            "h.energy_kwh, h.avg_charge_load_kw, h.load_ratio, h.avg_veh_count, "
-            "h.avg_charging_veh_count, h.pile_count, h.capacity_kw, h.valid_slots "
-            "FROM ads_grid_heatmap AS h "
-            "JOIN dim_grid AS d ON h.grid_id = d.grid_id "
-            "WHERE h.grid_id = :p1 "
-            "ORDER BY h.date DESC LIMIT 1"
-        )
-        rows, elapsed_ms, _ = await self._run_guarded_sql(sql, {"p1": grid_id}, limit=1)
-        data_time = str(rows[0]["date"]) if rows and rows[0].get("date") is not None else None
-        return PortQueryResult(
-            rows=rows,
-            source="HBase 未启用，回退 MySQL (cpw_app.ads_grid_heatmap)",
-            data_time=data_time,
-            mode="real",
-            elapsed_ms=elapsed_ms,
-        )
+        raise HBaseDisabled("HBase 未启用。")
 
     async def street_scan(
         self,
@@ -423,50 +410,7 @@ class AgentPorts:
     ) -> PortQueryResult:
         if self.settings.hbase_enabled:
             return await self._hbase("street_daily" if daily else "street_15min", district, street, date)
-        if daily:
-            sql = (
-                "SELECT date, district, street, energy_kwh, pile_count, capacity_kw, load_ratio "
-                "FROM ads_street_daily "
-                "WHERE district = :p1 AND street = :p2 AND date = :p3 "
-                "LIMIT 1"
-            )
-            rows, elapsed_ms, _ = await self._run_guarded_sql(
-                sql, {"p1": district, "p2": street, "p3": date}, limit=1
-            )
-            return PortQueryResult(
-                rows=rows,
-                source="HBase 未启用，回退 MySQL (cpw_app.ads_street_daily)",
-                data_time=date,
-                mode="real",
-                elapsed_ms=elapsed_ms,
-            )
-
-        sql = (
-            "SELECT p.date, p.slot, "
-            "SUM(p.charge_load_kw) AS charge_load_kw, "
-            "SUM(p.station_load_kw) AS station_load_kw, "
-            "SUM(p.pv_gen_kw) AS pv_gen_kw, "
-            "SUM(p.veh_count) AS veh_count, "
-            "SUM(p.charging_veh_count) AS charging_veh_count, "
-            "SUM(p.capacity_kw) AS capacity_kw, "
-            "SUM(p.charge_load_kw) / NULLIF(SUM(p.capacity_kw), 0) AS load_ratio, "
-            "COUNT(DISTINCT p.grid_id) AS grid_count "
-            "FROM dws_panel AS p "
-            "JOIN dim_grid AS d ON p.grid_id = d.grid_id "
-            "WHERE d.district = :p1 AND d.street = :p2 AND p.date = :p3 "
-            "GROUP BY p.date, p.slot "
-            "ORDER BY p.slot ASC LIMIT 96"
-        )
-        rows, elapsed_ms, _ = await self._run_guarded_sql(
-            sql, {"p1": district, "p2": street, "p3": date}, limit=96
-        )
-        return PortQueryResult(
-            rows=rows,
-            source="HBase 未启用，回退 MySQL (cpw_app.dws_panel)",
-            data_time=date,
-            mode="real",
-            elapsed_ms=elapsed_ms,
-        )
+        raise HBaseDisabled("HBase 未启用。")
 
     async def realtime_read(
         self,

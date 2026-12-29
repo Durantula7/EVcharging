@@ -1,9 +1,11 @@
 """P2 single queries, continuous session memory, SQL binding, grounded wording, and diagnostics."""
 
 import asyncio
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
+
+from app.agents.llm import LLMClient
 
 from app.agents.local_ports import DAY, SamplePorts
 from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
@@ -16,12 +18,44 @@ def ports():
     return SamplePorts()
 
 
-def build(ports, **kwargs):
-    return AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False, **kwargs))
+def build(ports, *, decide=None, **kwargs):
+    return AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False),
+                             settings=AgentSettings(_env_file=None, llm_enabled=False, **kwargs))
+
+
+def controlled_turns(ports, *turns):
+    """Script model choices while exercising the real memory, tools, SQL and result validation."""
+    steps = iter(turns)
+
+    async def decide(_system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": current["params"]}
+        assert purpose == "main"
+        if payload.get("observations"):
+            seen = payload["observations"]
+            return dict(action="answer", answer=seen[0]["answer"], refs=[c["result_id"] for c in seen])
+        current.clear()
+        current.update(next(steps))
+        if "clarify" in current:
+            return {"action": "clarify", "clarify": current["clarify"]}
+        scope = dict(current.get("scope", {}))
+        if current.get("district"):
+            scope["district"] = payload["conditions"]["district"]
+        args = {"objective": payload["question"], "scope": scope}
+        if current.get("use"):
+            args["references"] = [{"result_id": payload["focus"]["result_id"], "use": current["use"]}]
+        if current.get("tools"):
+            calls = [dict(tool=name, arguments={**args, **extra}) for name, extra in current["tools"]]
+        else:
+            calls = [dict(tool="query_data", arguments=args)]
+        return dict(action="call", calls=calls, return_direct=True)
+
+    current = {}
+    return build(ports, decide=decide)
 
 
 async def run_turn(agent, question, sid="branch", **kwargs):
-    request = ChatTurnRequest(session_id=sid, message=question, **kwargs)
+    request = ChatTurnRequest(contract_version=2, session_id=sid, message=question, **kwargs)
     events = [e async for e in agent.stream_turn(request)]
     assert [e["type"] for e in events if e["type"] in {"final", "error"}] == ["final"], events[-1]
     return events[-1]["data"]
@@ -43,7 +77,7 @@ def test_course_basics_against_base_tables(ports):
             data = await run_turn(agent, question, sid=f"basic-{idx}")
             assert data["status"] == "answered", (question, data["answer"])
             out = data["outputs"][0]
-            assert out["table"] == data["table"] and out["status"] == "ok"
+            assert out["table"] and out["status"] == "ok"
             assert out["query_method"] == "semantic" and out["evidence"][0]["mode"] == "mock"
             assert ports.calls[-1]["port"] == "mysql"
             expected = [tuple(row) for row in ports.db.execute(sql)]
@@ -68,7 +102,7 @@ def test_course_basics_against_base_tables(ports):
 @pytest.mark.parametrize("value", ["百分之一", "百分之1", "百分之一点零", "1％"])
 def test_spoken_percentages_equal_numeric_predicate(ports, value):
     result = asyncio.run(run_turn(build(ports), f"负载率大于{value}的网格数量", sid=f"pct-{value}"))
-    assert result["table"]["rows"] == [{"grid_count": 50}]
+    assert result["outputs"][0]["table"]["rows"] == [{"grid_count": 50}]
     assert 0.01 in ports.calls[-1]["params"].values()
 
 
@@ -76,91 +110,110 @@ def test_continuous_session_memory_locked_entities_and_topic_switch(ports):
     async def run():
         agent = build(ports)
         first = await run_turn(agent, "日充电量最高的五个街道", sid="mem-ent")
-        first_streets = {r["street"] for r in first["table"]["rows"]}
+        first_streets = {r["street"] for r in first["outputs"][0]["table"]["rows"]}
         assert len(first_streets) == 5
 
         # Restart orchestrator -> SQLite SessionMemoryManager preserves active_state + entities!
-        agent = build(ports)
+        agent = controlled_turns(ports, *[
+            dict(use="ordered_entities", scope={"date": day}, params={"metric": "energy_kwh"})
+            for day in ("2026-09-06", "2026-09-05")
+        ], dict(scope={"date": "2026-09-05"}, params=dict(
+            metric="energy_kwh", intent="ranking", top_n=5, group_by=["district", "street"])))
         yesterday = await run_turn(agent, "它们昨天呢", sid="mem-ent")
-        assert yesterday["snapshot"]["active_state"]["data_date"] == "2026-09-06"
-        assert {r["street"] for r in yesterday["table"]["rows"]} == first_streets
+        assert yesterday["outputs"][0]["window"]["date"] == "2026-09-06"
+        assert {r["street"] for r in yesterday["outputs"][0]["table"]["rows"]} == first_streets
 
         two_days = await run_turn(agent, "再看 9 月 5 日呢", sid="mem-ent")
-        assert two_days["snapshot"]["active_state"]["data_date"] == "2026-09-05"
-        assert {r["street"] for r in two_days["table"]["rows"]} == first_streets
+        assert two_days["outputs"][0]["window"]["date"] == "2026-09-05"
+        assert {r["street"] for r in two_days["outputs"][0]["table"]["rows"]} == first_streets
 
         released = await run_turn(agent, "清空范围", sid="mem-ent")
+        agent = build(ports)
         all_streets = await run_turn(agent, "9月5日日充电量最高的五个街道", sid="fresh-all")
-        assert released["table"]["rows"] == all_streets["table"]["rows"]
+        assert released["outputs"][0]["table"]["rows"] == all_streets["outputs"][0]["table"]["rows"]
 
         standalone = await run_turn(agent, "昨日长海路街道全天负荷", sid="stand")
         assert standalone["outputs"][0]["window"]["date"] == "2026-09-06"
 
-        # Threshold follow-ups without parent_turn_id
+        # Threshold follow-ups preserve the comparison and update only the region.
         await run_turn(agent, "杨浦区负载率超过 1% 的网格有几个", sid="thr")
         switch = await run_turn(agent, "换成浦东", sid="thr")
-        assert switch["table"]["rows"] == [{"grid_count": 1}]
+        assert switch["outputs"][0]["table"]["rows"] == [{"grid_count": 1}]
         city = await run_turn(agent, "全市呢", sid="thr")
-        assert city["table"]["rows"] == [{"grid_count": 50}]
-        assert not city["snapshot"]["active_state"].get("district")
+        assert city["outputs"][0]["table"]["rows"] == [{"grid_count": 50}]
+        assert not city["outputs"][0]["evidence"][0]["scope"].get("district")
 
         # Clean topic switch
         fresh = await run_turn(agent, "新话题，上海市总共有多少根充电桩", sid="thr")
-        assert fresh["table"]["rows"] == [{"pile_count": 250}]
+        assert fresh["outputs"][0]["table"]["rows"] == [{"pile_count": 250}]
 
     asyncio.run(run())
 
 
 def test_static_assets_and_totals_follow_the_named_level(ports):
     async def run():
-        agent = build(ports)
+        initial = dict(params=dict(metric="charge_load_kw", district="杨浦区", street="长海路街道",
+                                   date="2026-09-06", slot=79))
+        agent = controlled_turns(
+            ports, initial, dict(district=True, params=dict(metric="pile_count", group_by=["district"])),
+            dict(params=dict(metric="pile_count")), initial,
+            dict(district=True, params=dict(metric="energy_kwh", intent="ranking",
+                                            group_by=["district", "street"], top_n=3)), initial,
+            dict(district=True, tools=[("compare_realtime_load", {})]),
+        )
         await run_turn(agent, "9 月 6 日长海路街道 19:30 充电负荷是多少", sid="lvl")
         assets = await run_turn(agent, "该区的充电桩有多少个", sid="lvl")
-        assert assets["table"]["rows"] == [{"district": "杨浦区", "pile_count": 199}]
+        assert assets["outputs"][0]["table"]["rows"] == [{"district": "杨浦区", "pile_count": 199}]
         assert not {"street", "slot"}.intersection(
-            {k for k, v in assets["snapshot"]["active_state"].items() if v is not None}
+            {k for k, v in assets["outputs"][0]["evidence"][0]["scope"].items() if v is not None}
         )
         city = await run_turn(agent, "全市呢", sid="lvl")
-        assert city["table"]["rows"] == [{"pile_count": 250}]
+        assert city["outputs"][0]["table"]["rows"] == [{"pile_count": 250}]
 
         await run_turn(agent, "9 月 6 日长海路街道 19:30 充电负荷是多少", sid="lvl2")
         ranked = await run_turn(agent, "该区日充电量最高的 3 个街道", sid="lvl2")
-        assert {r["street"] for r in ranked["table"]["rows"]} == {"长海路街道", "五角场街道"}
+        assert {r["street"] for r in ranked["outputs"][0]["table"]["rows"]} == {"长海路街道", "五角场街道"}
 
         await run_turn(agent, "9 月 6 日长海路街道 19:30 充电负荷是多少", sid="lvl3")
         district = await run_turn(agent, "该区最新完整窗口比前五天同期怎样？", sid="lvl3")
         assert district["outputs"][0]["evidence"][0]["scope"] == {"district": "杨浦区"}
         assert "street" not in ports.calls[-1]["params"]
 
+        agent = build(ports)
         await run_turn(agent, "杨浦区的平均负载率是多少", sid="lvl4")
         whole = await run_turn(agent, "全市呢", sid="lvl4")
-        assert whole["table"] == (await run_turn(agent, "全市的平均负载率是多少", sid="lvl5"))["table"]
+        assert whole["outputs"][0]["table"] == (await run_turn(agent, "全市的平均负载率是多少", sid="lvl5"))["outputs"][0]["table"]
 
     asyncio.run(run())
 
 
 def test_ambiguous_district_does_not_select_first_map_result(ports):
     async def run():
-        agent = build(ports)
+        agent = controlled_turns(
+            ports,
+            dict(params=dict(metric="pile_count", group_by=["district"], intent="ranking", top_n=5)),
+            dict(clarify=dict(question="请选择行政区", slot="district", reason="上次结果包含多个地区",
+                              options=[dict(id="district:浦东新区", label="浦东新区")])),
+        )
         await run_turn(agent, "充电桩数量最多的 5 个区", sid="ambig-d")
         ports.calls.clear()
         pause = await run_turn(agent, "该区的充电桩有多少个", sid="ambig-d")
         assert pause["status"] == "clarify" and pause["clarify"]["slot"] == "district"
         assert not ports.calls
         choice = {"turn_id": pause["turn_id"], "choice_id": "district:浦东新区"}
-        data = await run_turn(agent, "浦东新区", sid="ambig-d", resume=choice)
-        assert data["table"]["rows"] == [{"district": "浦东新区", "pile_count": 7}]
+        data = await run_turn(build(ports), "浦东新区", sid="ambig-d", resume=choice)
+        assert data["outputs"][0]["table"]["rows"] == [{"district": "浦东新区", "pile_count": 7}]
 
     asyncio.run(run())
 
 
-def test_clarification_resume_works_across_restart_without_mode_conflict(ports):
+def test_clarification_resume_works_across_restart(ports):
     async def run():
         agent = build(ports)
         data = await run_turn(agent, "杨浦区的负荷是多少", sid="cl-ok")
         assert data["status"] == "clarify"
-        resume = {"turn_id": data["turn_id"], "choice_id": data["clarify"]["options"][0]["id"]}
-        # Restarted orchestrator recovers cleanly from SQLite pause without mode errors
+        resume = {"turn_id": data["turn_id"], "text": "日均负荷"}
+        # Restarted orchestrator recovers cleanly from SQLite pause
         restarted = build(ports)
         good = await run_turn(restarted, "日均", sid="cl-ok", resume=resume)
         assert good["status"] == "answered"
@@ -212,37 +265,30 @@ def test_model_sql_must_keep_group_metric_threshold_and_comparison():
             bind_generated_sql(invalid, slots, question)
 
 
-def test_dsl_cannot_replace_explicit_constraints():
-    from app.agents.lexicon import ExtractedSlots
-    from app.agents.semantic.parser import _validate_llm_queryspec
+def test_dsl_cannot_replace_explicit_constraints(ports):
+    from app.agents.data_agent import run_data
 
-    slots = ExtractedSlots(
-        district="杨浦区",
-        metric="load_ratio",
-        threshold=0.01,
-        op=">",
-        slot=73,
-        count_of="grid_id",
-        data_date=DAY,
-    )
-    measure = dict(metric="load_ratio", op=">", value=0.01)
-    raw = dict(intent="filter", metrics=["grid_count"], measure_filters=[measure], count_of="grid_id")
-    validated = _validate_llm_queryspec(raw, slots)
-    assert validated.date == DAY and validated.slot == 73 and validated.filters[0].value == "杨浦区"
+    context = dict(district="杨浦区", metric="load_ratio", threshold=0.01, op=">",
+                   count_of="grid_id", date=DAY, intent="filter")
+    request = {"objective": "查询指定日期的网格数量", "context": context}
+    call = {"tool": "query_standard_metric", "arguments": {}}
+    cfg = {"ports": ports, "decide": AsyncMock(return_value=call)}
+    receipt = asyncio.run(run_data(request, cfg))[0]
+    assert receipt["status"] == "ok"
+    assert receipt["semantic"]["query_spec"]["date"] == DAY
+    assert receipt["scope"]["district"] == "杨浦区"
     for contrary in (
-        dict(slot=79),
-        dict(date="2026-09-02"),
-        dict(filters=[dict(field="district", value="浦东新区")]),
-        dict(measure_filters=[{**measure, "value": 0.02}]),
-        dict(measure_filters=[]),
-        dict(street_keys=[["杨浦区", "长海路街道"]]),
-        dict(order=dict(field="unknown")),
+        dict(slot=79), dict(date="2026-09-02"), dict(district="浦东新区"), dict(threshold=0.02),
+        dict(measure_filters=[]), dict(street_keys=[["杨浦区", "长海路街道"]]), dict(order=dict(field="unknown")),
     ):
-        assert _validate_llm_queryspec({**raw, **contrary}, slots) is None
+        call["arguments"] = contrary
+        ev = asyncio.run(run_data({**request, "scope": {"slot": 73}}, cfg))[0]
+        assert ev["status"] == "insufficient" and not ev["rows"]
+    assert len(ports.calls) == 1
 
 
 def test_model_wording_must_preserve_quantities_and_identifiers():
-    from app.agents.graph.nodes.verify import grounded_answer
+    from app.agents.evidence.verify import grounded_answer
 
     draft = "杨浦区 19:30 的充电负荷为 235 kW，负载率为 25%。"
     args = (draft, [{"charge_load_kw": 235, "load_ratio": 0.25}], {}, {"district": "杨浦区"}, "kW")
@@ -259,52 +305,54 @@ def test_model_wording_must_preserve_quantities_and_identifiers():
 
 
 def test_model_sql_one_call_and_observation_reply_fact_check(ports):
-    from app.agents.llm import LLMCapability
-
     async def run():
-        agent = build(ports)
-        cap = LLMCapability(True, True, True, "test")
         question = "哪个建成年份的充电桩总额定功率最大"
         valid = (
             "SELECT build_year, SUM(rated_power_kw) AS total_power_kw FROM dim_pile_info "
-            "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 5"
+            "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 1"
         )
-        execute = {"action": "execute", "tasks": [
-            {"task_id": "q", "role": "query", "question": question, "output_id": "main"},
-        ]}
-        with (
-            patch.object(type(agent.llm_client), "is_configured", new_callable=PropertyMock, return_value=True),
-            patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)),
-            patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(side_effect=[
-                execute, {"action": "direct", "direct_reply": "查询未通过校验。"},
-                execute, {"action": "direct", "direct_reply": "杨浦区的负荷是 9234567 kWh。", "reply_refs": ["main"]},
-            ])) as plan,
-            patch(
-                "app.agents.query.strategies.generate_json",
-                AsyncMock(side_effect=[{"sql": "SELECT unknown FROM dim_pile_info"}, {"sql": valid}]),
-            ) as generate,
-        ):
-            failed = await run_turn(agent, question, sid="invalid")
-            assert generate.await_count == 1 and not ports.calls
-            assert failed["outputs"][0]["status"] == "insufficient"
-            events = [event async for event in agent.stream_turn(
-                ChatTurnRequest(session_id="valid", message=question),
-            )]
-            assert events[-1]["type"] == "final" and plan.await_count == 4
-            assert "9234567" not in str(events)
-            data = events[-1]["data"]
-            assert [call.kwargs["purpose"] for call in generate.await_args_list] == ["sql", "sql"]
-            assert data["outputs"][0]["query_method"] == "model_sql" and not data["semantic"]["certified"]
-            assert len(ports.calls) == 1
-            assert data["table"]["rows"][0]["build_year"] == ports.db.execute(valid).fetchone()[0]
-            assert data["outputs"][0]["answer"] in data["answer"]
+        candidates = iter(["SELECT unknown FROM dim_pile_info", valid])
+        purposes = []
+
+        async def decide(_system, payload, purpose):
+            purposes.append(purpose)
+            if purpose == "data_plan":
+                return {"tool": "submit_read_query", "arguments": {}}
+            if purpose == "sql":
+                return {"sql": next(candidates)}
+            assert purpose == "main"
+            if payload["observations"]:
+                ref = payload["observations"][0]["result_id"]
+                return dict(action="answer", answer="杨浦区的负荷是 9234567 kWh。", refs=[ref])
+            return dict(action="call", calls=[dict(tool="query_data", arguments=dict(objective=question))])
+
+        agent = build(ports, decide=decide)
+        failed = await run_turn(agent, question, sid="invalid")
+        assert purposes.count("sql") == 1 and not ports.calls
+        assert failed["outputs"][0]["status"] in ("insufficient", "rejected")
+        events = [event async for event in agent.stream_turn(
+            ChatTurnRequest(contract_version=2, session_id="valid", message=question),
+        )]
+        assert events[-1]["type"] == "final" and purposes.count("main") == 4
+        assert "9234567" not in str(events)
+        data = events[-1]["data"]
+        assert purposes.count("sql") == 2
+        out = data["outputs"][0]
+        assert out["query_method"] == "model_sql" and not out["semantic"]["certified"]
+        assert len(ports.calls) == 1
+        assert out["table"]["rows"][0]["build_year"] == ports.db.execute(valid).fetchone()[0]
+        assert out["answer"] in data["answer"]
 
     asyncio.run(run())
 
 
-def test_unified_diagnostic_dags_and_source_on_failure(ports):
+def test_business_actions_and_source_on_failure(ports):
     async def run():
-        agent = build(ports)
+        agent = controlled_turns(
+            ports, dict(params=dict(metric="missing_rate", date=DAY)),
+            dict(tools=[("analyze_supply_gap", {})]),
+            dict(tools=[("diagnose_fault_window", {})]),
+        )
         for idx, (q, expected_pb) in enumerate(
             (
                 ("9月7日的数据缺测情况", "data_quality"),
@@ -315,12 +363,16 @@ def test_unified_diagnostic_dags_and_source_on_failure(ports):
             data = await run_turn(agent, q, sid=f"diag-{idx}")
             output = data["outputs"][0]
             assert output["status"] == "ok", (q, output["answer"])
-            assert output["semantic"]["playbook"] == expected_pb
+            if expected_pb == "data_quality":
+                assert output["semantic"]["metrics"][0]["key"] == "missing_rate"
+            else:
+                assert output["query_method"] == "analysis"
+                assert ("缺口" if expected_pb == "supply_gap" else "故障") in output["title"]
             assert all(s["mode"] == "mock" for s in output["sources"])
             assert all(t["source"].startswith("mock.") for t in output["trace"])
 
         ports.scenario = "hbase_timeout"
-        failed = await run_turn(agent, "用 HBase 查长海路街道 9 月 7 日全天负荷", sid="hb-to")
+        failed = await run_turn(build(ports), "用 HBase 查长海路街道 9 月 7 日全天负荷", sid="hb-to")
         out = failed["outputs"][0]
         assert out["status"] == "unavailable" and out["evidence"][0]["mode"] == "mock"
         assert out["evidence"][0]["actual_source"] == "mock.hbase"
@@ -330,7 +382,10 @@ def test_unified_diagnostic_dags_and_source_on_failure(ports):
 
 def test_independent_realtime_and_forecast_keep_the_requested_time(ports):
     async def run():
-        agent = build(ports)
+        agent = controlled_turns(
+            ports, dict(scope=dict(district="杨浦区", date=DAY, slot=73),
+                        tools=[("compare_realtime_load", {"sample_policy": "current"})]),
+        )
         data = await run_turn(agent, "杨浦区 9 月 7 日 18 点的实时充电负荷是多少？", sid="rt-time")
         assert data["outputs"][0]["window"]["slot"] == 73
         assert ports.calls[-1]["filters"]["slot"] == 73 and ports.calls[-1]["filters"]["date"] == DAY
@@ -338,9 +393,10 @@ def test_independent_realtime_and_forecast_keep_the_requested_time(ports):
         for idx, question in enumerate(
             ("长海路街道 9 月 6 日 18 点的预测负荷", "9月7日23:45 未来四窗的预测过载预警")
         ):
-            result = await run_turn(agent, question, sid=f"fc-oor-{idx}")
+            result = await run_turn(build(ports), question, sid=f"fc-oor-{idx}")
             assert result["outputs"][0]["status"] == "out_of_range" and not ports.calls
-            assert result["trace"][0]["status"] == "skipped"
+            assert result["outputs"][0]["trace"] == []
+            assert "覆盖" in result["answer"]
 
     asyncio.run(run())
 
@@ -349,13 +405,17 @@ def test_shortcut_grid_zero_and_null_are_different(ports):
     async def run():
         agent = build(ports)
         shortcut = await run_turn(agent, "网格 125_120 在 18 点的充电负荷是多少？", sid="g1")
-        assert shortcut["table"]["rows"][0]["charge_load_kw"] > 0
+        assert shortcut["outputs"][0]["table"]["rows"][0]["charge_load_kw"] > 0
         zero = await run_turn(agent, "网格 100_122 在 19 点 30 分的充电负荷是多少？", sid="g2")
         missing = await run_turn(agent, "网格 139_122 在 19 点 30 分的充电负荷是多少？", sid="g3")
-        assert zero["outputs"][0]["status"] == "ok" and zero["table"]["rows"] == [{"charge_load_kw": 0}]
+        assert zero["outputs"][0]["status"] == "ok" and zero["outputs"][0]["table"]["rows"] == [{"charge_load_kw": 0}]
         assert missing["outputs"][0]["status"] == "empty" and "—" not in missing["answer"]
-        assert not missing["table"]["rows"]
+        assert not missing["outputs"][0]["table"]["rows"]
+        agent = controlled_turns(ports, dict(tools=[("compare_realtime_load", {}),
+                                                    ("analyze_forecast_risk", {})]))
         both = await run_turn(agent, "最新窗口与历史差多少？下一时段哪些网格可能过载？", sid="g4")
-        assert [o["output_id"] for o in both["outputs"]] == ["comparison", "risk"]
+        ids = [o["result_id"] for o in both["outputs"]]
+        assert len(ids) == 2 and len(set(ids)) == 2
+        assert {"forecast", "realtime"} <= {e["expected_source"] for o in both["outputs"] for e in o["evidence"]}
 
     asyncio.run(run())

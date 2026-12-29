@@ -105,7 +105,7 @@ it.skipIf(!ready)(
       await vi.waitFor(() => {
         expect(root.textContent).toContain('138.8');
         expect(root.querySelector('article.timeline-turn .result-card')).not.toBeNull();
-        expect(root.querySelector('.stage-progress.live')).toBeNull();
+        expect(root.querySelector('.progress.live')).toBeNull();
       });
       expect(root.querySelector('.timeline-pane')).not.toBeNull();
       expect(root.querySelector('.workbench-pane')).not.toBeNull();
@@ -261,7 +261,7 @@ it.skipIf(!ready)(
       await vi.waitFor(() => {
         expect(root.querySelectorAll('.studio-card .sr-table tbody tr')).toHaveLength(5);
         expect(root.querySelector('article.timeline-turn .result-card')).not.toBeNull();
-        expect(root.querySelector('.stage-progress.live')).toBeNull();
+        expect(root.querySelector('.progress.live')).toBeNull();
       });
       root.querySelector<HTMLButtonElement>('[aria-label="收藏夹"]')!.click();
       await nextTick();
@@ -272,7 +272,7 @@ it.skipIf(!ready)(
       await vi.waitFor(() => {
         expect(root.querySelector('.conclusion-text')?.textContent).toContain('18:15');
         expect(root.querySelectorAll('article.timeline-turn')).toHaveLength(2);
-        expect(root.querySelector('.stage-progress.live')).toBeNull();
+        expect(root.querySelector('.progress.live')).toBeNull();
       });
       // Follow-up turn resets default bottom tab to 地理分布 automatically
       await vi.waitFor(() =>

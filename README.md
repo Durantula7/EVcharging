@@ -34,7 +34,7 @@
 |---|---|---|
 | **A · 前端与交互** | 4 独立页（`/history` `/realtime` `/forecast` `/chat`）、共享中心点热力地图、显式 Mock 开关与三分辨率零滚动验收 | `frontend/` |
 | **B · 数据工程与实时** | FastAPI 公共基座、`data_sources/ports.py`、18 个公共/历史/实时 API、离线数仓加工与 Kafka/Flink 实时链路 | `backend/app/{main.py,config.py,db.py,cache.py,api/router.py,api/v1/{health,meta,history,realtime}.py,schemas/{common,history,realtime}.py,data_sources/,services/{history,realtime}/}`、`backend/tests/{common,history,realtime}/`、`sql/{warehouse,serving,realtime}/`、`infra/`、`realtime/`、`docker-compose.yml` |
-| **C · 智能问数与预测** | 主 Agent + 4 个子 Agent（`hive`/`hbase`/`realtime`/`forecast`）、9 个预测与问数 API、预测三表迁移与基线/误差带评估 | `backend/app/{api/v1/{chat,forecast}.py,schemas/{chat,forecast}.py,agents/{master,hive,hbase,realtime,forecast}/,services/forecast/}`、`backend/tests/{agents,forecast}/`、`sql/forecast/`、`scripts/forecast/` |
+| **C · 智能问数与预测** | 主对话 Agent + 数据查询 Agent、五个业务工具、9 个预测与问数 API、预测三表迁移与基线/误差带评估 | `backend/app/{api/v1/{chat,forecast}.py,schemas/{chat,forecast}.py,agents/{conversation,data_agent,business,runtime,evidence,query}/,services/forecast/}`、`backend/tests/{agents,forecast}/`、`sql/forecast/`、`scripts/forecast/` |
 
 ```text
 d:\EVcharging/
@@ -50,7 +50,7 @@ d:\EVcharging/
 │   ├── decisions.md                       # 团队关键技术决策记录
 │   ├── runbook.md                         # [B] Docker / ETL / Kafka+Flink / Hive / HBase 运行手册
 │   ├── handover.md                        # [B] B 侧交付清单与交接文档
-│   └── chat-implementation-plan.md        # [C] 智能问数模块（LangGraph + 语义层 + ECharts）实施方案
+│   └── P2双Agent重构与阶段验收.md          # [C] 智能问数协议、运行方式、证据与限制
 ├── frontend/                              # [A]
 │   ├── index.html / package.json / tsconfig.json / vite.config.ts
 │   ├── public/assets/                     # 离线上海 16 区 shanghai.json 落盘位
@@ -151,7 +151,8 @@ python -m unittest discover -s tests -v
 # 2) 验证 §12.2 指定的原始数据路径定位测试
 python -m unittest tests.test_framework_smoke.SharedBaseFrameworkTests.test_resolve_all_ods_and_dim_files -v
 
-# 3) 运行后端全量测试（含 C 的智能问数 / 语义层 / 剧本 / 护栏与 B 的历史实时契约）
+# 智能问数 v2 单独验收见 docs/P2双Agent重构与阶段验收.md
+# 3) 运行后端全量测试（含 C 的智能问数 / 语义层 / 业务工具 / 护栏与 B 的历史实时契约）
 .\.venv\Scripts\python.exe -m pytest tests backend/tests -q
 
 # 4) 运行前端测试、类型检查与构建

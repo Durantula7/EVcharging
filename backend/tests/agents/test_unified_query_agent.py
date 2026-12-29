@@ -16,9 +16,9 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.agents.lexicon import ExtractedSlots, extract_slots  # noqa: E402
-from app.agents.llm import LLMCapability, LLMClient  # noqa: E402
+from app.agents.llm import LLMClient  # noqa: E402
 from app.agents.local_ports import DAY, SamplePorts  # noqa: E402
-from app.agents.query.graph import build_query_graph, build_unified_query_graph  # noqa: E402
+from app.agents.query.executor import QueryExecutor  # noqa: E402
 from app.agents.query.sql import bind_generated_sql  # noqa: E402
 from app.agents.semantic.compiler import compile_queryspec  # noqa: E402
 from app.agents.semantic.parser import parse_rule_based, parse_to_queryspec  # noqa: E402
@@ -105,27 +105,25 @@ class TestSemanticParserFixes:
 
         async def run() -> None:
             # Offline fallback preserves district='浦东新区'
-            res_offline = await parse_to_queryspec(q, slots, llm_client=LLMClient(enabled=False))
+            res_offline = parse_to_queryspec(q, slots)
             assert res_offline.strategy == "fallback"
             assert res_offline.spec is not None
             assert any(f.field == "district" and f.value == "浦东新区" for f in res_offline.spec.filters)
 
-            # With LLM enabled, parse_to_queryspec does NOT short-circuit to template; it consults LLM
-            mock_spec = {
-                "intent": "ranking",
-                "metrics": ["energy_kwh"],
-                "group_by": ["district", "street"],
-                "filters": [{"field": "district", "op": "=", "value": "浦东新区"}],
-                "date": DAY,
-                "order": {"field": "energy_kwh", "direction": "DESC"},
-                "limit": 5,
-            }
-            with patch("app.agents.semantic.parser.generate_json", AsyncMock(return_value=mock_spec)) as gen:
-                res_llm = await parse_to_queryspec(q, slots, llm_client=LLMClient(enabled=True, api_key="sk-test"))
-                gen.assert_awaited_once()
-                assert res_llm.strategy == "llm"
-                assert res_llm.spec is not None
-                assert any(f.field == "district" and f.value == "浦东新区" for f in res_llm.spec.filters)
+            from app.agents.data_agent import run_data
+
+            gen = AsyncMock(return_value={"tool": "query_standard_metric", "arguments": {
+                "intent": "ranking", "metric": "energy_kwh", "group_by": ["district", "street"],
+                "date": DAY, "direction": "DESC", "top_n": 5,
+            }})
+            ports = SamplePorts()
+            ev = (await run_data({"objective": q, "scope": {"district": "浦东新区"}},
+                                 {"ports": ports, "decide": gen}))[0]
+            gen.assert_awaited_once()
+            assert ev["status"] == "ok"
+            assert ev["semantic"]["query_spec"]["district"] == "浦东新区"
+            assert "街镇" in ev["semantic"]["correction"]
+            ports.db.close()
 
         asyncio.run(run())
 
@@ -255,14 +253,14 @@ class TestSqlBinderRefinements:
 
 
 class TestUnifiedQueryGraph:
-    def test_legacy_build_query_graph_still_exported(self) -> None:
-        assert build_query_graph() is not None
-        assert build_unified_query_graph() is not None
+    def test_legacy_QueryExecutor_still_exported(self) -> None:
+        assert QueryExecutor() is not None
+        assert QueryExecutor() is not None
 
     def test_semantic_fast_path_single_district_and_date_ranking(self) -> None:
         async def run() -> None:
             ports = SamplePorts()
-            graph = build_unified_query_graph()
+            graph = QueryExecutor()
 
             # Single-district ranking without "街道" keyword
             res1 = await graph.ainvoke(
@@ -451,7 +449,7 @@ class TestUnifiedQueryGraph:
 
     def test_hbase_street_curve_96_slot_gap_handling_and_require_hbase(self) -> None:
         async def run() -> None:
-            graph = build_unified_query_graph()
+            graph = QueryExecutor()
 
             # Missing slot 71 -> filled as None (never 0) with explicit limitation
             ports_gap = SamplePorts("missing_slot")
@@ -514,7 +512,7 @@ class TestUnifiedQueryGraph:
                 {
                     "task": {
                         "task_id": "q_grid_fb",
-                        "question": "点查网格 125_120 最新快照",
+                        "goal": "grid_latest", "question": "点查网格 125_120 最新快照",
                         "source_hint": "auto",
                         "extra_params": {"require_hbase": False},
                     },
@@ -525,11 +523,11 @@ class TestUnifiedQueryGraph:
             assert res_fb_ok["evidence"]["status"] == "ok"
             assert len(res_fb_ok["evidence"]["rows"]) == 1
 
-            res_fb_strict = await graph.ainvoke(
+            res_fb_required = await graph.ainvoke(
                 {
                     "task": {
-                        "task_id": "q_grid_strict",
-                        "question": "点查网格 125_120 最新快照",
+                        "task_id": "q_grid_required",
+                        "goal": "grid_latest", "question": "点查网格 125_120 最新快照",
                         "source_hint": "hbase",
                         "extra_params": {"require_hbase": True},
                     },
@@ -537,14 +535,14 @@ class TestUnifiedQueryGraph:
                 },
                 config=_cfg(fb_ports),
             )
-            assert res_fb_strict["evidence"]["status"] == "unavailable"
-            assert res_fb_strict["evidence"]["rows"] == []
+            assert res_fb_required["evidence"]["status"] == "unavailable"
+            assert res_fb_required["evidence"]["rows"] == []
 
         asyncio.run(run())
 
     def test_realtime_completed_window_load_energy_pending_and_stale(self) -> None:
         async def run() -> None:
-            graph = build_unified_query_graph()
+            graph = QueryExecutor()
             scope = {"district": "杨浦区", "street": "长海路街道"}
 
             # Normal completed window (charge_load_kw)
@@ -629,7 +627,7 @@ class TestUnifiedQueryGraph:
     def test_multi_day_history_summary_and_grid_details_for_load_and_energy(self) -> None:
         async def run() -> None:
             ports = SamplePorts()
-            graph = build_unified_query_graph()
+            graph = QueryExecutor()
             scope = {"district": "杨浦区", "street": "长海路街道"}
             window_ref = {"date": DAY, "slot": 79}
 
@@ -771,7 +769,7 @@ class TestUnifiedQueryGraph:
                 return out
 
         async def run() -> None:
-            graph = build_unified_query_graph()
+            graph = QueryExecutor()
             scope = {"district": "杨浦区", "street": "长海路街道"}
             window_ref = {"date": DAY, "slot": 79, "window_end": "2026-09-07T19:45:00+08:00"}
 
@@ -852,35 +850,19 @@ class TestUnifiedQueryGraph:
     def test_model_sql_six_gate_ast_and_shared_budget(self) -> None:
         async def run() -> None:
             ports = SamplePorts()
-            graph = build_unified_query_graph()
-            llm = LLMClient(enabled=True, api_key="sk-test")
-            cap = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="mock")
+            graph = QueryExecutor()
+            task = {"action": "submit_read_query", "question": "哪个建成年份的充电桩总额定功率最大"}
             valid_sql = (
                 "SELECT build_year, SUM(rated_power_kw) AS total_power_kw "
                 "FROM dim_pile_info WHERE build_year > 0 "
-                "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 5"
+                "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 1"
             )
-
-            # An AST failure consumes the same shared allowance as repair.
-            with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
-                 patch(
-                     "app.agents.query.strategies.generate_json",
-                     AsyncMock(side_effect=[{"sql": "SELECT nonexistent_col FROM dim_pile_info"}, {"sql": valid_sql}]),
-                 ) as mock_gen:
-                res = await graph.ainvoke(
-                    {
-                        "task": {
-                            "task_id": "q_build_year",
-                            "question": "哪个建成年份的充电桩总额定功率最大",
-                            "source_hint": "auto",
-                            "extra_params": {},
-                        },
-                        "turn_id": "t6",
-                    },
-                    config=_cfg(ports, llm_client=llm),
-                )
-                assert [c.kwargs["purpose"] for c in mock_gen.await_args_list] == ["sql"]
-                assert "nonexistent_col" in res["error"]
+            for denied in ("SELECT nonexistent_col FROM dim_pile_info", "SELECT * FROM mysql.user",
+                           "DROP TABLE dim_grid"):
+                mock_gen = AsyncMock(return_value={"sql": denied})
+                res = await graph.ainvoke({"task": task, "turn_id": "t6"},
+                                          config={"configurable": {"ports": ports, "decide": mock_gen}})
+                assert [c.args[2] for c in mock_gen.await_args_list] == ["sql"]
                 ev = res["evidence"]
                 _assert_evidence_schema(ev)
                 assert ev["status"] == "insufficient"
@@ -889,7 +871,6 @@ class TestUnifiedQueryGraph:
                 assert res["repair_attempts"] == 0
                 assert not ev["rows"] and not ports.calls
 
-            # A DB error remains visible until a new turn with a fresh allowance.
             class FirstFailDbPorts(SamplePorts):
                 def __init__(self) -> None:
                     super().__init__()
@@ -904,57 +885,15 @@ class TestUnifiedQueryGraph:
                     return await super().select(engine, sql, params, timeout_s=timeout_s, limit=limit)
 
             db_ports = FirstFailDbPorts()
-            with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
-                 patch(
-                     "app.agents.query.strategies.generate_json",
-                     AsyncMock(side_effect=[{"sql": valid_sql}, {"sql": valid_sql}]),
-                 ) as mock_gen2:
-                res_db = await graph.ainvoke(
-                    {
-                        "task": {
-                            "task_id": "q_db_repair",
-                            "question": "哪个建成年份的充电桩总额定功率最大",
-                            "source_hint": "auto",
-                            "extra_params": {},
-                        },
-                        "turn_id": "t6",
-                    },
-                    config=_cfg(db_ports, llm_client=llm),
-                )
-                assert [c.kwargs["purpose"] for c in mock_gen2.await_args_list] == ["sql"]
-                assert "1055" in res_db["error"]
-                assert res_db["evidence"]["status"] == "insufficient"
-                assert res_db["repair_attempts"] == 0
-                next_turn = await graph.ainvoke(
-                    {"task": {"task_id": "q", "question": "哪个建成年份的充电桩总额定功率最大"}, "turn_id": "t7"},
-                    config=_cfg(db_ports, llm_client=llm),
-                )
-                assert next_turn["evidence"]["status"] == "ok"
-                assert "build_year" in next_turn["evidence"]["rows"][0]
-
-            # Malicious SQL blocked by the AST guard with no retry or DB calls.
-            ports.calls.clear()
-            with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
-                 patch(
-                     "app.agents.query.strategies.generate_json",
-                     AsyncMock(side_effect=[{"sql": "SELECT * FROM mysql.user"}, {"sql": "DROP TABLE dim_grid"}]),
-                 ) as mock_gen3:
-                res_bad = await graph.ainvoke(
-                    {
-                        "task": {
-                            "task_id": "q_bad",
-                            "question": "统计各运营商V2G占比",
-                            "source_hint": "auto",
-                            "extra_params": {},
-                        },
-                        "turn_id": "t6",
-                    },
-                    config=_cfg(ports, llm_client=llm),
-                )
-                assert mock_gen3.await_count == 1
-                assert res_bad["evidence"]["status"] == "insufficient"
-                assert res_bad["evidence"]["rows"] == []
-                assert res_bad["repair_attempts"] == 0
-                assert not ports.calls
+            gen = AsyncMock(return_value={"sql": valid_sql})
+            config = {"configurable": {"ports": db_ports, "decide": gen, "sql_budget": {"remaining": 2}}}
+            result = await graph.ainvoke({"task": task, "turn_id": "t6"}, config=config)
+            assert [c.args[2] for c in gen.await_args_list] == ["sql", "sql_repair"]
+            assert "1055" in gen.await_args_list[-1].args[1]["validation_error"]
+            assert "ONLY_FULL_GROUP_BY" not in str(gen.await_args_list[-1].args[1])
+            assert result["evidence"]["status"] == "ok"
+            assert result["repair_attempts"] == 1
+            assert "build_year" in result["evidence"]["rows"][0]
+            assert config["configurable"]["sql_budget"]["remaining"] == 0
 
         asyncio.run(run())

@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from app.agents.local_ports import DAY, SamplePorts
+from app.agents.tools import build_default_tool_registry
 from app.agents.orchestrator import AgentOrchestrator
 from app.agents.settings import AgentSettings
 
@@ -13,8 +14,8 @@ def test_sample_ports_are_opt_in_and_read_raw_observations():
     with pytest.raises(ValueError):
         AgentSettings(chat_sample_ports="all", app_env="production")
     agent = AgentOrchestrator(settings=AgentSettings(chat_sample_ports="all"))
-    assert len(agent.tools) == 4
-    assert {tool.source_status() for tool in agent.tools.values()} == {"mock"}
+    assert len(build_default_tool_registry(ports=agent.ports)) == 4
+    assert {tool.source_status() for tool in build_default_tool_registry(ports=agent.ports).values()} == {"mock"}
     ports = agent.ports
 
     async def run():
@@ -38,9 +39,9 @@ def test_sample_ports_are_opt_in_and_read_raw_observations():
 def test_mixed_status_does_not_count_samples_or_mysql_as_hive():
     agent = AgentOrchestrator(settings=AgentSettings(chat_sample_ports="mysql,realtime,forecast",
                                                      hive_enabled=False, hbase_enabled=False))
-    assert agent.tools["hive_query"].source_status() == "mock"
-    assert agent.tools["hive_query"].source_status("hive") == "unavailable"
-    assert agent.tools["hbase_lookup"].source_status() == "unavailable"
+    assert build_default_tool_registry(ports=agent.ports)["hive_query"].source_status() == "mock"
+    assert build_default_tool_registry(ports=agent.ports)["hive_query"].source_status("hive") == "unavailable"
+    assert build_default_tool_registry(ports=agent.ports)["hbase_lookup"].source_status() == "unavailable"
 
 
 def test_sample_failure_cases():

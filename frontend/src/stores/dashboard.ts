@@ -27,7 +27,6 @@ export const useDashboardStore = defineStore('dashboard', {
     forecastMockEnabled: false,
     inForecast: false,
     lastPage: 'realtime' as Screen,
-    lastQuestion: '',
   }),
   getters: {
     usingMock: (state) => (state.inForecast ? state.forecastMockEnabled : state.mockEnabled),
@@ -93,7 +92,6 @@ export const useDashboardStore = defineStore('dashboard', {
           grid: saved.selectedGridId,
           metric: saved.metric,
         });
-        this.lastQuestion = clean(saved.lastQuestion);
         this.mockEnabled = canMock && saved.mockEnabled !== false;
         if (saved.mapMode === 'district' && !this.selectedGridId) this.mapMode = 'district';
         if (['history', 'realtime', 'forecast'].includes(saved.lastPage)) this.lastPage = saved.lastPage;

@@ -389,7 +389,7 @@ if ($cfg.ContainsKey("MYSQL_PORT") -and $cfg.ContainsKey("MYSQL_HOST_PORT") -and
 }
 # Python 运行依赖预检：缺依赖时后端窗口会直接退出，这里先给出明确修复命令
 $depProbe = Invoke-NativeText -FilePath $VenvPython -Arguments @(
-    "-B", "-c", "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift"
+    "-B", "-c", "import fastapi, uvicorn, pymysql, sqlglot, openai, confluent_kafka, pyhive, happybase, thrift"
 )
 if ($depProbe.ExitCode -ne 0) {
     Write-ErrMsg "Python 依赖缺失或未安装完整。请先执行：.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt"

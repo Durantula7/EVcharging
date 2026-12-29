@@ -1,16 +1,9 @@
-"""Unified stateless Query Sub-Agent strategies, execution, self-repair, and coverage inspection.
-
-Consolidates all read-only data acquisition across the 4 registered tools:
-- `realtime_stats`  (completed realtime window, alerts, rules, timeseries, overview)
-- `forecast_lookup` (published forecast with load + charging_veh + pile_cnt + capacity + thresholds, series, overview, alerts, rules)
-- `hbase_lookup`    (street 96-slot curve with gap filling, street daily, grid latest snapshot)
-- `hive_query`      (multi-day same-slot history & grid details for ANY valid metric, certified QuerySpec DSL fast-path, controlled model_sql + 6-gate AST + 1-shot self-repair)
-"""
+"""Read-only execution primitives shared by controlled business tools and the data agent."""
 
 from __future__ import annotations
 
 import asyncio
-import json
+
 import math
 import re
 import time
@@ -18,7 +11,6 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from langchain_core.runnables import RunnableConfig
 
 from app.agents.context import retrieve_relevant_tables
 from app.agents.guard import validate_sql_ast
@@ -28,9 +20,11 @@ from app.agents.lexicon import (
     ExtractedSlots,
     extract_slots,
 )
-from app.agents.llm import FALLBACK_NOTICE, LLMClient, generate_json, probe_json_mode
-from app.agents.playbooks.realtime_risk import compute_next_windows
-from app.agents.query.conditions import OutsideCoverage, apply_conditions, reconcile
+from app.agents.analysis.windows import compute_next_windows
+from app.agents.query.conditions import (
+    FAULT_GOALS, OutsideCoverage, apply_conditions, reconcile, required_source, standard_spec,
+)
+from app.agents.query.errors import display_error
 from app.agents.query.sql import bind_generated_sql
 from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
 from app.agents.semantic.catalog import TABLE_CATALOG
@@ -54,75 +48,6 @@ _FORBIDDEN_OBJECT_RE = re.compile(
     r"\bdrop\s+table|\bdelete\s+from|\bupdate\s+\w+\s+set|\binsert\s+into|"
     r"\balter\s+table|\btruncate\s+table|\bsleep\s*\(|\bload_file\s*\()",
     re.IGNORECASE,
-)
-
-_OPEN_SQL_CUES: tuple[str, ...] = (
-    "建成年份",
-    "建设年份",
-    "使用年限",
-    "build_year",
-    "v2g",
-    "v2g_capable",
-    "运营商",
-    "operator",
-    "充电站",
-    "站点",
-    "station_id",
-    "换电站",
-    "swap_station",
-)
-
-_FORECAST_CUES: tuple[str, ...] = (
-    "预测",
-    "回测",
-    "过载",
-    "排队",
-    "wape",
-    "mae",
-    "rmse",
-    "误差带",
-    "未来四窗",
-    "未来4",
-    "下一时段",
-    "下个时段",
-    "预警",
-)
-
-_REALTIME_CUES: tuple[str, ...] = (
-    "实时",
-    "最新完整窗口",
-    "最新窗口",
-    "已完成窗口",
-    "刚结束",
-    "当前窗口",
-    "断流",
-    "实时告警",
-)
-
-_COMPLETED_WINDOW_CUES: tuple[str, ...] = (
-    "最新完整窗口",
-    "最新窗口",
-    "已完成窗口",
-    "刚结束",
-    "当前窗口",
-    "最新负荷",
-    "最新充电负荷",
-    "最新充电量",
-    "最新车流",
-    "最新充电车",
-    "现在的负荷",
-    "当前负荷",
-)
-
-_HBASE_CURVE_CUES: tuple[str, ...] = (
-    "曲线",
-    "点查",
-    "快照",
-    "hbase",
-    "全天负荷",
-    "全天充电负荷",
-    "96时段",
-    "96段",
 )
 
 
@@ -254,18 +179,6 @@ _UNIT_BY_METRIC: dict[str, str] = {
 }
 
 
-def emit_step(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    from app.agents.graph.events import emit_step as _real_emit_step
-
-    return _real_emit_step(*args, **kwargs)
-
-
-def upsert_step(steps: list[dict[str, Any]] | None, step: dict[str, Any]) -> list[dict[str, Any]]:
-    from app.agents.graph.events import upsert_step as _real_upsert_step
-
-    return _real_upsert_step(steps, step)
-
-
 def _resolve_tools(configurable: dict[str, Any]) -> dict[str, BaseAgentTool]:
     tools = configurable.get("tools")
     if isinstance(tools, dict) and tools:
@@ -276,13 +189,6 @@ def _resolve_tools(configurable: dict[str, Any]) -> dict[str, BaseAgentTool]:
 def _resolve_settings(configurable: dict[str, Any]) -> AgentSettings:
     settings = configurable.get("settings")
     return settings if isinstance(settings, AgentSettings) else get_agent_settings()
-
-
-def _resolve_llm_client(configurable: dict[str, Any], settings: AgentSettings) -> LLMClient:
-    if "llm_client" in configurable:
-        client = configurable.get("llm_client")
-        return client if isinstance(client, LLMClient) else LLMClient(enabled=False)
-    return LLMClient.from_settings(settings)
 
 
 def _remaining_seconds(configurable: dict[str, Any], default_budget: float = 10.0) -> float:
@@ -474,7 +380,7 @@ def _pick_sql_engine(
     prefer_hive: bool = False,
 ) -> tuple[str, str]:
     """Return `(execution_engine, expected_source)` honoring explicit `require_hive` without silent downgrade."""
-    require_hive = bool(extra.get("require_hive") or ("hive" in question.casefold()))
+    require_hive = bool(extra.get("require_hive"))
     if require_hive:
         return "hive", "hive"
     if source_hint == "mysql":
@@ -520,7 +426,7 @@ def _clean_slots_for_sql_bind(slots_dict: dict[str, Any]) -> dict[str, Any]:
         if v is not None
         and v != []
         and k in ("district", "street", "grid_id", "data_date", "slot", "top_n", "direction", "group_by",
-                  "metric", "threshold", "op", "compare_districts")
+                  "metric", "threshold", "op", "compare_districts", "date_range", "slot_window")
     }
 
 
@@ -542,38 +448,36 @@ def _semantic_from_compiled(spec: QuerySpec, compiled: Any, *, certified: bool =
         "filters": filters,
         "grain": compiled.grain,
         "tables": list(compiled.tables),
-        "playbook": None,
         "certified": certified,
     }
 
 
-async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dict[str, Any]:
+async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 1: Select execution strategy & prepare controlled tool/semantic/model_sql inputs."""
-    t0 = time.perf_counter()
+
     configurable = (config or {}).get("configurable") or {}
     tools = _resolve_tools(configurable)
     settings = _resolve_settings(configurable)
-    llm_client = _resolve_llm_client(configurable, settings)
+
 
     task: QueryTaskInput = _as_dict(state.get("task"))
-    task_id = str(task.get("task_id") or "query")
     question = str(task.get("question") or task.get("original_question") or "").strip()
     original = str(task.get("original_question") or question)
-    q_low = question.casefold()
+
     source_hint = str(task.get("source_hint") or "auto").strip().lower()
     window_ref = _as_dict(task.get("window_ref"))
     extra = _as_dict(task.get("extra_params"))
     explicit_goal = str(task.get("goal") or extra.get("goal") or "").strip().lower()
-    steps = list(state.get("steps") or [])
 
-    raw_slots = extract_slots(question)
+    structured = bool(task.get("business") or task.get("action"))
+    raw_slots = ExtractedSlots() if structured else extract_slots(question)
     condition_error = None
     try:
         extra = reconcile(task, raw_slots, _normalize_metric_key)
     except (TypeError, ValueError, OverflowError) as exc:
         condition_error = exc
         extra = {}
-    source_hint = extra.get("source") or source_hint
+    source_hint = extra.get("source") or (source_hint if condition_error else "auto")
     # Reuse the lexicon result, applying only already-validated business fields.
     slots = replace(raw_slots, **{key: extra[key] for key in (
         "district", "street", "grid_id", "metric", "slot", "compare_districts", "top_n",
@@ -584,17 +488,20 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
     if extra.get("date"):
         slots.data_date = extra["date"]
     slots.date_range = tuple(extra["date_range"]) if extra.get("date_range") else None
-    if slots.slot is not None or slots.slot_window:
+    if slots.slot is not None or slots.slot_window or "slot" in (extra.get("group_by") or []):
         slots.metric_ambiguous = False
         slots.time_explicit = True
     if (
-        "负荷" in question and slots.metric in (None, "charge_load_kw")
+        not structured and "负荷" in question and slots.metric in (None, "charge_load_kw")
         and any(k in question for k in ("全天", "一天", "24小时", "96时段", "变化", "趋势", "走势", "曲线", "波动"))
         and slots.slot is None and not slots.slot_window
     ):
         slots.metric = "charge_load_kw"
         slots.time_explicit = True
         slots.metric_ambiguous = False
+    if structured and extra.get("group_by") == ["date"] and not (slots.data_date or slots.date_range):
+        slots.date_range = (VALID_DATE_MIN, VALID_DATE_MAX)
+        extra["date_range"] = list(slots.date_range)
     slots_dict = _slots_to_dict(slots)
     if extra.get("direction"):
         slots_dict["direction"] = extra["direction"]
@@ -613,16 +520,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
         window: dict[str, Any] | None = None,
         goal: str = "",
     ) -> dict[str, Any]:
-        step = emit_step(
-            "select_strategy",
-            "skipped" if out_of_range else "failed",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="查询策略选择",
-            detail=err,
-            task_id=task_id,
-            role="query",
-            tags=["安全/范围拦截"],
-        )
+
         return {
             "strategy": "fallback",
             "tool_name": tool_name,
@@ -644,7 +542,6 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             "actual_source": "未执行",
             "certified": False,
             "semantic_summary": {},
-            "steps": upsert_step(steps, step),
         }
 
     # 1. Upfront safety, scope & date-range guards
@@ -662,22 +559,17 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
         reason = str(condition_error) if isinstance(condition_error, ValueError) else "查询条件格式不正确。"
         return _finish_error(reason, code="OUT_OF_RANGE" if outside else "INVALID_TASK",
                              out_of_range=outside, expected_source=source_hint)
-    if source_hint in ("hive", "mysql") and not explicit_goal and any(
-        cue in q_low for cue in _COMPLETED_WINDOW_CUES
-    ):
-        return _finish_error("离线查询无法替代实时已完成窗口。", code="INVALID_TASK", expected_source=source_hint)
+    if explicit_goal == "curve" and (slots.date_range or slots.slot_window) and source_hint in ("auto", "mysql", "hive"):
+        explicit_goal = "time"
+
     if (source_hint in ("hbase", "forecast", "realtime") or explicit_goal in ("latest", "curve", "forecast", "grid_latest", "street_daily")) and (
         extra.get("date_range") or extra.get("compare_districts") or extra.get("street_keys")
         or extra.get("threshold") is not None or extra.get("top_n")
     ):
         return _finish_error("指定来源不支持这些筛选、区间或排名条件。", code="INVALID_TASK", expected_source=source_hint)
 
-    # 1b. Certified diagnostic sub-queries for Analysis Sub-Agent (`fault_missing`, `supply_gap`)
-    if explicit_goal in (
-        "fault_actual",
-        "fault_baseline",
-        "fault_slots",
-        "fault_districts",
+    # Certified diagnostic templates, invoked by business tools only.
+    if explicit_goal in FAULT_GOALS or explicit_goal in (
         "quality_summary",
         "slot_missing",
         "district_missing",
@@ -685,26 +577,17 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
         "gap_top",
         "gap_districts",
         "gap_idle",
+        "gap_energy",
     ):
         if source_hint not in ("auto", "hive", "mysql") or (
-            scope and (explicit_goal != "gap_top" or set(scope) != {"district"})
+            scope and (explicit_goal not in ("gap_top", "gap_idle", "gap_energy") or "grid_id" in scope)
         ) or slots.slot or slots.date_range:
             return _finish_error("该诊断模板不支持指定来源或范围，未扩大范围查询。", code="INVALID_TASK")
         diag = _build_diagnostic_query(explicit_goal, scope, extra, slots, tools, question, source_hint)
         if diag is not None:
-            step = emit_step(
-                "select_strategy",
-                "ok",
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                title="查询策略选择",
-                detail=f"受控诊断模板（{explicit_goal}）",
-                task_id=task_id,
-                role="query",
-                tags=["受控诊断模板", explicit_goal],
-            )
+
             diag["slots"] = slots_dict
             diag["scope"] = scope
-            diag["steps"] = upsert_step(steps, step)
             return diag
 
     # 2. Controlled Multi-day Same-Slot Historical Summary / Grid Details
@@ -760,16 +643,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             )
 
         display_sql = _inline_sql_params(sql_params["sql"], sql_params["params"])
-        step = emit_step(
-            "select_strategy",
-            "ok",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="查询策略选择",
-            detail=f"受控历史同期模板（{'网格明细' if is_history_details else '日汇总'} · {mspec.label} · 前 {days} 天）",
-            task_id=task_id,
-            role="query",
-            tags=["受控窗口查询", f"引擎: {engine}", "⊞ dws_panel"],
-        )
+
         return {
             "strategy": "tool_lookup",
             "tool_name": "hive_query",
@@ -793,42 +667,16 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 "filters": {**scope, "date_range": [start_date, anchor_date], **({"slot": int(anchor_slot)} if anchor_slot is not None else {})},
                 "grain": "grid_slot" if is_history_details else "date_slot",
                 "tables": ["dws_panel", "dim_grid"],
-                "playbook": None,
                 "certified": True,
             },
-            "steps": upsert_step(steps, step),
         }
 
     # 3. Controlled Forecast Lookup (`published` / `alerts` / `series` / `overview` / `rules` / `grid`)
-    asks_forecast = (
-        source_hint == "forecast"
-        or explicit_goal == "forecast"
-        or (source_hint == "auto" and not explicit_goal and any(k in q_low for k in _FORECAST_CUES))
-    )
-    if asks_forecast:
+    if source_hint == "forecast" or explicit_goal == "forecast":
         if source_hint not in ("auto", "forecast"):
             return _finish_error("指定来源不支持预测。", code="INVALID_TASK")
-        fc_query = str(extra.get("query") or "").strip().lower()
-        if not fc_query:
-            if explicit_goal == "forecast" or bool(window_ref) or any(
-                k in question for k in ("下一时段", "下个时段", "已发布", "过载风险", "排队风险", "未来四窗", "未来4")
-            ):
-                fc_query = "published"
-            elif any(k in question for k in ("规则", "阈值")) and not any(k in question for k in ("风险", "预警")):
-                fc_query = "rules"
-            elif any(k in q_low for k in ("wape", "mae", "rmse", "评估", "误差指标", "准确率")):
-                fc_query = "overview"
-            elif any(k in question for k in ("曲线", "误差带", "回测", "实测", "对比")):
-                fc_query = "series"
-            elif any(k in question for k in ("风险", "预警", "告警", "过载", "排队")):
-                fc_query = "alerts"
-            elif scope.get("grid_id") and slots.slot is not None:
-                fc_query = "grid"
-            else:
-                fc_query = "series"
-
-        default_horizon = 4 if re.search(r"未来\s*(?:四|4)|一小时|1小时", question) else 1
-        horizon = max(1, min(4, _safe_int(extra.get("horizon"), default_horizon) or default_horizon))
+        fc_query = str(extra.get("query") or "published").strip().lower()
+        horizon = extra.get("horizon", 1)
         if fc_query == "published":
             origin_slot = _safe_slot_int(window_ref.get("slot"))
             if window_ref.get("date") and origin_slot is not None:
@@ -928,16 +776,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
 
         eff_metric = metric or "charge_load_kw"
         eff_unit = _UNIT_BY_METRIC.get(eff_metric, "kW")
-        step = emit_step(
-            "select_strategy",
-            "ok",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="查询策略选择",
-            detail=f"受控预测工具 forecast_lookup ({fc_query})",
-            task_id=task_id,
-            role="query",
-            tags=["受控预测接口", f"query={fc_query}", "⊞ ads_forecast"],
-        )
+
         return {
             "strategy": "tool_lookup",
             "tool_name": "forecast_lookup",
@@ -964,39 +803,15 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 "filters": {**scope, "date": fc_window.get("date")},
                 "grain": "grid_slot" if fc_query in ("published", "alerts", "grid") else "slot",
                 "tables": ["ads_forecast"],
-                "playbook": None,
                 "certified": True,
             },
-            "steps": upsert_step(steps, step),
         }
 
     # 4. Controlled Realtime Stats (`completed` / `overview` / `alerts` / `rules` / `timeseries`)
-    asks_realtime = (
-        source_hint == "realtime"
-        or explicit_goal == "latest"
-        or (
-            source_hint == "auto"
-            and "hbase" not in q_low
-            and "hive" not in q_low
-            and (any(k in question for k in _REALTIME_CUES) or any(k in question for k in _COMPLETED_WINDOW_CUES))
-        )
-    )
-    if asks_realtime:
+    if source_hint == "realtime" or explicit_goal == "latest":
         if source_hint not in ("auto", "realtime"):
             return _finish_error("指定来源不支持实时查询。", code="INVALID_TASK")
-        rt_query = str(extra.get("query") or "").strip().lower()
-        if not rt_query:
-            if explicit_goal == "latest" or any(k in question for k in _COMPLETED_WINDOW_CUES):
-                rt_query = "completed"
-            elif "告警" in question:
-                rt_query = "alerts"
-            elif "规则" in question:
-                rt_query = "rules"
-            elif "趋势" in question or "曲线" in question:
-                rt_query = "timeseries"
-            else:
-                rt_query = "completed" if source_hint == "realtime" and slots.slot is None else "overview"
-
+        rt_query = str(extra.get("query") or "completed").strip().lower()
         rt_params: dict[str, Any] = {"query": rt_query, **scope}
         if rt_query == "completed" and metric and metric not in ("charge_load_kw", "energy_kwh", "veh_count", "charging_veh_count"):
             return _finish_error("实时已完成窗口不能直接提供该指标，需补齐对应测量值或容量。", code="INVALID_TASK",
@@ -1008,7 +823,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 rt_params["date"] = str(req_date)[:10]
             elif rt_query != "completed":
                 rt_params["date"] = VALID_DATE_MAX
-            if req_slot is not None and rt_query != "completed":
+            if req_slot is not None:
                 rt_params["slot"] = req_slot
 
         rt_window: dict[str, Any] = {}
@@ -1020,16 +835,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
         eff_metric = metric or "charge_load_kw"
         eff_unit = _UNIT_BY_METRIC.get(eff_metric, "kW")
         goal = "latest" if rt_query == "completed" else f"realtime_{rt_query}"
-        step = emit_step(
-            "select_strategy",
-            "ok",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="查询策略选择",
-            detail=f"受控实时监控工具 realtime_stats ({rt_query})",
-            task_id=task_id,
-            role="query",
-            tags=["受控实时接口", f"query={rt_query}", "⊞ rt_grid_15min"],
-        )
+
         return {
             "strategy": "tool_lookup",
             "tool_name": "realtime_stats",
@@ -1053,34 +859,30 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 "filters": {**scope, **({"date": rt_params["date"]} if rt_params.get("date") else {})},
                 "grain": "window",
                 "tables": ["rt_alert" if rt_query == "alerts" else ("rt_rule_config" if rt_query == "rules" else "rt_grid_15min")],
-                "playbook": None,
                 "certified": True,
             },
-            "steps": upsert_step(steps, step),
         }
 
     # 5. Controlled HBase Point Lookup (`street_15min` / `street_daily` / `grid_latest`)
-    has_hbase_cue = any(k in q_low for k in _HBASE_CURVE_CUES)
-    is_grid_snapshot = (
-        explicit_goal == "grid_latest"
-        or extra.get("lookup_type") == "grid_latest"
-        or (
-            bool(scope.get("grid_id"))
-            and "hive" not in q_low
-            and slots.slot is None
-            and any(k in q_low for k in ("最新", "快照", "点查", "hbase", "详情"))
-        )
-    )
+    is_grid_snapshot = explicit_goal == "grid_latest" or extra.get("lookup_type") == "grid_latest"
     is_street_lookup = (
         explicit_goal in ("curve", "street_daily")
         or extra.get("lookup_type") in ("street_15min", "street_daily")
-        or (
-            bool(scope.get("street") and scope.get("district"))
-            and "hive" not in q_low
-            and slots.slot is None
-            and (source_hint == "hbase" or has_hbase_cue)
-        )
     )
+    if source_hint == "hbase" and not structured:
+        is_grid_snapshot |= bool(scope.get("grid_id"))
+        is_street_lookup |= bool(scope.get("street") and not is_grid_snapshot)
+    daily = (explicit_goal == "street_daily" or extra.get("lookup_type") == "street_daily"
+             or (not structured and metric == "energy_kwh" and "slot" not in (extra.get("group_by") or [])))
+    if is_street_lookup and (
+        (metric and metric != ("energy_kwh" if daily else "charge_load_kw"))
+        or (scope.get("district") and not scope.get("street") and extra.get("group_by") == ["slot"])
+        or slots.date_range or slots.slot_window or slots.top_n or extra.get("intent") == "ranking"
+    ):
+        if source_hint == "hbase":
+            return _finish_error("指定的 HBase 街道接口不支持该指标、时段或排名条件。",
+                                 code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
+        is_street_lookup = False
     if source_hint == "hbase" and not (is_grid_snapshot or is_street_lookup):
         return _finish_error(
             "HBase 仅支持街道 96 段曲线、街道日汇总和网格最新快照，请补充街道或网格编号。",
@@ -1098,7 +900,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
         if slots.slot is not None or slots.date_range:
             return _finish_error("该点查不支持指定的区间或时段。", code="INVALID_TASK",
                                  expected_source="hbase", tool_name="hbase_lookup")
-        require_hbase = bool(extra.get("require_hbase") or ("hbase" in q_low))
+        require_hbase = bool(extra.get("require_hbase"))
         target_date = str(extra.get("date") or slots.data_date or VALID_DATE_MAX)[:10]
         if is_grid_snapshot:
             if target_date != VALID_DATE_MAX:
@@ -1125,10 +927,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             eff_metric = metric or "avg_charge_load_kw"
             goal = "grid_latest"
         else:
-            ltype = str(
-                extra.get("lookup_type")
-                or ("street_daily" if (explicit_goal == "street_daily" or "日汇总" in question or ("电量" in question and "曲线" not in question)) else "street_15min")
-            )
+            ltype = str(extra.get("lookup_type") or ("street_daily" if daily else "street_15min"))
             hb_params = {
                 "lookup_type": ltype,
                 "district": scope["district"],
@@ -1141,16 +940,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             goal = "curve" if ltype == "street_15min" else "street_daily"
 
         eff_unit = _UNIT_BY_METRIC.get(eff_metric, "kW")
-        step = emit_step(
-            "select_strategy",
-            "ok",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="查询策略选择",
-            detail=f"受控点查工具 hbase_lookup ({ltype}, require_hbase={require_hbase})",
-            task_id=task_id,
-            role="query",
-            tags=["HBase 点查", ltype],
-        )
+
         return {
             "strategy": "tool_lookup",
             "tool_name": "hbase_lookup",
@@ -1174,21 +964,18 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 "filters": {**scope, "date": target_date},
                 "grain": "slot" if ltype == "street_15min" else ("grid" if ltype == "grid_latest" else "street"),
                 "tables": ["ads_grid_heatmap" if ltype == "grid_latest" else ("ads_street_daily" if ltype == "street_daily" else "dws_panel")],
-                "playbook": None,
                 "certified": True,
             },
-            "steps": upsert_step(steps, step),
         }
 
-    # 6. Compile every confirmed filter into one parameterized DSL query. No
-    # additional semantic-model round trip after the main agent's decision.
+    # No text routing for structured calls. Only the data agent can request generated SQL.
     engine, expected_source = _pick_sql_engine(question, source_hint, extra, tools)
     default_date = slots.data_date or VALID_DATE_MAX
-    wants_open_sql = any(cue in q_low or cue in original.casefold() for cue in _OPEN_SQL_CUES)
+    wants_open_sql = task.get("action") == "submit_read_query"
     locked_keys = extra.get("street_keys")
     if not wants_open_sql:
         if locked_keys:
-            if (not metric or slots.threshold is not None or slots.date_range or slots.compare_districts
+            if (not metric or slots.threshold is not None or slots.date_range or slots.slot_window or slots.compare_districts
                     or scope.get("grid_id") or scope.get("street")
                     or (scope.get("district") and any(k[0] != scope["district"] for k in locked_keys))):
                 return _finish_error("锁定街镇名单与查询范围或指标冲突。", code="INVALID_TASK")
@@ -1197,11 +984,16 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 street_keys=locked_keys, date=default_date, slot=slots.slot, limit=len(locked_keys),
             )
             confidence = 1.0
+        elif structured:
+            try:
+                rule_spec, confidence = standard_spec(extra, default_date), 1.0
+            except (KeyError, ValueError):
+                return _finish_error("标准口径无法完整表达这些条件，请核对指标、分组和筛选范围。", code="INVALID_TASK")
         else:
             rule_spec, confidence = parse_rule_based(question or "查询", slots, default_date=default_date)
             if rule_spec:
                 try:
-                    rule_spec = apply_conditions(rule_spec, extra, slots, original)
+                    rule_spec = apply_conditions(rule_spec, extra, slots, original, question)
                 except ValueError as exc:
                     return _finish_error(str(exc), code="INVALID_TASK")
         if rule_spec:
@@ -1214,6 +1006,8 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 sem_window = {k: v for k, v in (("date", rule_spec.date), ("slot", rule_spec.slot)) if v is not None}
                 if slots.date_range:
                     sem_window["date_range"] = list(slots.date_range)
+                if slots.slot_window:
+                    sem_window["slot_window"] = list(slots.slot_window)
                 certified = confidence >= 0.7 or bool(task.get("query_spec"))
                 semantic = _semantic_from_compiled(rule_spec, compiled, certified=certified)
                 confirmed = {
@@ -1226,7 +1020,13 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 if rule_spec.intent == "ranking":
                     confirmed["top_n"] = rule_spec.limit
                     confirmed["direction"] = rule_spec.order.direction
-                if slots.date_range and rule_spec.group_by == ["date"]:
+                if structured and slots.date_range and rule_spec.group_by == ["date"]:
+                    if extra.get("direction"):
+                        confirmed["direction"] = extra["direction"]
+                    if extra.get("intent") == "ranking" or extra.get("top_n"):
+                        confirmed.update(intent="ranking", top_n=extra.get("top_n", 1),
+                                         direction=extra.get("direction", "DESC"))
+                elif not structured and slots.date_range and rule_spec.group_by == ["date"]:
                     confirmed["direction"] = extra.get("direction") or (
                         "ASC" if any(c in original + question for c in ("最低", "最小", "最少")) else "DESC"
                     )
@@ -1237,12 +1037,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                 if slots.date_range and not metric:
                     semantic["correction"] = "未指定指标，本次按日充电量比较"
                 semantic["query_spec"] = confirmed
-                step = emit_step(
-                    "select_strategy", "ok", elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    title="查询策略选择", detail=f"按业务条件编译：{', '.join(compiled.tables)}",
-                    task_id=task_id, role="query",
-                    tags=["受控语义层", *(f"⊞ {t}" for t in compiled.tables)],
-                )
+
                 return {
                     "strategy": "semantic" if certified else "fallback",
                     "tool_name": "hive_query",
@@ -1254,30 +1049,28 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                     "slots": slots_dict, "scope": scope, "window": sem_window, "metric": lead_metric,
                     "unit": compiled.unit or _UNIT_BY_METRIC.get(lead_metric, ""),
                     "expected_source": expected_source, "certified": certified,
-                    "semantic_summary": semantic, "steps": upsert_step(steps, step),
+                    "semantic_summary": semantic,
                 }
 
+    if wants_open_sql and any(t in question + original for t in ("总额定功率", "额定总功率")):
+        if metric and metric != "capacity_kw":
+            return _finish_error("metric 与用户要求的总额定功率不一致。", code="INVALID_TASK")
+        metric = slots_dict["metric"] = "capacity_kw"
+        unit = "kW"
     if wants_open_sql and extra.get("group_by"):
         slots_dict["group_by"] = extra["group_by"]
-    if locked_keys or slots.date_range or slots.slot_window or (extra.get("group_by") and not wants_open_sql):
-        return _finish_error("当前查询无法安全保留指定的名单、分组或区间。", code="INVALID_TASK")
-    if configurable.get("mode") == "strict":
-        return _finish_error("严格模式仅允许已认证模板和语义查询，不能生成模型 SQL。", code="INVALID_TASK")
+    if locked_keys or not wants_open_sql:
+        return _finish_error("当前标准口径无法保留全部条件，未执行查询。", code="INVALID_TASK")
+    # SQL generation is an explicit agent action, never an implicit compiler fallback.
+    allowed_tables = configurable.get("allowed_tables", TABLE_CATALOG)
+    candidates = configurable.get("candidate_tables")
+    if candidates is None:
+        candidates = [m.name for m in retrieve_relevant_tables(question, top_k=6)]
+    candidate_tables = [name for name in candidates if name in allowed_tables and name in TABLE_CATALOG]
+    if not candidate_tables:
+        return _finish_error("本次任务没有可访问的相关数据表。", code="FORBIDDEN_QUERY")
+    if callable(configurable.get("decide")):
 
-    # 7. Controlled model_sql fallback (retrieve 4-6 relevant tables from semantic/catalog.py)
-    table_metas = retrieve_relevant_tables(question, top_k=6)
-    candidate_tables = [m.name for m in table_metas]
-    if llm_client.is_configured:
-        step = emit_step(
-            "select_strategy",
-            "ok",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="查询策略选择",
-            detail=f"转入受控 NL2SQL，检索相关表：{', '.join(candidate_tables)}",
-            task_id=task_id,
-            role="query",
-            tags=["受控 NL2SQL", *(f"⊞ {t}" for t in candidate_tables[:3])],
-        )
         return {
             "strategy": "model_sql",
             "tool_name": "hive_query",
@@ -1288,10 +1081,10 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             "error": "",
             "error_code": "",
             "out_of_range": False,
-            "goal": explicit_goal or "explore",
+            "goal": explicit_goal or "custom",
             "slots": slots_dict,
             "scope": scope,
-            "window": {k: v for k, v in (("date", slots.data_date), ("slot", slots.slot)) if v is not None},
+            "window": {k: extra[k] for k in ("date", "date_range", "slot", "slot_window") if k in extra},
             "metric": metric,
             "unit": unit,
             "expected_source": expected_source,
@@ -1299,17 +1092,15 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             "candidate_tables": candidate_tables,
             "semantic_summary": {
                 "metrics": [{"key": metric, "label": get_metric(metric).label, "unit": unit}] if metric and get_metric(metric) else [],
-                "filters": {k: v for k, v in slots_dict.items() if v is not None and k in ("district", "street", "grid_id", "data_date", "slot")},
+                "filters": {**scope, **{k: extra[k] for k in ("date", "date_range", "slot", "slot_window") if k in extra}},
                 "grain": "custom",
                 "tables": candidate_tables,
-                "playbook": None,
                 "certified": False,
             },
-            "steps": upsert_step(steps, step),
         }
 
     return _finish_error(
-        f"{FALLBACK_NOTICE}。当前问题超出受控模板范围，且未启用模型 SQL 生成。",
+        "当前无法生成受控 SQL，请使用标准指标或稍后重试。",
         code="LLM_UNAVAILABLE",
         expected_source=expected_source,
         tool_name="hive_query",
@@ -1330,7 +1121,7 @@ async def _execute_tool_with_budget(
 
     eff_params = dict(params)
     if tool_name == "hive_query":
-        eff_params["mode"] = configurable.get("mode", "auto")
+
         eff_params["timeout_s"] = max(1, min(10, int(math.ceil(remaining))))
 
     started = time.perf_counter()
@@ -1339,8 +1130,12 @@ async def _execute_tool_with_budget(
             result = await tools[tool_name].aexecute(eff_params)
     except TimeoutError:
         result = {"rows": [], "status": "timeout", "error": f"{summary}超时。"}
-    except (ValueError, OSError, RuntimeError) as exc:
-        result = {"rows": [], "status": "unavailable", "error": f"{summary}失败：{exc}"}
+    except (ValueError, OSError, RuntimeError):
+        result = {"rows": [], "status": "unavailable", "error": "数据源当前不可用，请稍后重试。"}
+
+    if result.get("error"):
+        code = {"query_error": "SQL_EXECUTION_ERROR", "timeout": "TIMEOUT"}.get(result.get("status"), "")
+        result["error"] = display_error(result["error"], code)
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     result.setdefault("elapsed_ms", elapsed_ms)
@@ -1361,91 +1156,50 @@ async def _generate_and_execute_model_sql(
     is_repair: bool,
 ) -> dict[str, Any]:
     """Generate (or repair) model SQL -> 6-gate AST -> bind_generated_sql -> execute hive_query."""
-    t0 = time.perf_counter()
+
     tools = _resolve_tools(configurable)
     settings = _resolve_settings(configurable)
-    llm_client = _resolve_llm_client(configurable, settings)
+
 
     task = state.get("task") or {}
     task_id = str(task.get("task_id") or "query")
     question = str(task.get("question") or "").strip()
-    steps = list(state.get("steps") or [])
     trace_list = list(state.get("trace") or [])
     slots_dict = dict(state.get("slots") or {})
     clean_slots = _clean_slots_for_sql_bind(slots_dict)
 
-    table_metas = retrieve_relevant_tables(question, top_k=6)
+    table_metas = [TABLE_CATALOG[name] for name in state["candidate_tables"]]
     system_prompt = _build_model_sql_system_prompt(table_metas)
     max_rows = min(500, max(1, int((state.get("params") or {}).get("limit") or settings.nl2sql_max_rows)))
     engine = str((state.get("params") or {}).get("engine") or "mysql")
 
-    user_payload = json.dumps(
-        {
-            "question": question,
-            "slots": clean_slots,
-            "candidate_tables": [m.name for m in table_metas],
-        },
-        ensure_ascii=False,
+    payload = {
+        "question": question, "requirements": task.get("requirements") or [],
+        "slots": clean_slots, "engine": engine, "max_rows": max_rows,
+        "candidate_tables": [m.name for m in table_metas],
+        "checks": task.get("checks", []),
+    }
+    system_prompt += (
+        "\nUse candidate schema field names verbatim for grouping and return each grouping field. "
+        "Use the confirmed metric key as the aggregate alias. For a requested highest/lowest single group, "
+        "ORDER BY that aggregate alias alone and LIMIT 1. Do not substitute a date for an entity attribute."
     )
-
     if is_repair:
-        prev_sql = state.get("raw_sql") or state.get("display_sql") or ""
-        prev_err = state.get("error") or "未通过校验或执行失败"
-        prompt = (
-            f"{user_payload}\n"
-            f"上一次生成的 SQL：{prev_sql}\n"
-            f"失败原因：{prev_err}\n"
-            "请根据错误原因修正 SQL，严格遵守 18 张表及列白名单、显式 JOIN ON、只读 SELECT 与已确认范围条件，仅返回 JSON。"
-        )
-        purpose = "sql_repair"
-    else:
-        prompt = user_payload
-        purpose = "sql"
-
-    budget = configurable.get("sql_budget")
-    left = budget["remaining"] if budget is not None else settings.chat_sql_budget - int(is_repair)
-    if configurable.get("mode") == "strict" or left <= 0:
+        payload["previous_sql"] = state.get("raw_sql")
+        payload["validation_error"] = state.get("error")
+        system_prompt += "\n只修正已说明的语法、分组、排序错误，禁止变更目标、范围、口径和授权。"
+    budget = configurable.setdefault("sql_budget", {"remaining": settings.chat_sql_budget})
+    # The second slot belongs exclusively to a repair of this same invocation.
+    if budget["remaining"] <= 0 or bool(budget.get("started")) != is_repair:
         if is_repair:
             return {}
         return {"error": "本轮无可用的模型 SQL 额度。", "error_code": "INVALID_TASK", "rows": []}
-    if budget is not None:
-        # Check and consume before any await, shared by all tasks and batches in this event loop.
-        budget["remaining"] -= 1
-    cap = await probe_json_mode(llm_client)
-    if not cap.json_mode_supported:
-        err_msg = f"{FALLBACK_NOTICE}。模型 JSON 模式不可用（{cap.detail}）。"
-        step = emit_step(
-            "guard",
-            "failed",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="受控 NL2SQL",
-            detail=err_msg,
-            task_id=task_id,
-            role="query",
-            tags=["模型不可用"],
-        )
-        return {
-            "error": err_msg,
-            "error_code": "LLM_UNAVAILABLE",
-            "rows": [],
-            "tool_result": {"rows": [], "status": "unavailable", "error": err_msg},
-            "steps": upsert_step(steps, step),
-        }
-
-    llm_out = await generate_json(system_prompt, prompt, client=llm_client, purpose=purpose)
-    if not isinstance(llm_out, dict) or not str(llm_out.get("sql") or "").strip():
+    budget["remaining"] -= 1
+    budget["started"] = True
+    llm_out = await configurable["decide"](system_prompt, payload, "sql_repair" if is_repair else "sql")
+    if not isinstance(llm_out, dict) or not isinstance(llm_out.get("sql"), str) or not llm_out["sql"].strip():
         err_msg = "模型未返回有效 SQL JSON"
-        step = emit_step(
-            "guard",
-            "failed",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="6 关 AST 安全护栏",
-            detail=err_msg,
-            task_id=task_id,
-            role="query",
-            attempt=2 if is_repair else 1,
-            tags=["NL2SQL", "空输出"],
-        )
+
         return {
             "raw_sql": None,
             "error": err_msg,
@@ -1453,27 +1207,16 @@ async def _generate_and_execute_model_sql(
             "repair_attempts": 1 if is_repair else int(state.get("repair_attempts") or 0),
             "rows": [],
             "tool_result": {"rows": [], "status": "rejected", "error": err_msg},
-            "steps": upsert_step(steps, step),
         }
 
     raw_sql = str(llm_out["sql"]).strip()
-    explanation = str(llm_out.get("explanation") or "按已校验的模型 SQL 查询").strip()
+    explanation = "按已校验的模型 SQL 查询"
 
     # Gate 1: 6-gate AST guard
     guard = validate_sql_ast(raw_sql, max_limit=max_rows)
     if not guard.allowed or not guard.rewritten_sql:
         reason = guard.reason or "未通过 6 关 AST 只读安全护栏校验"
-        step = emit_step(
-            "guard",
-            "failed",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="6 关 AST 安全护栏",
-            detail=f"{'自修后仍被拦截' if is_repair else '安全校验未通过'}：{reason}",
-            task_id=task_id,
-            role="query",
-            attempt=2 if is_repair else 1,
-            tags=["6 关 AST", "已拦截"],
-        )
+
         return {
             "raw_sql": raw_sql,
             "sql": None,
@@ -1483,27 +1226,22 @@ async def _generate_and_execute_model_sql(
             "repair_attempts": 1 if is_repair else int(state.get("repair_attempts") or 0),
             "rows": [],
             "tool_result": {"rows": [], "status": "rejected", "error": reason},
-            "steps": upsert_step(steps, step),
         }
 
+    if not guard.tables <= set(state["candidate_tables"]):
+        return {"error": "模型查询包含本次未授权的物理表。", "error_code": "FORBIDDEN_QUERY", "rows": [],
+                "display_sql": None, "tool_result": {"rows": [], "status": "rejected"}}
+
     # Gate 2: Parameter binding & confirmed filter preservation
+    verified: dict[str, Any] = {}
     try:
         bound_sql, bindings = bind_generated_sql(
-            guard.rewritten_sql, clean_slots, question + " " + str(task.get("original_question") or "")
+            guard.rewritten_sql, clean_slots, question + " " + str(task.get("original_question") or ""),
+            metadata=verified,
         )
     except (ValueError, TypeError) as exc:
         reason = str(exc)
-        step = emit_step(
-            "guard",
-            "failed",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            title="参数绑定与范围校验",
-            detail=f"{'自修后仍未通过' if is_repair else '参数绑定未通过'}：{reason}",
-            task_id=task_id,
-            role="query",
-            attempt=2 if is_repair else 1,
-            tags=["参数绑定", "已拦截"],
-        )
+
         return {
             "raw_sql": raw_sql,
             "sql": None,
@@ -1513,22 +1251,10 @@ async def _generate_and_execute_model_sql(
             "repair_attempts": 1 if is_repair else int(state.get("repair_attempts") or 0),
             "rows": [],
             "tool_result": {"rows": [], "status": "rejected", "error": reason},
-            "steps": upsert_step(steps, step),
         }
 
     display_sql = guard.rewritten_sql
-    step_guard = emit_step(
-        "guard",
-        "ok",
-        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        title="6 关 AST 安全护栏",
-        detail="模型 SQL 经自修后通过 6 关 AST 与参数绑定校验" if is_repair else "模型 SQL 通过 6 关 AST 与参数绑定校验",
-        task_id=task_id,
-        role="query",
-        attempt=2 if is_repair else 1,
-        tags=["6 关 AST", "参数绑定", "自修通过" if is_repair else "已通过"],
-    )
-    steps = upsert_step(steps, step_guard)
+
 
     exec_params = {
         "sql": bound_sql,
@@ -1566,23 +1292,18 @@ async def _generate_and_execute_model_sql(
     }
     trace_list.append(trace_item)
 
-    step_query = emit_step(
-        "query",
-        "ok" if res_status in ("ok", "empty") else "failed",
-        elapsed_ms=float(res.get("elapsed_ms") or 0.0),
-        title="只读查询执行",
-        detail=res.get("error") or f"返回 {len(rows)} 行",
-        task_id=task_id,
-        role="query",
-        attempt=2 if is_repair else 1,
-        tags=["NL2SQL", *(f"⊞ {t}" for t in tables[:2]), f"{len(rows)} 行" if res_status in ("ok", "empty") else res_status],
-    )
-    steps = upsert_step(steps, step_query)
 
     sem_summary = dict(state.get("semantic_summary") or {})
     if tables:
         sem_summary["tables"] = tables
     sem_summary["certified"] = False
+    if verified.get("group_by"):
+        sem_summary["group_by"] = verified["group_by"]
+    if verified.get("aggregates"):
+        sem_summary["aggregates"] = verified["aggregates"]
+    if (ranking := verified.get("ranked_by")) and res_status == "ok" and len(rows) == 1:
+        if rows[0].get(ranking["field"]) is not None:
+            sem_summary["ranked_by"] = ranking
 
     err_code = ""
     if res_status == "query_error":
@@ -1608,11 +1329,10 @@ async def _generate_and_execute_model_sql(
         "actual_source": str(res.get("source") or "cpw_app"),
         "semantic_summary": sem_summary,
         "trace": trace_list,
-        "steps": steps,
     }
 
 
-async def execute_or_generate_node(state: QueryState, config: RunnableConfig) -> dict[str, Any]:
+async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 2: Execute controlled tool/semantic query OR generate & run model_sql."""
     configurable = (config or {}).get("configurable") or {}
     if state.get("error") or state.get("out_of_range"):
@@ -1627,7 +1347,6 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
     task_id = str(task.get("task_id") or "query")
     tool_name = str(state.get("tool_name") or "hive_query")
     params = dict(state.get("params") or {})
-    steps = list(state.get("steps") or [])
     trace_list = list(state.get("trace") or [])
     summary = str(task.get("summary") or task.get("question") or tool_name)
 
@@ -1635,23 +1354,15 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
     if tool_name == "hive_query":
         raw_sql = str(params.get("sql") or "")
         guard = validate_sql_ast(raw_sql, max_limit=int(params.get("limit") or 500))
-        if not guard.allowed or not guard.rewritten_sql:
+        if (not guard.allowed or not guard.rewritten_sql
+                or not guard.tables <= set(configurable.get("allowed_tables", TABLE_CATALOG))):
             err = guard.reason or "SQL 未通过 6 关 AST 安全护栏校验"
-            step = emit_step(
-                "guard",
-                "failed",
-                title="6 关 AST 安全护栏",
-                detail=err,
-                task_id=task_id,
-                role="query",
-                tags=["6 关 AST", "已拦截"],
-            )
+
             return {
                 "error": err,
                 "error_code": "AST_REJECTED",
                 "rows": [],
                 "tool_result": {"rows": [], "status": "rejected", "error": err},
-                "steps": upsert_step(steps, step),
             }
         params["sql"] = guard.rewritten_sql
         display_sql = _inline_sql_params(guard.rewritten_sql, params.get("params") or {})
@@ -1671,6 +1382,10 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
     trace_strategy = "template" if (tool_name == "hive_query" and strategy != "fallback") else (
         "fallback" if strategy == "fallback" else "lookup"
     )
+    if res.get("fallback_used") and res.get("sql"):
+        engine, trace_strategy = "mysql", "fallback"
+        display_sql = _inline_sql_params(res["sql"], res["params"])
+        params = {"params": res["params"]}
     trace_item = {
         "step": int(task.get("step") or 1),
         "task_id": task_id,
@@ -1689,17 +1404,6 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
     }
     trace_list.append(trace_item)
 
-    step_query = emit_step(
-        "query",
-        "ok" if res_status in ("ok", "empty") else "failed",
-        elapsed_ms=float(res.get("elapsed_ms") or 0.0),
-        title="只读查询执行",
-        detail=res.get("error") or f"返回 {len(rows)} 行",
-        task_id=task_id,
-        role="query",
-        tags=[tool_name, f"{len(rows)} 行" if res_status in ("ok", "empty") else res_status],
-    )
-    steps = upsert_step(steps, step_query)
 
     err_code = ""
     if res_status == "query_error":
@@ -1715,19 +1419,31 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
         "error_code": err_code,
         "actual_source": str(res.get("source") or tool_name),
         "trace": trace_list,
-        "steps": steps,
     }
 
 
-async def repair_if_needed_node(state: QueryState, config: RunnableConfig) -> dict[str, Any]:
-    """Node 3: Up to 1-shot LLM SQL self-repair when model_sql fails AST/bind/DB execution."""
+async def repair_if_needed_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
+    """Repair only recoverable errors, never permission denials, missing filters or empty data."""
     if state.get("strategy") != "model_sql":
         return {}
     if int(state.get("repair_attempts") or 0) >= 1:
         return {}
-    if state.get("error_code") not in ("AST_REJECTED", "BIND_REJECTED", "SQL_EXECUTION_ERROR", "EMPTY_SQL"):
+    reason = str(state.get("error") or "")
+    recoverable = (
+        state.get("error_code") == "AST_REJECTED" and reason in {"SQL 词法解析失败", "SQL 语法解析失败"}
+        or state.get("error_code") == "BIND_REJECTED" and reason in {
+            "模型查询遗漏或修改了已确认的分组", "总额定功率未按建成年份汇总",
+            "未按总额定功率排序", "总额定功率的排序方向与原问不符",
+            "模型查询遗漏或修改了已确认的排名方向或数量",
+        }
+    )
+    if state.get("error_code") == "SQL_EXECUTION_ERROR":
+        recoverable = bool(re.search(r"错误码 (?:1054|1055|1064|1140)）", reason))
+    if not recoverable:
         return {}
     configurable = (config or {}).get("configurable") or {}
+    if not configurable.get("can_repair", lambda: True)():
+        return {}
     return await _generate_and_execute_model_sql(state, configurable, is_repair=True)
 
 
@@ -1997,7 +1713,7 @@ def _validate_street_curve(
     return filled
 
 
-def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str, Any]:
+def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 4: Unified coverage inspection & standardized EvidenceRecord construction."""
     task = _as_dict(state.get("task"))
     task_id = str(task.get("task_id") or "query")
@@ -2016,15 +1732,14 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
     display_sql = state.get("display_sql") or state.get("sql")
     res = _as_dict(state.get("tool_result"))
     rows = list(state.get("rows") or [])
-    steps = list(state.get("steps") or [])
     trace_list = list(state.get("trace") or [])
     semantic_summary = _as_dict(state.get("semantic_summary"))
     certified = bool(state.get("certified", False))
 
     limitations: list[str] = []
     if strategy == "fallback" and not state.get("error"):
-        limitations.append(f"{FALLBACK_NOTICE}，当前按保守规则降级执行。")
-    if strategy == "model_sql" and int(state.get("repair_attempts") or 0) > 0:
+        limitations.append("当前按本地标准口径降级执行，存在未确认条件。")
+    if strategy == "model_sql" and state.get("repair_attempts") and not state.get("error"):
         limitations.append("模型 SQL 经 1 次自动修复后通过安全护栏与执行校验。")
 
     coverage: dict[str, Any] = {"rows": len(rows)}
@@ -2049,7 +1764,7 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
         else:
             status = "unavailable"
 
-    # Run strict unified coverage checks when rows returned cleanly
+    # Coverage checks apply identically on every retrieval path.
     if status == "ok" and rows:
         try:
             # 1. Truncation check (<= 500 rows)
@@ -2075,7 +1790,38 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
                                     raise ValueError("返回数据的地区或网格与请求范围不一致，已停止展示。")
 
                 # 4. Goal-specific strict inspections
+                if goal in ("fault_actual", "fault_baseline", "fault_slots"):
+                    first, last = window["slot_window"]
+                    if [_safe_int(r.get("slot")) for r in rows] != list(range(first, last + 1)):
+                        raise ValueError("请求时段的数据不完整或重复，无法按相同时间段比较。")
+                    if goal == "fault_baseline" and any(
+                        _safe_int(r.get("baseline_days")) != window["baseline_days"] for r in rows
+                    ):
+                        raise ValueError("部分时段缺少完整的历史基准日，未按较少天数计算同期均值。")
+                    if any(r.get(metric) is None for r in rows):
+                        raise ValueError("部分时段没有有效观测值，未将缺测视作零负荷。")
+                    coverage["slot_window"] = window["slot_window"]
                 confirmed = semantic_summary.get("query_spec") or {}
+                if confirmed.get("intent") == "time" and confirmed.get("group_by") in (["date", "slot"], ["slot"]):
+                    first, last = window.get("slot_window", [1, 96])
+                    start, end = map(date.fromisoformat, window.get("date_range") or [window.get("date")] * 2)
+                    expected = {((start + timedelta(days=i)).isoformat(), n)
+                                for i in range((end - start).days + 1) for n in range(first, last + 1)}
+                    keys = [(str(r.get("date", window.get("date")))[:10], int(r["slot"])) for r in rows]
+                    if set(keys) - expected or keys != sorted(set(keys)):
+                        raise ValueError("返回的时段超出请求范围、重复或未按时间排列。")
+                    observed = {k for k, r in zip(keys, rows) if r.get(metric) is not None}
+                    coverage.update(expected_rows=len(expected), observed_rows=len(observed))
+                    if metric == "charge_load_kw" and any("missing_count" in r for r in rows):
+                        if any(not 0 <= int(r["missing_count"]) <= int(r["grid_count"]) for r in rows):
+                            raise ValueError("网格缺测数量与时段覆盖数不一致。")
+                        coverage["missing_count"] = sum(int(r["missing_count"]) for r in rows)
+                        if coverage["missing_count"]:
+                            limitations.append(f"区间内有 {coverage['missing_count']} 条网格缺测，分时负荷仅汇总有效记录。")
+                    if not observed:
+                        raise ValueError("全部请求时段均缺测，无法核实结果。")
+                    if len(observed) < len(expected):
+                        limitations.append(f"有 {len(expected) - len(observed)} 个时段缺少有效记录，仅能比较已观测时段。")
                 if confirmed.get("group_by") == ["date"] and window.get("date_range"):
                     start, end = map(date.fromisoformat, window["date_range"])
                     expected_days = {(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)}
@@ -2089,11 +1835,11 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
                         limitations.append(f"缺少 {', '.join(missing)} 的有效记录，仅比较已观测日期。")
                     if not rows:
                         status = "empty"
-                    elif confirmed.get("intent") == "ranking" and confirmed.get("top_n") == 1:
+                    elif confirmed.get("intent") == "ranking":
                         # Check the whole interval before selecting a single date,
                         # comparing original values, never their display rounding.
-                        select = min if confirmed["direction"] == "ASC" else max
-                        rows = [select(rows, key=lambda r: float(r[metric]))]
+                        rows = sorted(rows, key=lambda r: float(r[metric]),
+                                      reverse=confirmed["direction"] == "DESC")[:confirmed["top_n"]]
                 if confirmed.get("intent") == "ranking":
                     top_n = confirmed["top_n"]
                     key_fields = confirmed.get("group_by") or []
@@ -2109,6 +1855,8 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
                         limitations.append(f"请求前 {top_n} 名，实际只有 {len(rows)} 个对象有记录。")
                 if is_multi_cmp:
                     districts = slots["compare_districts"]
+                    if len({r.get("district") for r in rows}) != len(rows):
+                        raise ValueError("比较名单出现重复地区。")
                     if any(r.get("district") not in districts for r in rows):
                         raise ValueError("返回了对比名单以外的地区。")
                     if {r["district"] for r in rows} != set(districts):
@@ -2129,6 +1877,8 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
                     rows = _validate_published_forecast(rows, window, res, coverage)
                 elif goal == "curve":
                     rows = _validate_street_curve(rows, window, scope, coverage, limitations)
+                    if res.get("fallback_used"):
+                        limitations.append("HBase 未启用，已回退至 MySQL 读取。")
                 elif goal in ("grid_latest", "street_daily"):
                     target_date = str(window.get("date") or "")[:10]
                     if target_date and any(r.get("date") and str(r["date"])[:10] != target_date for r in rows):
@@ -2142,12 +1892,19 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
                         if isinstance(pair, (list, tuple)) and len(pair) == 2
                     ]
                     if expected_keys:
-                        order_map = {k: idx for idx, k in enumerate(expected_keys)}
-                        rows = [r for r in rows if (str(r.get("district") or ""), str(r.get("street") or "")) in order_map]
-                        rows.sort(key=lambda r: order_map[(str(r.get("district") or ""), str(r.get("street") or ""))])
-                        if len(rows) < len(expected_keys):
+                        actual = [(r.get("district"), r.get("street")) for r in rows]
+                        if len(set(actual)) != len(actual) or set(actual) - set(expected_keys):
+                            raise ValueError("返回名单中有重复或不属于原榜的街道。")
+                        by_key = dict(zip(actual, rows, strict=True))
+                        missing = [index for index, key in enumerate(expected_keys, 1)
+                                   if by_key.get(key, {}).get(metric) is None]
+                        rows = [by_key.get((district, street), {"district": district, "street": street, metric: None})
+                                for district, street in expected_keys]
+                        coverage.update(expected_rows=len(expected_keys), observed_rows=len(rows) - len(missing),
+                                        missing_positions=missing)
+                        if missing:
                             limitations.append(
-                                f"原有 {len(expected_keys)} 个街道中只有 {len(rows)} 个有记录，未用其他街道替换。"
+                                f"原名单第 {', '.join(map(str, missing))} 项缺少有效读数，保留原位，未按零计算。"
                             )
                 elif goal.startswith("forecast_"):
                     if res.get("placeholder") or res.get("baseline_note"):
@@ -2225,6 +1982,7 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
         "task_id": task_id,
         "question": question,
         "expected_source": expected_source,
+        "required_source": required_source(task),
         "actual_source": actual_source,
         "mode": mode,
         "strategy": strategy,
@@ -2243,18 +2001,10 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
         "data_time": str(data_time) if data_time is not None else None,
         "semantic": semantic_summary,
         "trace": final_trace,
+        "traces": trace_list,
+        "method": task.get("action") or tool_name,
     }
 
-    step_inspect = emit_step(
-        "inspect_coverage",
-        "ok" if status in ("ok", "empty") else ("skipped" if status == "out_of_range" else "failed"),
-        title="数据覆盖质检",
-        detail=error or f"质检通过，产出 {len(rows)} 行标准证据",
-        task_id=task_id,
-        role="query",
-        tags=[f"status={status}", "认证口径" if certified else "非认证/降级"],
-    )
-    steps = upsert_step(steps, step_inspect)
 
     return {
         "rows": rows,
@@ -2265,7 +2015,6 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
         "semantic_summary": semantic_summary,
         "evidence": evidence,
         "trace": trace_list,
-        "steps": steps,
     }
 
 
@@ -2281,10 +2030,13 @@ def _build_diagnostic_query(
     """Build certified read-only SQL templates for fault_missing & supply_gap sub-queries."""
     target_date = str(extra.get("date") or slots.data_date or VALID_DATE_MAX)[:10]
     engine, expected_source = _pick_sql_engine(question, source_hint, extra, tools, prefer_hive=False)
-    slot_from = _safe_slot_int(extra.get("fault_slot_from"), 69) or 69
-    slot_to = _safe_slot_int(extra.get("fault_slot_to"), 80) or 80
-    base_start = str(extra.get("baseline_start") or "2026-09-02")
-    base_end = str(extra.get("baseline_end") or "2026-09-06")
+    window = {"date": target_date}
+    if explicit_goal in FAULT_GOALS:
+        slot_from, slot_to = extra["slot_window"]
+        base_start, base_end = extra["baseline_start"], extra["baseline_end"]
+        days = (date.fromisoformat(base_end) - date.fromisoformat(base_start)).days + 1
+        window.update(slot_window=[slot_from, slot_to], baseline_start=base_start,
+                      baseline_end=base_end, baseline_days=days)
 
     sql = ""
     params: dict[str, Any] = {}
@@ -2296,23 +2048,28 @@ def _build_diagnostic_query(
 
     if explicit_goal == "fault_actual":
         sql = (
-            "SELECT slot, SUM(charge_load_kw) AS charge_load_kw "
-            "FROM dws_panel WHERE date = :p1 GROUP BY slot ORDER BY slot ASC LIMIT 100"
+            "SELECT slot, SUM(CASE WHEN missing_power = 0 THEN charge_load_kw END) AS charge_load_kw "
+            "FROM dws_panel WHERE date = :p1 AND slot BETWEEN :p2 AND :p3 "
+            "GROUP BY slot ORDER BY slot ASC LIMIT 100"
         )
-        params = {"p1": target_date}
+        params = {"p1": target_date, "p2": slot_from, "p3": slot_to}
         metric, unit, tables = "charge_load_kw", "kW", ["dws_panel"]
     elif explicit_goal == "fault_baseline":
         sql = (
-            "SELECT sub.slot AS slot, AVG(sub.slot_load_kw) AS baseline_load_kw "
-            "FROM (SELECT p.date AS date, p.slot AS slot, SUM(p.charge_load_kw) AS slot_load_kw "
-            "FROM dws_panel AS p WHERE p.date BETWEEN :p1 AND :p2 GROUP BY p.date, p.slot) AS sub "
+            "SELECT sub.slot AS slot, AVG(sub.slot_load_kw) AS baseline_load_kw, "
+            "COUNT(sub.slot_load_kw) AS baseline_days "
+            "FROM (SELECT p.date AS date, p.slot AS slot, "
+            "SUM(CASE WHEN p.missing_power = 0 THEN p.charge_load_kw END) AS slot_load_kw "
+            "FROM dws_panel AS p WHERE p.date BETWEEN :p1 AND :p2 AND p.slot BETWEEN :p3 AND :p4 "
+            "GROUP BY p.date, p.slot) AS sub "
             "GROUP BY sub.slot ORDER BY sub.slot ASC LIMIT 100"
         )
-        params = {"p1": base_start, "p2": base_end}
+        params = {"p1": base_start, "p2": base_end, "p3": slot_from, "p4": slot_to}
         metric, unit, tables = "baseline_load_kw", "kW", ["dws_panel"]
     elif explicit_goal == "fault_slots":
         sql = (
-            "SELECT slot, SUM(missing_power) AS missing_power_count, COUNT(*) AS total_grid_slots "
+            "SELECT slot, SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN 0 ELSE 1 END) "
+            "AS missing_power_count, COUNT(*) AS total_grid_slots "
             "FROM dws_panel WHERE date = :p1 AND slot BETWEEN :p2 AND :p3 "
             "GROUP BY slot ORDER BY slot ASC LIMIT 100"
         )
@@ -2321,14 +2078,18 @@ def _build_diagnostic_query(
     elif explicit_goal == "fault_districts":
         sql = (
             "SELECT g.district AS district, "
-            "SUM(CASE WHEN p.date = :p1 THEN p.charge_load_kw ELSE 0 END) AS actual_window_load_kw, "
-            "SUM(CASE WHEN p.date BETWEEN :p2 AND :p3 THEN p.charge_load_kw ELSE 0 END) / 5.0 AS baseline_window_load_kw, "
-            "SUM(CASE WHEN p.date = :p1 THEN p.missing_power ELSE 0 END) AS missing_power_count "
+            "SUM(CASE WHEN p.date = :p1 AND p.missing_power = 0 THEN p.charge_load_kw END) / :p6 AS actual_window_load_kw, "
+            "SUM(CASE WHEN p.date BETWEEN :p2 AND :p3 AND p.missing_power = 0 THEN p.charge_load_kw END) "
+            "/ :p7 AS baseline_window_load_kw, "
+            "SUM(CASE WHEN p.date = :p1 AND (p.missing_power = 1 OR p.charge_load_kw IS NULL "
+            "OR p.missing_power IS NULL) THEN 1 ELSE 0 END) AS missing_power_count "
             "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id "
             "WHERE p.date BETWEEN :p2 AND :p1 AND p.slot BETWEEN :p4 AND :p5 "
             "GROUP BY g.district ORDER BY missing_power_count DESC LIMIT 50"
         )
-        params = {"p1": target_date, "p2": base_start, "p3": base_end, "p4": slot_from, "p5": slot_to}
+        count = slot_to - slot_from + 1
+        params = {"p1": target_date, "p2": base_start, "p3": base_end, "p4": slot_from, "p5": slot_to,
+                  "p6": count, "p7": count * days}
         limit, metric, unit, tables, grain = 500, "missing_power_count", "条", ["dws_panel", "dim_grid"], "district"
     elif explicit_goal == "quality_summary":
         sql = (
@@ -2362,31 +2123,40 @@ def _build_diagnostic_query(
         )
         params = {}
         limit, metric, unit, tables, grain = 500, "capacity_kw", "kW", ["dim_pile_info"], "status"
-    elif explicit_goal == "gap_top":
-        top_n = max(1, min(20, _safe_int(extra.get("top_n"), slots.top_n or 10) or 10))
-        if scope.get("district"):
-            sql = (
-                "SELECT gap.grid_id AS grid_id, g.district AS district, g.street AS street, "
-                "gap.gap_score AS gap_score, gap.idle_score AS idle_score, "
-                "gap.demand_score AS demand_score, gap.supply_score AS supply_score, "
-                "gap.pressure_score AS pressure_score "
-                "FROM ads_grid_gap AS gap JOIN dim_grid AS g ON gap.grid_id = g.grid_id "
-                "WHERE gap.date = :p1 AND g.district = :p2 "
-                f"ORDER BY gap.gap_score DESC, gap.grid_id ASC LIMIT {top_n}"
-            )
-            params = {"p1": target_date, "p2": scope["district"]}
-        else:
-            sql = (
-                "SELECT gap.grid_id AS grid_id, g.district AS district, g.street AS street, "
-                "gap.gap_score AS gap_score, gap.idle_score AS idle_score, "
-                "gap.demand_score AS demand_score, gap.supply_score AS supply_score, "
-                "gap.pressure_score AS pressure_score "
-                "FROM ads_grid_gap AS gap JOIN dim_grid AS g ON gap.grid_id = g.grid_id "
-                "WHERE gap.date = :p1 "
-                f"ORDER BY gap.gap_score DESC, gap.grid_id ASC LIMIT {top_n}"
-            )
-            params = {"p1": target_date}
+    elif explicit_goal in ("gap_top", "gap_idle", "gap_energy"):
+        top_n = extra.get("top_n", 10)
+        idle = explicit_goal == "gap_idle"
+        energy = explicit_goal == "gap_energy"
+        params = {"p1": target_date}
+        predicates = ["gap.date = :p1"]
+        for key in ("district", "street"):
+            if scope.get(key):
+                name = f"p{len(params) + 1}"
+                params[name] = scope[key]
+                predicates.append(f"g.{key} = :{name}")
+        fields = "gap.gap_score, gap.idle_score, gap.demand_score, gap.supply_score, gap.pressure_score"
+        join = ""
+        order = "gap.gap_score DESC"
         limit, metric, unit, tables, grain = 500, "gap_score", "score", ["ads_grid_gap", "dim_grid"], "grid"
+        if idle:
+            fields = "gap.idle_score, h.pile_count, h.load_ratio"
+            join = "JOIN ads_grid_heatmap AS h ON gap.grid_id = h.grid_id AND gap.date = h.date "
+            predicates += ["h.pile_count > 0", "h.load_ratio IS NOT NULL"]
+            order = "gap.idle_score DESC, h.pile_count DESC"
+            metric = "idle_score"
+            tables.append("ads_grid_heatmap")
+        grid_table = "ads_grid_gap"
+        if energy:
+            grid_table = "ads_grid_heatmap"
+            fields = "gap.pile_count, gap.energy_kwh"
+            predicates += ["gap.pile_count > 0", "gap.energy_kwh IS NOT NULL"]
+            order = "gap.energy_kwh DESC"
+            metric, unit, tables = "energy_kwh", "kWh", [grid_table, "dim_grid"]
+        sql = (
+            f"SELECT gap.grid_id, g.district, g.street, {fields} "
+            f"FROM {grid_table} AS gap JOIN dim_grid AS g ON gap.grid_id = g.grid_id "
+            f"{join}WHERE {' AND '.join(predicates)} ORDER BY {order}, gap.grid_id ASC LIMIT {top_n}"
+        )
     elif explicit_goal == "gap_districts":
         threshold = _safe_float(extra.get("high_gap_threshold"), 60.0)
         if threshold is None:
@@ -2400,17 +2170,7 @@ def _build_diagnostic_query(
         )
         params = {"p1": target_date, "p2": threshold}
         limit, metric, unit, tables, grain = 500, "high_gap_grid_count", "个", ["ads_grid_gap", "dim_grid"], "district"
-    elif explicit_goal == "gap_idle":
-        sql = (
-            "SELECT gap.grid_id AS grid_id, g.district AS district, g.street AS street, "
-            "gap.idle_score AS idle_score, h.pile_count AS pile_count, h.load_ratio AS load_ratio "
-            "FROM ads_grid_gap AS gap JOIN dim_grid AS g ON gap.grid_id = g.grid_id "
-            "JOIN ads_grid_heatmap AS h ON gap.grid_id = h.grid_id AND gap.date = h.date "
-            "WHERE gap.date = :p1 AND h.pile_count > :p2 AND h.load_ratio IS NOT NULL "
-            "ORDER BY gap.idle_score DESC, h.pile_count DESC, gap.grid_id ASC LIMIT 10"
-        )
-        params = {"p1": target_date, "p2": 0}
-        limit, metric, unit, tables, grain = 500, "idle_score", "score", ["ads_grid_gap", "dim_grid", "ads_grid_heatmap"], "grid"
+
     else:
         return None
 
@@ -2426,17 +2186,16 @@ def _build_diagnostic_query(
         "error_code": "",
         "out_of_range": False,
         "goal": explicit_goal,
-        "window": {"date": target_date},
+        "window": window,
         "metric": metric,
         "unit": unit,
         "expected_source": expected_source,
         "certified": True,
         "semantic_summary": {
             "metrics": [{"key": metric, "label": metric, "formula": explicit_goal, "unit": unit}],
-            "filters": {**scope, "date": target_date},
+            "filters": {**scope, **window},
             "grain": grain,
             "tables": tables,
-            "playbook": None,
             "certified": True,
         },
     }

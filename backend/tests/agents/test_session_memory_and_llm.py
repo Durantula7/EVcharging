@@ -22,7 +22,6 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.agents import llm  # noqa: E402
-from app.agents.graph.memory import SessionMemoryManager  # noqa: E402
 from app.agents.llm import (  # noqa: E402
     LLMClient,
     cached_json_mode_capability,
@@ -35,9 +34,7 @@ from app.agents.llm import (  # noqa: E402
     stream_text,
     turn_usage,
 )
-from app.agents.settings import AgentSettings  # noqa: E402
 from app.agents.storage import ChatHistoryStore, reset_chat_history_store  # noqa: E402
-from app.schemas.chat import ChatOutput, ChatTurnData, ChatTurnRequest, Evidence  # noqa: E402
 
 
 class LLMPoolStreamingAndProbeTests(unittest.TestCase):
@@ -434,10 +431,14 @@ class SQLiteSessionMemoryAndEvidenceTests(unittest.TestCase):
         self.assertEqual(len(ev_index), 1)
         item = ev_index[0]
         self.assertNotIn("rows", item)
+        self.assertEqual(item["kind"], "")  # Older records can lack the evidence kind.
+        self.assertEqual(item["version"], "")
         self.assertEqual(
             set(item.keys()),
             {
                 "evidence_id",
+                "kind",
+                "version",
                 "turn_id",
                 "task_id",
                 "question",
@@ -502,220 +503,3 @@ class SQLiteSessionMemoryAndEvidenceTests(unittest.TestCase):
             ids = list(pool.map(_write, range(12)))
         self.assertEqual(len(ids), 12)
         self.assertEqual(len(store.list_session_evidence_index("sess-conc", limit=20)), 12)
-
-
-class SessionMemoryManagerTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = Path(self._tmpdir.name) / "manager.db"
-        self.store = ChatHistoryStore(db_path=self.db_path)
-        self.mgr = SessionMemoryManager(store=self.store)
-
-    def tearDown(self) -> None:
-        self.store.close()
-        self._tmpdir.cleanup()
-
-    def test_ten_turn_rolling_compression_and_evidence_retrieval(self) -> None:
-        async def run() -> None:
-            empty = self.mgr.load("sess-roll")
-            self.assertEqual(
-                empty,
-                {"messages": [], "summary": "", "active_state": {}, "evidence_index": [], "pause": {}},
-            )
-
-            districts = [
-                "浦东新区",
-                "杨浦区",
-                "闵行区",
-                "嘉定区",
-                "徐汇区",
-                "静安区",
-                "松江区",
-                "宝山区",
-                "青浦区",
-                "奉贤区",
-            ]
-            for idx, dist in enumerate(districts, start=1):
-                ev_records = [
-                    {
-                        "evidence_id": f"ev-roll-{idx}",
-                        "task_id": "q1",
-                        "question": f"{dist}充电量前五街道",
-                        "actual_source": "cpw_app.ads_street_daily",
-                        "expected_source": "mysql",
-                        "mode": "real",
-                        "strategy": "semantic",
-                        "scope": {"district": dist},
-                        "window": {"date": "2026-09-07"},
-                        "coverage": {"truncated": False},
-                        "unit": "kWh",
-                        "metric": "energy_kwh",
-                        "status": "ok",
-                        "rows": [{"street": f"{dist}街道{r}", "energy_kwh": 1000.0 + r} for r in range(5)],
-                    }
-                ]
-                await self.mgr.append_turn(
-                    "sess-roll",
-                    f"turn-{idx}",
-                    user_message=f"{dist}充电量前五街道",
-                    assistant_answer=f"{dist}最高街道为{dist}街道4，日充电量 1004 kWh。",
-                    memo=f"{dist} Top5 街道日充电量",
-                    active_state={"district": dist, "metric": "energy_kwh"},
-                    evidence_records=ev_records,
-                )
-
-            # Reload via a brand new SessionMemoryManager to verify SQLite durability
-            reloaded_mgr = SessionMemoryManager(store=ChatHistoryStore(db_path=self.db_path))
-            mem = reloaded_mgr.load("sess-roll")
-
-            # Last 8 turns kept verbatim (turn-3..turn-10)
-            self.assertEqual(len(mem["messages"]), 8)
-            self.assertEqual([m["turn_id"] for m in mem["messages"]], [f"turn-{i}" for i in range(3, 11)])
-            self.assertEqual(set(mem["messages"][0].keys()), {"turn_id", "user", "assistant", "memo"})
-
-            # Older turns (turn-1: 浦东新区, turn-2: 杨浦区) rolled into summary
-            self.assertTrue(mem["summary"])
-            self.assertIn("浦东新区", mem["summary"])
-            self.assertIn("杨浦区", mem["summary"])
-            self.assertEqual(mem["active_state"], {"district": "奉贤区", "metric": "energy_kwh"})
-
-            # Evidence index omits raw rows, while get_evidence returns full rows
-            self.assertEqual(len(mem["evidence_index"]), 10)
-            for idx_item in mem["evidence_index"]:
-                self.assertNotIn("rows", idx_item)
-                self.assertEqual(idx_item["row_count"], 5)
-
-            full_ev_1 = reloaded_mgr.get_evidence("sess-roll", "ev-roll-1")
-            self.assertIsNotNone(full_ev_1)
-            assert full_ev_1 is not None
-            self.assertEqual(len(full_ev_1["rows"]), 5)
-            self.assertEqual(full_ev_1["rows"][0]["street"], "浦东新区街道0")
-
-            # Pause save & clear do not clobber messages or summary
-            reloaded_mgr.save_pause("sess-roll", {"turn_id": "turn-11", "slot": "street", "options": ["长海路街道"]})
-            self.assertEqual(reloaded_mgr.load("sess-roll")["pause"]["slot"], "street")
-            reloaded_mgr.clear_pause("sess-roll")
-            after_clear = reloaded_mgr.load("sess-roll")
-            self.assertEqual(after_clear["pause"], {})
-            self.assertEqual(len(after_clear["messages"]), 8)
-            self.assertIn("浦东新区", after_clear["summary"])
-
-            # clear_pause on unknown session does not create phantom session
-            reloaded_mgr.clear_pause("sess-never-created")
-            self.assertIsNone(reloaded_mgr.store.get_session("sess-never-created"))
-
-        asyncio.run(run())
-
-    def test_rolling_summary_is_local_even_with_model_client(self) -> None:
-        async def run() -> None:
-            mgr = SessionMemoryManager(store=self.store, window_size=2)
-            client = LLMClient(enabled=True, api_key="sk-summary-test", model="deepseek-chat")
-
-            with patch(
-                "app.agents.llm.generate_json",
-                new=AsyncMock(side_effect=AssertionError("memory must not invoke a model")),
-            ) as mock_gen:
-                for i in range(1, 4):
-                    await mgr.append_turn(
-                        "sess-llm-sum",
-                        f"t-{i}",
-                        user_message=f"问题 {i}",
-                        assistant_answer=f"回答 {i}",
-                        memo=f"备忘 {i}",
-                        llm_client=client,
-                    )
-
-            mock_gen.assert_not_awaited()
-            loaded = mgr.load("sess-llm-sum")
-            self.assertEqual([m["turn_id"] for m in loaded["messages"]], ["t-2", "t-3"])
-            self.assertIn("问题 1", loaded["summary"])
-            self.assertIn("回答 1", loaded["summary"])
-            self.assertNotIn("问题 2", loaded["summary"])
-
-        asyncio.run(run())
-
-
-class SchemaAndSettingsCompatibilityTests(unittest.TestCase):
-    def test_chat_schemas_and_settings_unified_compatibility(self) -> None:
-        # ChatTurnRequest accepts omitted/null/legacy mode & optional parent fields
-        req_minimal = ChatTurnRequest(session_id="s1", message="浦东新区充电量前五")
-        self.assertEqual(req_minimal.mode, "auto")
-        self.assertIsNone(req_minimal.parent_turn_id)
-        self.assertIsNone(req_minimal.parent_output_id)
-
-        req_null_mode = ChatTurnRequest(session_id="s1", message="hi", mode=None)
-        self.assertEqual(req_null_mode.mode, "auto")
-
-        req_legacy = ChatTurnRequest(
-            session_id="s1",
-            message="杨浦区呢",
-            mode="strict",
-            parent_turn_id="t1",
-            parent_output_id="main",
-        )
-        self.assertEqual(req_legacy.mode, "strict")
-        self.assertEqual(req_legacy.parent_turn_id, "t1")
-
-        # Evidence includes optional metric, strategy, certified, question
-        ev = Evidence(
-            evidence_id="ev-1",
-            task_id="q1",
-            expected_source="mysql",
-            actual_source="cpw_app.ads_street_daily",
-            mode="real",
-            metric="energy_kwh",
-            strategy="semantic",
-            certified=True,
-            question="浦东新区充电量前五街道",
-        )
-        self.assertEqual(ev.metric, "energy_kwh")
-        self.assertEqual(ev.strategy, "semantic")
-        self.assertTrue(ev.certified)
-        self.assertEqual(ev.question, "浦东新区充电量前五街道")
-
-        # Defaults work when omitted
-        ev_min = Evidence(
-            evidence_id="ev-2",
-            task_id="q2",
-            expected_source="mysql",
-            actual_source="cpw_app.dws_panel",
-            mode="mock",
-        )
-        self.assertEqual(ev_min.metric, "")
-        self.assertEqual(ev_min.strategy, "")
-        self.assertTrue(ev_min.certified)
-        self.assertEqual(ev_min.question, "")
-
-        # ChatTurnData supports unified outputs without requiring mode or graph_version="v1"
-        out = ChatOutput(
-            output_id="o1",
-            title="浦东新区街道排行",
-            status="ok",
-            query_method="semantic",
-            answer="前五街道如表所示。",
-            evidence=[ev],
-        )
-        data = ChatTurnData(
-            session_id="s1",
-            turn_id="t1",
-            answer="前五街道如表所示。",
-            status="partial",
-            mode=None,
-            graph_version="unified",
-            outputs=[out],
-        )
-        self.assertEqual(data.status, "partial")
-        self.assertIsNone(data.mode)
-        self.assertEqual(data.graph_version, "unified")
-        self.assertEqual(len(data.outputs), 1)
-
-        # AgentSettings safely ignores extra env keys and exposes unified defaults
-        cfg = AgentSettings(llm_enabled=False, unknown_legacy_env_key="ignored")  # type: ignore[call-arg]
-        self.assertEqual(cfg.chat_memory_window, 8)
-        self.assertEqual(cfg.chat_evidence_index_limit, 20)
-        self.assertEqual(cfg.chat_max_tasks, 6)
-        self.assertEqual(cfg.llm_probe_failure_ttl_sec, 30.0)
-
-
-if __name__ == "__main__":
-    unittest.main()

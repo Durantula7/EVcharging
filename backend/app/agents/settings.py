@@ -29,7 +29,7 @@ def _clean_secret_or_value(value: str | None) -> str | None:
 
 
 class AgentSettings(BaseSettings):
-    """P2 Agent, LLM JSON-mode, read-only MySQL, and LangGraph execution settings."""
+    """P2 Agent, LLM JSON-mode, read-only MySQL, and turn execution settings."""
 
     model_config = SettingsConfigDict(
         env_file=str(REPO_ROOT / ".env"),
@@ -73,7 +73,7 @@ class AgentSettings(BaseSettings):
     hive_auth: Literal["NOSASL", "NONE", "LDAP", "CUSTOM"] = "NOSASL"
     hive_ro_password: str = ""
 
-    # LangGraph & Agent execution limits
+    # Agent execution limits
     app_env: str = "development"
     chat_sample_ports: str = ""
     chat_sample_scenario: Literal[
@@ -81,18 +81,17 @@ class AgentSettings(BaseSettings):
         "truncated", "no_forecast", "overload", "forecast_timeout", "hbase_timeout",
         "hive_timeout", "mysql_timeout", "realtime_timeout",
     ] = "normal"
-    chat_graph_version: Literal["v1", "v2", "unified"] = "v2"
-    chat_rollout: Literal["single", "multi", "full"] = "full"
     chat_history_db_path: str = ""
-    chat_turn_timeout_sec: int = 60
-    chat_max_concurrency: int = 4
-    chat_max_tasks: int = Field(6, ge=0, le=6)
-    chat_max_batches: int = Field(2, ge=0, le=2)
-    chat_max_decisions: int = Field(3, ge=1, le=3)
-    chat_sql_budget: int = Field(1, ge=0, le=1)
-    chat_memory_window: int = 8
-    chat_evidence_index_limit: int = 20
-    chat_default_mode: Literal["auto", "strict", "explore"] = "auto"
+    chat_turn_timeout_sec: int = Field(60, ge=1, le=60)
+    chat_max_concurrency: int = Field(4, ge=1, le=4)
+    chat_max_decisions: int = Field(5, ge=1, le=5)
+    chat_max_model_calls: int = Field(8, ge=1, le=8)
+    chat_max_tool_calls: int = Field(10, ge=1, le=10)
+    chat_max_reads: int = Field(10, ge=1, le=10)
+    chat_sql_budget: int = Field(2, ge=0, le=2)
+    chat_memory_window: int = Field(8, ge=1, le=20)
+    chat_evidence_index_limit: int = Field(20, ge=1, le=100)
+    chat_evidence_ttl_sec: int = Field(86400, ge=1)
     nl2sql_max_rows: int = 500
     forecast_overload_ratio: float = 0.9
     forecast_queue_ratio: float = 0.8

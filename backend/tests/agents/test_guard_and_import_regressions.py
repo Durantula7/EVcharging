@@ -46,9 +46,9 @@ class GuardAdversarialRegressionTests(unittest.TestCase):
 
 
 class DirectModuleImportRegressionTests(unittest.TestCase):
-    def test_direct_import_of_tools_and_playbooks_in_fresh_process(self) -> None:
-        """Importing app.agents.tools or app.agents.playbooks before mysql_ro must not fail with circular ImportError."""
-        for module_name in ("app.agents.tools", "app.agents.playbooks"):
+    def test_direct_import_of_tools_and_business_in_fresh_process(self) -> None:
+        """Importing app.agents.tools or app.agents.business before mysql_ro must not fail with circular ImportError."""
+        for module_name in ("app.agents.tools", "app.agents.business"):
             proc = subprocess.run(
                 [sys.executable, "-c", f"import {module_name}"],
                 cwd=str(BACKEND_DIR),

@@ -8,14 +8,23 @@ from datetime import date, timedelta
 from typing import Any, Callable
 
 from app.agents.lexicon import MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, extract_slots
+from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
-from app.agents.semantic.dsl import ALLOWED_GROUP_BY_FIELDS, FilterSpec, OrderSpec, QuerySpec
+from app.agents.semantic.dsl import ALLOWED_GROUP_BY_FIELDS, FilterSpec, MeasureFilterSpec, OrderSpec, QuerySpec
 from app.agents.semantic.synonyms import parse_chinese_or_arabic_int
 
 _CITY = {"上海市", "全市", "上海", "city", "all", "shanghai"}
 _SOURCES = {"auto", "mysql", "hive", "hbase", "realtime", "forecast"}
+FAULT_GOALS = {"fault_actual", "fault_baseline", "fault_slots", "fault_districts"}
+_RANGE_SEPARATOR = r"\s*[-~～–—至到]\s*"
+_CLOCK = r"\d{1,2}[:：]\d{2}"
+_PRIOR_DAYS = re.compile(r"(?:前|往常|过去)\s*([0-9一二两三四五六七八九十]+|几)\s*[天日]")
+_PERIOD = re.compile(
+    r"期间|区间|整周|全周|这周|本周|上周|一周|星期|多日|跨日|这几天|这些天|所有日期|全部日期|"
+    r"哪天|哪一天|哪日|每天|每日|逐日|各天|按天|按日|[0-9一二两三四五六七八九十]+\s*[天日]"
+)
 _SPEC_FIELDS = {
-    "intent", "metric", "date", "date_range", "slot", "scope", "district", "street", "grid_id",
+    "intent", "metric", "date", "date_range", "slot", "slot_window", "scope", "district", "street", "grid_id",
     "group_by", "compare_districts", "street_keys", "count_of", "threshold", "op", "direction",
     "top_n", "source", "days", "horizon",
 }
@@ -53,11 +62,9 @@ def _street_key(district: Any, street: Any) -> tuple[str, str]:
     return _district(district), street
 
 
-def _groups(value: Any) -> list[str]:
+def _groups(value: Any, *, custom: bool = False) -> list[str]:
     groups = [value] if isinstance(value, str) else value
-    # build_year belongs to dim_pile_info. It is available to guarded SQL only,
-    # and must never be injected into the certified template DSL.
-    allowed = ALLOWED_GROUP_BY_FIELDS | {"build_year"}
+    allowed = frozenset().union(*TABLE_COLUMNS.values()) if custom else ALLOWED_GROUP_BY_FIELDS
     if not isinstance(groups, list) or not all(isinstance(x, str) and x in allowed for x in groups):
         raise ValueError("分组维度不在业务目录中。")
     if groups == ["street"]:
@@ -73,13 +80,139 @@ def _bounded(value: Any, maximum: int, key: str) -> int:
     return int(value)
 
 
+def _slot_window(value: Any) -> tuple[int, int]:
+    endpoints = re.split(_RANGE_SEPARATOR, value.strip()) if isinstance(value, str) else value
+    if not isinstance(endpoints, (list, tuple)) or len(endpoints) != 2:
+        raise ValueError("时间区间必须包含起止时段。")
+    if all(isinstance(v, str) and re.fullmatch(_CLOCK, v) for v in endpoints):
+        start, end = (tuple(map(int, re.split("[:：]", v))) for v in endpoints)
+        if start > end:
+            raise ValueError("同日开始时间不能晚于结束时间。")
+        # Reuse the lexicon's end-of-hour convention (17:00–20:00 covers slots 69..80).
+        parsed = extract_slots("-".join(endpoints)).slot_window
+        if not parsed:
+            raise ValueError("时间区间超出全天 96 个时段。")
+        return parsed
+    first, last = (_bounded(v, 96, "时段") for v in endpoints)
+    if first > last:
+        raise ValueError("起始时段不能晚于结束时段。")
+    return first, last
+
+
+def _fault_conditions(c: dict[str, Any]) -> None:
+    allowed = {"date", "days", "slot_window", "fault_slot_from", "fault_slot_to", "metric",
+               "baseline_start", "baseline_end", "source", "require_hive", "city"}
+    if c.keys() - allowed or c.get("metric", "charge_load_kw") != "charge_load_kw":
+        raise ValueError("该诊断仅支持全市指定日期和时段的充电负荷与网侧缺测，未扩大范围查询。")
+    first, last = _slot_window(c.get("slot_window", [c.get("fault_slot_from", 69), c.get("fault_slot_to", 80)]))
+    if (first, last) != (c.get("fault_slot_from", first), c.get("fault_slot_to", last)):
+        raise ValueError("诊断时段与原问不一致。")
+    target = date.fromisoformat(c.setdefault("date", VALID_DATE_MAX))
+    if "baseline_start" in c or "baseline_end" in c:
+        if not ("baseline_start" in c and "baseline_end" in c):
+            raise ValueError("历史基准需要完整的起止日期。")
+        start, end = (date.fromisoformat(c[k]) for k in ("baseline_start", "baseline_end"))
+        if not start <= end < target:
+            raise ValueError("历史基准必须早于目标日，且起止日期有序。")
+        if "days" in c and (end != target - timedelta(days=1) or (target - start).days != c["days"]):
+            raise ValueError("基准日期与用户要求的比较天数不一致。")
+    else:
+        available = (target - date.fromisoformat(VALID_DATE_MIN)).days
+        days = c.get("days", min(5, available))
+        if not 1 <= days <= available:
+            raise OutsideCoverage("目标日前的同期数据不足，无法覆盖要求的比较天数。")
+        start, end = target - timedelta(days=days), target - timedelta(days=1)
+    c.update(slot_window=(first, last), baseline_start=start.isoformat(), baseline_end=end.isoformat())
+
+
+_SOURCE_NAME = re.compile("mysql|hive|hbase", re.I)
+_NEGATIVE_SOURCE = re.compile(
+    r"(?:不要|别|不|禁止|禁用|拒绝|避免|排除|跳过|无需|不用|不得|不许|不必|不能|除)"
+    r"(?:再|走|选|使用|用|通过|从|查|访问|依赖|读|取|采用|调用|选择|接入|使用的|\s)*$"
+)
+_NEGATIVE_SUFFIX = re.compile(r"^\s*(?:不要用|不用|禁用|除外|不允许|禁止|不可用|不能用)")
+
+
+def parse_source_policy(text: str) -> dict[str, Any]:
+    """Read only explicit source constraints. A negation must never force a connection."""
+    required, excluded = set(), set()
+    end, negative = 0, False
+    for match in _SOURCE_NAME.finditer(text):
+        prefix = text[end:match.start()].strip()
+        negative = bool(_NEGATIVE_SOURCE.search(prefix) or _NEGATIVE_SUFFIX.search(text[match.end():])
+                        or (negative and prefix in {"、", "和", "或", "以及", "/", "及"}))
+        (excluded if negative else required).add(match.group().lower())
+        end = match.end()
+    if len(required) > 1 or required & excluded:
+        raise ValueError("指定的数据源相互冲突，请明确本次查询使用哪个数据源。")
+    return {"required": next(iter(required), None), "exclude": sorted(excluded)}
+
+
+def required_source(task: dict[str, Any]) -> str | None:
+    """A recommendation, such as a lookup tool, does not pin future turns to its source."""
+    if task.get("business") or task.get("action"):
+        return task.get("required_source")
+    try:
+        policy = parse_source_policy(str(task.get("original_question") or task.get("question") or ""))
+    except ValueError:
+        return None
+    if policy["required"]:
+        return policy["required"]
+    hint = task.get("source_hint")
+    if hint in ("hive", "hbase", "mysql") and hint == task.get("inherited_source"):
+        return hint
+    if not task.get("original_question"):
+        extra = task.get("extra_params") or {}
+        for source in ("hive", "hbase"):
+            if isinstance(extra, dict) and extra.get("require_" + source):
+                return source
+    return None
+
+
+def _check_direction(direction: str | None, *texts: str) -> None:
+    for text in texts:
+        high = re.search("最高|最多|最大", text)
+        low = re.search("最低|最少|最小", text)
+        # A compound question can ask for both. The individual task must still
+        # agree with any unambiguous direction in either the user or task text.
+        if (direction == "ASC" and high and not low) or (direction == "DESC" and low and not high):
+            raise ValueError("排名方向与查询要求不一致。")
+
+
+def _series_interval(c: dict[str, Any], original: str, explicit_range: bool) -> None:
+    """Resolve a dated comparison into one inclusive, bounded date/slot series."""
+    if c.get("slot") is not None or c.get("top_n") or c.get("threshold") is not None:
+        raise ValueError("多日分时曲线不支持单点、排名或阈值筛选。")
+    anchor = c.get("date")
+    days = c.pop("days", None)
+    interval = c.get("date_range")
+    if anchor and not explicit_range and _PRIOR_DAYS.search(original):
+        if days:
+            start = (date.fromisoformat(anchor) - timedelta(days=days)).isoformat()
+            if interval and interval != [start, anchor]:
+                raise ValueError("分时曲线的日期与比较天数不一致。")
+            interval = c["date_range"] = [_date(start), anchor]
+        if not interval or interval[-1] != anchor or interval[0] >= anchor:
+            raise ValueError("同期比较区间必须包含目标日和此前的日期。")
+        del c["date"]
+    if not interval or c.get("date"):
+        raise ValueError("多日分时曲线需要明确且一致的日期区间。")
+    span = (date.fromisoformat(interval[1]) - date.fromisoformat(interval[0])).days
+    if days and span != days:
+        raise ValueError("分时曲线的日期与比较天数不一致。")
+    first, last = c.get("slot_window", (1, 96))
+    if (span + 1) * (last - first + 1) > 500:
+        raise ValueError("分时曲线超过 500 行，请缩小日期或时段范围。")
+
+
 def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Callable) -> dict[str, Any]:
     """One validated set of business conditions, shared by all four tool strategies."""
-    question = str(task.get("question") or "")
-    original = str(task.get("original_question") or question)
+    structured = task.get("business") or task.get("action")
+    question = "" if structured else str(task.get("question") or "")
+    original = "" if structured else str(task.get("original_question") or question)
     raw = extract_slots(original) if original != question else slots
-    goal = task.get("goal") or ""
     extra = task.get("extra_params")
+    goal = task.get("goal") or (extra.get("goal") if isinstance(extra, dict) else "") or ""
     spec = task.get("query_spec")
     conditions: dict[str, Any] = {}
 
@@ -132,9 +265,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 if value[1] < value[0]:
                     raise ValueError("起始日期不能晚于结束日期。")
             elif key == "group_by":
-                value = _groups(value)
-                if "build_year" in value and not re.search(r"建成年份|建设年份|build_year", original + question, re.I):
-                    raise ValueError("建成年份分组没有对应的查询要求。")
+                value = _groups(value, custom=task.get("action") == "submit_read_query")
             elif key == "compare_districts":
                 if not isinstance(value, list) or not 2 <= len(value) <= 16:
                     raise ValueError("对比需要至少两个有效行政区。")
@@ -149,6 +280,10 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 value = [list(_street_key(*pair)) for pair in value]
                 if len(set(map(tuple, value))) < len(value):
                     raise ValueError("街镇名单包含重复对象。")
+            elif key == "slot_window" or (key == "slot" and (
+                isinstance(value, (list, tuple)) or (isinstance(value, str) and re.search(_RANGE_SEPARATOR, value))
+            )):
+                key, value = "slot_window", _slot_window(value)
             elif key in {"slot", "from_slot", "fault_slot_from", "fault_slot_to"}:
                 if isinstance(value, str) and re.fullmatch(r"\d{1,2}[:：]\d{2}", value):
                     value = extract_slots(value).slot
@@ -180,23 +315,39 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 raise ValueError("查询开关必须为布尔值。")
             put(key, value)
 
-    for text in {original, question}:
-        if goal in ("history", "details"):
-            for n in re.findall(r"(?:前|往常|过去)\s*([0-9一二两三四五六七八九十]+)\s*[天日]", text):
-                put("days", _bounded(parse_chinese_or_arabic_int(n), 6, "days"))
+    if goal == "curve" and (conditions.get("date_range") or raw.date_range or slots.date_range):
+        put("group_by", ["date", "slot"])
+    series = conditions.get("group_by") == ["date", "slot"]
+    required = required_source(task)
+    excluded = set(task.get("exclude_sources") or []) if structured else set(parse_source_policy(original)["exclude"])
+    for text in (() if structured else {original, question}):
+        if series or goal in FAULT_GOALS or goal in ("history", "details"):
+            for n in _PRIOR_DAYS.findall(text):
+                if n != "几":
+                    put("days", _bounded(parse_chinese_or_arabic_int(n), 6, "days"))
         for n in re.findall(r"(?:slot\s*|第\s*(?=\d+\s*(?:个?时段|段)))(\d+)", text, re.I):
             _bounded(n, 96, "slot")
+        for interval in re.findall(_CLOCK + _RANGE_SEPARATOR + _CLOCK, text):
+            _slot_window(interval)
+        for interval in re.findall(r"slot\s*(\d+" + _RANGE_SEPARATOR + r"\d+)", text, re.I):
+            _slot_window(interval)
         for hour, minute in re.findall(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)", text):
             if int(hour) > 23 or int(minute) > 59:
                 raise ValueError("时间超出全天 96 个时段。")
-        for source in re.findall(r"hbase|hive|mysql", text.lower()):
-            put("source", source)
-    if task.get("source_hint") not in (None, "", "auto"):
-        put("source", task["source_hint"])
-    for required in ("hive", "hbase"):
-        if conditions.get("require_" + required):
-            put("source", required)
-    source = conditions.get("source") or task.get("source_hint") or "auto"
+    hint = task.get("source_hint")
+    if hint not in (None, "", "auto") and (structured or hint != "hbase" or required or not task.get("original_question")):
+        put("source", hint)
+    if conditions.get("require_hive"):
+        put("source", "hive")
+    if required:
+        put("source", required)
+    elif not structured and task.get("original_question"):
+        conditions.pop("require_hbase", None)
+        if goal not in FAULT_GOALS and conditions.get("source") == "hbase":
+            conditions.pop("source")
+    source = conditions.get("source") or "auto"
+    if source in excluded:
+        raise ValueError("指定的数据源已被排除，未执行查询。")
     if source not in _SOURCES:
         raise ValueError("请求的数据源不在授权范围内。")
     if source == "hbase" and (
@@ -212,8 +363,18 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         raise ValueError("实时窗口与预测不能互相替代。")
     if conditions.get("source") == "hive":
         conditions["require_hive"] = True
-    if conditions.get("source") == "hbase":
+    if required == "hbase" or (source == "hbase" and "mysql" in excluded):
         conditions["require_hbase"] = True
+    if source == "auto" and "mysql" in excluded and goal not in ("forecast", "latest", "curve", "street_daily", "grid_latest"):
+        if "hive" in excluded:
+            raise ValueError("没有符合限制的离线数据源。")
+        conditions["source"] = "hive"
+        conditions["require_hive"] = True
+    if goal in ("curve", "grid_latest", "street_daily") and source == "auto":
+        if "hbase" in excluded:
+            raise ValueError("HBase 已被排除，不能执行点查。")
+        if "mysql" in excluded:
+            conditions["require_hbase"] = True
 
     window = task.get("window_ref") or {}
     if not isinstance(window, dict):
@@ -228,7 +389,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
     if goal in ("history", "details", "forecast") and window.get("completed") is False:
         raise ValueError("不能引用尚未完成的实时窗口。")
 
-    for parsed in (raw, slots):
+    for parsed, text in (() if structured else ((raw, original), (slots, question))):
         if parsed.date_out_of_range:
             raise OutsideCoverage(f"请求日期 {parsed.date_out_of_range} 超出数据覆盖范围（{VALID_DATE_MIN} 至 {VALID_DATE_MAX}）。")
         if parsed.date_range:
@@ -236,20 +397,39 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         else:
             put("date", parsed.data_date)
         put("slot", parsed.slot)
+        put("slot_window", parsed.slot_window)
         if parsed.compare_districts:
             put("compare_districts", parsed.compare_districts)
         else:
             put("district", parsed.district)
         put("street", parsed.street)
         put("grid_id", parsed.grid_id)
-        if not goal or goal in ("single", "ranking", "aggregate", "filter", "compare", "time", "query"):
-            put("metric", parsed.metric)
-            put("top_n", parsed.top_n)
-            put("slot_window", parsed.slot_window)
+        if not goal or goal in ("single", "ranking", "aggregate", "filter", "compare", "time", "query", "curve"):
+            # A task may query one of several explicitly requested metrics.
+            # Check complete phrases so 日均车流量 cannot become 车流量.
+            split_metric = parsed is raw and slots.metric and raw.metric != slots.metric and any(
+                extract_slots(part).metric == slots.metric for part in re.split(r"[、，,；;和与及]", original)
+            )
+            if not split_metric:
+                put("metric", parsed.metric)
+            # A comparison period such as 前三日 is not a ranking limit.
+            if series and parsed.top_n and _PRIOR_DAYS.search(text):
+                put("top_n", extract_slots(_PRIOR_DAYS.sub("", text)).top_n)
+            else:
+                put("top_n", parsed.top_n)
             if parsed.threshold is not None:
                 put("threshold", parsed.threshold)
                 put("op", parsed.op)
 
+    if "slot_window" in conditions:
+        if "slot" in conditions:
+            raise ValueError("查询不能同时指定单个时段和时间区间。")
+        if goal and goal not in FAULT_GOALS and goal not in ("single", "ranking", "aggregate", "filter", "compare", "time", "query", "curve"):
+            raise ValueError("该查询不支持指定时间区间，请按历史分时数据查询，不能用最新单点代替。")
+    if goal in FAULT_GOALS:
+        _fault_conditions(conditions)
+    if series:
+        _series_interval(conditions, original, bool(raw.date_range))
     if goal in ("history", "details") and not (conditions.get("date") and conditions.get("slot")):
         raise ValueError("历史同期缺少可核验的基准日或时段。")
     if goal in ("history", "details") and "date_range" in conditions:
@@ -261,10 +441,14 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
             raise ValueError("历史同期区间与基准日及比较天数不一致。")
     if conditions.get("date_range") and conditions.get("date"):
         raise ValueError("不能将日期区间改写为单日查询。")
-    if "baseline_start" in conditions and conditions["baseline_start"] > conditions.get("baseline_end", "2026-09-06"):
-        raise ValueError("历史基准的起始日期晚于结束日期。")
-    if conditions.get("fault_slot_from", 69) > conditions.get("fault_slot_to", 80):
-        raise ValueError("故障窗口起始时段晚于结束时段。")
+    interval = conditions.get("date_range")
+    if (not structured and interval and interval[0] != interval[1] and not raw.date_range and not raw.data_date
+            and (conditions.get("intent") == "ranking" or conditions.get("top_n")
+                 or re.search("排名|排行|最高|最低|最多|最少|最大|最小", original))
+            and not _PERIOD.search(original) and task.get("inherited_date_range") != interval):
+        raise ValueError("原问未指定多日排名，也没有可继承的对应日期区间。请按 context_date 查询单日榜单。")
+    if goal not in FAULT_GOALS and conditions.keys() & {"fault_slot_from", "fault_slot_to", "baseline_start", "baseline_end"}:
+        raise ValueError("当前查询类型不支持负荷诊断窗口或历史基准条件。")
     if "street" in conditions:
         conditions["district"], _ = _street_key(conditions.get("district"), conditions["street"])
     if "grid_id" in conditions and not re.fullmatch(r"\d+_\d+", str(conditions["grid_id"])):
@@ -296,32 +480,85 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
     return conditions
 
 
-def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: ExtractedSlots, question: str) -> QuerySpec:
+def standard_spec(c: dict[str, Any], default_date: str) -> QuerySpec:
+    """Compile a typed action. Never infer filters or intent from rewritten user text."""
+    metric = c["metric"]
+    groups = c.get("group_by", [])
+    filters = [FilterSpec(field=key, value=c[key]) for key in ("district", "street", "grid_id") if key in c]
+    compare = c.get("compare_districts", [])
+    count = c.get("count_of")
+    if count and (count != "grid_id" or "threshold" not in c):
+        raise ValueError("计数口径不完整")
+    if compare:
+        if filters or "threshold" in c:
+            raise ValueError("不能混用范围与比较条件")
+        groups = groups or ["district"]
+    if "threshold" in c:
+        if not count or groups not in ([], ["grid_id"]):
+            raise ValueError("当前阈值仅支持统计满足条件的网格数")
+        groups = []
+    if c.get("intent") == "time" and not groups and c.get("slot") is None:
+        groups = ["date"] if "date_range" in c else ["slot"]
+    if groups == ["slot"] and c.get("slot") is not None:
+        raise ValueError("分时序列不能指定单个时段")
+    if "direction" in c and c.get("intent") not in ("time", "ranking") and "top_n" not in c:
+        raise ValueError("排序需要明确排名条件")
+    static = metric in {"grid_count", "pile_count"} and not filters and not groups
+    spec = QuerySpec(
+        intent="filter" if count else "compare" if compare else "aggregate",
+        metrics=["grid_count" if count else metric],
+        filters=filters, group_by=groups, count_of=count,
+        date=c.get("date", None if static else default_date), slot=c.get("slot"),
+        compare_values=compare,
+        measure_filters=[MeasureFilterSpec(metric=metric, op=c["op"], value=c["threshold"])] if count else [],
+    )
+    if metric == "piled_grid_count" and not count:
+        spec.measure_filters = [MeasureFilterSpec(metric="pile_count", op=">", value=0)]
+        spec.count_of = "grid_id"
+    return apply_conditions(spec, c, ExtractedSlots(slot_window=c.get("slot_window")), "")
+
+
+def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: ExtractedSlots, question: str,
+                     standalone: str = "") -> QuerySpec:
     """Complete the existing DSL without replacing any explicit filter."""
     groups = conditions.get("group_by") or spec.group_by
     requested = conditions.get("intent")
+    # A planner may paraphrase “哪天” as “最高的一天”. Fill only an omitted
+    # dimension from the user question, preserving all explicit filters.
+    if not conditions.get("group_by") and re.search(r"哪天|哪一天|哪日", question):
+        groups = ["date"]
+        if not conditions.get("date"):
+            spec.date = None
     if spec.intent == "ranking" and (
         ("street" not in groups and re.search(r"街镇|车道|个街道|的街道", question))
         or (groups != ["district"] and re.search(r"个区|行政区|哪些区", question))
         or (groups != ["date"] and re.search(r"哪天|哪一天", question))
     ):
         raise ValueError("分组维度与原问不一致。")
+    if slots.slot_window:
+        if spec.slot is not None:
+            raise ValueError("指定时段与时段区间冲突。")
+        spec.filters.append(FilterSpec(field="slot", op="BETWEEN", value=slots.slot_window))
     if "date_range" in conditions:
-        if spec.measure_filters or spec.compare_values or groups not in ([], ["date"], ["district"], ["district", "street"]):
+        if spec.measure_filters or spec.compare_values or groups not in (
+            [], ["date"], ["date", "slot"], ["district"], ["district", "street"]
+        ):
             raise ValueError("当前查询不支持该区间的筛选或分组。")
         spec.date = None
         spec.filters = [f for f in spec.filters if f.field != "date"]
         spec.filters.append(FilterSpec(field="date", op="BETWEEN", value=conditions["date_range"]))
-        if groups == ["date"] or re.search("哪天|哪一天|每天|逐日|按日", question):
-            if (conditions.get("direction") == "ASC" and re.search("最高|最多|最大", question)) or (
-                conditions.get("direction") == "DESC" and re.search("最低|最少|最小", question)
-            ):
-                raise ValueError("极值方向与原问不一致。")
-            spec.group_by = ["date"]
+        if groups in (["date"], ["date", "slot"]) or re.search("哪天|哪一天|每天|逐日|按日", question):
+            _check_direction(conditions.get("direction"), question, standalone)
+            spec.group_by = ["date", "slot"] if groups == ["date", "slot"] else ["date"]
             spec.intent = "time"
             spec.order = OrderSpec(field="date", direction="ASC")
             spec.limit = None
             return spec
+    if requested == "time" and groups == ["slot"] and "top_n" not in conditions and spec.intent == "ranking":
+        # A complete series also answers peak/trough questions. Do not apply
+        # the parser's inferred Top 1 to a requested time series.
+        spec.intent = "time"
+        spec.limit = None
     if requested in ("filter", "compare") and requested != spec.intent:
         raise ValueError("筛选或对比所需的条件不完整。")
     if spec.intent == "compare" and groups != ["district"]:
@@ -336,15 +573,11 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
         if not groups or spec.intent in ("filter", "compare"):
             raise ValueError("排名缺少分组或与其他条件冲突。")
         direction = conditions.get("direction", spec.order.direction if spec.order else "DESC")
-        if (direction == "ASC" and re.search("最高|最多|最大", question)) or (
-            direction == "DESC" and re.search("最低|最少|最小", question)
-        ):
-            raise ValueError("排名方向与原问不一致。")
+        _check_direction(direction, question, standalone)
         spec.intent = "ranking"
-        spec.limit = conditions.get("top_n", spec.limit or 10)
+        spec.limit = conditions.get("top_n", 1 if groups == ["date"] and "哪" in question else spec.limit or 10)
         spec.order = OrderSpec(field=spec.metrics[0], direction=direction)
-    if slots.slot_window:
-        if spec.slot is not None:
-            raise ValueError("指定时段与时段区间冲突。")
-        spec.filters.append(FilterSpec(field="slot", op="BETWEEN", value=slots.slot_window))
+    elif groups == ["slot"]:
+        spec.intent = "time"
+        spec.order = OrderSpec(field="slot", direction="ASC")
     return spec

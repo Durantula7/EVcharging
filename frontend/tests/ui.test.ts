@@ -16,7 +16,7 @@ import { humanizeClockText } from '@/pages/chat/charting/clockFormat';
 import LoadChart from '@/pages/realtime/LoadChart.vue';
 import { useLive } from '@/pages/realtime/useLive';
 import QuestionMap from '@/components/map/QuestionMap.vue';
-import type { ChartSpec, ChatTurnData, ResultTable } from '@/api/models';
+import type { ChartSpec, ResultViewData, ResultTable } from '@/api/models';
 import type { Reading } from '@/api/live';
 
 const mockRequest = vi.fn();
@@ -475,30 +475,20 @@ describe('chat charting helpers: highlights & clockFormat', () => {
   });
 
   it('isUncertifiedResult detects certified flags, explore/open_sql intents, AI SQL tags, and LLM trace', () => {
-    const base: ChatTurnData = {
-      turn_id: 't1',
-      session_id: 's1',
-      status: 'answered',
-      mode: 'strict',
+    const base: ResultViewData = {
+      status: 'ok', link: null, trace: [], sources: [],
       answer: 'ok',
     };
     expect(isUncertifiedResult(null)).toBe(false);
     expect(isUncertifiedResult({ ...base, semantic: { metrics: [], certified: true } })).toBe(false);
     expect(isUncertifiedResult({ ...base, semantic: { metrics: [], certified: false } })).toBe(true);
-    expect(isUncertifiedResult({ ...base, intent: 'explore' })).toBe(true);
-    expect(isUncertifiedResult({ ...base, intent: 'open_sql' })).toBe(true);
-    expect(isUncertifiedResult({ ...base, steps: [{ stage: 'query', status: 'ok', tags: ['AI 生成 SQL'] }] })).toBe(
-      true,
-    );
+    expect(isUncertifiedResult({ ...base, query_method: 'model_sql' })).toBe(true);
     expect(isUncertifiedResult({ ...base, trace: [{ strategy: 'llm', summary: 'sql' }] })).toBe(true);
   });
 
   it('computeKpiHighlights supports backend priority, multi-series time-series fallback, and categorical fallback', () => {
-    const baseTurn: ChatTurnData = {
-      turn_id: 't1',
-      session_id: 's1',
-      status: 'answered',
-      mode: 'strict',
+    const baseTurn: ResultViewData = {
+      status: 'ok', link: null, trace: [], sources: [],
       answer: 'ok',
     };
 
@@ -523,6 +513,30 @@ describe('chat charting helpers: highlights & clockFormat', () => {
     expect(tsKpis[0]).toEqual({ label: '全天峰值', value: '300 kW', sub: '18:00' });
     expect(tsKpis[1].value).toBe('200 kW');
     expect(tsKpis[2]).toEqual({ label: '峰均比', value: '1.5×', sub: '波峰较明显' });
+
+    const selected = { result_id: 'main', status: 'ok' as const, window: {slot_window: [69, 80]},
+      title: '全市负荷', query_method: 'analysis' as const, answer: 'ok', link: null };
+    const partial = { ...baseTurn, ...selected };
+    const partialKpis = computeKpiHighlights({result: partial, table: tsTable, spec: tsSpec});
+    expect(partialKpis[1].label).toBe('时段均值');
+    const jumps = {...partial, facts: {
+      mean_kw: 100, observed_slots: 11, expected_slots: 12, rise_kw: 60, rise_slot: 72,
+      drop_kw: -40, drop_slot: 73,
+    }};
+    expect(computeKpiHighlights({result: jumps, table: tsTable, spec: tsSpec})).toEqual([
+      {label: '观测均值', value: '100 kW', sub: '有效时段 11/12'},
+      {label: '最大上升', value: '60 kW', sub: '17:45'},
+      {label: '最大回落', value: '40 kW', sub: '18:00'},
+    ]);
+    const windowResult = { ...partial, facts: {
+      actual_window_avg_kw: 123.45, baseline_window_avg_kw: 156.06, baseline_days: 3,
+      fault_window_time: '17:00-19:45', fault_window_piled_missing_rate_pct: 0, fault_window_missing_power: 0,
+    }};
+    expect(computeKpiHighlights({ result: windowResult, table: tsTable, spec: tsSpec })).toEqual([
+      {label: '时段均值', value: '123.45 kW', sub: '17:00-19:45'},
+      {label: '同期均值', value: '156.06 kW', sub: '基准期 3 天'},
+      {label: '网侧缺测率', value: '0.00%', sub: '0 条'},
+    ]);
 
     // 2. Categorical additive ranking computes top-3 share
     const rankTable: ResultTable = {

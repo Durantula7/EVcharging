@@ -1,4 +1,4 @@
-"""Evidence-only analysis agent. It never receives database ports, tools, credentials, or SQL."""
+"""Deterministic calculations never receive database ports, tools, credentials, or SQL."""
 from __future__ import annotations
 
 from app.agents.analysis.registry import (
@@ -11,6 +11,7 @@ from app.agents.analysis.registry import (
 )
 from app.agents.analysis.operators import (
     BUILTIN_OPERATORS,
+    CurveDiagnosticsOperator,
     FaultMissingOperator,
     ForecastRiskOperator,
     MultiCompareOperator,
@@ -24,6 +25,7 @@ register_builtin_operators()
 __all__ = [
     "AnalysisOperator",
     "BUILTIN_OPERATORS",
+    "CurveDiagnosticsOperator",
     "BaseAnalysisOperator",
     "FaultMissingOperator",
     "ForecastRiskOperator",

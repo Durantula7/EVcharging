@@ -118,7 +118,7 @@ class ForecastQuestionTests(unittest.IsolatedAsyncioTestCase):
             reset_chat_history_store()
             try:
                 orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
-                resp = await orc.handle_turn(ChatTurnRequest(session_id="fc-test", message=message))
+                resp = await orc.handle_turn(ChatTurnRequest(contract_version=2,session_id="fc-test", message=message))
                 data = resp.data.model_dump()
             finally:
                 reset_chat_history_store()
@@ -128,9 +128,13 @@ class ForecastQuestionTests(unittest.IsolatedAsyncioTestCase):
                     os.environ["CHAT_HISTORY_DB_PATH"] = prev
 
         self.assertEqual(data["status"], "answered")
-        self.assertEqual(data["sources"][0]["name"], source)
-        self.assertEqual(data["link"]["page"], "forecast")
-        return data, forecast_read.await_args.args
+        card, = data["outputs"]
+        self.assertEqual(card["status"], "ok")
+        self.assertEqual(card["sources"][0]["name"], source)
+        self.assertEqual(card["link"]["page"], "forecast")
+        self.assertEqual(data["usage"]["reads"], 1)
+        forecast_read.assert_awaited_once()
+        return card, forecast_read.await_args.args
 
     async def test_compare_predictions_to_actuals_without_district_clarification(self):
         data, (kind, filters) = await self.ask(

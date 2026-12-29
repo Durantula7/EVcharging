@@ -1,0 +1,365 @@
+"""The main agent observes actual outcomes between decisions. Concurrency is per decision."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+
+from pydantic import ValidationError
+
+from app.agents.business import BUSINESS_GUIDE, run_business
+from app.agents.business.contracts import MODELS
+from app.agents.conversation.history import History
+from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, MAIN
+from app.agents.conversation.offline import question_for_user, shortcut
+from app.agents.data_agent import run_data, local_conditions
+from app.agents.evidence.verify import checked_reply
+from app.agents.evidence.report import verify_and_build_output
+from app.agents.llm import FALLBACK_NOTICE
+from app.agents.lexicon import extract_slots, normalize_calendar_day
+from app.agents.query.conditions import OutsideCoverage, parse_source_policy
+from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
+from app.agents.tools import build_default_tool_registry
+from app.schemas.chat import ChatTurnData, ChatOutput, Progress
+
+logger = logging.getLogger(__name__)
+TITLES = {"query_data":"查询业务数据", "compare_realtime_load":"对比负荷与同期",
+          "analyze_forecast_risk":"核对预测风险", "diagnose_fault_window":"核对故障与缺测",
+          "analyze_supply_gap":"评估供需", "analyze_curve":"分析已有曲线"}
+NO_READ = re.compile(r"(?:先别|不要|不用|无需|禁止|别|停止|不再|不)(?:再|重|重新|去|另|新|额外|继续|访问数据库|新增)*(?:查(?:询)?(?!看)|读|取数|调库|访问数据)|只(?:根据|基于|用)(?:刚才|上次|已有|现有|上述)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
+
+
+class Turn:
+    def __init__(self, owner, budget, request, emit):
+        self.owner, self.b, self.emit = owner, budget, emit
+        self.started = time.monotonic()
+        self.history = History(request, budget, owner.ports)
+        self.decide = Decisions(owner, budget)
+        self.offline = not self.decide.available
+        restrictions = re.sub(r"(?:不要|别|不用|不|禁止|无需)(?:查询?|读取?)\s*(?:hbase|mysql|hive)",
+                              "", self.history.question, flags=re.I)
+        self.no_reads = bool(NO_READ.search(restrictions))
+        self.progress = {}
+        self.seen = set()
+        self.order = {}
+        self.receipts = set()
+        self.unavailable = []
+        self.unmet = []
+        self.answer = ""
+        self.clarify = None
+        self.boundary = False
+        self.context = {}
+        self.policy = SourceConstraint()
+
+    def stage(self, call_id, actor, title, status, detail=""):
+        item = Progress(call_id=call_id, actor=actor, title=title, status=status, detail=detail,
+                        elapsed_ms=round((time.monotonic()-self.started)*1000, 1)).model_dump()
+        self.progress[call_id] = item
+        self.emit("progress", progress=item)
+
+    def clarify_with(self, text):
+        self.clarify = DECISION.validate_python(question_for_user(text)).clarify
+
+    def _source(self, source):
+        if self.policy.required and source.required and self.policy.required != source.required:
+            raise PermissionError("工具选择与指定来源冲突。")
+        return SourceConstraint(required=self.policy.required or source.required,
+                                exclude=sorted(set(self.policy.exclude) | set(source.exclude)))
+
+    def add_result(self, card, evidence, name, conditions, ports=None, references=()):
+        self.b.check()
+        self.history.remember(card, evidence, name, conditions, ports, references)
+        self.emit("result", output=card)
+        if card["status"] not in {"ok", "empty", "partial"}:
+            self.unmet.append(card["answer"])
+
+    def prior_failure(self, name, spec, refs):
+        """A failed physical window cannot be retried as a differently worded business goal."""
+        if name not in {"compare_realtime_load","analyze_forecast_risk"}:
+            return False
+        from app.agents.business.reader import location
+        region = location(spec.scope.model_dump()) or (refs[0].get("scope") if refs else {})
+        scope = spec.scope
+        requested = (refs[0].get("window") or {}) if refs else {}
+        day = scope.date or requested.get("date")
+        slot = scope.slot or requested.get("slot")
+        for old, area, window, model in self.unavailable:
+            if old != name or region != area:
+                continue
+            if (day and day != window.get("date")) or (slot and slot != window.get("slot")):
+                continue
+            if name == "compare_realtime_load":
+                if spec.metric == model.metric and spec.baseline_days == model.baseline_days:
+                    return True
+            elif spec.method == model.method and spec.horizon == model.horizon:
+                return True
+        return False
+
+    async def execute(self, invocation, position):
+        name, args = invocation.tool, invocation.arguments
+        call_id = new_id()
+        title = TITLES.get(name, "工具校验")
+        actor = "data" if name == "query_data" and not self.offline else "tool"
+        self.stage(call_id, actor, title, "running")
+        try:
+            self.b.reserve_tool(name)
+            spec = MODELS.get(name, DataRequest).model_validate(args)
+            source = self._source(spec.source)
+            if self.no_reads and (name == "query_data" or not spec.references):
+                raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
+            # Rephrasing a calculation does not justify re-running it with identical inputs.
+            signature = spec.model_dump()
+            if name != "query_data":
+                signature.pop("objective")
+                signature.pop("requirements")
+            key = json.dumps([name, signature], sort_keys=True)
+            if key in self.seen:
+                self.stage(call_id, actor, title, "skipped", "沿用相同条件下的已有结果")
+                return
+            self.seen.add(key)
+            refs = self.history.resolve(spec.references, source.allowed())
+            if self.prior_failure(name, spec, refs):
+                self.stage(call_id, actor, title, "skipped", "该范围的数据源本轮已失败，未重复访问")
+                return
+            args = spec.model_dump(exclude_unset=True)
+            if "scope" in args:
+                args["scope"] = {k:v for k,v in args["scope"].items() if v not in (None,"")}
+            args.update(source=source.model_dump(), original_question=self.history.question,
+                        resolved_refs=refs, context=self.context)
+            ports = AuthorizedPorts(self.owner.ports, self.b, source, call_id, read=not self.no_reads)
+            cfg = dict(budget=self.b, ports=ports, tools=build_default_tool_registry(ports=ports),
+                       settings=self.owner.settings, street_cache=self.owner.street_cache,
+                       llm_client=self.owner.llm_client, turn_id=self.b.policy.turn_id, call_id=call_id,
+                       sql_budget=self.b.sql, deadline=self.b.deadline, window_cache=self.b.windows,
+                       next_id=new_id, allow_reads=not self.no_reads)
+            if not self.offline:
+                cfg["decide"] = self.decide
+            conditions = dict(self.context)
+            if name == "query_data":
+                args.update(task_id=call_id, turn_id=self.b.policy.turn_id)
+                receipts = await run_data(args, cfg)
+                parts = []
+                if self.offline and not conditions:
+                    conditions = local_conditions(spec.objective)
+                for ev in receipts:
+                    if ev.get("status") == "need_clarification":
+                        self.clarify_with(ev["question"])
+                        continue
+                    task = dict(role="query", task_id=ev["task_id"], question=spec.objective,
+                                goal=ev.get("kind"), title=spec.objective)
+                    parts.append(dict(task=task, evidence={ev["evidence_id"]:ev}, finding=None))
+            else:
+                parts = await run_business(name, args, cfg)
+            success = bool(parts)
+            for part in parts:
+                evs = part["evidence"]
+                first = next(iter(evs.values()), {})
+                task = dict(part["task"], result_id=new_id())
+                card = verify_and_build_output(task, finding=part["finding"], relevant_evidence=evs,
+                                               offline=self.offline)
+                if first.get("requirements"):
+                    checks = first["requirements"]
+                    card["facts"]["requirements"] = checks
+                    if card["status"] == "ok" and all(item["state"] == "unmet" for item in checks):
+                        card.update(status="unverified", answer="查询结果未覆盖所需指标或维度，无法据此回答。", facts={"requirements": checks},
+                                    table=None, chart=None, chart_spec=None, chart_type="none", link=None)
+                for gap in first.get("unmet") or []:
+                    if gap not in self.unmet:
+                        self.unmet.append(gap)
+                if first.get("data_status") == "partial" and card["status"]=="ok":
+                    card["status"] = "partial"
+                if first.get("error_code") in ("QUERY_TIMEOUT", "DATA_SOURCE_TIMEOUT"):
+                    card["status"] = "timeout"
+                if first.get("status") in {"rejected","timeout","unverified","unsupported"}:
+                    card["status"] = first["status"]
+                if first.get("error_code") == "LLM_UNAVAILABLE":
+                    card["status"] = "unsupported"
+                conditions.update({k:v for k,v in {**spec.scope.model_dump(), **(first.get("scope") or {})}.items() if v})
+                window = card.get("window") or {}
+                if window.get("date"):
+                    conditions["date"] = window["date"]
+                if first.get("metric"):
+                    conditions["metric"] = first["metric"]
+                query = (card.get("semantic") or {}).get("query_spec") or {}
+                conditions.update({k:v for k,v in query.items() if k not in {"source", "street_keys"}})
+                conditions["source"] = source.model_dump()
+                # Different tool invocations may end up with the same validated result.
+                receipt = json.dumps([name,card["status"],card["answer"],card["window"],
+                                      card["sources"],card["facts"],card["table"]],sort_keys=True,default=str)
+                if receipt in self.receipts:
+                    continue
+                self.receipts.add(receipt)
+                if card["status"] in ("timeout","unavailable") and first:
+                    self.unavailable.append((name, first.get("scope") or {}, first.get("window") or {}, spec))
+                self.order[card["result_id"]] = position
+                self.add_result(card, evs, name, dict(conditions), ports, spec.references)
+                success &= card["status"] == "ok"
+            self.stage(call_id, actor, title, "ok" if success else "failed", f"返回 {len(parts)} 项")
+            return
+        except (PermissionError, ValueError) as exc:
+            message = "工具参数不符合约定，已停止本次调用。" if isinstance(exc, ValidationError) else str(exc)[:240]
+            status = "rejected"
+        except TimeoutError:
+            status, message = "timeout", title+"超时。"
+        except Exception:
+            logger.exception("p2 action failed call=%s", call_id)
+            status, message = "unavailable", title+"暂时无法完成。"
+        self.stage(call_id, actor, title, "failed", message)
+        card = ChatOutput(result_id=new_id(), title=title, status=status, answer=message, query_method="unknown")
+        self.add_result(card.model_dump(), {}, name, {})
+
+    async def run(self):
+        h = self.history
+        try:
+            self.policy = SourceConstraint.model_validate(parse_source_policy(h.question))
+            if self.policy == SourceConstraint() and re.match("^(换成|改成|全市呢|它们|昨天呢|重新排名)", h.question):
+                self.policy = SourceConstraint.model_validate(h.conditions.get("source") or {})
+        except ValueError:
+            if not self.no_reads:
+                self.clarify_with("请确认本次允许使用的数据来源。")
+                return
+        h.allowed = self.policy.allowed() & self.b.policy.sources
+        if h.request.focus_ref and not h.visible(h.request.focus_ref.result_id):
+            self.answer, self.boundary = "所选结果已失效或与本次来源限制不符，请重新选择。", True
+            return
+        slots = extract_slots(h.question,street_cache=self.owner.street_cache)
+        hints = {k:v for k,v in {
+            "date":slots.data_date, "date_range":slots.date_range, "slot":slots.slot,
+            "slot_window":slots.slot_window, "district":slots.district, "street":slots.street,
+            "grid_id":slots.grid_id, "compare_districts":slots.compare_districts,
+            "ambiguous_street":slots.street_candidates, "outside_history":slots.date_out_of_range,
+        }.items() if v}
+        for _ in range(self.b.settings.chat_max_decisions):
+            self.b.check()
+            raw = None
+            if not self.offline:
+                cid = new_id()
+                self.stage(cid,"main","核对问题和证据","running")
+                raw = await self.decide(MAIN + BUSINESS_GUIDE, dict(h.payload(), question=normalize_calendar_day(h.question),
+                                         no_reads=self.no_reads, scope_hints=hints,
+                                         remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"]), "main")
+                self.stage(cid,"main","核对问题和证据","ok" if raw else "failed")
+                if not raw and h.cards:
+                    self.unmet.append("主模型未能继续核对，以下为已核实的分项。")
+                    return
+            if raw is None:
+                self.offline = True
+                self.stage(new_id(), "runtime", "本地快捷查询", "ok", FALLBACK_NOTICE)
+                try:
+                    raw = shortcut(h, self.no_reads)
+                except OutsideCoverage as exc:
+                    self.answer, self.boundary = str(exc), True
+                    return
+                except ValueError as exc:
+                    self.clarify_with(str(exc))
+                    return
+                if isinstance(raw, tuple):
+                    raw, self.context = raw
+            try:
+                action = DECISION.validate_python(raw)
+            except ValidationError:
+                if h.cards:
+                    return
+                self.unmet.append("未获得有效的工具决策。")
+                return
+            if isinstance(action, Clarify):
+                self.clarify = action.clarify
+                return
+            if isinstance(action, Answer):
+                self.boundary = action.action == "boundary"
+                self.unmet.extend(action.unmet)
+                try:
+                    # Failed current actions can be mentioned as gaps, never as factual evidence.
+                    usable = [k for k in action.refs if k not in h.cards or h.valid(k)]
+                    refs = [h.card(k) for k in usable]
+                    if any(not set(h.index[k]["sources"]) <= self.policy.allowed() for k in usable):
+                        raise ValueError("引用与指定来源不符")
+                except ValueError:
+                    self.unmet.append("无法核验所引用的结果。")
+                    return
+                if refs and (len(refs)==1 or h.focus not in usable):
+                    h.focus = usable[0]
+                if self.offline and refs:
+                    self.answer = refs[-1]["answer"]
+                else:
+                    text, rejected = checked_reply(action.answer, refs, action.refs,
+                                                   user_messages=[m["question"] for m in h.messages]+[h.question])
+                    if not rejected:
+                        self.answer = text
+                    elif not h.cards:
+                        if h.event and h.event.get("result_id") in action.refs:
+                            self.answer = h.event["summary"] + " ".join(h.event["limitations"][:1])
+                        elif refs:
+                            # Retain independently verified discussion without repeating a rejected claim.
+                            notes = list(dict.fromkeys(n for o in refs for n in o["limitations"]
+                                                      if "缺测" in n or "覆盖" in n))
+                            verified = text or " ".join(o["answer"] for o in refs)
+                            self.answer = "\n".join([verified, *[n for n in notes if n not in verified]])
+                        if not self.answer:
+                            self.unmet.append("缺少支持该结论的可核验结果。")
+                self.answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", self.answer)
+                if h.focus in action.refs:
+                    h.select_event(h.focus, self.answer, action.focus_fact)
+                return
+            before = len(h.cards)
+            async with asyncio.TaskGroup() as group:
+                for position, invocation in enumerate(action.calls):
+                    group.create_task(self.execute(invocation,position))
+            # Preserve completion order for streaming, choose focus by request order.
+            accepted = [k for k in list(h.cards)[before:] if h.valid(k)]
+            if accepted:
+                h.focus = min(accepted, key=lambda k:(h.cards[k]["status"] != "ok",self.order[k]))
+                if h.index[h.focus]["tool"] != "analyze_curve":
+                    h.conditions = h.index[h.focus]["conditions"]
+            if self.clarify or self.offline or len(h.cards) == before:
+                return
+            if action.return_direct and len(action.calls)==1 and len(h.cards)==1 and not self.unmet:
+                op = action.calls[0]
+                if op.tool == "query_data" and len(op.arguments.get("requirements", [])) <= 1:
+                    return
+        self.unmet.append("本轮决策额度已用完。")
+
+    def finish(self, stop=None):
+        h = self.history
+        cards = list(h.cards.values())
+        valid = [c for c in cards if c["status"] in ("ok","partial")]
+        if self.clarify and (h.rounds >= 2 or cards):
+            self.unmet.append(self.clarify.question)
+            self.clarify = None
+        if stop:
+            for item in self.progress.values():
+                if item["status"] == "running":
+                    item.update(status="skipped", detail=stop)
+            self.clarify = None
+            self.unmet.append(stop)
+        if stop == "已取消。":
+            status = "partial" if valid else "cancelled"
+        elif self.clarify:
+            status = "clarify"
+            self.answer = self.clarify.question
+        elif valid:
+            status = "partial" if self.unmet or self.boundary or any(c["status"]=="partial" for c in cards) else "answered"
+        elif stop or any(c["status"] in ("timeout","unavailable","unverified") for c in cards):
+            status = "failed"
+        elif cards and all(c["status"] == "empty" for c in cards) and not self.boundary:
+            status = "answered"
+        elif cards or self.unmet or self.boundary or not self.answer:
+            status = "boundary"
+        else:
+            status = "answered"
+        lines = [self.answer] if self.answer else [c["answer"] for c in cards]
+        lines.extend(x for x in self.unmet if x not in lines)
+        answer = "\n".join(dict.fromkeys(filter(None, lines))) or "当前无法核实该问题。"
+        if self.offline:
+            answer += "\n" + FALLBACK_NOTICE
+        primary = (valid or cards or [{}])[0].get("result_id")
+        if h.focus in h.cards:
+            primary = h.focus
+        data = ChatTurnData(session_id=h.sid, turn_id=self.b.policy.turn_id, status=status, answer=answer,
+                            outputs=cards, primary_result_id=primary, unmet=list(dict.fromkeys(self.unmet)),
+                            progress=list(self.progress.values()), usage=self.b.usage, clarify=self.clarify,
+                            elapsed_ms=round(1000*(time.monotonic()-self.started),1))
+        h.save(data)
+        return data

@@ -42,154 +42,72 @@ def test_adapter_sql_budget_and_verified_observation(monkeypatch, tmp_path):
     def handler(request):
         payload = json.loads(request.content)
         system, user = [m["content"] for m in payload["messages"]]
-        calls.append((system, user, payload.get("response_format"), bool(payload.get("stream"))))
-        assert not payload.get("stream")
-        if "minimal valid JSON" in system:
-            data = {"ok": True}
-        elif "主 Agent" in system:
-            msg = json.loads(user)["message"]
-            if json.loads(user)["observations"]:
-                data = {"action": "direct", "direct_reply": "额定功率为 888888888 kW。"}
-            elif "建成年份" in msg:
-                data = {
-                    "action": "execute",
-                    "tasks": [
-                        {
-                            "task_id": "Q1",
-                            "role": "query",
-                            "title": "按建成年份统计总额定功率",
-                            "question": "哪个建成年份的充电桩总额定功率最大",
-                            "source_hint": "mysql",
-                            "output_id": "main",
-                        }
-                    ],
-                }
+        calls.append(payload)
+        args = json.loads(user)
+        if payload.get("tools"):
+            assert "dim_pile_info" not in user and "dim_pile_info" not in system
+            if args["observations"]:
+                name, data = "answer", dict(action="answer", answer="额定功率为 888888888 kW。",
+                                            refs=[args["observations"][0]["result_id"]])
             else:
-                data = {
-                    "action": "execute",
-                    "tasks": [
-                        {
-                            "task_id": "clock",
-                            "role": "query",
-                            "title": "确认已完成窗口",
-                            "question": "读取长海路街道最新已完成窗口负荷",
-                            "source_hint": "realtime",
-                            "goal": "latest",
-                            "evidence_key": "latest",
-                            "extra_params": {"scope": {"district": "杨浦区", "street": "长海路街道"}},
-                        },
-                        {
-                            "task_id": "base",
-                            "role": "query",
-                            "title": "查询前 3 天历史同期",
-                            "question": "查询长海路街道前 3 天历史同期负荷",
-                            "source_hint": "hive",
-                            "goal": "history",
-                            "evidence_key": "history",
-                            "depends_on": ["clock"],
-                            "extra_params": {"scope": {"district": "杨浦区", "street": "长海路街道"}, "days": 3},
-                        },
-                        {
-                            "task_id": "diff",
-                            "role": "analysis",
-                            "title": "同期对比",
-                            "operator_id": "period_compare",
-                            "params": {"common_only": False, "days": 3},
-                            "depends_on": ["clock", "base"],
-                            "output_id": "comparison",
-                        },
-                    ],
-                }
-        elif "选择同期比较口径" in system:
-            data = {"common_only": False, "need_data": None}
-        elif "ONE read-only MySQL" in system:
-            data = {"sql": sql}
+                name, data = "query_data", dict(objective=args["question"])
+            message = {"role":"assistant", "tool_calls":[{"id":"t1", "type":"function",
+                        "function":{"name":name,"arguments":json.dumps(data,ensure_ascii=False)}}]}
         else:
-            data = {"ok": True}
-        return httpx.Response(
-            200,
-            json={
-                "id": "local-test",
-                "model": payload["model"],
-                "created": 1,
-                "object": "chat.completion",
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": json.dumps(data, ensure_ascii=False)},
-                    }
-                ],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
-            },
-        )
+            assert payload["response_format"] == {"type":"json_object"}
+            data = {"sql":sql} if "candidate_tables" in args else {"tool":"submit_read_query","arguments":{}}
+            message = {"role":"assistant","content":json.dumps(data)}
+        return httpx.Response(200,json={
+            "id":"local-test", "model":payload["model"], "created":1, "object":"chat.completion",
+            "choices":[{"index":0,"finish_reason":"stop","message":message}],
+            "usage":{"prompt_tokens":12, "completion_tokens":5, "total_tokens":17},
+        })
 
     async def run():
         agent = build(monkeypatch, tmp_path, handler)
         question = "哪个建成年份的充电桩总额定功率最大"
-        events = [e async for e in agent.stream_turn(ChatTurnRequest(session_id="p2-model", message=question))]
-        assert not any(e.get("type") in {"answer_delta", "answer_replace"} for e in events)
-        assert any(e["type"] == "partial" and e["output"]["status"] == "ok" for e in events)
-        final_data = events[-1]["data"]
-        assert final_data["outputs"][0]["query_method"] == "model_sql"
-        assert final_data["semantic"]["certified"] is False
-        assert "888888888" not in final_data["answer"]
-        usage = final_data["snapshot"]["model_usage"]
-        assert usage["stages"] == ["probe", "main_plan", "sql", "main_plan"]
-        assert usage["calls"] == 4 and usage["tokens_reported"]
-
-        # Multi-source DAG planned by Main Agent LLM + isolated Analysis Sub-Agent
-        comp = await agent.handle_turn(
-            ChatTurnRequest(
-                session_id="p2-plan",
-                message="长海路街道把刚结束的用电读数跟往常三日相同刻度比一比",
-            )
-        )
-        assert comp.data.outputs[0].facts["days"] == 3
-        assert comp.data.plan[0].task_id == "clock"
-        assert "main_plan" in comp.data.snapshot["model_usage"]["stages"]
-        assert comp.data.snapshot["model_usage"]["stages"] == ["main_plan", "main_plan"]
-        assert "SELECT" not in calls[-1][1] and "test-only" not in calls[-1][1]
-
+        req = ChatTurnRequest(contract_version=2,session_id="p2-model",message=question)
+        events = [e async for e in agent.stream_turn(req)]
+        final = events[-1]["data"]
+        assert any(e["type"]=="result" and e["output"]["status"]=="ok" for e in events), final["answer"]
+        assert final["outputs"][0]["query_method"]=="model_sql"
+        assert final["outputs"][0]["semantic"]["certified"] is False
+        assert "888888888" not in final["answer"]
+        assert final["usage"]["stages"]==["main","data_plan","sql","main"]
+        assert len(calls)==final["usage"]["calls"]==4 and final["usage"]["tokens"]==68
+        await llm.close_llm_client_pool()
     asyncio.run(run())
 
 
-def test_provider_unavailable_probe_cached_with_ttl_and_offline_fallback(monkeypatch, tmp_path):
+def test_structured_fallback_uses_same_controller(monkeypatch,tmp_path):
     calls = []
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if body.get("tools"):
+            return httpx.Response(400,json={"error":{"message":"tool calling unavailable"}})
+        answer = {"action":"answer","answer":"你好"}
+        return httpx.Response(200,json={
+            "id":"local-test","model":"test","created":1,"object":"chat.completion",
+            "choices":[{"index":0,"finish_reason":"stop",
+                        "message":{"role":"assistant","content":json.dumps(answer)}}]})
+    async def run():
+        agent = build(monkeypatch,tmp_path,handler)
+        r = await agent.handle_turn(ChatTurnRequest(contract_version=2,session_id="greeting",message="你好"))
+        assert r.data.answer=="你好" and r.data.usage.reads==0
+        assert len(calls)==r.data.usage.calls==2
+        await llm.close_llm_client_pool()
+    asyncio.run(run())
 
-    def unavailable(request):
-        calls.append(str(request.url))
-        return httpx.Response(503, json={"error": {"message": "no service"}})
+
+def test_provider_unavailable_degrades_explicitly(monkeypatch,tmp_path):
+    def handler(request):
+        return httpx.Response(503, json={"error":{"message":"unavailable"}})
 
     async def run():
-        agent = build(monkeypatch, tmp_path, unavailable)
-        data = (
-            await agent.handle_turn(
-                ChatTurnRequest(
-                    session_id="p2-failed",
-                    message="长海路街道最新完整窗口比前五天同期怎样，下个时段有风险吗？",
-                )
-            )
-        ).data
-        assert len(calls) == 1 and data.snapshot["model_usage"]["stages"] == ["probe"]
-        assert [out.status for out in data.outputs] == ["ok", "ok"]
-        assert all("模型未参与" in str(out.limitations) for out in data.outputs)
-
-        # Within 30s failure TTL, next turn reuses cached unavailable probe (0 wasted network retries!)
-        agent.ports.calls.clear()
-        second = (
-            await agent.handle_turn(
-                ChatTurnRequest(session_id="p2-next", message="哪个建成年份的充电桩总额定功率最大")
-            )
-        ).data
-        assert len(calls) == 1
-        assert second.outputs[0].status == "unavailable" and not agent.ports.calls
-
-        # Once TTL cache expires/resets, probe retries cleanly
-        llm.reset_llm_capability_cache()
-        await agent.handle_turn(
-            ChatTurnRequest(session_id="p2-after-ttl", message="哪个建成年份的充电桩总额定功率最大")
-        )
-        assert len(calls) == 2
-
+        agent = build(monkeypatch,tmp_path,handler)
+        r = await agent.handle_turn(ChatTurnRequest(contract_version=2,session_id="fallback",message="全市充电桩数"))
+        assert "250" in r.data.answer and llm.FALLBACK_NOTICE in r.data.answer
+        assert r.data.usage.calls==1 and r.data.usage.reads==1
+        await llm.close_llm_client_pool()
     asyncio.run(run())

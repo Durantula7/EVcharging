@@ -23,8 +23,7 @@ from app.agents.hive.mysql_ro import (  # noqa: E402
     DataSourceUnavailableError,
     MissingTableError,
 )
-from app.agents.lexicon import extract_slots  # noqa: E402
-from app.agents.playbooks.realtime_risk import RealtimeRiskPlaybook  # noqa: E402
+from app.agents.business import run_business  # noqa: E402
 from app.agents.settings import AgentSettings  # noqa: E402
 from app.agents.tools import ForecastLookupTool  # noqa: E402
 from app.data_sources.mysql_repo import (  # noqa: E402
@@ -330,7 +329,7 @@ class AgentPortsAndRepo1146FallbackTests(unittest.TestCase):
         self.assertTrue(any("dws_panel" in s for s in seen_sqls))
 
 
-class ForecastToolAndPlaybook1146Tests(unittest.TestCase):
+class ForecastToolAndBusiness1146Tests(unittest.TestCase):
     def test_forecast_lookup_tool_degrades_on_1146_and_evaluates_warnings(self) -> None:
         tool = ForecastLookupTool(ports=_Fake1146Ports())
 
@@ -355,21 +354,26 @@ class ForecastToolAndPlaybook1146Tests(unittest.TestCase):
         self.assertAlmostEqual(res_ov["rows"][0]["mae_kw"], 15000.0)
         _assert_no_nan_or_inf(res_ov)
 
-    def test_realtime_risk_playbook_graceful_degradation_on_forecast_1146(self) -> None:
-        pb = RealtimeRiskPlaybook()
-        q = "这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载"
-        ctx = {"district": "杨浦区", "street": "长海路街道", "date": "2026-09-07"}
-        res = pb.run(q, extract_slots(q), ctx, ports=_Fake1146Ports())
+    def test_missing_forecast_table_never_turns_a_placeholder_into_published_risk(self) -> None:
+        from app.agents.local_ports import SamplePorts
+        from app.agents.tools import build_default_tool_registry
 
-        self.assertEqual(res.status, "ok")
-        self.assertEqual(res.mode, "placeholder")
-        self.assertEqual(res.facts["model_name"], "grid_slot_mean")
-        self.assertTrue(res.facts["placeholder"])
-        self.assertEqual(res.facts["baseline_note"], FORECAST_MISSING_TABLE_NOTE)
-        self.assertGreaterEqual(res.facts["overload_count"], 1)
-        self.assertGreaterEqual(res.facts["queue_count"], 1)
-        self.assertIn("1146", res.answer)
-        _assert_no_nan_or_inf(res)
+        ports = SamplePorts()
+        ports.forecast_read = _Fake1146Ports().forecast_read
+        config = dict(turn_id="fallback", ports=ports, tools=build_default_tool_registry(ports),
+                      settings=AgentSettings(_env_file=None, llm_enabled=False))
+        try:
+            items = asyncio.run(run_business(
+                "analyze_forecast_risk", dict(objective="下一段过载风险", scope={"street": "长海路街道"}), config,
+            ))
+        finally:
+            ports.db.close()
+        item = items[0]
+        self.assertEqual(item["evidence"]["latest"]["status"], "ok")
+        self.assertNotEqual(item["evidence"]["forecast"]["status"], "ok")
+        self.assertNotEqual(item["finding"]["status"], "ok")
+        self.assertNotIn("overload_count", item["finding"]["facts"])
+        _assert_no_nan_or_inf(item["finding"])
 
 
 if __name__ == "__main__":

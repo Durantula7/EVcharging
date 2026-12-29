@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { streamChatTurn } from '../src/api/chat';
@@ -7,13 +6,29 @@ import { buildEChartsOption } from '../src/pages/chat/charting/echartsOption';
 import { projectOutput, useChatThreadStore } from '../src/stores/chatThread';
 import { useDashboardStore } from '../src/stores/dashboard';
 
-const events = readFileSync('../docs/p2-react/hybrid-turn.ndjson', 'utf8')
-  .trim()
-  .split(/\r?\n/)
-  .map((line) => JSON.parse(line));
-const first = events[0];
-const last = events.at(-1);
-const req = { session_id: first.session_id, message: '比较两天充电量' };
+const ids = {session_id: 'session-1', turn_id: 'turn-1', request_id: 'request-1'};
+const first = {...ids, type: 'start', contract_version: 2};
+const progress = [
+  {call_id: 'main-1', title: '确认目标', actor: 'main', status: 'ok'},
+  {call_id: 'data-1', title: '读取时段', actor: 'data', status: 'ok'},
+  {call_id: 'tool-1', title: '核对共同网格', actor: 'tool', status: 'ok'},
+];
+const outputs = [
+  {result_id: 'out_daily', status: 'ok', answer: '30 降至 20', trace: [{task_id:'read1'}]},
+  {result_id: 'aligned_comparison', status: 'ok', answer: '15 增至 20', trace: [{task_id:'read1'}, {task_id:'read2'}]},
+];
+const last = {...ids, type: 'final', meta: {request_id: ids.request_id}, data: {
+  contract_version: 2, session_id: ids.session_id, turn_id: ids.turn_id, status: 'answered',
+  answer: '两组趋势方向相反', outputs, progress, primary_result_id: 'out_daily',
+  usage: {calls:2, stages:['main','data'], tokens:0, tokens_reported:false, tool_calls:1, reads:2},
+  follow_up_questions: [], unmet: [],
+}};
+const item = {...ids, type: 'result', output: outputs[0]};
+const events = [first, ...progress.flatMap(p => [
+  {...ids, type: 'progress', progress: {...p, status:'running'}},
+  {...ids, type: 'progress', progress: p},
+]), item, {...item, output:outputs[1]}, last];
+const req = { contract_version: 2 as const, session_id: first.session_id, message: '比较两天充电量' };
 const encode = (items: unknown[]) =>
   new TextEncoder().encode(items.map((e) => JSON.stringify(e) + '\n').join(''));
 const streamHeaders = { 'Content-Type': 'application/x-ndjson' };
@@ -44,40 +59,37 @@ afterEach(() => {
 });
 
 describe('P2 observations and request boundaries', () => {
-  it('keeps both decisions and batches, and projects only the selected evidence', async () => {
+  it('deduplicates call and result IDs, and projects only the selected evidence', async () => {
     const { store, writer, done } = openStream();
     writer.enqueue(
       encode([
         ...events.slice(0, 8),
-        { type: 'answer_delta', delta: '未核验下降 99%' },
-        { type: 'partial', output: { ...events[7].output, verified: false, answer: '错误分项' } },
+        item,
+        {...item, output: { ...outputs[0], status: 'unverified', answer:'未核验下降 99%' }},
+        {...ids, type:'progress', progress:{...progress[1], status:'running'}},
       ]),
     );
     await vi.waitFor(() => expect(store.pending?.outputs).toHaveLength(1));
     expect(store.pending?.outputs[0].answer).toContain('30 降至 20');
     writer.enqueue(encode(events.slice(8, -1)));
     await vi.waitFor(() => expect(store.pending?.outputs).toHaveLength(2));
-    expect(store.pending?.steps.map((s) => s.step_id)).toEqual(
-      last.data.steps.map((s: { step_id: string }) => s.step_id),
-    );
-    expect(store.pending?.plan.map((p) => p.batch_id)).toEqual(['b1', 'b1', 'b2', 'b2']);
-    expect(store.pending?.trace).toHaveLength(3);
+    expect(store.pending?.progress).toEqual(progress);
     store.selectOutput('stream', 'aligned_comparison');
     writer.enqueue(encode([last]));
     writer.close();
     await done;
     store.syncModeStorage();
-    expect(store.activeTurn?.result.steps?.map((s) => s.step_id)).toContain('d3');
+    expect(store.activeTurn?.result.progress.map((s) => s.call_id)).toContain('tool-1');
     expect(store.activeTurn?.result.answer).toContain('方向相反');
     expect(projectOutput(store.activeTurn!).result.answer).toContain('15 增至 20');
-    expect(projectOutput(store.activeTurn!).result.trace.map((t) => t.task_id)).toEqual(['q1', 'q3']);
+    expect(projectOutput(store.activeTurn!).result.trace.map((t) => t.task_id)).toEqual(['read1', 'read2']);
   });
 
   it.each(['stop', 'disconnect'])(
     'retains verified outputs after %s without presenting a draft',
     async (how) => {
       const { store, writer, done } = openStream();
-      writer.enqueue(encode([...events.slice(0, 8), { type: 'answer_replace', answer: '未核验' }]));
+      writer.enqueue(encode(events.slice(0, 8)));
       await vi.waitFor(() => expect(store.pending?.outputs).toHaveLength(1));
       if (how === 'stop') store.abortPending();
       else writer.close();
@@ -95,6 +107,10 @@ describe('P2 observations and request boundaries', () => {
     [first, { ...last, data: { ...last.data, turn_id: 'other' } }],
     [first, { ...last, data: { ...last.data, session_id: 'other' } }],
     [first, { ...events[7], request_id: 'other' }, last],
+    [first, {...ids, type:'heartbeat', turn_id:'other'}, last],
+    [first, {...ids, type:'error', request_id:'other'}, last],
+    [first, {...ids, type:'progress', session_id:undefined}, last],
+    [{...first, contract_version:1}, last],
     [last],
   ])('rejects a foreign or missing stream identity %#', async (...items) => {
     vi.stubGlobal(
@@ -103,7 +119,7 @@ describe('P2 observations and request boundaries', () => {
     );
     const seen = vi.fn();
     await expect(streamChatTurn(req, { onEvent: seen })).rejects.toThrow(/标识/);
-    expect(seen.mock.calls.some(([event]) => ['partial', 'final'].includes(event.type))).toBe(false);
+    expect(seen.mock.calls.some(([event]) => ['result', 'final'].includes(event.type))).toBe(false);
   });
 
   it('rejects JSON from another session or another paused turn', async () => {
@@ -137,10 +153,10 @@ describe('P2 observations and request boundaries', () => {
       turnId: first.turn_id,
       clarify: { question: '哪个区？', slot: 'district', options: [], reason: '' },
     };
-    const data = { ...last.data, answer: '本轮未能保存', snapshot: { saved: false } };
+    const error = {message:'本轮未能保存', code:'HISTORY_UNAVAILABLE'};
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => Response.json({ data })),
+      vi.fn(async () => Response.json({ error }, {status:503})),
     );
     expect(await store.resume({ text: '杨浦区' })).toBeNull();
     expect(store.error).toContain('未能保存');

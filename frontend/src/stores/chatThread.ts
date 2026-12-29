@@ -9,11 +9,10 @@ import {
 import { canMock } from '@/api/mode';
 import type {
   ChartEncoding,
-  ChartMark,
-  ChatMode,
   ChatOutput,
-  ChatPlanStep,
-  ChatTraceStep,
+  ChatFocus,
+  ChatProgress,
+  ResultViewData,
   ChatResume,
   ChatTurnData,
   ChatTurnRequest,
@@ -21,39 +20,22 @@ import type {
   PersistedSessionDetail,
   PersistedSessionSummary,
   PersistedTurnView,
-  StageStep,
 } from '@/api/models';
 import { useDashboardStore } from './dashboard';
 
-export type TurnViewPatch = {
-  dismissed?: boolean;
-  selectedOutputId?: string;
-  outputs?: Record<string, TurnViewPatch>;
-  mark?: ChartMark;
-  encoding?: Partial<ChartEncoding>;
-  sort?: 'asc' | 'desc' | 'none';
-  topN?: number;
-  fault?: boolean;
-};
+export type TurnViewPatch = PersistedTurnView;
 
 export type TurnNode = {
   interrupted?: boolean;
   id: string;
   session: string;
-  /** @deprecated Retained optionally for reading legacy persisted turns only. */
-  parentId?: string | null;
   question: string;
   result: ChatTurnData;
   date: string;
-  /** @deprecated Retained optionally for reading legacy persisted turns only. */
-  mode?: ChatMode;
   favorite: boolean;
   time: string;
   view?: TurnViewPatch;
-  request?: ChatTurnRequest;
 };
-
-export type ChatTurn = TurnNode;
 
 export type SessionSummary = {
   id: string;
@@ -62,17 +44,15 @@ export type SessionSummary = {
   date: string;
   lastTime: string;
   hasFavorite: boolean;
+  archived?: boolean;
 };
 
 export type PendingTurn = {
   question: string;
-  steps: StageStep[];
+  progress: ChatProgress[];
   turnId?: string;
-  plan: ChatPlanStep[];
-  trace: ChatTraceStep[];
   outputs: ChatOutput[];
   selectedOutputId?: string;
-  startedAt?: number;
 };
 
 export type PauseState = {
@@ -88,7 +68,7 @@ type PauseContext = {
   date: string;
 };
 
-type PersistedV2 = {
+type LocalHistory = {
   nodes: Record<string, TurnNode>;
   order?: string[];
   session: string;
@@ -120,13 +100,13 @@ type ChatThreadState = {
   activeId: string;
   date: string;
   pending: PendingTurn | null;
+  focus: ChatFocus | null;
   pause: PauseState | null;
   error: string;
   failedQuestion: string;
   failedRequest?: ChatTurnRequest;
+  failedTurnId?: string;
   stopped?: boolean;
-  preview: ChatTurnData | null;
-  previewBusy: boolean;
   storageWarning: string;
   loadedDemo: boolean;
   backendSessions: PersistedSessionSummary[];
@@ -136,30 +116,28 @@ type ChatThreadState = {
 
 const MAX_RECENT_TURNS = 30;
 
-type VisualResultLike = Pick<ChatTurnData, 'table' | 'chart' | 'chart_type' | 'chart_spec'> & {
+type VisualResultLike = Pick<ResultViewData, 'table' | 'chart' | 'chart_type' | 'chart_spec'> & {
   status?: string;
   outputs?: ChatOutput[];
 };
 
 export function isVisualResult(result: VisualResultLike | null | undefined): boolean {
   if (!result) return false;
-  if (result.status === 'clarify' || result.status === 'boundary') return false;
+  if (result.status && !['answered','partial','ok'].includes(result.status)) return false;
 
-  if (Array.isArray(result.outputs) && result.outputs.some((o) => isVisualResult(o))) {
-    return true;
-  }
+  if (Array.isArray(result.outputs)) return result.outputs.some(isVisualResult);
 
   const hasTableRows = Boolean(
     result.table && Array.isArray(result.table.rows) && result.table.rows.length > 0,
   );
   if (hasTableRows) return true;
 
-  const hasLegacyChartData = Boolean(
+  const hasChartData = Boolean(
     result.chart &&
       ((Array.isArray(result.chart.rows) && result.chart.rows.length > 0) ||
         (Array.isArray(result.chart.points) && result.chart.points.length > 0)),
   );
-  if (hasLegacyChartData) return true;
+  if (hasChartData) return true;
 
   if (result.chart_type === 'none') return false;
 
@@ -236,54 +214,23 @@ function resolveActiveVisualTurn(state: ChatThreadState): TurnNode | null {
   return null;
 }
 
-function sameStep(a: StageStep, b: StageStep) {
-  if (a.batch_id !== b.batch_id) return false;
-  if (a.step_id || b.step_id) return a.step_id === b.step_id;
-  return a.stage === b.stage && a.task_id === b.task_id && (a.attempt ?? 1) === (b.attempt ?? 1);
-}
-
 export function selectedOutput(node?: TurnNode | null): ChatOutput | undefined {
   const outputs = node?.result.outputs;
   return (
-    outputs?.find((o) => o.output_id === node?.view?.selectedOutputId) ??
-    outputs?.find((o) => o.output_id === node?.result.primary_output_id) ??
+    outputs?.find((o) => o.result_id === node?.view?.selectedOutputId) ??
+    outputs?.find((o) => o.result_id === node?.result.primary_result_id) ??
     outputs?.[0]
   );
 }
 
-export function projectOutput(node: TurnNode, output = selectedOutput(node)): TurnNode {
-  if (!output) return node;
-  const {status: _status, ...display} = output;
-  const taskIds = new Set(output.evidence?.map(e => e.task_id));
-  if (output.task_id) taskIds.add(output.task_id);
-  for (const task of node.result.plan ?? []) {
-    if (task.output_id === output.output_id && task.task_id) taskIds.add(task.task_id);
-  }
-  const relevant = (item: {task_id?: string | null; output_id?: string | null}) =>
-    !item.task_id || taskIds.has(item.task_id) || item.output_id === output.output_id;
-  // Never inherit another output's table, SQL or navigation when optional fields are missing.
-  return {
-    ...node, date: output.link?.date ?? node.date, view: node.view?.outputs?.[output.output_id],
-    result: {
-      ...display, session_id: node.session, turn_id: node.id,
-      sources: output.sources ?? [], link: output.link ?? null,
-      trace: output.trace ?? node.result.trace?.filter(t => !!t.task_id && taskIds.has(t.task_id)) ?? [],
-      steps: node.result.steps?.filter(relevant), plan: node.result.plan?.filter(relevant),
-      outputs: [output], primary_output_id: output.output_id,
-    },
-  };
-}
+export type ProjectedTurn = Omit<TurnNode, 'result'> & { result: ResultViewData & Partial<ChatOutput> };
 
-function cloneStep(step: StageStep): StageStep {
+export function projectOutput(node: TurnNode, output = selectedOutput(node)): ProjectedTurn {
   return {
-    step_id: step.step_id, batch_id: step.batch_id,
-    task_id: step.task_id, role: step.role, attempt: step.attempt,
-    stage: step.stage,
-    status: step.status,
-    ...(step.elapsed_ms !== undefined ? { elapsed_ms: step.elapsed_ms } : {}),
-    ...(step.detail !== undefined ? { detail: step.detail } : {}),
-    ...(step.title ? { title: step.title } : {}),
-    ...(step.tags?.length ? { tags: [...step.tags] } : {}),
+    ...node,
+    date: output?.link?.date ?? node.date,
+    view: output ? node.view?.outputs?.[output.result_id] : node.view,
+    result: output ?? { answer: node.result.answer, trace: [], sources: [], link: null },
   };
 }
 
@@ -328,9 +275,9 @@ function isDemoStorage(): boolean {
   return canMock && useDashboardStore().mockEnabled;
 }
 
-function storageKeys(): { v2: string; legacy: string } {
-  const demo = isDemoStorage();
+function storageKeys(demo = isDemoStorage()) {
   return {
+    current: demo ? 'evcharging.chatThread.v3.demo' : 'evcharging.chatThread.v3.api',
     v2: demo ? 'evcharging.chatThread.v2.demo' : 'evcharging.chatThread.v2.api',
     legacy: demo ? 'evcharging.chat.demo' : 'evcharging.chat.api',
   };
@@ -360,9 +307,32 @@ function retainNodes(
   return { nodes: nextNodes, order: nextOrder };
 }
 
+// Local-only history never becomes live conversation memory. Whitelist display fields
+// so old requests and execution controls cannot be serialized into a new session.
+function archiveLocalTurn(node: TurnNode): TurnNode {
+  type OldResult = ResultViewData & Partial<ChatOutput> & {output_id?: string};
+  const record = node.result as unknown as OldResult & {outputs?: OldResult[]; primary_output_id?: string};
+  const items = record.outputs?.length ? record.outputs : [record];
+  const outputs: ChatOutput[] = items.map((o, i) => ({
+    result_id: o.output_id || String(i + 1), title: o.title || o.chart_spec?.title || node.question,
+    status: record.outputs?.length && o.status ? o.status : 'ok', query_method: o.query_method || 'unknown',
+    answer: o.answer || '', link: o.link ?? null, sources: o.sources ?? [],
+    table: o.table, chart: o.chart, chart_type: o.chart_type, chart_spec: o.chart_spec,
+    sql: o.sql, semantic: o.semantic, highlights: o.highlights, checks: o.checks, evidence: o.evidence,
+    trace: (o.trace ?? []).map(({tool, summary, source, sql, row_count}) => ({tool, summary, source, sql, row_count})),
+  }));
+  const {id, session, date, question, time, favorite, view} = node;
+  return { id, session, date, question, time, favorite, view, result: {
+    contract_version: 2, archived: true, turn_id: id, session_id: session,
+    status: 'answered', answer: record.answer || '', outputs,
+    primary_result_id: record.primary_output_id || outputs[0]?.result_id,
+    progress: [], unmet: [], usage: null, follow_up_questions: [],
+  }};
+}
+
 function loadStateFromStorage(): ChatThreadState {
   const dashboard = useDashboardStore();
-  const { v2, legacy } = storageKeys();
+  const { current, v2, legacy } = storageKeys();
   const fallbackSession = newId();
   const fallbackDate = dashboard.date || '2026-09-07';
 
@@ -373,9 +343,9 @@ function loadStateFromStorage(): ChatThreadState {
   let date = fallbackDate;
 
   try {
-    const rawV2 = localStorage.getItem(v2);
+    const rawV2 = localStorage.getItem(current) ?? localStorage.getItem(v2);
     if (rawV2) {
-      const parsed = JSON.parse(rawV2) as PersistedV2 | null;
+      const parsed = JSON.parse(rawV2) as LocalHistory | null;
       if (parsed && typeof parsed === 'object' && parsed.nodes && typeof parsed.nodes === 'object') {
         const cleaned = retainNodes(parsed.nodes, Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.nodes));
         nodes = cleaned.nodes;
@@ -410,12 +380,6 @@ function loadStateFromStorage(): ChatThreadState {
           session = parsed.session || fallbackSession;
           activeId = parsed.active && nodes[parsed.active] ? parsed.active : '';
           date = parsed.date || fallbackDate;
-
-          // Persist migrated v2 state immediately.
-          localStorage.setItem(
-            v2,
-            JSON.stringify({ nodes, order, session, activeId, date }),
-          );
         }
       }
     }
@@ -423,13 +387,21 @@ function loadStateFromStorage(): ChatThreadState {
     // Keep clean default state if storage is corrupt or unavailable.
   }
 
-  const activeQuestion = activeId ? nodes[activeId]?.question : '';
-  if (activeQuestion) {
-    dashboard.lastQuestion = activeQuestion;
-  } else if (order.length > 0 && !dashboard.lastQuestion) {
-    dashboard.lastQuestion = nodes[order[order.length - 1]]?.question || '';
-  }
-
+  // One corrupted cache entry should not prevent other sessions from opening.
+  order = order.filter(id => {
+    const node = nodes[id];
+    try {
+      if (!node?.result || node.id !== id) throw new Error();
+      if (node.result.contract_version !== 2) nodes[id] = archiveLocalTurn(node);
+      const {outputs, progress, unmet} = nodes[id].result;
+      if (![outputs, progress, unmet].every(Array.isArray)) throw new Error();
+      return true;
+    } catch {
+      delete nodes[id];
+      return false;
+    }
+  });
+  if (!nodes[activeId]) activeId = '';
   return {
     nodes,
     order,
@@ -437,11 +409,10 @@ function loadStateFromStorage(): ChatThreadState {
     activeId,
     date,
     pending: null,
+    focus: null,
     pause: null,
     error: '',
     failedQuestion: '',
-    preview: null,
-    previewBusy: false,
     storageWarning: '',
     loadedDemo: isDemoStorage(),
     backendSessions: [],
@@ -454,15 +425,21 @@ function loadStateFromStorage(): ChatThreadState {
 let activeController: AbortController | null = null;
 
 let pauseContext: PauseContext | null = null;
-let previewSeq = 0;
 let switchSeq = 0;
 
 export const useChatThreadStore = defineStore('chatThread', {
   state: (): ChatThreadState => loadStateFromStorage(),
 
   getters: {
-    activeNode(state): TurnNode | null {
-      return state.activeId ? (state.nodes[state.activeId] ?? null) : null;
+    archived(state): boolean {
+      return state.backendSessions.some(s => s.session_id === state.session && s.archived) ||
+        getOrderedSessionTurns(state).some(n => n.result.archived);
+    },
+
+    focusTitle(state): string {
+      const ref = state.focus;
+      const node = ref && state.nodes[ref.turn_id];
+      return node ? node.result.outputs.find(o => o.result_id === ref?.result_id)?.title || '' : '';
     },
 
     activeTurn(state): TurnNode | null {
@@ -473,18 +450,8 @@ export const useChatThreadStore = defineStore('chatThread', {
       return getOrderedSessionTurns(state, state.session);
     },
 
-    isVisualTurn(): (turn: TurnNode | ChatTurnData | null | undefined) => boolean {
-      return (turn) => isVisualTurn(turn);
-    },
-
     activeVisualTurn(state): TurnNode | null {
       return resolveActiveVisualTurn(state);
-    },
-
-    isFallbackVisual(state): boolean {
-      const active = state.activeId ? (state.nodes[state.activeId] ?? null) : null;
-      const visual = resolveActiveVisualTurn(state);
-      return Boolean(active && visual && active.id !== visual.id);
     },
 
     sessions(state): SessionSummary[] {
@@ -520,6 +487,7 @@ export const useChatThreadStore = defineStore('chatThread', {
           turnCount: list.length,
           date: last?.date || state.date,
           lastTime: last?.time || '',
+          archived: list.some(n => n.result.archived),
           hasFavorite: list.some((n) => n.favorite),
         };
         localById.set(id, item);
@@ -555,6 +523,7 @@ export const useChatThreadStore = defineStore('chatThread', {
           turnCount: local ? Math.max(local.turnCount, remote.turn_count) : remote.turn_count,
           date: local?.date || validRemoteDate,
           lastTime: local?.lastTime || formatIsoTime(remote.updated_at),
+          archived: remote.archived ?? local?.archived,
           hasFavorite: local?.hasFavorite ?? false,
         });
       }
@@ -562,15 +531,11 @@ export const useChatThreadStore = defineStore('chatThread', {
       return merged;
     },
 
-    shown(state): ChatTurnData | null {
-      const node = state.activeId ? state.nodes[state.activeId] : undefined;
-      return node?.result ?? state.preview ?? null;
-    },
   },
 
   actions: {
     persist() {
-      const { v2 } = storageKeys();
+      const { current } = storageKeys(this.loadedDemo);
       try {
         const cleaned = retainNodes(this.nodes, this.order);
         this.nodes = cleaned.nodes;
@@ -579,21 +544,14 @@ export const useChatThreadStore = defineStore('chatThread', {
           this.activeId = '';
         }
         localStorage.setItem(
-          v2,
+          current,
           JSON.stringify({
             nodes: this.nodes,
             order: this.order,
             session: this.session,
             activeId: this.activeId,
             date: this.date,
-          } satisfies PersistedV2, (key, value) => {
-            // Server-owned records can include hundreds of grid observations.
-            // Follow-ups rely on backend session memory, so never duplicate raw evidence in localStorage.
-            if (key === 'snapshot' && value) return {
-              question: value.question, context: value.context, model_usage: value.model_usage, saved: value.saved,
-            };
-            return value;
-          }),
+          } satisfies LocalHistory),
         );
         this.storageWarning = '';
       } catch {
@@ -606,6 +564,9 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.abortPending();
       pauseContext = null;
       const loaded = loadStateFromStorage();
+      this.focus = null;
+      this.failedRequest = undefined;
+      this.failedTurnId = undefined;
       this.nodes = loaded.nodes;
       this.order = loaded.order;
       this.session = loaded.session;
@@ -616,8 +577,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.stopped = false;
       this.error = '';
       this.failedQuestion = '';
-      this.preview = null;
-      this.previewBusy = false;
       this.storageWarning = '';
       this.loadedDemo = loaded.loadedDemo;
       this.backendSessions = [];
@@ -659,7 +618,6 @@ export const useChatThreadStore = defineStore('chatThread', {
         if (!rec?.turn_id || !rec.result) continue;
         const before = options?.before?.get(rec.turn_id);
         const current = edits.get(rec.turn_id);
-        const steps = Array.isArray(rec.result.steps) ? rec.result.steps.map(cloneStep) : [];
         const cleanView =
           rec.view && typeof rec.view === 'object' && Object.keys(rec.view).length > 0
             ? { ...rec.view }
@@ -672,7 +630,7 @@ export const useChatThreadStore = defineStore('chatThread', {
             ...rec.result,
             turn_id: rec.turn_id,
             session_id: sessionId,
-            steps,
+            archived: detail.archived || rec.result.archived,
           },
           date: rec.date || this.date,
           favorite: before && current && before.favorite !== current.favorite ? current.favorite : Boolean(rec.favorite),
@@ -692,6 +650,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       const existingIdx = this.backendSessions.findIndex((s) => s.session_id === sessionId);
       const nextSummary: PersistedSessionSummary = {
         session_id: sessionId,
+        archived: detail.archived,
         title: detail.title || sortedTurns[0]?.question || '未命名会话',
         turn_count: sortedTurns.length,
         created_at: detail.created_at,
@@ -705,12 +664,12 @@ export const useChatThreadStore = defineStore('chatThread', {
       }
 
       if (options?.activate && lastNode) {
+        if (this.session !== sessionId || detail.archived) this.focus = null;
         this.session = sessionId;
         this.pause = null;
         pauseContext = null;
         const canResume = detail.pause_turn_id === undefined || detail.pause_turn_id === lastNode.id;
-        if (canResume && lastNode.result.status === 'clarify' && lastNode.result.clarify && !lastNode.view?.dismissed) {
-          const result = lastNode.result;
+        if (!lastNode.result.archived && canResume && lastNode.result.status === 'clarify' && lastNode.result.clarify && !lastNode.view?.dismissed) {
           this.pause = {
             turnId: lastNode.id,
             clarify: lastNode.result.clarify,
@@ -720,9 +679,10 @@ export const useChatThreadStore = defineStore('chatThread', {
             question: lastNode.question,
             date: lastNode.date,
             request: {
+              contract_version: 2,
               session_id: sessionId,
               message: lastNode.question,
-              context: result.snapshot?.context ?? { date: lastNode.date },
+              context: { date: lastNode.date },
             },
           };
         }
@@ -730,7 +690,6 @@ export const useChatThreadStore = defineStore('chatThread', {
           this.activeId = lastNode.id;
         }
         this.date = lastNode.date || this.date;
-        useDashboardStore().lastQuestion = this.nodes[this.activeId]?.question || lastNode.question;
       }
       this.persist();
     },
@@ -796,7 +755,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       return {
         page: dashboard.lastPage,
         date: this.date,
-        slot: dashboard.slot,
+        slot: dashboard.slot || undefined,
         district: dashboard.focusDistrict || undefined,
         street: dashboard.focusStreet || undefined,
         grid_id: dashboard.selectedGridId || undefined,
@@ -804,12 +763,20 @@ export const useChatThreadStore = defineStore('chatThread', {
       };
     },
 
+    referenceResult(turnId: string, resultId: string) {
+      const node = this.nodes[turnId];
+      if (this.pending || this.pause || this.archived || !node || node.session !== this.session) return;
+      const item = node.result.outputs.find(o => o.result_id === resultId);
+      if (!item || !['ok','partial','empty'].includes(item.status)) return;
+      this.focus = {turn_id: turnId, result_id: resultId};
+    },
+
     selectOutput(id: string, key: string) {
       if (this.pending) {
-        if (this.pending.outputs.some((o) => o.output_id === key)) this.pending.selectedOutputId = key;
+        if (this.pending.outputs.some((o) => o.result_id === key)) this.pending.selectedOutputId = key;
         return;
       }
-      if (!this.nodes[id]?.result.outputs?.some((o) => o.output_id === key)) return;
+      if (!this.nodes[id]?.result.outputs?.some((o) => o.result_id === key)) return;
       this.setView(id, { selectedOutputId: key });
     },
 
@@ -818,23 +785,22 @@ export const useChatThreadStore = defineStore('chatThread', {
       displayQuestion: string,
       requestedDate: string,
     ): Promise<ChatTurnData | null> {
-      if (req.session_id !== this.session || this.pending) return null;
+      if (req.session_id !== this.session || this.pending || this.archived) return null;
+      this.focus = null;
       ++switchSeq;
       this.hydrating = false;
       const controller = new AbortController();
       activeController = controller;
       this.stopped = false;
       this.failedRequest = undefined;
+      this.failedTurnId = undefined;
 
       this.error = '';
       this.failedQuestion = '';
       this.pending = {
         question: displayQuestion,
-        steps: [],
-        plan: [],
-        trace: [],
+        progress: [],
         outputs: [],
-        startedAt: Date.now(),
       };
 
       try {
@@ -846,50 +812,17 @@ export const useChatThreadStore = defineStore('chatThread', {
               this.pending.turnId = ev.turn_id;
               return;
             }
-            if (ev.type === 'plan') {
-              this.pending.plan = ev.plan;
-              return;
+            if (ev.type === 'progress') {
+              const {progress} = this.pending;
+              const i = progress.findIndex(p => p.call_id === ev.progress.call_id);
+              if (i < 0) progress.push(ev.progress);
+              else if (progress[i].status === 'running') progress[i] = ev.progress;
             }
-            if (ev.type === 'trace' && (ev.step || ev.trace)) {
-              const trace = (ev.step ?? ev.trace)!;
-              if (!trace.trace_id || !this.pending.trace.some(t => t.trace_id === trace.trace_id)) {
-                this.pending.trace.push(trace);
-              }
-              return;
-            }
-            // Legacy text deltas and bare partial tables are drafts. Only successful
-            // per-output receipts may become visible before the authoritative final.
-            if (ev.type === 'partial' && ev.output) {
-              if (ev.output.status !== 'ok' || ev.output.verified === false || !ev.output.output_id) return;
-              const index = this.pending.outputs.findIndex((o) => o.output_id === ev.output?.output_id);
-              if (index < 0) this.pending.outputs.push(ev.output);
-              else this.pending.outputs[index] = ev.output;
-              return;
-            }
-            if (ev.type === 'step') {
-              const idx = this.pending.steps.findIndex((s) => sameStep(s, ev));
-              const prev = idx >= 0 ? this.pending.steps[idx] : undefined;
-              const mergedTags = ev.tags?.length
-                ? [...ev.tags]
-                : prev?.tags?.length
-                  ? [...prev.tags]
-                  : undefined;
-              const stepObj: StageStep = {
-                step_id: ev.step_id, batch_id: ev.batch_id,
-                task_id: ev.task_id, role: ev.role, attempt: ev.attempt,
-                stage: ev.stage,
-                status: ev.status,
-                elapsed_ms: ev.elapsed_ms ?? prev?.elapsed_ms,
-                detail: ev.detail !== undefined ? ev.detail : prev?.detail,
-                ...(ev.title || prev?.title ? { title: ev.title || prev?.title } : {}),
-                ...(mergedTags ? { tags: mergedTags } : {}),
-              };
-              if (idx >= 0) {
-                this.pending.steps[idx] = stepObj;
-              } else {
-                this.pending.steps.push(stepObj);
-              }
-              return;
+            if (ev.type === 'result' && ['ok', 'partial', 'empty'].includes(ev.output.status)) {
+              const {outputs} = this.pending;
+              const i = outputs.findIndex(o => o.result_id === ev.output.result_id);
+              if (i < 0) outputs.push(ev.output);
+              else outputs[i] = ev.output;
             }
           },
         });
@@ -901,15 +834,12 @@ export const useChatThreadStore = defineStore('chatThread', {
         }
         const resolvedId = result.turn_id;
         if (req.resume) {
-          if (result.snapshot?.saved === false) {
-            throw new Error(result.answer || '本次补充尚未保存，请重试。');
-          }
           this.pause = null;
           pauseContext = null;
         }
 
         if (result.status === 'clarify' && result.clarify && !result.outputs?.length) {
-          const original = result.snapshot?.question || displayQuestion;
+          const original = pauseContext?.question || displayQuestion;
           this.pause = {
             turnId: resolvedId,
             clarify: result.clarify,
@@ -923,40 +853,15 @@ export const useChatThreadStore = defineStore('chatThread', {
           return result;
         }
 
-        const liveSteps = this.pending?.steps ?? [];
-        const mergedSteps: StageStep[] = result.steps?.length
-          ? result.steps.map((step) => {
-              const live = liveSteps.find((s) => sameStep(s, step));
-              const title = step.title || live?.title;
-              const tags = step.tags?.length
-                ? [...step.tags]
-                : live?.tags?.length
-                  ? [...live.tags]
-                  : undefined;
-              return cloneStep({
-                ...step,
-                ...(title ? { title } : {}),
-                ...(tags ? { tags } : {}),
-              });
-            })
-          : liveSteps.map(cloneStep);
-        const finalResult: ChatTurnData = {
-          ...result,
-          turn_id: resolvedId,
-          session_id: req.session_id,
-          plan: result.plan ?? this.pending?.plan,
-          trace: result.trace?.length ? result.trace : this.pending?.trace ?? [],
-          steps: mergedSteps,
-        };
-
+        const selected = this.pending.selectedOutputId;
+        const primary = result.outputs.find(o => o.result_id === result.primary_result_id) ?? result.outputs[0];
         this.nodes[resolvedId] = {
           id: resolvedId,
           session: this.session,
           question: displayQuestion,
-          result: finalResult,
-          request: req,
-          date: finalResult.link?.date ?? requestedDate,
-          view: { selectedOutputId: this.pending?.selectedOutputId ?? finalResult.primary_output_id ?? undefined },
+          result,
+          date: primary?.link?.date ?? requestedDate,
+          view: { selectedOutputId: result.outputs.some(o => o.result_id === selected) ? selected : primary?.result_id },
           favorite: false,
           time: formatNowTime(),
         };
@@ -964,8 +869,6 @@ export const useChatThreadStore = defineStore('chatThread', {
           this.order.push(resolvedId);
         }
         this.activeId = resolvedId;
-        this.preview = null;
-        useDashboardStore().lastQuestion = displayQuestion;
 
         if (!isDemoStorage()) {
           const nowIso = new Date().toISOString();
@@ -977,7 +880,7 @@ export const useChatThreadStore = defineStore('chatThread', {
           const summary: PersistedSessionSummary = {
             session_id: this.session,
             title: existing?.title || currentTurns[0]?.question || displayQuestion,
-            turn_count: Math.max(currentTurns.length, (existing?.turn_count ?? 0) + 1),
+            turn_count: Math.max(currentTurns.length, (existing?.turn_count ?? 0) + (req.resume ? 0 : 1)),
             created_at: existing?.created_at || nowIso,
             updated_at: nowIso,
             last_question: displayQuestion,
@@ -989,16 +892,21 @@ export const useChatThreadStore = defineStore('chatThread', {
         }
 
         this.persist();
-        return finalResult;
+        return result;
       } catch (err) {
         if (activeController === controller && !controller.signal.aborted) {
           this.retainVerifiedOutputs();
           this.failedRequest = req;
+          this.failedTurnId = this.pending?.turnId;
           this.error = (err as Error).message || '请求失败';
           this.failedQuestion = req.resume ? '' : req.message;
-          if (req.resume && this.error.startsWith('[PAUSE_EXPIRED]')) {
+          if (this.error.startsWith('[SESSION_ARCHIVED]') || (req.resume && this.error.startsWith('[PAUSE_EXPIRED]'))) {
             this.pause = null;
             pauseContext = null;
+            this.failedQuestion = '';
+            this.failedRequest = undefined;
+            this.failedTurnId = undefined;
+            void this.hydrateFromBackend({force: true});
           }
         }
         return null;
@@ -1018,6 +926,8 @@ export const useChatThreadStore = defineStore('chatThread', {
       const context = this.buildRequestContext();
 
       const req: ChatTurnRequest = {
+        contract_version: 2,
+        ...(this.focus ? {focus_ref: {...this.focus}} : {}),
         session_id: this.session,
         message: q,
         context,
@@ -1037,20 +947,16 @@ export const useChatThreadStore = defineStore('chatThread', {
 
       const selectedOption = currentPause.clarify.options.find((o) => o.id === choice.choiceId);
       const freeText = (choice.text ?? '').trim();
-      const message = freeText || selectedOption?.label || '按默认继续';
-
+      const message = selectedOption?.label || freeText;
+      if (!message || (!selectedOption && currentPause.clarify.allow_free_text === false)) return null;
       const resumePayload: ChatResume = {
         turn_id: currentPause.turnId,
-        choice_id: choice.choiceId ?? null,
-        text: freeText || selectedOption?.label || null,
+        ...(selectedOption ? {choice_id: selectedOption.id} : {text: freeText}),
       };
-
-      const displayQuestion =
-        ctx.question && message !== '按默认继续'
-          ? `${ctx.question} · ${message}`
-          : ctx.question || message;
+      const displayQuestion = ctx.question || message;
 
       const req: ChatTurnRequest = {
+        contract_version: 2,
         session_id: this.session,
         message,
         context: ctx.request?.context ?? this.buildRequestContext(),
@@ -1075,6 +981,8 @@ export const useChatThreadStore = defineStore('chatThread', {
       ++switchSeq;
       this.pause = null;
       pauseContext = null;
+      this.focus = null;
+      this.failedQuestion = '';
       this.session = node.session;
       this.activeId = node.id;
       this.date = node.date;
@@ -1089,6 +997,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     async switchSession(sessionId: string): Promise<void> {
       if (this.pending || !sessionId) return;
       const seq = ++switchSeq;
+      this.focus = null;
       this.stopped = false;
       const localList = getOrderedSessionTurns(
         { nodes: this.nodes, order: this.order, session: this.session },
@@ -1129,6 +1038,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     },
 
     async deleteSession(sessionId: string): Promise<void> {
+      if (this.sessions.find(s => s.id === sessionId)?.archived) return;
       if (this.pending || !sessionId) return;
       const seq = ++switchSeq;
       if (!isDemoStorage()) {
@@ -1158,6 +1068,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.backendSessions = this.backendSessions.filter((s) => s.session_id !== sessionId);
 
       if (this.session === sessionId) {
+        this.focus = null;
         this.pause = null;
         pauseContext = null;
         const lastId = this.order[this.order.length - 1];
@@ -1177,7 +1088,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     toggleFavorite(id?: string) {
       const targetId = id ?? this.activeId;
       const node = targetId ? this.nodes[targetId] : undefined;
-      if (!node) return;
+      if (!node || node.result.archived) return;
       node.favorite = !node.favorite;
       this.persist();
       if (!isDemoStorage()) {
@@ -1188,6 +1099,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     startOver() {
       if (this.pending) return;
       ++switchSeq;
+      this.focus = null;
       this.stopped = false;
       this.pause = null;
       pauseContext = null;
@@ -1195,7 +1107,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.activeId = '';
       this.error = '';
       this.failedQuestion = '';
-      this.preview = null;
       this.persist();
     },
 
@@ -1208,14 +1119,14 @@ export const useChatThreadStore = defineStore('chatThread', {
         encoding: patch.encoding ? { ...node.view?.encoding, ...patch.encoding } : node.view?.encoding,
       };
       this.persist();
-      if (!isDemoStorage()) {
+      if (!node.result.archived && !isDemoStorage()) {
         void patchChatTurn(node.id, { view: sanitizeViewForPatch(node.view) }).catch(() => {});
       }
     },
 
     updateTurnView(id: string, patch: TurnViewPatch) {
       const node = this.nodes[id];
-      const key = selectedOutput(node)?.output_id;
+      const key = selectedOutput(node)?.result_id;
       if (!key) return this.setView(id, patch);
       const views = node.view?.outputs ?? {};
       const prev = views[key];
@@ -1227,26 +1138,49 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (!this.failedQuestion || this.pending || this.pause) return null;
       const req = this.failedRequest;
       if (!req || req.session_id !== this.session) return null;
+      if (this.failedTurnId && !this.loadedDemo) {
+        // The response could have been lost after the service committed this turn.
+        const turnId = this.failedTurnId;
+        const seq = switchSeq;
+        try {
+          const detail = await getChatSession(req.session_id);
+          if (seq !== switchSeq || this.pending || this.session !== req.session_id) return null;
+          const saved = detail?.turns.find(t => t.turn_id === turnId);
+          if (detail && saved && saved.status !== 'cancelled') {
+            this.applyPersistedSession(detail, {activate:true});
+            this.activeId = turnId;
+            this.error = '';
+            this.failedQuestion = '';
+            this.failedRequest = undefined;
+            this.failedTurnId = undefined;
+            return saved.result;
+          }
+        } catch {
+          if (seq === switchSeq) this.error = '无法确认上一轮保存状态，请在连接恢复后重试。';
+          return null;
+        }
+      }
       const date = typeof req.context?.date === 'string' ? req.context.date : this.date;
       return this.executeTurn(req, req.message, date);
     },
 
-    retainVerifiedOutputs() {
+    retainVerifiedOutputs(stopped = false) {
       const pending = this.pending;
       const id = pending?.turnId;
-      if (!pending || !id || !pending.outputs.length) return;
+      if (!pending || !id || (!stopped && !pending.outputs.length)) return;
       const outputs = pending.outputs;
       this.nodes[id] = {
         id, session: this.session, question: pending.question, interrupted: true,
         time: formatNowTime(), date: this.date, favorite: false,
         view: {selectedOutputId: pending.selectedOutputId},
         result: {
-          session_id: this.session, turn_id: id, status: 'partial', outputs,
-          primary_output_id: outputs[0].output_id,
-          answer: outputs.map(output => output.answer).join('\n'),
-          steps: pending.steps.filter(step => step.status !== 'running'),
-          trace: pending.trace, plan: pending.plan.filter(task => task.status !== 'pending'),
-          link: null, sources: [],
+          contract_version: 2, session_id: this.session, turn_id: id,
+          status: outputs.length ? 'partial' : 'cancelled', outputs,
+          primary_result_id: outputs[0]?.result_id,
+          answer: outputs.map(output => output.answer).join('\n') || '已停止本轮问答。',
+          progress: pending.progress.filter(item => item.status !== 'running'),
+          usage: null, unmet: [stopped ? '用户已停止本轮问答。' : '连接中断，尚未收到完整回答。'],
+          follow_up_questions: [],
         },
       };
       if (!this.order.includes(id)) this.order.push(id);
@@ -1256,7 +1190,9 @@ export const useChatThreadStore = defineStore('chatThread', {
 
     abortPending() {
       if (activeController) {
-        this.retainVerifiedOutputs();
+        this.retainVerifiedOutputs(true);
+        this.pause = null;
+        pauseContext = null;
         this.stopped = true;
         activeController.abort(new DOMException('已取消当前问答', 'AbortError'));
         activeController = null;
@@ -1292,32 +1228,6 @@ export const useChatThreadStore = defineStore('chatThread', {
         }
       } finally {
         pause.cancelling = false;
-      }
-    },
-
-    async loadPreview(question: string, previewDate?: string) {
-      const seq = ++previewSeq;
-      this.preview = null;
-      this.previewBusy = false;
-      if (!isDemoStorage() || this.activeId || this.pending || this.error) return;
-
-      this.previewBusy = true;
-      try {
-        const result = await streamChatTurn({
-          session_id: 'preview',
-          message: question,
-          context: { date: previewDate || this.date },
-        });
-        // Never insert auto-preview into nodes.
-        if (seq === previewSeq && !this.activeId && !this.pending) {
-          this.preview = result;
-        }
-      } catch {
-        // Optional demo preview fails silently when demo files are absent.
-      } finally {
-        if (seq === previewSeq) {
-          this.previewBusy = false;
-        }
       }
     },
   },

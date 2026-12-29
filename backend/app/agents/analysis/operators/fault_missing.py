@@ -164,10 +164,17 @@ class FaultMissingOperator(BaseAnalysisOperator):
         if not evidence_map:
             raise ValueError("缺少故障窗口或数据质量证据，无法执行诊断。")
 
-        slot_from = safe_int(params.get("fault_slot_from")) or DEFAULT_FAULT_SLOT_FROM
-        slot_to = safe_int(params.get("fault_slot_to")) or DEFAULT_FAULT_SLOT_TO
-        if not (1 <= slot_from <= slot_to <= 96):
-            raise ValueError("故障窗口时段范围必须满足 1 <= slot_from <= slot_to <= 96。")
+        windows = [ev.get("window") or {} for ev in evidence_map.values() if isinstance(ev, dict) and ev.get("rows")]
+        window = next((w for w in windows if w.get("baseline_start") and w.get("slot_window")), {})
+        if window and any(w != window for w in windows):
+            raise ValueError("各项证据的目标日期、比较日期或时段不一致。")
+        bounds = window.get("slot_window", (DEFAULT_FAULT_SLOT_FROM, DEFAULT_FAULT_SLOT_TO))
+        slot_from = safe_int(params.get("fault_slot_from", bounds[0]))
+        slot_to = safe_int(params.get("fault_slot_to", bounds[1]))
+        if slot_from is None or slot_to is None or not 1 <= slot_from <= slot_to <= 96:
+            raise ValueError("诊断窗口的起止时段应在 1 至 96 之间，且按时间先后排列。")
+        if window and [slot_from, slot_to] != list(bounds):
+            raise ValueError("计算时段与查询证据不一致。")
 
         full_grid_count = safe_int(params.get("full_grid_count"))
         buckets = _classify_evidence(evidence_map)
@@ -183,6 +190,9 @@ class FaultMissingOperator(BaseAnalysisOperator):
                 "missing_power=1 或功率为空（NULL）属于缺测；无桩网格按定义不进入有桩面板分母。"
             ),
         }
+
+        if window:
+            facts.update({k: window[k] for k in ("date", "baseline_start", "baseline_end", "baseline_days")})
 
         # 1. Quality table calibers (full-grid vs piled-grid denominators)
         quality_metrics: list[dict[str, Any]] = []
@@ -333,12 +343,12 @@ class FaultMissingOperator(BaseAnalysisOperator):
                 fault_window_total_positions=fault_total,
                 fault_window_piled_missing_rate=fault_piled_rate,
                 fault_window_piled_missing_rate_pct=fault_piled_pct,
-                outside_window_missing_power=outside_miss,
-                total_missing_power=total_miss,
-                fault_window_missing_share_pct=fault_share_pct,
                 peak_missing_slot=peak_row["slot"],
                 peak_missing_count=peak_row["missing_power_count"],
             )
+            if not window:
+                facts.update(outside_window_missing_power=outside_miss, total_missing_power=total_miss,
+                             fault_window_missing_share_pct=fault_share_pct)
             if "piled_missing_rate_pct" not in facts and fault_piled_pct is not None:
                 facts["piled_missing_rate_pct"] = fault_piled_pct
 
@@ -355,8 +365,7 @@ class FaultMissingOperator(BaseAnalysisOperator):
 
             if fault_miss > 0:
                 limitations.append(
-                    f"故障窗口 slot {slot_from}-{slot_to} 存在集中缺测（{fault_miss:,} 条），"
-                    "全量网格分母与有桩网格分母口径差异显著，分析负荷下降时不可忽略缺测影响。"
+                    f"所选时段有 {fault_miss:,} 条网侧缺测，可能影响观测负荷，不能据此断定真实需求下降。"
                 )
 
         if has_zero_breakdown:
@@ -384,6 +393,11 @@ class FaultMissingOperator(BaseAnalysisOperator):
             if s is not None and 1 <= s <= 96 and v is not None:
                 base_by_slot[s] = v
 
+        if window:
+            expected_slots = set(range(slot_from, slot_to + 1))
+            if (set(actual_by_slot) != expected_slots or set(base_by_slot) != expected_slots
+                    or {r["slot"] for r in slot_rows} != expected_slots):
+                raise ValueError("实际负荷、同期基准和缺测记录必须完整覆盖同一组时段。")
         if actual_by_slot and base_by_slot:
             win_actual = [actual_by_slot[s] for s in range(slot_from, slot_to + 1) if s in actual_by_slot]
             win_base = [base_by_slot[s] for s in range(slot_from, slot_to + 1) if s in base_by_slot]
@@ -522,6 +536,9 @@ class FaultMissingOperator(BaseAnalysisOperator):
             f"故障窗口 slot {slot_from}-{slot_to} 缺测率 = 缺测条数 ÷ 分母（区分全量网格与有桩网格双口径）；"
             "零值(missing_power=0, load=0)≠缺测(missing_power=1)；容量双口径差 = (全量容量 - 正常容量) ÷ 全量容量"
         )
+        if window:
+            formula = ("先逐日分时汇总有观测的网格负荷，再按相同时段计算目标日与基准期均值。"
+                       "网侧缺测率按所选时段有桩网格的缺测记录数除以总记录数计算，观测零值保留。")
         return {
             "rows": out_rows,
             "facts": facts,
@@ -565,6 +582,9 @@ class FaultMissingOperator(BaseAnalysisOperator):
         if len(rows) != len(exp_rows):
             return False
 
+        for key in ("date", "baseline_start", "baseline_end", "baseline_days", "fault_window_time"):
+            if facts.get(key) != exp_facts.get(key):
+                return False
         # Verify exact numeric fields in facts
         int_keys = (
             "fault_window_missing_power",

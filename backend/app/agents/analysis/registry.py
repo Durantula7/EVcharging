@@ -1,4 +1,4 @@
-"""Extensible operator protocol and registry for the isolated Analysis Sub-Agent.
+"""Extensible operator protocol and registry for evidence-only calculations.
 
 Physical isolation contract: this module and all registered operators MUST ONLY
 operate on sanitized in-memory evidence dicts and parameters. They MUST NEVER

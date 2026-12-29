@@ -1,13 +1,12 @@
 """Regression tests at the query subgraph boundary, using actual SQLite sample SQL."""
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.agents.llm import LLMCapability, LLMClient
 from app.agents.local_ports import DAY, SamplePorts
-from app.agents.query.graph import build_query_graph
+from app.agents.query.executor import QueryExecutor
 from app.agents.query.sql import bind_generated_sql
 
 
@@ -19,8 +18,8 @@ def ports():
 
 
 def run_query(ports, question, *, runtime=None, **task):
-    config = {"ports": ports, "llm_client": LLMClient(enabled=False), **(runtime or {})}
-    result = asyncio.run(build_query_graph().ainvoke(
+    config = {"ports": ports, **(runtime or {})}
+    result = asyncio.run(QueryExecutor().ainvoke(
         {"task": {"task_id": "A", "question": question, **task}, "turn_id": "turn"},
         config={"configurable": config},
     ))
@@ -209,23 +208,18 @@ def test_open_power_question_with_and_without_structured_plan(ports, metric):
     task = "各建成年份充电桩额定总功率，找出最大年份"
     spec = {"metric": metric, "group_by": ["build_year"], "intent": "aggregate",
             "direction": "DESC", "top_n": 1} if metric else None
-    llm = LLMClient(enabled=True, api_key="sk-test")
-    cap = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="mock")
-    with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
-         patch("app.agents.query.strategies.generate_json", AsyncMock(return_value={"sql": _POWER_BY_YEAR})) as gen:
-        args = {"original_question": original, "query_spec": spec}
-        strict = run_query(ports, task, runtime={"llm_client": llm, "mode": "strict"}, **args)
-        assert strict["status"] != "ok" and not gen.await_count
-        result = run_query(ports, task, runtime={"llm_client": llm}, **args)
-        if metric == "charge_load_kw":
-            assert result["status"] != "ok" and not ports.calls and not gen.await_count
-            assert "metric" in result["error"]
-            return
-        assert result["status"] == "ok", result["error"]
-        assert result["strategy"] == "model_sql" and gen.await_count == 1 and len(ports.calls) == 1
-        assert result["rows"] == ports._rows(_POWER_BY_YEAR)
-        assert result["metric"] == "capacity_kw" and result["unit"] == "kW"
-        assert 0 in ports.calls[0]["params"].values()
+    gen = AsyncMock(return_value={"sql": _POWER_BY_YEAR})
+    args = {"original_question": original, "query_spec": spec, "action": "submit_read_query"}
+    result = run_query(ports, task, runtime={"decide": gen}, **args)
+    if metric == "charge_load_kw":
+        assert result["status"] != "ok" and not ports.calls and not gen.await_count
+        assert "metric" in result["error"]
+        return
+    assert result["status"] == "ok", result["error"]
+    assert result["strategy"] == "model_sql" and gen.await_count == 1 and len(ports.calls) == 1
+    assert result["rows"] == ports._rows(_POWER_BY_YEAR)
+    assert result["metric"] == "capacity_kw" and result["unit"] == "kW"
+    assert 0 in ports.calls[0]["params"].values()
 
 
 @pytest.mark.parametrize("src,target", [
@@ -258,16 +252,11 @@ def test_same_slot_history_does_not_change_comparison_length_or_guess_a_missing_
     assert ports.calls[0]["params"]["start_date"] == "2026-09-04"
 
 
-def test_strict_and_shared_sql_budget(ports):
+def test_shared_sql_budget(ports):
     question = "按建成年份统计总额定功率"
-    llm = LLMClient(enabled=True, api_key="sk-test")
-    cap = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="mock")
     budget = {"remaining": 1}
-    with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
-         patch("app.agents.query.strategies.generate_json", AsyncMock(return_value={"sql": "DELETE FROM t"})) as gen:
-        strict = run_query(ports, question, runtime={"llm_client": llm, "mode": "strict", "sql_budget": budget})
-        assert strict["status"] != "ok" and not gen.await_count
-        for _ in range(2):
-            result = run_query(ports, question, runtime={"llm_client": llm, "sql_budget": budget})
-            assert result["status"] != "ok"
-        assert gen.await_count == 1 and budget["remaining"] == 0 and not ports.calls
+    gen = AsyncMock(return_value={"sql": "DELETE FROM t"})
+    for _ in range(2):
+        result = run_query(ports, question, action="submit_read_query", runtime={"decide": gen, "sql_budget": budget})
+        assert result["status"] != "ok"
+    assert gen.await_count == 1 and budget["remaining"] == 0 and not ports.calls

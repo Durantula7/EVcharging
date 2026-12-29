@@ -17,13 +17,13 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.agents.guard import validate_sql_ast  # noqa: E402
 from app.agents.lexicon import extract_slots  # noqa: E402
-from app.agents.llm import LLMClient  # noqa: E402
 from app.agents.semantic.compiler import CompiledQuery, compile_queryspec  # noqa: E402
 from app.agents.semantic.dsl import FilterSpec, QuerySpec  # noqa: E402
 from app.agents.semantic.metrics import METRIC_REGISTRY, REQUIRED_METRIC_KEYS  # noqa: E402
 from app.agents.semantic.parser import parse_to_queryspec  # noqa: E402
 from app.agents.semantic.router import route_query  # noqa: E402
-from app.agents.templates import INTENT_TYPES, match_sql_template  # noqa: E402
+from app.agents.semantic.dsl import IntentType  # noqa: E402
+from typing import get_args
 
 
 def _norm_sql(sql: str) -> str:
@@ -137,7 +137,7 @@ class RouterTests(unittest.TestCase):
         )
         for q in questions:
             slots = extract_slots(q)
-            res = asyncio.run(parse_to_queryspec(q, slots, llm_client=LLMClient(enabled=False)))
+            res = parse_to_queryspec(q, slots)
             self.assertEqual(res.strategy, "template", f"Expected template for: {q}")
             self.assertIsNotNone(res.spec)
             compiled = compile_queryspec(res.spec)  # type: ignore[arg-type]
@@ -148,12 +148,9 @@ class RouterTests(unittest.TestCase):
             self.assertTrue(g2.allowed, f"Guard rejected display_sql for {q}: {g2.reason}")
 
         miss_compiled = compile_queryspec(
-            asyncio.run(
-                parse_to_queryspec(
+            parse_to_queryspec(
                     "杨浦区的缺测率是多少？",
                     extract_slots("杨浦区的缺测率是多少？"),
-                    llm_client=LLMClient(enabled=False),
-                )
             ).spec  # type: ignore[arg-type]
         )
         self.assertIn("NULLIF", miss_compiled.sql.upper())
@@ -186,7 +183,7 @@ class RouterTests(unittest.TestCase):
         slots_v = extract_slots(q_valley)
         self.assertTrue(slots_v.time_explicit)
         self.assertFalse(slots_v.metric_ambiguous)
-        res_v = asyncio.run(parse_to_queryspec(q_valley, slots_v, llm_client=LLMClient(enabled=False)))
+        res_v = parse_to_queryspec(q_valley, slots_v)
         self.assertEqual(res_v.strategy, "template")
         self.assertIsNotNone(res_v.spec)
         assert res_v.spec is not None
@@ -201,7 +198,7 @@ class RouterTests(unittest.TestCase):
         q_missing = "9月7日浦东新区3,400条缺测主要集中在哪些时段？"
         slots_m = extract_slots(q_missing)
         self.assertTrue(slots_m.time_explicit)
-        res_m = asyncio.run(parse_to_queryspec(q_missing, slots_m, llm_client=LLMClient(enabled=False)))
+        res_m = parse_to_queryspec(q_missing, slots_m)
         self.assertEqual(res_m.strategy, "template")
         self.assertIsNotNone(res_m.spec)
         assert res_m.spec is not None
@@ -215,7 +212,7 @@ class RouterTests(unittest.TestCase):
 
         # Ensure whole-day curve remains full 96-slot time intent (no LIMIT 10)
         q_curve = "网格 125_120 在 2026-09-07 全天各时段的充电负荷曲线是怎样的？"
-        res_c = asyncio.run(parse_to_queryspec(q_curve, extract_slots(q_curve), llm_client=LLMClient(enabled=False)))
+        res_c = parse_to_queryspec(q_curve, extract_slots(q_curve))
         self.assertIsNotNone(res_c.spec)
         assert res_c.spec is not None
         self.assertEqual(res_c.spec.intent, "time")
@@ -224,7 +221,7 @@ class RouterTests(unittest.TestCase):
 
         # Ensure spatial ranking mentioning "时段" still groups by district
         q_dist = "晚高峰时段充电负荷最高的5个区"
-        res_d = asyncio.run(parse_to_queryspec(q_dist, extract_slots(q_dist), llm_client=LLMClient(enabled=False)))
+        res_d = parse_to_queryspec(q_dist, extract_slots(q_dist))
         self.assertIsNotNone(res_d.spec)
         assert res_d.spec is not None
         self.assertEqual(res_d.spec.group_by, ["district"])
@@ -234,7 +231,7 @@ class RouterTests(unittest.TestCase):
 class GoldenT07CompilerTests(unittest.TestCase):
     def _compile_question(self, question: str) -> CompiledQuery:
         slots = extract_slots(question)
-        res = asyncio.run(parse_to_queryspec(question, slots, llm_client=LLMClient(enabled=False)))
+        res = parse_to_queryspec(question, slots)
         self.assertEqual(res.strategy, "template", f"Expected template for: {question}")
         self.assertIsNotNone(res.spec)
         return compile_queryspec(res.spec)  # type: ignore[arg-type]
@@ -301,12 +298,6 @@ class GoldenT07CompilerTests(unittest.TestCase):
             g2 = validate_sql_ast(compiled.display_sql)
             self.assertTrue(g2.allowed, f"Guard rejected display_sql for {question}: {g2.reason}")
 
-            # templates.match_sql_template must return matching (sql, params_tuple)
-            matched = match_sql_template(question)
-            self.assertIsNotNone(matched)
-            self.assertEqual(matched[0], compiled.sql)
-            self.assertEqual(matched[1], tuple(expected_params.values()))
-
     def test_aggregated_ratio_compilation_uses_nullif_zero_guard(self) -> None:
         # Slot-level district load_ratio joins dws_panel + dim_grid and divides by NULLIF(SUM(capacity_kw), 0)
         spec = QuerySpec(
@@ -332,58 +323,35 @@ class GoldenT07CompilerTests(unittest.TestCase):
 class ParserLLMAndFallbackTests(unittest.TestCase):
     def test_intent_types_preserved(self) -> None:
         self.assertEqual(
-            INTENT_TYPES,
+            get_args(IntentType),
             ("aggregate", "ranking", "filter", "time", "compare", "navigate"),
         )
 
-    def test_llm_json_mode_low_confidence_and_invalid_fallback(self) -> None:
-        async def run() -> None:
-            # 1. Ambiguous/complex query triggers LLM JSON mode and validates QuerySpec
-            q_complex = "请帮我统计一下各区9月6日的平均利用率表现"
-            slots = extract_slots(q_complex)
-            mock_llm_payload = {
-                "intent": "ranking",
-                "metrics": ["load_ratio"],
-                "group_by": ["district"],
-                "date": "2026-09-06",
-                "order": {"field": "load_ratio", "direction": "DESC"},
-                "limit": 5,
-            }
-            with patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=mock_llm_payload)):
-                res = await parse_to_queryspec(
-                    "未知表达测试",
-                    extract_slots("未知表达测试"),
-                    llm_client=LLMClient(enabled=True, api_key="sk-test"),
-                )
-                self.assertEqual(res.strategy, "llm")
-                self.assertIsNotNone(res.spec)
-                compiled = compile_queryspec(res.spec)  # type: ignore[arg-type]
-                self.assertTrue(validate_sql_ast(compiled.sql).allowed)
+    def test_data_agent_validates_unfamiliar_phrasing_and_rejects_invalid_metrics(self) -> None:
+        from app.agents.data_agent import run_data
+        from app.agents.local_ports import SamplePorts
 
-            # 2. Invalid metric / malicious output from LLM falls back cleanly without raising
-            bad_llm_payload = {
-                "intent": "aggregate",
-                "metrics": ["nonexistent_secret_metric"],
-                "date": "2026-09-07",
-            }
-            with patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=bad_llm_payload)):
-                res_bad = await parse_to_queryspec(
-                    "无法识别的问题",
-                    extract_slots("无法识别的问题"),
-                    llm_client=LLMClient(enabled=True, api_key="sk-test"),
-                )
-                self.assertEqual(res_bad.strategy, "fallback")
-                self.assertIsNone(res_bad.spec)
+        ports = SamplePorts()
+        action = {"tool": "query_standard_metric", "arguments": {
+            "intent": "ranking", "metric": "load_ratio", "group_by": ["district"],
+            "date": "2026-09-06", "direction": "DESC", "top_n": 5,
+        }}
+        decide = AsyncMock(return_value=action)
+        cfg = {"ports": ports, "decide": decide}
+        res = asyncio.run(run_data({"objective": "请帮我统计一下各区9月6日的平均利用率表现"}, cfg))[0]
+        self.assertEqual(res["status"], "ok", res["error"])
+        self.assertTrue(validate_sql_ast(res["sql"]).allowed)
+        action["arguments"]["metric"] = "nonexistent_secret_metric"
+        bad = asyncio.run(run_data({"objective": "无法识别的问题"}, cfg))[0]
+        self.assertEqual(bad["status"], "insufficient")
+        self.assertEqual(len(ports.calls), 1)
+        ports.db.close()
 
-            # 3. Out-of-range date short-circuits cleanly as fallback with reason
-            oor_q = "2026-09-08全市充电量"
-            res_oor = await parse_to_queryspec(oor_q, extract_slots(oor_q), llm_client=LLMClient(enabled=False))
-            self.assertEqual(res_oor.strategy, "fallback")
-            self.assertIsNone(res_oor.spec)
-            self.assertIn("2026-09-08", res_oor.reason)
-            self.assertIsNone(match_sql_template(oor_q))
-
-        asyncio.run(run())
+        oor_q = "2026-09-08全市充电量"
+        res_oor = parse_to_queryspec(oor_q, extract_slots(oor_q))
+        self.assertEqual(res_oor.strategy, "fallback")
+        self.assertIsNone(res_oor.spec)
+        self.assertIn("2026-09-08", res_oor.reason)
 
 
 if __name__ == "__main__":

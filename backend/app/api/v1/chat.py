@@ -14,9 +14,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app.agents.graph.events import build_error_event
 from app.agents.orchestrator import (
-    EXPIRED_MESSAGE, ChatTurnError, exclusive_session, get_default_orchestrator, valid_pause,
+    EXPIRED_MESSAGE, ChatTurnError, exclusive_session, get_default_orchestrator, validate_session,
 )
 from app.agents.storage import get_chat_history_store
 from app.schemas.chat import ChatTurnRequest
@@ -118,11 +117,16 @@ async def with_heartbeat(
     Guarantees:
     - Keeps a single pending `anext` task alive across heartbeat intervals (`asyncio.wait`).
     - Pumps the upstream iterator on a single persistent task so `asyncio.timeout` works across yields.
-    - Emits `{"type": "heartbeat", "t": ...}` when idle longer than `every` seconds.
+    - Emits `{**ids, "type": "heartbeat", "t": ...}` when idle longer than `every` seconds.
     - Guarantees **at most and at least one** terminal event (`final` or `error`) per stream.
     - Cancels unfinished `pending` and calls `aclose()` on the underlying iterator in `finally`.
     """
     rid = request_id or new_request_id()
+    ids = {"request_id":rid}
+
+    def build_error_event(**error):
+        return {"type":"error", **ids, "error":error}
+
     interval = max(0.01, float(every))
     it = _single_task_stream(events).__aiter__()
     pending: asyncio.Task[dict[str, Any]] | None = asyncio.create_task(anext(it))
@@ -132,13 +136,14 @@ async def with_heartbeat(
         while pending is not None:
             done, _ = await asyncio.wait({pending}, timeout=interval)
             if not done:
-                yield _dump_ndjson_line({"type": "heartbeat", "t": shanghai_now_iso()})
+                yield _dump_ndjson_line({**ids, "type": "heartbeat", "t": shanghai_now_iso()})
                 continue
 
             task = pending
             pending = None
             try:
                 event = task.result()
+                ids.update({k:event[k] for k in ("request_id","session_id","turn_id") if k in event})
             except StopAsyncIteration:
                 break
             except asyncio.CancelledError:
@@ -247,12 +252,7 @@ async def post_chat_turn(payload: ChatTurnRequest, request: Request):
     try:
         with ExitStack() as reservation:
             reservation.enter_context(exclusive_session(payload.session_id, rid))
-            if payload.resume:
-                saved = get_chat_history_store().get_session_memory(payload.session_id) or {}
-                if not valid_pause(saved.get("pause") or {}, payload.resume.turn_id):
-                    raise ChatTurnError(
-                        code="PAUSE_EXPIRED", message=EXPIRED_MESSAGE, request_id=rid, status_code=409,
-                    )
+            validate_session(payload, rid)
             if "application/x-ndjson" in accept:
                 events = orc.stream_turn(payload, rid, _reserved=True)
                 return _TurnResponse(

@@ -68,8 +68,21 @@ EXTRA = [(FIXED, "指定窗口，按日合计", "hive"), (FIXED_COMMON, "指定�
          (PARTIAL, "预测超时，同期对比仍可用", "realtime+hive+forecast")]
 
 
-def _rows(turn):
-    return (turn.get("table") or {}).get("rows") or []
+def _cards(turn):
+    """Score by observed evidence and facts. Runtime IDs are intentionally opaque."""
+    primary = turn.get("primary_result_id") or turn.get("primary_output_id")
+    cards = {}
+    for card in turn.get("outputs", []):
+        # The optional frozen baseline predates v2. Only the scorer reads its old fields.
+        key = card.get("result_id") or card.get("output_id")
+        if key == primary:
+            cards["primary"] = card
+        if "change_pct" in card.get("facts", {}):
+            cards["comparison"] = card
+        if ("overload_count" in card.get("facts", {}) or
+                any(e.get("expected_source") == "forecast" for e in card.get("evidence", []))):
+            cards["risk"] = card
+    return cards
 
 
 def _matches(rows, expected):
@@ -98,8 +111,8 @@ def report(records, db):
         run = request["session_id"].rsplit("-", 1)[0]
         text = request["message"]
         data = record["events"][-1].get("data", {})
-        rows = _rows(data)
-        outputs = {o["output_id"]: o for o in data.get("outputs", [])}
+        outputs = _cards(data)
+        rows = (outputs.get("primary", data).get("table") or {}).get("rows") or []
         ports = [item["port"] for item in record["calls"]]
         wanted = record["source"].split("+") if record["source"] != "none" else []
         expected_statuses = ("partial", "answered") if text == PARTIAL else ("answered",)
@@ -122,10 +135,10 @@ def report(records, db):
         elif text == PARTIAL:
             group = "partial_failure"
             good &= (outputs.get("comparison", {}).get("status") == "ok" and
-                     outputs.get("risk", {}).get("status") == "unavailable" and
+                     outputs.get("risk", {}).get("status") in ("unavailable", "timeout") and
                      outputs["comparison"]["facts"]["change_pct"] == -4.04 and
                      "overload_count" not in outputs["risk"]["facts"] and
-                     data["primary_output_id"] == "comparison")
+                     outputs.get("primary") is outputs["comparison"])
         elif text in (FIXED, FIXED_COMMON):
             group = "full_vs_follow_up"
             result = outputs.get("comparison", {})
@@ -154,7 +167,7 @@ def report(records, db):
             unexpected += len(ports) - int("hive" in ports)
         elif text == "它们昨天呢":
             group = "follow_up"
-            previous = prior.get(request.get("parent_turn_id"), [])
+            previous = prior.get(request["session_id"], [])
             yesterday = db.execute(REFERENCE[3].replace("09-07", "09-06").replace(" LIMIT 10", ""))
             by_street = {(d, s): value for d, s, value in yesterday}
             keys = {(r["district"], r["street"]) for r in previous}
@@ -172,7 +185,7 @@ def report(records, db):
         else:
             group = "offline_boundary"
             good = not ports and data.get("status") == "boundary"
-        prior[data.get("turn_id")] = rows
+        prior[request["session_id"]] = rows
         scores.setdefault(group, []).append(good)
         if not good and text not in failed:
             failed.append(text)
@@ -186,26 +199,23 @@ def report(records, db):
 
 async def replay(path: Path, repeat: int, baseline: Path | None):
     from app.agents.local_ports import SamplePorts
-    from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
+    from app.agents.orchestrator import AgentOrchestrator
     from app.agents.settings import AgentSettings
-    from app.agents.storage import get_chat_history_store
+    from app.schemas.chat import ChatTurnRequest
 
     ports = SamplePorts()
-    # Copy this runner and local_ports.py to an isolated 0539795 backend export for an exact prior run.
-    versioned = "chat_graph_version" in AgentSettings.model_fields
-    settings = dict(chat_graph_version="v2", chat_default_mode="auto", chat_rollout="full") if versioned else {}
-    agent = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False, **settings))
+    agent = AgentOrchestrator(ports=ports, settings=AgentSettings(_env_file=None, llm_enabled=False))
     records = []
     scenes = [[item] for item in BASIC] + SCENES + [[(q, *item[1:])] for q, item in zip(REWRITES, BASIC)]
     scenes.extend([[item] for item in EXTRA])
     for i in range(repeat):
         for j, scene in enumerate(scenes):
             sid = f"offline-{i}-{j}"
-            parent = None
+            focus = None
             for question, expected, source in scene:
                 ports.scenario = "forecast_timeout" if question == PARTIAL else "normal"
-                selection = {"parent_output_id": "comparison"} if versioned and question.startswith("只比较") else {}
-                req = ChatTurnRequest(message=question, session_id=sid, parent_turn_id=parent, **selection)
+                req = ChatTurnRequest(contract_version=2, message=question, session_id=sid,
+                                      focus_ref=focus if question.startswith("只比较") else None)
                 start = time.perf_counter()
                 ports.calls.clear()
                 events, first = [], None
@@ -215,11 +225,10 @@ async def replay(path: Path, repeat: int, baseline: Path | None):
                     events.append(ev)
                 elapsed = round((time.perf_counter() - start) * 1000, 1)
                 data = events[-1].get("data", {})
-                parent = data.get("turn_id")
-                if parent:
-                    get_chat_history_store().save_turn(session_id=sid, turn_id=parent, question=question,
-                                                       result=data, date="2026-09-07")
-                usage = (data.get("snapshot") or {}).get("model_usage", {})
+                comparison = _cards(data).get("comparison")
+                if comparison:
+                    focus = {"turn_id": data["turn_id"], "result_id": comparison["result_id"]}
+                usage = data.get("usage", {})
                 records.append(dict(expected=expected, source=source, scenario=ports.scenario,
                                     request=req.model_dump(), events=events,
                                     calls=list(ports.calls), model_calls=usage.get("calls", 0),
@@ -230,6 +239,7 @@ async def replay(path: Path, repeat: int, baseline: Path | None):
         if baseline.resolve() == path.resolve():
             raise ValueError("不能覆盖旧版记录")
         summary["baseline"] = report(json.loads(baseline.read_text(encoding="utf8")), ports.db)
+    ports.db.close()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(records, ensure_ascii=False, indent=2, default=str), encoding="utf8")
     path.with_suffix(".summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf8")

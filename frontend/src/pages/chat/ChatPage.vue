@@ -20,7 +20,7 @@ import ResultWorkbench, {
 } from './components/ResultWorkbench.vue';
 import StageProgress from './components/StageProgress.vue';
 import OutputSummary from './components/OutputSummary.vue';
-import { playbooks, questions } from './questions';
+import { topicQuestions, questions } from './questions';
 
 type PopoverKind = 'sessions' | 'overview' | 'prompts' | null;
 
@@ -83,17 +83,17 @@ const results = computed(() => chatThread.pending?.outputs.length
   ? chatThread.pending.outputs : evidenceTurn.value?.result.outputs ?? []);
 const shownOutput = computed(() => {
   if (!chatThread.pending?.outputs.length) return selectedOutput(evidenceTurn.value);
-  return results.value.find((o) => o.output_id === chatThread.pending?.selectedOutputId) ?? results.value[0];
+  return results.value.find((o) => o.result_id === chatThread.pending?.selectedOutputId) ?? results.value[0];
 });
 const visualTurn = computed(() => {
   const output = shownOutput.value;
   const p = chatThread.pending;
   if (p?.outputs.length && output) {
-    return projectOutput({
+    return {
       id: 'stream', session: chatThread.session, time: '', favorite: false,
       question: p.question, date: chatThread.date,
-      result: {answer: '', sources: [], link: null, trace: p.trace, steps: p.steps, plan: p.plan},
-    }, output);
+      result: output,
+    };
   }
   return evidenceTurn.value ? projectOutput(evidenceTurn.value, output) : null;
 });
@@ -135,7 +135,7 @@ const favoriteItems = computed<TurnNode[]>(() => {
 });
 
 watch(
-  [() => chatThread.activeId, () => visualTurn.value?.id, () => shownOutput.value?.output_id],
+  [() => chatThread.activeId, () => visualTurn.value?.id, () => shownOutput.value?.result_id],
   () => {
     mapOverride.value = null;
   },
@@ -220,7 +220,7 @@ function scrollTimelineToBottom() {
 watch(
   [
     () => sessionTurns.value.length,
-    () => chatThread.pending?.steps.length ?? 0,
+    () => chatThread.pending?.progress.length ?? 0,
     () => chatThread.pending?.outputs.length ?? 0,
     () => Boolean(chatThread.pending),
     () => Boolean(chatThread.pause),
@@ -294,13 +294,28 @@ function startOver() {
   nextTick(() => editor.value?.focus());
 }
 
+function copyArchivedQuestion() {
+  const original = focusedTurn.value?.question;
+  startOver();
+  draft.value = original ?? '';
+}
+
+function referenceOutput() {
+  const turn = evidenceTurn.value;
+  const output = shownOutput.value;
+  if (!turn || !output) return;
+  chatThread.referenceResult(turn.id, output.result_id);
+  mobileTab.value = 'timeline';
+  nextTick(() => editor.value?.focus());
+}
+
 function onSelectTurn(turnId: string) {
   if (chatThread.pending) return;
   mapOverride.value = null;
   activePopover.value = null;
   chatThread.focusTurn(turnId);
   const picked = chatThread.nodes[turnId];
-  if (picked && chatThread.isVisualTurn(picked)) {
+  if (picked?.result.outputs.length) {
     mobileTab.value = 'workbench';
   }
 }
@@ -329,7 +344,7 @@ function openFavoriteTurn(turnId: string) {
 
 async function askQuestion(text: string) {
   const q = text.trim();
-  if (!q || chatThread.pending || chatThread.pause) return;
+  if (!q || chatThread.pending || chatThread.pause || chatThread.archived) return;
   mapOverride.value = null;
   closeOverlays();
   const originalDraft = draft.value;
@@ -424,6 +439,7 @@ watch(
       shouldReplace = true;
     }
     if (typeof rawQ === 'string' && rawQ.trim()) {
+      if (chatThread.archived) startOver();
       void askQuestion(rawQ);
       shouldReplace = true;
     }
@@ -520,13 +536,13 @@ watch(
                   >
                     <span class="session-pick-title">{{ s.title }}</span>
                     <small class="session-pick-meta">
-                      {{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
+                      {{ s.archived ? '归档 · ' : '' }}{{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
                     </small>
                   </button>
                   <button
                     type="button"
                     class="session-del"
-                    :disabled="!!chatThread.pending"
+                    :disabled="s.archived || !!chatThread.pending"
                     aria-label="删除会话"
                     title="删除此会话"
                     @click.stop="onDeleteSession(s.id)"
@@ -632,7 +648,7 @@ watch(
         @click="mobileTab = 'timeline'"
         @keydown="onMobileTabKeydown(0, $event)"
       >
-        对话与链路
+        对话与记录
         <small v-if="sessionTurns.length">({{ sessionTurns.length }})</small>
       </button>
       <button
@@ -652,7 +668,7 @@ watch(
     <!-- Main Dual-Column Workspace (34% Left Rail / 66% Right Workbench) -->
     <div class="chat-columns" :data-mobile-tab="mobileTab">
       <!-- Left Column: Conversation & Agent Reasoning Timeline -->
-      <section class="timeline-pane" aria-label="对话与推理链路">
+      <section class="timeline-pane" aria-label="对话与执行记录">
         <div ref="timelineScroll" class="timeline-scroll" aria-live="polite">
           <div
             v-if="!sessionTurns.length && !chatThread.pending && !chatThread.pause"
@@ -688,12 +704,9 @@ watch(
 
           <StageProgress
             v-if="chatThread.pending"
-            :steps="chatThread.pending.steps"
-            :plan="chatThread.pending.plan"
+            :progress="chatThread.pending.progress"
             :live="true"
-            :has-partial="hasPendingPartialVisual"
             :question="chatThread.pending.question"
-            :started-at="chatThread.pending.startedAt"
             @cancel="chatThread.abortPending()"
           />
 
@@ -711,7 +724,7 @@ watch(
               </span>
               <span class="streaming-badge">{{ dataNotice(results) || '已核验' }} · {{ results.length }} 项</span>
             </div>
-            <p v-for="item in results" :key="item.output_id" class="streaming-answer-body">
+            <p v-for="item in results" :key="item.result_id" class="streaming-answer-body">
               {{ humanizeClockText(item.answer) }}
             </p>
           </section>
@@ -734,7 +747,17 @@ watch(
         </div>
 
         <!-- Floating Bottom Composer Dock -->
-        <div class="composer-dock">
+        <div v-if="chatThread.archived" class="composer-dock">
+          <div class="context-note">
+            <span>历史会话仅供查看</span>
+            <button type="button" @click="copyArchivedQuestion">复制问题并新建会话</button>
+          </div>
+        </div>
+        <div v-else class="composer-dock">
+          <div v-if="chatThread.focus" class="context-note" role="status">
+            <span :title="chatThread.focusTitle">引用 · {{ chatThread.focusTitle }}</span>
+            <button type="button" @click="chatThread.focus = null">取消引用</button>
+          </div>
           <div
             v-if="followUpSuggestions.length && !chatThread.pending && !chatThread.pause"
             class="follow-strip"
@@ -784,8 +807,8 @@ watch(
                   :class="{ open: activePopover === 'prompts' }"
                   :disabled="!!chatThread.pending || !!chatThread.pause"
                   :aria-expanded="activePopover === 'prompts'"
-                  aria-label="常用问法与专题剧本"
-                  title="常用问法与专题剧本"
+                  aria-label="常用问法与专题分析"
+                  title="常用问法与专题分析"
                   data-testid="prompt-menu-btn"
                   @click="togglePopover('prompts')"
                 >
@@ -797,7 +820,7 @@ watch(
                     v-if="activePopover === 'prompts'"
                     class="popover-panel prompt-popover"
                     role="dialog"
-                    aria-label="常用问法与专题剧本"
+                    aria-label="常用问法与专题分析"
                   >
                     <div class="prompt-group">
                       <h6>精选示例</h6>
@@ -817,18 +840,18 @@ watch(
                     </div>
 
                     <div class="prompt-group">
-                      <h6>专题分析剧本</h6>
+                      <h6>专题分析</h6>
                       <button
-                        v-for="pb in playbooks"
-                        :key="pb.key"
+                        v-for="topic in topicQuestions"
+                        :key="topic.key"
                         type="button"
                         class="prompt-item"
-                        @click="askQuestion(pb.text)"
+                        @click="askQuestion(topic.text)"
                       >
-                        <Icon :name="pb.icon" :size="14" class="prompt-ic amber" />
+                        <Icon :name="topic.icon" :size="14" class="prompt-ic amber" />
                         <span class="prompt-item-copy">
-                          <b>{{ pb.label }}</b>
-                          <small>{{ pb.text }}</small>
+                          <b>{{ topic.label }}</b>
+                          <small>{{ topic.text }}</small>
                         </span>
                       </button>
                     </div>
@@ -862,12 +885,14 @@ watch(
           :outputs="results"
           :selected="shownOutput"
           :busy="hasPendingPartialVisual"
+          :can-reference="!chatThread.archived && !chatThread.pending && !chatThread.pause"
+          @reference="referenceOutput"
           @select="chooseOutput"
         />
         <ResultWorkbench
-          :key="shownOutput?.output_id"
+          :key="(visualTurn?.id || '') + (shownOutput?.result_id || '')"
           :visual-turn="visualTurn"
-          :focused-turn="focusedTurn"
+          :archived="chatThread.archived"
           :is-fallback-visual="isFallbackVisual"
           :is-streaming="!!chatThread.pending"
           :overview="summary"
@@ -926,6 +951,7 @@ watch(
               <button
                 type="button"
                 class="fav-unstar"
+                :disabled="turn.result.archived"
                 aria-label="取消收藏"
                 title="取消收藏"
                 @click="onToggleFavorite(turn.id)"

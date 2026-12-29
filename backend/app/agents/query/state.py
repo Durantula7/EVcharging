@@ -16,6 +16,12 @@ class QueryTaskInput(TypedDict, total=False):
     """Self-contained query sub-task dispatched by the Main Agent."""
 
     task_id: str
+    action: str
+    business: bool
+    required_source: str | None
+    exclude_sources: list[str]
+    requirements: list[dict[str, str]]
+    checks: list[dict[str, str]]
     batch_id: int
     question: str
     original_question: str
@@ -23,6 +29,8 @@ class QueryTaskInput(TypedDict, total=False):
     sibling_districts: list[str]
     input_refs: list[str]
     source_hint: SourceHint | str | None
+    inherited_source: str | None
+    inherited_date_range: list[str] | None
     window_ref: dict[str, Any] | None
     extra_params: dict[str, Any]
     goal: str
@@ -38,6 +46,7 @@ class EvidenceRecord(TypedDict, total=False):
     task_id: str
     question: str
     expected_source: str
+    required_source: str | None
     actual_source: str
     mode: str
     strategy: str
@@ -55,10 +64,13 @@ class EvidenceRecord(TypedDict, total=False):
     data_time: str | None
     semantic: dict[str, Any]
     trace: dict[str, Any]
+    traces: list[dict[str, Any]]
+    method: str
+    error_code: str
 
 
 class QueryState(TypedDict, total=False):
-    """Stateless LangGraph state for the 4-node unified Query Sub-Agent."""
+    """Local state of one authorized read."""
 
     task: QueryTaskInput
     turn_id: str
@@ -74,7 +86,6 @@ class QueryState(TypedDict, total=False):
     semantic_summary: dict[str, Any]
     evidence: EvidenceRecord | dict[str, Any]
     trace: list[dict[str, Any]]
-    steps: list[dict[str, Any]]
 
     # Internal execution metadata scoped strictly to one subgraph invocation
     goal: str

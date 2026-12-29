@@ -3,7 +3,7 @@ import {
   type ChartHighlight,
   type ChartMark,
   type ChartSpec,
-  type ChatTurnData,
+  type ResultViewData,
   type ResultTable,
   type TableColumn,
 } from '@/api/models';
@@ -115,7 +115,7 @@ function normalizeColumns(
   });
 }
 
-function mapLegacyMark(chartType: ChatTurnData['chart_type']): ChartMark {
+function mapLegacyMark(chartType: ResultViewData['chart_type']): ChartMark {
   switch (chartType) {
     case 'single':
       return 'kpi';
@@ -146,7 +146,7 @@ function normalizeHighlights(highlights: ChartHighlight[] | undefined): ChartHig
   return highlights.filter((h) => h && typeof h.field === 'string' && h.from !== undefined && h.to !== undefined);
 }
 
-export function normalizeSpec(result: ChatTurnData): NormalizedChartData {
+export function normalizeSpec(result: ResultViewData): NormalizedChartData {
   if (result.table) {
     const sanitizedRows = sanitizeRows(Array.isArray(result.table.rows) ? result.table.rows : []);
     const fallbackUnit = result.chart_spec?.unit || result.chart?.unit || '';

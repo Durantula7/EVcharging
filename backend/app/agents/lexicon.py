@@ -45,14 +45,14 @@ _DATE_RANGE_RE = re.compile(
 )
 
 _SLOT_RANGE_RE = re.compile(
-    r"slot\s*(\d{1,2})\s*[-~至到]\s*(\d{1,2})",
+    r"slot\s*(\d{1,2})\s*[-~～–—至到]\s*(\d{1,2})",
     re.IGNORECASE,
 )
 _HHMM_RANGE_RE = re.compile(
-    r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[-~至到]\s*(\d{1,2})\s*[:：]\s*(\d{2})"
+    r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[-~～–—至到]\s*(\d{1,2})\s*[:：]\s*(\d{2})"
 )
 _HOUR_RANGE_RE = re.compile(
-    r"(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?\s*[-~至到]\s*(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?"
+    r"(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?\s*[-~～–—至到]\s*(\d{1,2})\s*点\s*(?:半|(\d{1,2})\s*分?)?"
 )
 _SLOT_SINGLE_RE = re.compile(r"(?:slot\s*|第\s*(?=\d{1,2}\s*(?:段|时段|个时段)))(\d{1,2})(?!\d)", re.IGNORECASE)
 _HHMM_SINGLE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
@@ -109,9 +109,29 @@ def percent_to_ratio(pct: float) -> float:
     return round(pct / 100.0, 6)
 
 
+_DAY_OF_MONTH = re.compile(
+    r"(?<![0-9年月第])([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*号"
+    r"(?=\s*(?:全天|当日|凌晨|早上|上午|下午|中午|晚上|晚间|傍晚|每|分时|全日|\d{1,2}[:点]))"
+)
+
+
+def normalize_calendar_day(question: str) -> str:
+    """Disambiguate a day number before a temporal expression in a single-month snapshot."""
+    if (VALID_DATE_MIN[:7] != VALID_DATE_MAX[:7] or _FULL_DATE_RE.search(question)
+            or _MONTH_DAY_ZH_RE.search(question) or _MONTH_DAY_DASH_RE.search(question)):
+        return question
+
+    def expand(match):
+        day = parse_chinese_or_arabic_int(match.group(1))
+        return f" {VALID_DATE_MAX[:7]}-{day:02} " if day and 1 <= day <= 31 else match.group()
+
+    return _DAY_OF_MONTH.sub(expand, question)
+
+
 def _extract_date(question: str) -> tuple[str | None, str | None]:
     """Return `(valid_data_date, out_of_range_date)`."""
     year, month, day = None, None, None
+    question = normalize_calendar_day(question)
     m_full = _FULL_DATE_RE.search(question)
     if m_full:
         year, month, day = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))

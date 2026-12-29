@@ -44,6 +44,17 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
     }
 )
 
+# sqlglot represents SQL boolean operators and CASE branches as Func as well.
+_ALLOWED_FUNCTIONS = frozenset({
+    "AND", "OR", "IF", "CASE", "IFNULL", "NULLIF", "COALESCE", "CAST", "EXISTS", "ANY", "ALL",
+    "SUM", "COUNT", "AVG", "MAX", "MIN", "ROUND", "FLOOR", "CEIL", "ABS", "GREATEST", "LEAST",
+    "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "POWER", "SQRT",
+    "ROW_NUMBER", "DENSE_RANK", "RANK", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTILE",
+    "DATE", "TS_OR_DS_TO_DATE", "DATE_FORMAT", "TIME_TO_STR", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "TIMESTAMPDIFF",
+    "TIMESTAMP_DIFF", "DATE_DIFF", "DATE_ADD", "DATE_SUB", "CONCAT", "CONCAT_WS", "UPPER", "LOWER",
+    "TRIM", "LENGTH", "SUBSTRING", "REPLACE", "LEFT", "RIGHT",
+})
+
 _FORBIDDEN_AST_TYPES: tuple[type[exp.Expression], ...] = tuple(
     t
     for t in (
@@ -81,6 +92,7 @@ class SqlGuardResult:
     allowed: bool
     rewritten_sql: str | None = None
     reason: str = ""
+    tables: frozenset[str] = frozenset()
 
 
 def _iter_own_nodes(node: exp.Expression, owner_select: exp.Select):
@@ -383,8 +395,9 @@ def validate_sql_ast(sql: str, max_limit: int = 500) -> SqlGuardResult:
     """Validate read-only SQL using 6-gate `sqlglot` AST inspection (MySQL dialect)."""
     if not isinstance(sql, str) or not sql.strip():
         return SqlGuardResult(allowed=False, reason="SQL 不能为空")
-    if max_limit <= 0:
-        max_limit = 500
+    if len(sql) > 32768:
+        return SqlGuardResult(allowed=False, reason="查询过长，无法验证")
+    max_limit = min(max_limit, 500) if max_limit > 0 else 500
 
     # Gate 1: Tokenize & check comments / single statement
     try:
@@ -401,7 +414,7 @@ def validate_sql_ast(sql: str, max_limit: int = 500) -> SqlGuardResult:
 
     try:
         statements = sqlglot.parse(sql, read="mysql")
-    except ParseError:
+    except (ParseError, RecursionError):
         return SqlGuardResult(allowed=False, reason="SQL 语法解析失败")
 
     if len(statements) != 1 or statements[0] is None:
@@ -448,6 +461,8 @@ def validate_sql_ast(sql: str, max_limit: int = 500) -> SqlGuardResult:
             fname = (node.sql_name() or node.name or "").upper()
             if fname in FORBIDDEN_FUNCTIONS:
                 return SqlGuardResult(allowed=False, reason=f"检测到禁止的危险函数：{fname}")
+        if isinstance(node, exp.Func) and (fname not in _ALLOWED_FUNCTIONS or isinstance(node.parent, exp.Dot)):
+            return SqlGuardResult(allowed=False, reason="安全限制：查询包含未授权的函数")
         if isinstance(node, (exp.Parameter, exp.SessionParameter)):
             return SqlGuardResult(allowed=False, reason="安全限制：禁止使用用户变量或系统变量")
         if isinstance(node, exp.Join) and node.args.get("on") is None and not node.args.get("using"):
@@ -497,7 +512,7 @@ def validate_sql_ast(sql: str, max_limit: int = 500) -> SqlGuardResult:
         root.set("limit", exp.Limit(expression=exp.Literal.number(max_limit)))
 
     rewritten = root.sql(dialect="mysql")
-    return SqlGuardResult(allowed=True, rewritten_sql=rewritten, reason="")
+    return SqlGuardResult(allowed=True, rewritten_sql=rewritten, tables=frozenset(physical_tables_referenced))
 
 
 __all__ = [

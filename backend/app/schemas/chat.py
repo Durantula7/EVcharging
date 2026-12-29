@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from app.schemas.common import ApiResponse, MetaMode
 
@@ -12,43 +12,51 @@ ChatChartType = Literal["single", "bar_horizontal", "line", "table", "none"]
 TraceStrategy = Literal["template", "semantic", "model_sql", "tool_lookup", "llm", "fallback", "lookup"]
 StepStatus = Literal["pending", "running", "ok", "empty", "failed", "skipped"]
 LinkTargetPage = Literal["history", "realtime", "forecast"]
-ChatMode = Literal["auto", "strict", "explore"]
-ChatTurnStatus = Literal["answered", "partial", "clarify", "boundary"]
+
+ChatTurnStatus = Literal["answered", "partial", "clarify", "boundary", "failed", "cancelled"]
 StageStatus = Literal["running", "ok", "failed", "skipped"]
 ColumnRole = Literal["time", "dimension", "measure"]
 
 
-class ChatTurnContext(BaseModel):
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class ChatTurnContext(Input):
     date: str | None = None
     page: LinkTargetPage | None = None
-    slot: int | None = Field(default=None, ge=0, le=96)
+    slot: int | None = Field(default=None, ge=1, le=96)
     district: str | None = None
     street: str | None = None
     grid_id: str | None = None
     metric: str | None = None
 
 
-class ChatResume(BaseModel):
+class ChatResume(Input):
     turn_id: str = Field(..., min_length=1, max_length=128)
     choice_id: str | None = None
     text: str | None = Field(default=None, max_length=200)
 
 
-class ChatTurnRequest(BaseModel):
-    session_id: str = Field(..., min_length=1, max_length=128)
-    message: str = Field(..., min_length=1, max_length=500)
-    context: ChatTurnContext | dict[str, Any] | None = None
-    parent_turn_id: str | None = Field(None, max_length=128)
-    parent_output_id: str | None = Field(None, min_length=1, max_length=128)
-    mode: ChatMode | None = "auto"
-    resume: ChatResume | None = None
+    @model_validator(mode="after")
+    def one_reply(self):
+        if bool(self.choice_id) == bool(self.text):
+            raise ValueError("请选择一个选项或填写补充说明")
+        return self
 
-    @field_validator("mode")
-    @classmethod
-    def normalize_mode(cls, value: ChatMode | None) -> ChatMode:
-        if value is None or value == "explore":
-            return "auto"
-        return value
+
+class FocusRef(Input):
+    turn_id: str = Field(min_length=1, max_length=128)
+    result_id: str = Field(min_length=1, max_length=128)
+
+
+class ChatTurnRequest(Input):
+    contract_version: Literal[2]
+    session_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=500)
+    context: ChatTurnContext | None = None
+    focus_ref: FocusRef | None = None
+    resume: ChatResume | None = None
 
 
 class ClarifyOption(BaseModel):
@@ -122,25 +130,16 @@ class SemanticSummary(BaseModel):
     filters: dict[str, Any] = Field(default_factory=dict)
     grain: str = ""
     tables: list[str] = Field(default_factory=list)
-    playbook: str | None = None
     certified: bool = True
 
 
-class TaskRef(BaseModel):
-    batch_id: int | None = None
-    task_id: str | None = None
-    role: Literal["main", "query", "analysis"] | None = None
-    attempt: int = Field(default=1, ge=1)
-
-
-class StageStep(TaskRef):
-    step_id: str | None = None
-    stage: str
+class Progress(BaseModel):
+    call_id: str
+    actor: Literal["main", "data", "tool", "runtime"]
+    title: str
     status: StageStatus
-    elapsed_ms: float = 0.0
     detail: str = ""
-    title: str = ""
-    tags: list[str] = Field(default_factory=list)
+    elapsed_ms: float = 0
 
 
 class VerifyCheck(BaseModel):
@@ -156,18 +155,9 @@ class SourceItem(BaseModel):
     mode: MetaMode = "real"
 
 
-class PlanStep(TaskRef):
-    goal: str = ""
-    depends_on: list[str] = Field(default_factory=list)
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    output_id: str | None = None
-    step: int
-    tool: str
-    status: StepStatus
-    summary: str
-
-
-class TraceStep(TaskRef):
+class TraceStep(BaseModel):
+    task_id: str | None = None
+    attempt: int = 1
     params: dict[str, Any] = Field(default_factory=dict)
     engine: str | None = None
     step: int
@@ -210,9 +200,9 @@ class Evidence(BaseModel):
 
 
 class ChatOutput(BaseModel):
-    output_id: str
+    result_id: str
     title: str
-    status: Literal["ok", "empty", "unavailable", "out_of_range", "insufficient"]
+    status: Literal["ok", "empty", "unavailable", "out_of_range", "insufficient", "partial", "rejected", "timeout", "unsupported", "unverified"]
     query_method: Literal["template", "semantic", "model_sql", "tool_lookup", "lookup", "analysis", "unknown"]
     answer: str
     window: dict[str, Any] = Field(default_factory=dict)
@@ -233,37 +223,31 @@ class ChatOutput(BaseModel):
     follow_up_questions: list[str] = Field(default_factory=list)
 
 
-class ChatTurnData(BaseModel):
-    """Structured multi-turn QA payload wrapped inside unified `{meta, data}` envelope."""
+class ModelUsage(BaseModel):
+    calls: int = 0
+    stages: list[str] = Field(default_factory=list)
+    tokens: int = 0
+    tokens_reported: bool = True
+    tool_calls: int = 0
+    reads: int = 0
 
+
+class ChatTurnData(BaseModel):
+    contract_version: Literal[2] = 2
     session_id: str
-    turn_id: str | None = None
-    intent: str = "unknown"
+    turn_id: str
+    status: ChatTurnStatus
     answer: str
-    chart_type: ChatChartType = "none"
-    chart: dict[str, Any] | None = None
-    sources: list[SourceItem] = Field(default_factory=list)
-    plan: list[PlanStep] = Field(default_factory=list)
-    trace: list[TraceStep] = Field(default_factory=list)
-    link: ChatLink | None = None
-    sql: str | None = None
-    follow_up_questions: list[str] = Field(default_factory=list)
-    parent_turn_id: str | None = None
-    parent_output_id: str | None = None
-    primary_output_id: str | None = None
-    elapsed_ms: float | None = None
     outputs: list[ChatOutput] = Field(default_factory=list)
-    graph_version: str | None = "v2"
-    snapshot: dict[str, Any] = Field(default_factory=dict)
-    mode: ChatMode | None = "auto"
-    status: ChatTurnStatus = "answered"
+    primary_result_id: str | None = None
+    unmet: list[str] = Field(default_factory=list)
     clarify: ClarifyPayload | None = None
-    table: ResultTable | None = None
-    chart_spec: ChartSpec | None = None
-    semantic: SemanticSummary | None = None
-    steps: list[StageStep] = Field(default_factory=list)
-    checks: list[VerifyCheck] = Field(default_factory=list)
+    usage: ModelUsage = Field(default_factory=ModelUsage)
+    progress: list[Progress] = Field(default_factory=list)
+    elapsed_ms: float = 0
+    follow_up_questions: list[str] = Field(default_factory=list)
+    archived: bool = False
 
 
 class ChatTurnResponse(ApiResponse[ChatTurnData]):
-    """Unified `{meta, data}` contract for `POST /api/v1/chat/turn`."""
+    """Final JSON response and NDJSON terminal payload use the same contract."""

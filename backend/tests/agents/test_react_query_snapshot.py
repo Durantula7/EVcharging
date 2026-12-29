@@ -2,7 +2,6 @@
 import asyncio
 import json
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -30,25 +29,51 @@ def ports():
 @pytest.mark.parametrize("case", list(SNAPSHOTS))
 def test_grid_snapshot_sql(ports, case, tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CHAT_HISTORY_DB_PATH", str(tmp_path / "history.sqlite"))
-    agent = AgentOrchestrator(ports=ports, settings=AgentSettings(_env_file=None, llm_enabled=False))
+    async def decide(_system, payload, purpose):
+        if purpose == "main":
+            q = payload["question"]
+            if case == "M06" and q in SNAPSHOTS[case][1:]:
+                focus = payload["focus"]
+                assert "浦东新区" in focus["answer"]
+                text = "榜首是杨浦区。第二名是浦东新区。" if "答辩" in q else "浦东新区"
+                return dict(action="answer", answer=text, refs=[focus["result_id"]])
+            if q == "闵行区呢？":
+                assert payload["conditions"]["district"] == "浦东新区"
+                q = "闵行区充电量前五街镇"
+            return dict(action="call", calls=[dict(tool="query_data", arguments={"objective": q})],
+                        return_direct=True)
+        assert purpose == "data_plan"
+        q = payload["objective"]
+        args = {"metric": "energy_kwh"}
+        if case in ("R01", "R03"):
+            args.update(group_by=["date"], date_range=["2026-09-03", "2026-09-05"],
+                        intent="time", direction="DESC" if case == "R01" else "ASC")
+        else:
+            args.update(group_by=["district"], intent="ranking", direction="DESC", top_n=5)
+            if case in ("M01", "U01"):
+                args.update(group_by=["district", "street"], district="闵行区" if "闵行" in q else "浦东新区")
+        return {"tool": "query_standard_metric", "arguments": args}
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False),
+                              settings=AgentSettings(_env_file=None, llm_enabled=False))
     session = tmp_path.name
     ports.calls.clear()
 
     async def ask(message):
-        result = await agent.handle_turn(ChatTurnRequest(message=message, session_id=session))
+        result = await agent.handle_turn(ChatTurnRequest(contract_version=2, message=message, session_id=session))
         assert result.data.status == "answered", result.data.answer
         data = result.data.model_dump()
         if data["outputs"]:
             assert result.meta.mode == "mock"
             sql = data["outputs"][0]["sql"]
-            assert sql and ports._rows(sql) == data["table"]["rows"]
+            assert sql and ports._rows(sql) == data["outputs"][0]["table"]["rows"]
         return data
 
     async def run():
         messages = SNAPSHOTS[case]
         data = await ask(messages[0])
         assert len(ports.calls) == 1
-        rows = data["table"]["rows"]
+        rows = data["outputs"][0]["table"]["rows"]
         if case in ("R01", "R03"):
             expected = ports._rows(
                 "SELECT date, SUM(energy_kwh) total FROM ads_grid_heatmap WHERE date BETWEEN ? AND ? "
@@ -72,7 +97,7 @@ def test_grid_snapshot_sql(ports, case, tmp_path: Path, monkeypatch):
                 f"GROUP BY {field} ORDER BY total DESC LIMIT 5",
                 ("2026-09-07", district) if district else ("2026-09-07",)
             )
-            actual = turn["table"]["rows"]
+            actual = turn["outputs"][0]["table"]["rows"]
             assert [r[field] for r in actual] == [r["name"] for r in reference] == expected_names
             assert [r["energy_kwh"] for r in actual] == pytest.approx([r["total"] for r in reference])
             positions = [turn["answer"].index(name) for name in expected_names]
@@ -90,21 +115,9 @@ def test_grid_snapshot_sql(ports, case, tmp_path: Path, monkeypatch):
             return
         verify_ranking(data, ["杨浦区", "浦东新区", "徐汇区", "普陀区", "静安区"])
         if case == "M06":
-            # A local model double can verify reference availability, not language quality.
-            agent.llm_client = LLMClient(enabled=True, api_key="local-test", model="test")
-
-            async def answer(_system, payload, **_):
-                current = json.loads(payload)
-                active = current["active_state"]
-                assert active["turn_id"] == data["turn_id"]
-                names = [entity["district"] for entity in active["entities"]]
-                text = f"榜首是{names[0]}。第二名是{names[1]}。" if "答辩" in current["message"] else names[1]
-                return {"action": "direct", "direct_reply": text, "reply_refs": [active["primary_output_id"]]}
-
-            with patch("app.agents.graph.nodes.understand.generate_json", new=answer):
-                for message in messages[1:]:
-                    result = await ask(message)
-                    assert not result["outputs"] and "浦东新区" in result["answer"]
-                    assert len(ports.calls) == 1
+            for message in messages[1:]:
+                result = await ask(message)
+                assert not result["outputs"] and "浦东新区" in result["answer"]
+                assert len(ports.calls) == 1
 
     asyncio.run(run())

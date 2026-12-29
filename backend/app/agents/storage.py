@@ -222,8 +222,43 @@ class ChatHistoryStore:
                 finally:
                     self._mem_conn = None
 
+    def is_archived(self, session_id: str) -> bool:
+        # Read-only projection leaves the original history intact for rollback.
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT result_json FROM chat_turns WHERE session_id=? ORDER BY turn_index LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        return bool(row and _loads_json_dict(row[0]).get("contract_version") != 2)
+
     @staticmethod
     def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
+        result = _loads_json_dict(row["result_json"])
+        if result.get("contract_version") != 2:
+            from app.schemas.chat import ChatOutput, ChatTurnData
+            from pydantic import ValidationError
+
+            cards = []
+            items = result.get("outputs") or ([result] if any(result.get(k) for k in ("table","sql","chart","link")) else [])
+            for index, old in enumerate(items):
+                if isinstance(old, dict):
+                    try:
+                        cards.append(ChatOutput.model_validate({
+                            "title":"历史结果", "answer":str(result.get("answer") or ""),
+                            "query_method":"unknown", **old, "status":old.get("status","ok") if old is not result else "ok",
+                            "result_id":str(old.get("output_id") or f"archive-{row['turn_id']}-{index}"),
+                        }))
+                    except ValidationError:
+                        cards.append(ChatOutput(
+                            result_id=f"archive-{row['turn_id']}-{index}", title="历史结果", status="unverified",
+                            answer=str(old.get("answer") or "旧版数据格式"), query_method="unknown",
+                            sql=old.get("sql") if isinstance(old.get("sql"), str) else None,
+                        ))
+            result = ChatTurnData(
+                session_id=row["session_id"], turn_id=row["turn_id"], archived=True,
+                answer=str(result.get("answer") or result.get("conclusion") or "历史记录"),
+                outputs=cards, status="answered", primary_result_id=(result.get("primary_output_id") or cards[0].result_id) if cards else None,
+            ).model_dump()
         return {
             "turn_id": str(row["turn_id"]),
             "session_id": str(row["session_id"]),
@@ -231,7 +266,7 @@ class ChatHistoryStore:
             "question": str(row["question"]),
             "date": str(row["date"]),
             "status": str(row["status"]),
-            "result": _loads_json_dict(row["result_json"]),
+            "result": result,
             "view": _loads_json_dict(row["view_json"]),
             "favorite": bool(row["favorite"]),
             "created_at": str(row["created_at"]),
@@ -246,6 +281,8 @@ class ChatHistoryStore:
                 SELECT
                     s.session_id,
                     s.title,
+                    (SELECT t.result_json FROM chat_turns t WHERE t.session_id=s.session_id
+                        ORDER BY t.turn_index LIMIT 1) AS first_result,
                     s.created_at,
                     s.updated_at,
                     (SELECT COUNT(*) FROM chat_turns t WHERE t.session_id = s.session_id) AS turn_count,
@@ -270,6 +307,7 @@ class ChatHistoryStore:
                 "session_id": str(r["session_id"]),
                 "title": str(r["title"]),
                 "turn_count": int(r["turn_count"]),
+                "archived": bool(r["first_result"] and _loads_json_dict(r["first_result"]).get("contract_version") != 2),
                 "created_at": str(r["created_at"]),
                 "updated_at": str(r["updated_at"]),
                 "last_question": str(r["last_question"] or ""),
@@ -305,7 +343,8 @@ class ChatHistoryStore:
             "title": str(srow["title"]),
             "created_at": str(srow["created_at"]),
             "updated_at": str(srow["updated_at"]),
-            "pause_turn_id": _loads_json_dict(srow["pause_json"]).get("turn_id"),
+            "archived": self.is_archived(sid),
+            "pause_turn_id": None if self.is_archived(sid) else _loads_json_dict(srow["pause_json"]).get("turn_id"),
             "turns": [self._row_to_turn(r) for r in turn_rows],
         }
 
@@ -521,9 +560,6 @@ class ChatHistoryStore:
                 return None
             self.upsert_session_memory(session_id, pause={})
             result = dict(turn["result"], status="boundary", clarify=None, answer="已取消这次提问。")
-            for step in result.get("steps") or []:
-                if step.get("stage") == "clarify_gate" and step.get("status") == "running":
-                    step.update(status="skipped", detail="已取消", tags=[])
             self.save_turn(session_id, turn_id, turn["question"], turn["date"], result)
             return self.patch_turn(turn_id, view={"dismissed": True})
 
@@ -819,6 +855,8 @@ class ChatHistoryStore:
                     "expected_source": str(payload.get("expected_source") or ""),
                     "mode": str(payload.get("mode") or ""),
                     "strategy": str(payload.get("strategy") or ""),
+                    "kind": str(payload.get("_evidence_key") or ""),
+                    "version": str(payload.get("version") or ""),
                     "scope": scope,
                     "window": window,
                     "coverage": coverage,

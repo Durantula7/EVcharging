@@ -193,11 +193,11 @@ class ChatHistoryStoreUnitTests(unittest.TestCase):
             question="充电桩最多的五个区是哪些？",
             date="2026-09-07",
             result={
-                "session_id": "sess-restart",
+                "contract_version":2, "session_id": "sess-restart",
                 "turn_id": "t-001",
                 "status": "answered",
                 "answer": "浦东新区最多。",
-                "steps": steps_payload,
+                "progress": steps_payload,
                 "non_finite_check": float("nan"),
             },
             view={"mark": "bar_horizontal", "sort": "desc"},
@@ -211,7 +211,7 @@ class ChatHistoryStoreUnitTests(unittest.TestCase):
             turn_id="t-002",
             question="18点全市充电负荷是多少？",
             date="2026-09-07",
-            result={"status": "answered", "answer": "170,906 kW", "steps": steps_payload},
+            result={"status": "answered", "answer": "170,906 kW", "progress": steps_payload},
         )
         self.assertEqual(saved2["turn_index"], 2)
 
@@ -236,8 +236,8 @@ class ChatHistoryStoreUnitTests(unittest.TestCase):
         self.assertEqual([t["turn_id"] for t in detail["turns"]], ["t-001", "t-002"])
         self.assertEqual(detail["turns"][0]["view"], {"mark": "bar", "sort": "asc"})
         self.assertTrue(detail["turns"][0]["favorite"])
-        self.assertEqual(detail["turns"][0]["result"]["steps"][0]["title"], "意图识别与规划")
-        self.assertEqual(detail["turns"][0]["result"]["steps"][0]["tags"], ["受控语义层", "浦东新区"])
+        self.assertEqual(detail["turns"][0]["result"]["progress"][0]["title"], "意图识别与规划")
+        self.assertEqual(detail["turns"][0]["result"]["progress"][0]["tags"], ["受控语义层", "浦东新区"])
 
         recent = store_reloaded.get_recent_turns("sess-restart", limit=1)
         self.assertEqual(len(recent), 1)
@@ -344,7 +344,7 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
                     "POST",
                     "/api/v1/chat/turn",
                     body_obj={
-                        "session_id": "sqlite-e2e-1",
+                        "contract_version": 2, "session_id": "sqlite-e2e-1",
                         "message": "充电桩最多的五个区是哪些？",
                         "context": {"date": "2026-09-07"},
                     },
@@ -356,8 +356,8 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
             final_ev = next(ev for ev in events if ev["type"] == "final")
             turn_id_1 = final_ev["data"]["turn_id"]
             self.assertTrue(turn_id_1)
-            self.assertGreaterEqual(len(final_ev["data"]["steps"]), 5)
-            self.assertTrue(all(st.get("title") for st in final_ev["data"]["steps"]))
+            self.assertGreaterEqual(len(final_ev["data"]["progress"]), 2)
+            self.assertTrue(all(st.get("title") for st in final_ev["data"]["progress"]))
 
             # 2. JSON turn in the same session
             json_resp = asyncio.run(
@@ -366,7 +366,7 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
                     "POST",
                     "/api/v1/chat/turn",
                     body_obj={
-                        "session_id": "sqlite-e2e-1",
+                        "contract_version": 2, "session_id": "sqlite-e2e-1",
                         "message": "18点全市充电负荷是多少？",
                         "context": {"date": "2026-09-07"},
                     },
@@ -396,10 +396,10 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
         self.assertEqual(detail_resp["status"], 200)
         session = json.loads(detail_resp["raw_body"])["data"]["session"]
         self.assertEqual([t["turn_id"] for t in session["turns"]], [turn_id_1, turn_id_2])
-        persisted_steps = session["turns"][0]["result"]["steps"]
-        self.assertGreaterEqual(len(persisted_steps), 5)
-        self.assertTrue(any(st.get("title") in ("查询策略选择", "意图理解与任务规划") for st in persisted_steps))
-        self.assertTrue(any(isinstance(st.get("tags"), list) and len(st["tags"]) > 0 for st in persisted_steps))
+        persisted_steps = session["turns"][0]["result"]["progress"]
+        self.assertGreaterEqual(len(persisted_steps), 2)
+        self.assertTrue(any(st.get("title") == "查询业务数据" for st in persisted_steps))
+        self.assertTrue(any(st.get("actor") == "tool" and st["call_id"] for st in persisted_steps))
 
         # 5. PATCH /api/v1/chat/turns/{turn_id}
         patch_resp = asyncio.run(
@@ -442,7 +442,7 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
         second_del = asyncio.run(_call_asgi(restarted_app, "DELETE", "/api/v1/chat/sessions/sqlite-e2e-1"))
         self.assertEqual(second_del["status"], 404)
 
-    def test_stream_never_fails_if_sqlite_save_raises(self) -> None:
+    def test_stream_reports_one_error_if_atomic_save_fails(self) -> None:
         orc = AgentOrchestrator(ports=_FakePorts(), settings=AgentSettings(llm_enabled=False))
         store = get_chat_history_store()
         with (
@@ -454,15 +454,16 @@ class ChatSqliteEndpointsAndOpenApiTests(unittest.TestCase):
                     self.app,
                     "POST",
                     "/api/v1/chat/turn",
-                    body_obj={"session_id": "db-fail-safe", "message": "18点全市充电负荷是多少？"},
+                    body_obj={"contract_version":2, "session_id": "db-fail-safe", "message": "18点全市充电负荷是多少？"},
                     headers={"Accept": "application/x-ndjson"},
                 )
             )
         self.assertEqual(resp["status"], 200)
         events = [json.loads(line) for line in resp["raw_body"].splitlines() if line.strip()]
         final_evs = [ev for ev in events if ev["type"] == "final"]
-        self.assertEqual(len(final_evs), 1)
-        self.assertEqual(final_evs[0]["data"]["status"], "answered")
+        self.assertEqual(len(final_evs), 0)
+        self.assertEqual([ev["error"]["code"] for ev in events if ev["type"]=="error"], ["INTERNAL_ERROR"])
+        self.assertIsNone(store.get_session("db-fail-safe"))
 
 
 if __name__ == "__main__":

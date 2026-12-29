@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import type { ChartSpec, ChatLink, ChatTurnData, ResultTable } from '@/api/models';
+import type { ChartSpec, ChatLink, ResultViewData, ResultTable } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartViewConfig } from '../charting/transform';
@@ -12,7 +12,7 @@ export type EvidenceTab = 'table' | 'evidence' | 'map';
 const props = withDefaults(
   defineProps<{
     activeTab: EvidenceTab;
-    visualTurn: { id: string; result: ChatTurnData } | null;
+    visualTurn: { id: string; result: ResultViewData } | null;
     hasPendingVisual: boolean;
     table: ResultTable;
     rawDetailSpec: ChartSpec;
@@ -22,6 +22,7 @@ const props = withDefaults(
     mapFocusSummary: string;
     hasMapOverride: boolean;
     evidenceFooterText: string;
+    archived?: boolean;
     resolvedFavorite: boolean;
     mockEnabled?: boolean;
   }>(),
@@ -117,7 +118,7 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
           type="button"
           class="fav-btn"
           :class="{ saved: resolvedFavorite }"
-          :disabled="!visualTurn || hasPendingVisual || visualTurn.id === 'stream'"
+          :disabled="archived || !visualTurn || hasPendingVisual || visualTurn.id === 'stream'"
           :aria-pressed="resolvedFavorite"
           @click="emit('toggleFavorite')"
         >
@@ -162,7 +163,6 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
         <EvidencePanel
           v-if="visualTurn"
           :result="visualTurn.result"
-          :embedded="true"
           :mock-enabled="mockEnabled"
         />
         <p v-else class="tab-waiting-note">

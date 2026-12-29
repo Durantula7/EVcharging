@@ -43,7 +43,7 @@ def _is_date_grouped_query(tree: exp.Select, question: str) -> bool:
 def _collect_projected_with_sources(tree: exp.Select) -> set[str]:
     projected = set().union(*(_fields(item) for item in tree.expressions))
     # Include columns computed in a single wrapping CTE or sole FROM subquery so aliases pass cleanly.
-    with_clause = tree.args.get("with")
+    with_clause = tree.args.get("with_") or tree.args.get("with")
     if with_clause is not None and len(with_clause.expressions) == 1:
         cte = with_clause.expressions[0]
         if isinstance(cte, exp.CTE) and isinstance(cte.this, exp.Select):
@@ -71,7 +71,7 @@ def _validate_intent(tree, terms, slots, question):
                 or any(not isinstance(key, exp.Column) for key in group.expressions)
                 or _fields(group) != set(requested) or not set(requested) <= projected):
             raise ValueError("模型查询遗漏或修改了已确认的分组")
-    if metric == "capacity_kw" and any(k in question for k in ("总额定功率", "额定总功率")):
+    if any(k in question for k in ("总额定功率", "额定总功率")):
         totals = [item for item in tree.expressions if isinstance(item.unalias(), exp.Sum)
                   and isinstance(item.unalias().this, exp.Column) and item.unalias().this.name.lower() == "rated_power_kw"]
         if not totals:
@@ -111,7 +111,7 @@ def _validate_intent(tree, terms, slots, question):
 
 def _iter_scope_blocks(tree: exp.Select):
     """Yield outer Select and safe single-source CTE / sole derived-table Select blocks."""
-    with_clause = tree.args.get("with")
+    with_clause = tree.args.get("with_") or tree.args.get("with")
     cte_map: dict[str, exp.Select] = {}
     if with_clause is not None:
         for cte in with_clause.expressions:
@@ -134,13 +134,37 @@ def _iter_scope_blocks(tree: exp.Select):
             break
 
 
-def bind_generated_sql(sql, slots, question=""):
+def _group_extremum(tree: exp.Select) -> dict | None:
+    """Only certify simple grouped extrema proved by this SELECT's outer AST."""
+    group, order, limit = (tree.args.get(k) for k in ("group", "order", "limit"))
+    if (not group or not order or len(order.expressions) != 1
+            or not limit or not isinstance(limit.expression, exp.Literal) or limit.expression.to_py() != 1
+            or any(tree.args.get(k) for k in ("offset", "distinct", "having", "with", "with_"))
+            or tree.find(exp.Subquery, exp.Window)):
+        return None
+    plain = [item.unalias() for item in tree.expressions if isinstance(item.unalias(), exp.Column)]
+    aggs = [item for item in tree.expressions if isinstance(item.unalias(), exp.AggFunc)]
+    if (len(aggs) != 1 or not aggs[0].alias or len(plain) + 1 != len(tree.expressions)
+            or not plain or set(plain) != set(group.expressions)):
+        return None
+    aggregate = aggs[0]
+    ordered = order.expressions[0]
+    if ordered.this != aggregate.unalias() and not (
+        isinstance(ordered.this, exp.Column) and not ordered.this.table
+        and ordered.this.name.casefold() == aggregate.alias.casefold()
+    ):
+        return None
+    return {"field": aggregate.alias, "direction": "DESC" if ordered.args.get("desc") else "ASC", "limit": 1}
+
+
+def bind_generated_sql(sql, slots, question="", *, metadata=None):
     tree = sqlglot.parse_one(sql, read="mysql")
     if tree.find(exp.Placeholder):
         raise ValueError("模型语句含未提供值的占位符")
     params = {}
     filters: dict[str, object] = {}
     date_ranges: list[tuple[str, str]] = []
+    slot_ranges: list[tuple[int, int]] = []
     date_in_sets: list[set[str]] = []
     terms = []
     protected = {"district", "street", "grid_id", "slot", "date", "data_date"}
@@ -184,17 +208,25 @@ def bind_generated_sql(sql, slots, question=""):
                     else:
                         raise ValueError("模型查询范围必须使用可核对的显式条件")
                 elif (isinstance(term, exp.Between) and isinstance(term.this, exp.Column)
-                      and term.this.name.lower() in ("date", "data_date")
+                      and term.this.name.lower() in ("date", "data_date", "slot")
                       and isinstance(term.args.get("low"), exp.Literal)
                       and isinstance(term.args.get("high"), exp.Literal)):
                     low = str(term.args["low"].to_py())
                     high = str(term.args["high"].to_py())
+                    if term.this.name.lower() == "slot":
+                        if not low.isdigit() or not high.isdigit() or not 1 <= int(low) <= int(high) <= 96:
+                            raise ValueError("模型查询时段超出系统覆盖范围")
+                        slot_ranges.append((int(low), int(high)))
+                        continue
                     if not (VALID_DATE_MIN <= low <= high <= VALID_DATE_MAX):
                         raise ValueError("模型查询日期范围超出系统覆盖范围")
                     date_ranges.append((low, high))
                 else:
                     raise ValueError("模型查询范围必须使用可核对的显式条件")
 
+    expected_slots = tuple(slots.get("slot_window") or ())
+    if slot_ranges != ([expected_slots] if expected_slots else []):
+        raise ValueError("模型查询时段与确认的区间不一致")
     _validate_intent(tree, terms, slots, question)
     if compare_districts and filters.get("district") != set(compare_districts):
         raise ValueError("模型查询遗漏了多区对比范围")
@@ -225,7 +257,10 @@ def bind_generated_sql(sql, slots, question=""):
         raise ValueError("模型查询日期超出系统覆盖范围")
 
     expected_date = slots.get("data_date")
-    if expected_date:
+    if interval := slots.get("date_range"):
+        if expected_date or dates or date_in_sets or date_ranges != [tuple(interval)]:
+            raise ValueError("模型查询日期与已确认的范围不一致")
+    elif expected_date:
         if dates != {str(expected_date)} or date_ranges or date_in_sets:
             raise ValueError("模型查询日期与已确认的范围不一致")
     elif is_date_grouped:
@@ -240,4 +275,16 @@ def bind_generated_sql(sql, slots, question=""):
         elif (date_ranges or date_in_sets) and not dated:
             raise ValueError("模型查询日期与已确认的范围不一致")
 
+    if metadata is not None and (ranking := _group_extremum(tree)):
+        metadata["ranked_by"] = ranking
+    if metadata is not None and (group := tree.args.get("group")):
+        # A projected alias alone does not establish what was grouped or aggregated.
+        keys = [v.unalias() for v in tree.expressions if isinstance(v.unalias(), exp.Column)]
+        aggregates = {
+            v.alias: {"operation": v.unalias().sql_name(), "inputs": sorted(_fields(v.unalias()))}
+            for v in tree.expressions if v.alias and isinstance(v.unalias(), exp.AggFunc)
+        }
+        if aggregates and set(keys) == set(group.expressions) and len(keys) == len(group.expressions):
+            metadata["group_by"] = [v.name for v in keys]
+            metadata["aggregates"] = aggregates
     return tree.sql(dialect="mysql"), params

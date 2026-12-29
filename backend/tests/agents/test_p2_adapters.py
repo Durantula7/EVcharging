@@ -162,14 +162,15 @@ def test_course_archive_through_p4_cells_and_p2_risk(monkeypatch, tmp_path):
                                             dict(rule_id="F-QUEUE", threshold=.8, enabled=1)]
                 question = f"长海路街道最新窗口之后{text}有过载风险吗？"
                 events = [e async for e in agent.stream_turn(ChatTurnRequest(
-                    session_id="archive", message=question))]
+                    contract_version=2, session_id="archive", message=question))]
                 data = events[-1]["data"]
                 output = data["outputs"][0]
                 assert output["status"] == "ok" and output["facts"]["batch_id"] == "archive"
                 # Raw evidence rows stay in backend chat_evidence pool, NEVER shipped in snapshot
-                assert "window_evidence" not in data["snapshot"]
+                assert "snapshot" not in data and all("rows" not in ev for ev in output["evidence"])
                 fc_ev_meta = next(e for e in output["evidence"] if e["expected_source"] == "forecast")
-                evidence = agent.memory_manager.get_evidence("archive", fc_ev_meta["evidence_id"])
+                from app.agents.storage import get_chat_history_store
+                evidence = get_chat_history_store().get_evidence("archive", fc_ev_meta["evidence_id"])
                 assert evidence is not None and evidence["mode"] == "mock" and len(evidence["rows"]) == length * 40
                 assert all("actual_kw" not in row and "error_kw" not in row for row in evidence["rows"])
                 rows = output["table"]["rows"]

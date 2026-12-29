@@ -312,7 +312,7 @@ function Ensure-Venv {
         Invoke-Checked -Exe $py.Source -Arguments @("-m", "venv", $VenvDir) -Label "创建 Python 虚拟环境 .venv"
         Invoke-Checked -Exe $VenvPython -Arguments @("-m", "pip", "install", "-U", "pip") -Label "升级 pip"
     }
-    & $VenvPython -B -c "import fastapi, uvicorn, pymysql, sqlglot, openai, langgraph, confluent_kafka, pyhive, happybase, thrift, pandas, numpy, pytest" *> $null
+    & $VenvPython -B -c "import fastapi, uvicorn, pymysql, sqlglot, openai, confluent_kafka, pyhive, happybase, thrift, pandas, numpy, pytest" *> $null
     if ($LASTEXITCODE -ne 0) {
         $requirements = Join-Path $RepoRoot "backend\requirements.txt"
         Invoke-Checked -Exe $VenvPython -Arguments @("-m", "pip", "install", "-r", $requirements) -Label "安装后端依赖"

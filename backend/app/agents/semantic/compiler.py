@@ -17,7 +17,7 @@ from app.agents.guard import validate_sql_ast
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS
 from app.agents.semantic.dsl import FilterSpec, MeasureFilterSpec, QuerySpec
-from app.agents.semantic.metrics import METRIC_REGISTRY, get_metric_sql_expr
+from app.agents.semantic.metrics import METRIC_REGISTRY, PANEL_MISSING_COUNT, get_metric_sql_expr
 from app.agents.semantic.router import RouteDecision, route_query
 
 
@@ -146,8 +146,15 @@ def compile_queryspec(
     for g in group_cols:
         projections.append(_col_expr(g, primary, secondary))
 
-    for m in eff_metrics:
-        raw_expr = get_metric_sql_expr(m, primary, aggregated=decision.aggregated)
+    expressions = {m: get_metric_sql_expr(m, primary, aggregated=decision.aggregated) for m in eff_metrics}
+    if (primary == "dws_panel" and spec.intent == "time" and eff_metrics == ["charge_load_kw"]
+            and group_cols in (["slot"], ["date", "slot"])
+            and any(f.field in ("slot", "date") and f.op == "BETWEEN" for f in spec.filters)):
+        # Bounded diagnostic curves need observed load and coverage at exactly
+        # the same time and location. Keep load first and as the sole metric.
+        expressions.update(charge_load_kw="SUM(CASE WHEN missing_power = 0 THEN charge_load_kw END)",
+                           grid_count="COUNT(*)", missing_count=PANEL_MISSING_COUNT)
+    for m, raw_expr in expressions.items():
         parsed_expr = sqlglot.parse_one(raw_expr, read="mysql")
         qualified_expr = _qualify_expression(parsed_expr, primary, secondary)
         if isinstance(qualified_expr, exp.Column) and qualified_expr.name == m:
@@ -261,6 +268,8 @@ def compile_queryspec(
             nulls_first=not is_desc,
         )
         select_ast = select_ast.order_by(ordered_node, copy=False)
+        if group_cols == ["date", "slot"] and order_field == "date":
+            select_ast = select_ast.order_by(_col_expr("slot", primary, secondary).asc(), copy=False)
 
     if spec.limit is not None:
         select_ast = select_ast.limit(int(spec.limit), copy=False)

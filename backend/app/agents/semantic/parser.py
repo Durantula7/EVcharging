@@ -1,16 +1,13 @@
-"""Rule-first + LLM JSON-mode fallback QuerySpec parser (Owned by Role C)."""
+"""Deterministic local parsing for offline queries."""
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from typing import Literal
 
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots
-from app.agents.llm import LLMClient, generate_json
 from app.agents.semantic.compiler import compile_queryspec
-from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS, normalize_district
 from app.agents.semantic.dsl import (
     FilterSpec,
     MeasureFilterSpec,
@@ -19,9 +16,9 @@ from app.agents.semantic.dsl import (
 )
 from app.agents.semantic.metrics import METRIC_REGISTRY
 
-ParseStrategy = Literal["template", "llm", "fallback"]
+ParseStrategy = Literal["template", "fallback"]
 
-_PLAYBOOK_OR_REALTIME_CUES: tuple[str, ...] = (
+_SPECIALIZED_CUES: tuple[str, ...] = (
     "为何异常",
     "为什么异常",
     "故障窗口",
@@ -70,6 +67,9 @@ _RANKING_CUES: tuple[str, ...] = (
 )
 
 _SLOT_GROUP_CUES: tuple[str, ...] = (
+    "几点",
+    "何时",
+    "什么时候",
     "哪些时段",
     "哪个时段",
     "哪一时段",
@@ -279,8 +279,8 @@ def parse_rule_based(
     if len(slots.street_candidates) > 1 and not slots.district:
         return None, 0.3
 
-    # Defer multi-step playbooks / realtime / forecast questions to specialized routes
-    if any(cue in q for cue in _PLAYBOOK_OR_REALTIME_CUES):
+    # Defer specialized diagnostics / realtime / forecast questions to specialized routes
+    if any(cue in q for cue in _SPECIALIZED_CUES):
         return None, 0.2
 
     # A requested interval must survive compilation. The card computes extrema
@@ -392,7 +392,7 @@ def parse_rule_based(
             limit = slots.top_n
         elif group_by == ["slot"] and any(k in q for k in ("哪些时段", "哪几个时段", "哪些时刻", "集中")):
             limit = 10
-        elif any(k in q for k in ("哪一天", "哪天", "哪个", "哪一时段")):
+        elif group_by == ["slot"] or any(k in q for k in ("哪一天", "哪天", "哪个", "哪一时段")):
             limit = 1
         else:
             limit = 10
@@ -468,168 +468,18 @@ def parse_rule_based(
     return None, 0.25
 
 
-def _build_llm_system_prompt() -> str:
-    metrics_desc = ", ".join(f"{k}({v.label}/{v.unit})" for k, v in METRIC_REGISTRY.items())
-    districts_desc = ", ".join(SHANGHAI_DISTRICTS)
-    return (
-        "You convert Shanghai EV charging NL questions into a strict JSON QuerySpec object.\n"
-        f"Valid intents: aggregate, ranking, filter, time, compare, navigate.\n"
-        f"Valid metrics: {metrics_desc}.\n"
-        f"Valid group_by/filter fields: date, slot, district, street, grid_id, group_key, pile_type.\n"
-        f"Valid Shanghai districts: {districts_desc}.\n"
-        f"Valid dates: {VALID_DATE_MIN} to {VALID_DATE_MAX}. Valid slot: integer 1..96.\n"
-        "Return ONLY a JSON object matching QuerySpec fields: "
-        "{intent, metrics, group_by, filters, measure_filters, date, slot, order, limit, count_of, compare_values}.\n"
-        "Omit unused keys. metrics and group_by are arrays of field names. "
-        "filters is an array of {field, op, value}; use [] for no filters. "
-        "For city-wide questions omit district, street, grid_id and group_by. "
-        "Do not use null for arrays. Use the supplied data_date unless asked for all dates. "
-        'Example for the total installed charging units: {"intent":"aggregate","metrics":["pile_count"]}. '
-        'If the request is unrelated to EV charging or cannot be represented, return {}.'
-    )
-
-
-def _matches_request(spec: QuerySpec, slots: ExtractedSlots) -> bool:
-    """A proposed DSL expression must not replace approved filters or entity keys."""
-    if spec.street_keys or spec.count_of not in (None, "grid_id", "pile_id"):
-        return False
-    if slots.count_of and slots.count_of != spec.count_of:
-        return False
-    if slots.metric and slots.metric not in spec.metrics and not any(
-            flt.metric == slots.metric for flt in spec.measure_filters):
-        return False
-    if slots.top_n and spec.limit != slots.top_n:
-        return False
-    if slots.threshold is not None and not any(
-            flt.metric == slots.metric and flt.op == slots.op and flt.value == slots.threshold
-            for flt in spec.measure_filters):
-        return False
-    if spec.order and spec.order.field not in (*spec.metrics, *spec.group_by):
-        return False
-    compare = set(slots.compare_districts) if len(slots.compare_districts) >= 2 else set()
-    if compare != set(spec.compare_values):
-        return False
-    for field in ("district", "street", "grid_id", "date", "slot"):
-        expected = slots.data_date if field == "date" else getattr(slots, field)
-        if field == "district" and compare:
-            expected = None
-        filters = [f for f in spec.filters if f.field == field]
-        if any(f.op != "=" or f.value != expected or expected is None for f in filters):
-            return False
-        if field in ("date", "slot"):
-            supplied = getattr(spec, field)
-            if supplied is not None and supplied != expected and (field == "slot" or expected):
-                return False
-            if expected is not None:
-                setattr(spec, field, expected)
-        elif expected and not filters:
-            spec.filters.append(FilterSpec(field=field, value=expected))
-    return True
-
-
-def _validate_llm_queryspec(raw: dict, slots: ExtractedSlots) -> QuerySpec | None:
-    try:
-        # Local JSON-mode models can serialize an absent optional list as null.
-        # Only normalize unused grouping metadata; never discard a malformed filter.
-        if raw.get("compare_values") is None:
-            raw = {**raw, "compare_values": []}
-        spec = QuerySpec.model_validate(raw)
-    except Exception:
-        return None
-
-    if spec.date is not None and not (VALID_DATE_MIN <= spec.date <= VALID_DATE_MAX):
-        return None
-
-    # Normalize short district aliases if LLM emitted short names
-    normalized_filters: list[FilterSpec] = []
-    for flt in spec.filters:
-        if flt.field == "district" and isinstance(flt.value, str):
-            norm = normalize_district(flt.value)
-            if norm is None:
-                return None
-            normalized_filters.append(FilterSpec(field="district", op=flt.op, value=norm))
-        else:
-            normalized_filters.append(flt)
-    spec.filters = normalized_filters
-
-    if spec.compare_values:
-        norm_cmp: list[str] = []
-        for v in spec.compare_values:
-            norm = normalize_district(v)
-            norm_cmp.append(norm or v)
-        spec.compare_values = norm_cmp
-
-    if not spec.metrics and not spec.count_of and not spec.measure_filters:
-        return None
-    if not _matches_request(spec, slots):
-        return None
-
-    try:
-        compile_queryspec(spec)
-    except Exception:
-        return None
-
-    return spec
-
-
-async def parse_to_queryspec(
-    question: str,
-    slots: ExtractedSlots,
-    *,
-    llm_client: LLMClient | None = None,
-    default_date: str = "2026-09-07",
-) -> ParseResult:
-    """Parse question to `QuerySpec`: rule path first, LLM JSON-mode if confidence < 0.7, else fallback."""
-    rule_spec, confidence = parse_rule_based(question, slots, default_date=default_date)
-    if rule_spec is not None and confidence >= 0.7:
-        try:
-            compile_queryspec(rule_spec, default_date=default_date)
-            return ParseResult(spec=rule_spec, confidence=confidence, strategy="template")
-        except Exception:
-            pass
-
+def parse_to_queryspec(question: str, slots: ExtractedSlots, *, default_date: str = VALID_DATE_MAX) -> ParseResult:
+    """Offline-only helper for golden compiler cases. Model calls are owned by the data agent."""
     if slots.date_out_of_range:
-        return ParseResult(
-            spec=None,
-            confidence=0.0,
-            strategy="fallback",
-            reason=f"查询日期 {slots.date_out_of_range} 超出系统数据范围（仅支持 {VALID_DATE_MIN} 至 {VALID_DATE_MAX}）",
-        )
-
-    user_prompt = json.dumps(
-        {
-            "question": question,
-            "extracted_slots": {
-                "district": slots.district,
-                "street": slots.street,
-                "grid_id": slots.grid_id,
-                "metric": slots.metric,
-                "slot": slots.slot,
-                "data_date": slots.data_date,
-                "threshold": slots.threshold,
-                "top_n": slots.top_n,
-                "compare_districts": slots.compare_districts,
-            },
-        },
-        ensure_ascii=False,
-    )
-    llm_raw = await generate_json(_build_llm_system_prompt(), user_prompt, client=llm_client, purpose="semantic")
-    if llm_raw is not None:
-        validated = _validate_llm_queryspec(llm_raw, slots)
-        if validated is not None:
-            return ParseResult(spec=validated, confidence=0.8, strategy="llm")
-
-    return ParseResult(
-        spec=rule_spec,
-        confidence=confidence,
-        strategy="fallback",
-        reason="未使用模型或模型输出未通过受控 DSL 校验，按规则降级",
-    )
+        return ParseResult(None, 0.0, "fallback", f"查询日期 {slots.date_out_of_range} 超出系统数据范围")
+    spec, confidence = parse_rule_based(question, slots, default_date=default_date)
+    if spec and confidence >= 0.7:
+        try:
+            compile_queryspec(spec, default_date=default_date)
+        except (ValueError, KeyError):
+            return ParseResult(None, 0.0, "fallback", "模板不能覆盖本次条件")
+        return ParseResult(spec, confidence, "template")
+    return ParseResult(spec, confidence, "fallback", "当前问题需进一步确认")
 
 
-__all__ = [
-    "ParseResult",
-    "ParseStrategy",
-    "parse_rule_based",
-    "parse_to_queryspec",
-]
+__all__ = ["parse_rule_based", "parse_to_queryspec"]

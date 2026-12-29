@@ -35,8 +35,7 @@ export type Catalog = {
 };
 export type Screen = 'history' | 'forecast' | 'realtime';
 
-export type ChatTurnStatus = 'answered' | 'clarify' | 'boundary' | 'partial';
-export type ChatMode = 'auto' | 'strict' | 'explore';
+export type ChatTurnStatus = 'answered' | 'clarify' | 'boundary' | 'partial' | 'failed' | 'cancelled';
 
 export type ChatResume = {
   turn_id: string;
@@ -110,25 +109,27 @@ export type SemanticSummary = {
   filters?: Record<string, unknown>;
   grain?: string;
   tables?: string[];
-  playbook?: string | null;
   certified?: boolean;
 };
 
-type TaskRef = {
-  batch_id?: number | string | null;
-  task_id?: string | null;
-  role?: 'main' | 'query' | 'analysis' | null;
-  attempt?: number;
+export type ChatFocus = {turn_id: string; result_id: string};
+
+export type ChatProgress = {
+  call_id: string;
+  actor: 'main' | 'data' | 'tool' | 'runtime';
+  title: string;
+  status: 'running' | 'ok' | 'failed' | 'skipped';
+  elapsed_ms?: number | null;
+  detail?: string;
 };
 
-export type StageStep = TaskRef & {
-  step_id?: string | null;
-  stage: string;
-  status: 'running' | 'ok' | 'failed' | 'skipped';
-  elapsed_ms?: number;
-  detail?: string;
-  title?: string;
-  tags?: string[];
+export type ChatUsage = {
+  calls: number;
+  stages: string[];
+  tokens: number;
+  tokens_reported: boolean;
+  tool_calls: number;
+  reads: number;
 };
 
 export type PersistedTurnView = {
@@ -143,6 +144,7 @@ export type PersistedTurnView = {
 };
 
 export type PersistedSessionSummary = {
+  archived?: boolean;
   session_id: string;
   title: string;
   turn_count: number;
@@ -166,6 +168,7 @@ export type PersistedTurnRecord = {
 };
 
 export type PersistedSessionDetail = {
+  archived?: boolean;
   pause_turn_id?: string | null;
   session_id: string;
   title: string;
@@ -197,6 +200,8 @@ export type ChatTurnContext = {
 };
 
 export type ChatTurnRequest = {
+  contract_version: 2;
+  focus_ref?: ChatFocus;
   session_id: string;
   message: string;
   context?: ChatTurnContext | Record<string, unknown> | null;
@@ -213,18 +218,8 @@ export type ChatLink = {
   metric?: string;
 };
 
-export type ChatPlanStep = TaskRef & {
-  goal?: string;
-  depends_on?: string[];
-  inputs?: Record<string, unknown>;
-  output_id?: string | null;
-  step: number;
-  tool: string;
-  summary: string;
-  status?: string;
-};
-
-export type ChatTraceStep = TaskRef & {
+export type ChatTraceStep = {
+  task_id?: string | null;
   trace_id?: string;
   params?: Record<string, unknown>;
   engine?: string | null;
@@ -241,7 +236,7 @@ export type ChatTraceStep = TaskRef & {
 
 export type Evidence = {
   evidence_id: string;
-  task_id: string;
+  task_id?: string;
   expected_source: string;
   actual_source: string;
   mode: string;
@@ -257,44 +252,18 @@ export type Evidence = {
   question?: string | null;
 };
 
-export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_output_id'> & {
-  task_id?: string;
-  batch_id?: number | string;
-  verified?: boolean;
-  output_id: string;
-  title: string;
-  status: 'ok' | 'empty' | 'unavailable' | 'out_of_range' | 'insufficient';
-  query_method: 'template' | 'semantic' | 'model_sql' | 'lookup' | 'tool_lookup' | 'analysis' | 'unknown';
-  window?: Record<string, unknown>;
-  evidence_ids?: string[];
+export type ResultViewData = {
   evidence?: Evidence[];
-  facts?: Record<string, unknown>;
   limitations?: string[];
-};
-
-export type ChatTurnData = {
-  snapshot?: {
-    saved?: boolean;
-    context?: ChatTurnContext;
-    question?: string;
-    model_usage?: {calls: number; stages: string[]; tokens: number; tokens_reported: boolean};
-  };
-  graph_version?: string | null;
-  parent_output_id?: string | null;
-  primary_output_id?: string | null;
-  elapsed_ms?: number | null;
-  outputs?: ChatOutput[];
-  session_id?: string;
-  turn_id?: string;
-  intent?: string;
-  parent_turn_id?: string | null;
-  mode?: ChatMode | 'mock';
-  status?: ChatTurnStatus;
+  result_id?: string;
+  status?: string;
+  query_method?: string;
+  facts?: Record<string, unknown>;
+  window?: Record<string, unknown>;
   answer: string;
   link: ChatLink | null;
   sources: { name: string; source_type?: string; data_time?: string | null; mode: string }[];
   chart_type?: 'single' | 'line' | 'bar_horizontal' | 'table' | 'none';
-  plan?: ChatPlanStep[];
   trace: ChatTraceStep[];
   sql?: string | null;
   follow_up_questions?: string[];
@@ -305,67 +274,54 @@ export type ChatTurnData = {
     columns?: { key: string; label: string; unit?: string }[];
     points?: { slot: number; time_label?: string; value: Value }[];
   } | null;
-  clarify?: ClarifyPayload | null;
   table?: ResultTable | null;
   chart_spec?: ChartSpec | null;
   semantic?: SemanticSummary | null;
-  steps?: StageStep[];
   checks?: VerifyCheck[];
   highlights?: KpiHighlight[];
 };
 
-export type Answer = ChatTurnData;
+export type Answer = ResultViewData;
 
-export type ChatStreamEvent =
-  | {
-      type: 'start';
-      request_id: string;
-      session_id: string;
-      turn_id: string;
-      parent_turn_id?: string | null;
-      parent_output_id?: string | null;
-      mode?: ChatMode | 'mock';
-    }
-  | ({
-      type: 'step';
-    } & StageStep)
-  | {
-      type: 'plan';
-      plan: ChatPlanStep[];
-    }
-  | {
-      type: 'trace';
-      step?: ChatTraceStep;
-      trace?: ChatTraceStep;
-    }
-  | {
-      type: 'partial';
-      output?: ChatOutput;
-      table?: ResultTable | null;
-      chart_spec?: ChartSpec | null;
-      answer?: string;
-    }
-  | {
-      type: 'answer_delta';
-      delta: string;
-    }
-  | {
-      type: 'answer_replace';
-      answer: string;
-    }
-  | {
-      type: 'heartbeat';
-      t: string | number;
-    }
-  | {
-      type: 'final';
-      meta: ApiMeta;
-      data: ChatTurnData;
-    }
-  | {
-      type: 'error';
-      error: ApiErrorDetail;
-    };
+export type ChatOutput = ResultViewData & {
+  result_id: string;
+  title: string;
+  status: 'ok' | 'empty' | 'unavailable' | 'out_of_range' | 'insufficient' | 'partial'
+    | 'rejected' | 'timeout' | 'unsupported' | 'unverified';
+  query_method: 'template' | 'semantic' | 'model_sql' | 'tool_lookup' | 'lookup' | 'analysis' | 'unknown';
+  evidence_ids?: string[];
+};
+
+export type ChatTurnData = {
+  contract_version: 2;
+  archived?: boolean;
+  session_id: string;
+  turn_id: string;
+  status: ChatTurnStatus;
+  answer: string;
+  outputs: ChatOutput[];
+  primary_result_id?: string | null;
+  unmet: string[];
+  clarify?: ClarifyPayload | null;
+  usage: ChatUsage | null;
+  progress: ChatProgress[];
+  elapsed_ms?: number | null;
+  follow_up_questions: string[];
+};
+
+export type ChatStreamEvent = {
+  request_id: string;
+  session_id: string;
+  turn_id: string;
+} & (
+  | {type: 'start'; contract_version: 2}
+  | {type: 'progress'; progress: ChatProgress}
+  | {type: 'result'; output: ChatOutput}
+  | {type: 'heartbeat'}
+  | {type: 'final'; meta: ApiMeta; data: ChatTurnData}
+  | {type: 'error'; error: ApiErrorDetail}
+);
+
 export const timeLabel = (slot: number) =>
   slot === 0
     ? '全天'

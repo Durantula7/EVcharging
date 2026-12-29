@@ -13,7 +13,7 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
 
   function item(id: string, title: string, slot: number, answer: string): ChatOutput {
     return {
-      output_id: id, title, status: 'ok', query_method: 'unknown', answer,
+      result_id: id, title, status: 'ok', query_method: 'unknown', answer,
       sources: [{name: '前端演示', mode: 'mock'}], trace: [],
       window: {date, slot}, link: {page: id === 'risk' ? 'forecast' : 'history', date, slot, ...scope},
       limitations: ['前端交互样例，未调用后端或模型。'],
@@ -64,15 +64,10 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
       });
     }
   }
-  const primary = outputs[0];
+  const unmet = outputs.filter(o => o.status !== 'ok').map(o => o.answer);
   return {
-    session_id: req.session_id, turn_id: turnId, status: 'answered', graph_version: 'v2',
-    mode: 'auto', intent: 'preview', primary_output_id: primary.output_id, outputs,
-    answer: outputs.map(o => o.answer).join(' '), link: primary.link, table: primary.table, chart_spec: primary.chart_spec,
-    sources: primary.sources, trace: [], follow_up_questions: primary.follow_up_questions,
-    plan: outputs.map((o, i) => ({step: i + 1, task_id: o.output_id, output_id: o.output_id,
-      summary: o.title, tool: '前端演示', status: o.status === 'ok' ? 'ok' : 'failed'})),
-    steps: outputs.map(o => ({stage: 'query', task_id: o.output_id, role: 'query', attempt: 1, title: o.title,
-      status: o.status === 'ok' ? 'ok' : 'failed', detail: '本地演示，未调用后端'})),
+    contract_version: 2, session_id: req.session_id, turn_id: turnId, status: unmet.length ? 'partial' : 'answered',
+    primary_result_id: outputs[0].result_id, outputs, answer: outputs.map(o => o.answer).join(' '),
+    unmet, usage: null, progress: [], follow_up_questions: outputs[0].follow_up_questions ?? [],
   };
 }

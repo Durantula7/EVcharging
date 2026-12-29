@@ -84,24 +84,14 @@ class MysqlTotals:
 
 
 async def replay(cases, path, online, concurrency, mysql=False):
-    from app.agents.graph.nodes import understand
     from app.agents.llm import close_llm_client_pool, probe_json_mode, LLMClient
     from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
     from app.agents.settings import AgentSettings
     from app.agents.semantic.dimensions import StreetCache
     from scripts.p2_replay import REFERENCE
-    from contextvars import ContextVar
     from unittest.mock import patch
 
     settings = AgentSettings(**({} if online else {"llm_enabled": False}))
-    calls = ContextVar("decisions")
-    generate = understand.generate_json
-
-    async def capture(prompt, user, **kwargs):
-        raw = await generate(prompt, user, **kwargs)
-        calls.get().append({"observations": json.loads(user)["observations"], "decision": raw})
-        return raw
-
     if online:
         available = await probe_json_mode(LLMClient.from_settings(settings))
         if not available.json_mode_supported:
@@ -138,24 +128,26 @@ async def replay(cases, path, online, concurrency, mysql=False):
                 ports = ControlledPorts(source)
             cache = StreetCache()
             agent = AgentOrchestrator(ports=ports, settings=settings, street_cache=cache)
-            for question in case["messages"]:
+            for turn_index, question in enumerate(case["messages"], 1):
+                if case["id"] == "M05" and turn_index == 13:
+                    agent = AgentOrchestrator(ports=ports, settings=settings, street_cache=StreetCache())
+                cache = agent.street_cache
                 ports.calls.clear()
-                calls.set([])
-                plan = []
+                progress = []
                 start = time.perf_counter()
                 first = None
                 with patch.object(cache, "refresh", wraps=cache.refresh) as refresh:
-                    async for event in agent.stream_turn(ChatTurnRequest(session_id=sid, message=question)):
-                        if event["type"] == "plan":
-                            plan = event["plan"]
+                    async for event in agent.stream_turn(ChatTurnRequest(contract_version=2,session_id=sid, message=question)):
+                        if event["type"] == "progress":
+                            progress.append(event["progress"])
                         if first is None and ((event.get("output") or {}).get("status") == "ok" or event["type"] == "final"):
                             first = round((time.perf_counter() - start) * 1000)
                 elapsed = round((time.perf_counter() - start) * 1000)
                 data = event.get("data", {})
-                result = dict(case=case["id"], source=source, version=getattr(ports, "version", "SamplePorts"),
-                              question=question, decisions=calls.get(), plan=plan,
+                result = dict(case=case["id"], turn=turn_index, source=source, version=getattr(ports, "version", "SamplePorts"),
+                              question=question, progress=progress,
                               calls=list(ports.calls), cache_refresh=refresh.call_count, first_ms=first,
-                              ms=elapsed, usage=data.get("snapshot", {}).get("model_usage"),
+                              ms=elapsed, usage=data.get("usage"),
                               meta=event.get("meta"), error=event.get("error"), data=data)
                 if source == "sample":
                     result["reference"] = [[list(r) for r in ports.db.execute(sql)] for sql in REFERENCE]
@@ -164,7 +156,7 @@ async def replay(cases, path, online, concurrency, mysql=False):
             if not mysql:
                 ports.db.close()
 
-    with patch.object(understand, "generate_json", capture), path.open("w", encoding="utf-8") as file:
+    with path.open("w", encoding="utf-8") as file:
         await asyncio.gather(*(run(case, file) for case in cases))
     await close_llm_client_pool()
 
@@ -176,12 +168,18 @@ if __name__ == "__main__":
                         help="Also include local historical aggregates in online verification")
     parser.add_argument("--mysql-aggregates", action="store_true",
                         help="Use real read-only MySQL instead of snapshot for aggregate questions only")
-    parser.add_argument("--switch", action="store_true", help="Run the separate discussion / lookup / rewrite check")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--switch", action="store_true", help="Run the separate discussion / lookup / rewrite check")
+    scenarios.add_argument("--continuity", action="store_true", help="Run multi-turn and agent routing scenarios on sample data")
+    scenarios.add_argument("--extended", action="store_true", help="Run extended P2 sessions")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cases", nargs="*")
     parser.add_argument("--concurrency", type=int, default=3)
     args = parser.parse_args()
-    cases = json.loads((ROOT / "docs/p2-react/acceptance-40.json").read_text("utf-8"))["cases"]
+    checklist = "continuity.json" if args.continuity else "acceptance-40.json"
+    if args.extended:
+        checklist = "extended-questions.json"
+    cases = json.loads((ROOT / "docs/p2-react" / checklist).read_text("utf-8"))["cases"]
     if args.switch:
         cases = [dict(id="switch", source="discussion", messages=[
             "假设 8 月 31 日充电量下降了 10%，有哪些可能原因？先别查。",

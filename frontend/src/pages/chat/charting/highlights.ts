@@ -1,44 +1,35 @@
 import {
   timeLabel,
   type ChartSpec,
-  type ChatTurnData,
+  type ResultViewData,
   type KpiHighlight,
   type ResultTable,
 } from '@/api/models';
 import { isAdditiveUnit, isRatioUnit } from './compat';
 import type { ChartViewConfig } from './transform';
 
-export function isUncertifiedResult(res: ChatTurnData | null | undefined): boolean {
+export function isUncertifiedResult(res: ResultViewData | null | undefined): boolean {
   if (!res) return false;
   if (typeof res.semantic?.certified === 'boolean') {
     return !res.semantic.certified;
   }
-  if (res.intent === 'explore' || res.intent === 'open_sql') return true;
-  const hasAiSqlStep = (res.steps ?? []).some((s) =>
-    (s.tags ?? []).some((t) => /AI 生成 SQL|开放探索 SQL/.test(t)),
-  );
-  if (hasAiSqlStep) return true;
-  if ((res.trace ?? []).some((t) => t.strategy === 'llm')) return true;
-  return false;
+  return res.query_method === 'model_sql' || !!res.trace?.some(t => t.strategy === 'llm');
 }
 
-export function extractBaselineFallbackNote(res: ChatTurnData | null | undefined): string {
+export function extractBaselineFallbackNote(res: ResultViewData | null | undefined): string {
   if (!res) return '';
   for (const row of res.table?.rows ?? []) {
     if (typeof row.source_note === 'string' && row.source_note.trim()) {
       return row.source_note.trim();
     }
   }
-  const hasBaselineStep = (res.steps ?? []).some((s) =>
-    (s.tags ?? []).some((t) => t.includes('均值基线')),
-  );
   const hasBaselineSource = (res.sources ?? []).some(
     (s) => /均值基线|grid_slot_mean/.test(s.name || ''),
   );
   const hasBaselineTrace = (res.trace ?? []).some((t) =>
     /均值基线|grid_slot_mean/.test(`${t.source || ''} ${t.summary || ''}`),
   );
-  if (hasBaselineStep || hasBaselineSource || hasBaselineTrace) {
+  if (hasBaselineSource || hasBaselineTrace) {
     return '预测表暂缺，已自动降级为历史同段均值基线 (grid_slot_mean)';
   }
   return '';
@@ -64,16 +55,59 @@ export function formatKpiSub(sub?: string): string {
 }
 
 export function computeKpiHighlights(input: {
-  result: ChatTurnData | null;
+  result: ResultViewData | null;
   table: ResultTable;
   spec: ChartSpec;
   view?: ChartViewConfig;
 }): KpiHighlight[] {
   const { result: res, table, spec, view } = input;
   if (!res) return [];
-  const item = res.outputs?.find(o => o.output_id === res.primary_output_id);
-  const facts = item?.facts;
-  if (item && item.status !== 'ok') return [];
+  const item = res;
+  const facts = item.facts;
+  if (item.status && item.status !== 'ok' && item.status !== 'partial') return [];
+  if (facts && typeof facts.peak_value === 'number' && typeof facts.peak_slot === 'number' &&
+      typeof facts.avg_value === 'number' && typeof facts.min_value === 'number' && typeof facts.min_slot === 'number') {
+    const unit = table.columns.find(col => col.key === facts.primary_metric)?.unit || spec.unit;
+    return [
+      {label:'观测峰值', value:formatKpiMetric(facts.peak_value, unit), sub:timeLabel(facts.peak_slot)},
+      {label:'观测均值', value:formatKpiMetric(facts.avg_value, unit),
+        sub: typeof facts.valid_slots === 'number' ? '有效时段 ' + facts.valid_slots : ''},
+      {label:'观测低谷', value:formatKpiMetric(facts.min_value, unit), sub:timeLabel(facts.min_slot)},
+    ];
+  }
+  if (facts && typeof facts.mean_kw === 'number' && typeof facts.observed_slots === 'number' &&
+      typeof facts.expected_slots === 'number') {
+    const highlights: KpiHighlight[] = [{
+      label: '观测均值', value: formatKpiMetric(facts.mean_kw, 'kW'),
+      sub: `有效时段 ${facts.observed_slots}/${facts.expected_slots}`,
+    }];
+    if (typeof facts.baseline_mean_kw === 'number') {
+      highlights.push({label: '同期均值', value: formatKpiMetric(facts.baseline_mean_kw, 'kW')});
+      if (typeof facts.change_pct === 'number') {
+        highlights.push({label: '同期变化', value: formatKpiMetric(facts.change_pct, '%')});
+      }
+    } else {
+      if (typeof facts.rise_kw === 'number' && typeof facts.rise_slot === 'number') {
+        highlights.push({label: '最大上升', value: formatKpiMetric(facts.rise_kw, 'kW'), sub: timeLabel(facts.rise_slot)});
+      }
+      if (typeof facts.drop_kw === 'number' && typeof facts.drop_slot === 'number') {
+        highlights.push({label: '最大回落', value: formatKpiMetric(Math.abs(facts.drop_kw), 'kW'), sub: timeLabel(facts.drop_slot)});
+      }
+    }
+    return highlights;
+  }
+  if (facts && typeof facts.actual_window_avg_kw === 'number' &&
+      typeof facts.baseline_window_avg_kw === 'number' &&
+      typeof facts.fault_window_piled_missing_rate_pct === 'number') {
+    return [
+      { label: '时段均值', value: formatKpiMetric(facts.actual_window_avg_kw, 'kW'),
+        sub: typeof facts.fault_window_time === 'string' ? facts.fault_window_time : '' },
+      { label: '同期均值', value: formatKpiMetric(facts.baseline_window_avg_kw, 'kW'),
+        sub: typeof facts.baseline_days === 'number' ? `基准期 ${facts.baseline_days} 天` : '' },
+      { label: '网侧缺测率', value: formatKpiMetric(facts.fault_window_piled_missing_rate_pct, '%'),
+        sub: typeof facts.fault_window_missing_power === 'number' ? formatKpiMetric(facts.fault_window_missing_power, '条') : '' },
+    ];
+  }
   if (item && facts && typeof facts.days === 'number' && typeof facts.current_kw === 'number' &&
       typeof facts.baseline_kw === 'number') {
     const kw = (n: number) => n.toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' kW';
@@ -113,7 +147,9 @@ export function computeKpiHighlights(input: {
     if (cleaned.length > 0) return cleaned;
   }
 
-  // Priority 2: Smart frontend fallback from table + spec
+  // Never derive extra business claims from a filtered, ranked or truncated server table.
+  // Local samples and archival charts without a facts payload can still show visual summaries.
+  if (facts) return [];
   if (res.chart_type === 'none' || table.rows.length === 0) return [];
 
   const cols = table.columns;
@@ -230,7 +266,10 @@ export function computeKpiHighlights(input: {
       peakSub = String(peakPoint.row[xCol.key]);
     }
 
-    let ratioSub = '日内较平稳';
+    const bounds = item?.window?.slot_window;
+    const partialDay = Array.isArray(bounds) && (bounds[0] !== 1 || bounds[1] !== 96);
+    const period = xCol?.key === 'date' ? '期间' : partialDay ? '时段' : '全天';
+    let ratioSub = partialDay ? '时段内较平稳' : '日内较平稳';
     if (peakToAvg !== null) {
       if (peakSlot !== null && peakSlot >= 69 && peakSlot <= 80 && peakToAvg >= 1.8) {
         ratioSub = '晚高峰集中';
@@ -243,12 +282,12 @@ export function computeKpiHighlights(input: {
 
     return [
       {
-        label: xCol?.key === 'date' ? '期间峰值' : '全天峰值',
+        label: period + '峰值',
         value: formatKpiMetric(peakPoint.val, yUnit),
         sub: peakSub,
       },
       {
-        label: xCol?.key === 'date' ? '期间均值' : '全天均值',
+        label: period + '均值',
         value: formatKpiMetric(avg, yUnit),
         sub: '',
       },

@@ -17,7 +17,7 @@ from app.agents.settings import AgentSettings
 from app.main import create_app
 
 pytestmark = pytest.mark.integration
-STAGES = ("mysql", "hbase", "hive", "realtime", "forecast", "joint", "model")
+STAGES = ("mysql", "hbase", "hive", "realtime", "forecast", "joint", "model", "joint_model")
 SOURCES = {"hbase", "hive", "mysql", "forecast", "realtime"}
 ENABLED = {k.strip() for k in os.getenv("P2_LIVE", "").split(",") if k}
 CURVE = "请用 HBase 查询长海路街道 9 月 7 日全天负荷曲线"
@@ -27,7 +27,7 @@ OPEN = "哪个建成年份的充电桩总额定功率最大"
 
 
 def checked(data, output, engine):
-    selected = next(o for o in data["outputs"] if o["output_id"] == output)
+    selected = next(o for o in data["outputs"] if any(e["expected_source"] == engine for e in o["evidence"]))
     assert selected["status"] == "ok", selected["answer"]
     evidence = next(e for e in selected["evidence"] if e["expected_source"] == engine)
     assert evidence["mode"] in (("real", "replay") if engine == "realtime" else ("real",))
@@ -41,15 +41,16 @@ def test_read_only_chat_sources(stage, monkeypatch, tmp_path):
     if stage not in ENABLED:
         pytest.skip(f"未启用真实来源验收 P2_LIVE={stage}")
     monkeypatch.setenv("CHAT_HISTORY_DB_PATH", str(tmp_path / "acceptance.db"))
-    if stage == "joint":
-        settings = AgentSettings(llm_enabled=False)
+    if stage in ("joint","joint_model"):
+        settings = AgentSettings() if stage == "joint_model" else AgentSettings(llm_enabled=False)
+        if stage == "joint_model":
+            assert settings.llm_enabled and settings.llm_api_key
         assert not settings.sample_sources, "联合验收要求关闭 CHAT_SAMPLE_PORTS"
     elif stage == "model":
         settings = AgentSettings(chat_sample_ports="all")
         assert settings.llm_enabled and settings.llm_api_key, "真实模型验收需要显式配置 LLM_ENABLED 和模型"
     else:
         settings = AgentSettings(chat_sample_ports=",".join(sorted(SOURCES - {stage})), llm_enabled=False)
-    assert settings.chat_graph_version in ("v2", "unified") and settings.chat_rollout == "full"
     agent = AgentOrchestrator(settings=settings)
     monkeypatch.setattr("app.api.v1.chat.get_default_orchestrator", lambda: agent)
     sid = "p2-live-" + uuid4().hex
@@ -61,9 +62,10 @@ def test_read_only_chat_sources(stage, monkeypatch, tmp_path):
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
                                      base_url="http://test", timeout=70) as http:
-            async def ask(question, parent=None, selected=None, mode="auto"):
-                body = dict(session_id=sid, message=question, mode=mode,
-                            parent_turn_id=parent, parent_output_id=selected)
+            async def ask(question, parent=None, selected=None):
+                body = dict(contract_version=2, session_id=sid, message=question)
+                if parent:
+                    body["focus_ref"] = dict(turn_id=parent, result_id=selected)
                 response = await http.post("/api/v1/chat/turn", json=body, headers={"Accept": "application/x-ndjson"})
                 response.raise_for_status()
                 events = [json.loads(line) for line in response.text.splitlines()]
@@ -90,7 +92,7 @@ def test_read_only_chat_sources(stage, monkeypatch, tmp_path):
                         assert actual == pytest.approx(ref, abs=1e-6), question
                     if "ORDER BY" in sql:
                         assert [row[-1] for row in rows] == sorted((row[-1] for row in rows), reverse=True)
-            if stage in ("joint", "hbase"):
+            if stage in ("joint", "joint_model", "hbase"):
                 first = await ask(CURVE)
                 curve, src = checked(first, "main", "hbase")
                 assert src["actual_source"].startswith("HBase ")
@@ -123,19 +125,17 @@ def test_read_only_chat_sources(stage, monkeypatch, tmp_path):
                     assert output["window"]["target_slots"] == list(range(80, 80 + length))
                     assert output["facts"]["batch_id"] == src["coverage"]["batch_id"]
                     assert len(output["facts"]["slots"]) == length
-            if stage == "joint":
-                second = await ask(COMPARE, first["turn_id"], "main", "auto")
+            if stage in ("joint","joint_model"):
+                second = await ask(COMPARE, first["turn_id"], curve["result_id"])
                 checked(second, "comparison", "realtime")
                 comparison, _ = checked(second, "comparison", "hive")
                 risk, _ = checked(second, "risk", "forecast")
                 assert risk["window"]["origin_slot"] == comparison["window"]["slot"]
-                third = await ask(COMMON, second["turn_id"], "comparison")
+                third = await ask(COMMON, second["turn_id"], comparison["result_id"])
                 fixed, _ = checked(third, "comparison", "hive")
                 assert fixed["window"] == comparison["window"] and len(third["outputs"]) == 1
-                assert all(t["status"] == "skipped" or t["engine"] == "hive" for t in third["trace"])
+                assert third["usage"]["reads"] == 1
                 assert fixed["facts"]["common_count"] > 0
-                reads = [t for t in third["trace"] if t["status"] == "ok"]
-                assert len(reads) == 1 and reads[0]["engine"] == "hive"
                 # Only this date and slot have the independently calculated course reference.
                 if (comparison["window"]["date"], comparison["window"]["slot"]) == ("2026-09-07", 79):
                     assert comparison["facts"]["change_pct"] == -4.04
@@ -143,10 +143,21 @@ def test_read_only_chat_sources(stage, monkeypatch, tmp_path):
                     assert risk["facts"]["grid_count"] == 40 and risk["window"]["target_slots"] == [80]
             if stage == "model":
                 auto = await ask(OPEN)
-                assert auto["outputs"][0]["query_method"] == "model_sql"
-                assert auto["outputs"][0]["status"] == "ok" and "sql" in auto["snapshot"]["model_usage"]["stages"]
+                assert auto["outputs"], auto["answer"]
+                output = auto["outputs"][0]
+                assert output["query_method"] == "model_sql", auto["answer"]
+                expected = agent.ports.sample.db.execute(
+                    "SELECT build_year, SUM(rated_power_kw) FROM dim_pile_info GROUP BY build_year "
+                    "ORDER BY SUM(rated_power_kw) DESC LIMIT 1"
+                ).fetchone()
+                rows = output["table"]["rows"]
+                assert str(rows[0]["build_year"]) == str(expected[0])
+                assert any(isinstance(v, (float, int)) and v == pytest.approx(expected[1])
+                           for k,v in rows[0].items() if k != "build_year")
+                assert auto["outputs"][0]["status"] == "ok" and "sql" in auto["usage"]["stages"]
                 first = await ask("把长海路街道七号全天每一刻钟的充电功率画成折线")
+                assert first["outputs"] and first["outputs"][0]["table"]["row_count"] == 96, first["answer"]
                 second = await ask("这里刚结束的用电读数单列，再跟往常三日相同刻度比一比")
-                assert "main_plan" in second["snapshot"]["model_usage"]["stages"]
+                assert "main" in second["usage"]["stages"]
                 assert any(o["status"] == "ok" for o in second["outputs"])
     asyncio.run(run())

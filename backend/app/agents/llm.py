@@ -13,14 +13,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from openai import AsyncOpenAI, BadRequestError, OpenAI
+from openai import AsyncOpenAI, BadRequestError
 
 from app.agents.settings import AgentSettings, get_agent_settings
 
 FALLBACK_NOTICE = "未使用模型，按规则生成"
 PROBE_FAILURE_TTL_SEC = 30.0
 
-# LangGraph copies context into child tasks. One request owns this counter object.
+# Child tasks inherit this per-turn counter through contextvars.
 turn_usage: ContextVar[dict[str, Any] | None] = ContextVar("p2_llm_usage", default=None)
 
 
@@ -260,34 +260,6 @@ class LLMClient:
     def get_async_client(self, *, timeout_sec: float | None = None) -> AsyncOpenAI:
         """Return a pooled AsyncOpenAI client matching this endpoint configuration."""
         return get_async_openai_client(self, timeout_sec=timeout_sec)
-
-    def generate_sql(self, prompt: str) -> str:
-        """Synchronous SQL completion helper; raises RuntimeError when LLM is disabled/unconfigured."""
-        if not self.is_configured:
-            raise RuntimeError("LLM 未启用或未配置有效 API Key")
-        client = OpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            timeout=float(self.timeout_sec),
-            default_headers=self.default_headers(),
-        )
-        try:
-            resp = client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You generate safe, read-only MySQL SELECT queries for cpw_app.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0,
-            )
-            content = resp.choices[0].message.content if resp.choices else ""
-            return (content or "").strip()
-        finally:
-            client.close()
-
 
 def _capability_cache_key(client: LLMClient) -> tuple[bool, str, str, str, str, str]:
     return (

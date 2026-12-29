@@ -1,6 +1,7 @@
-"""Built-in deterministic analysis operators for the isolated Analysis Sub-Agent."""
+"""Built-in deterministic analysis operators for evidence-only calculations."""
 from __future__ import annotations
 
+from app.agents.analysis.operators.curve_diagnostics import CurveDiagnosticsOperator
 from app.agents.analysis.operators.fault_missing import FaultMissingOperator
 from app.agents.analysis.operators.forecast_risk import ForecastRiskOperator
 from app.agents.analysis.operators.multi_compare import MultiCompareOperator
@@ -14,11 +15,12 @@ BUILTIN_OPERATORS = (
     FaultMissingOperator(),
     SupplyGapOperator(),
     MultiCompareOperator(),
+    CurveDiagnosticsOperator(),
 )
 
 
 def register_builtin_operators() -> None:
-    """Idempotently register all 5 built-in operators into `OPERATOR_REGISTRY`."""
+    """Idempotently register the built-in operators."""
     for operator in BUILTIN_OPERATORS:
         if operator.op_id not in OPERATOR_REGISTRY:
             register_operator(operator)
@@ -28,6 +30,7 @@ register_builtin_operators()
 
 __all__ = [
     "BUILTIN_OPERATORS",
+    "CurveDiagnosticsOperator",
     "FaultMissingOperator",
     "ForecastRiskOperator",
     "MultiCompareOperator",

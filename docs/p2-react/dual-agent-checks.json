@@ -1,0 +1,535 @@
+{
+  "panel": [
+    {
+      "file": "panel-1.jsonl",
+      "passed": 6,
+      "total": 8,
+      "checks": {
+        "B01": true,
+        "T01": true,
+        "X03": false,
+        "O02": true,
+        "O01": true,
+        "O03": true,
+        "E02": true,
+        "O04": false
+      },
+      "calls": 19,
+      "reported_tokens": 104577,
+      "reads": 17,
+      "first_ms": [
+        2338,
+        4877
+      ],
+      "final_ms": [
+        4801,
+        7953
+      ]
+    },
+    {
+      "file": "panel-2.jsonl",
+      "passed": 6,
+      "total": 8,
+      "checks": {
+        "B01": true,
+        "T01": true,
+        "X03": false,
+        "O01": true,
+        "O02": true,
+        "O03": true,
+        "E02": true,
+        "O04": false
+      },
+      "calls": 20,
+      "reported_tokens": 112587,
+      "reads": 18,
+      "first_ms": [
+        1888,
+        5472
+      ],
+      "final_ms": [
+        4682,
+        8935
+      ]
+    },
+    {
+      "file": "panel-3.jsonl",
+      "passed": 6,
+      "total": 8,
+      "checks": {
+        "B01": true,
+        "T01": true,
+        "X03": false,
+        "O02": true,
+        "O01": true,
+        "O03": true,
+        "E02": true,
+        "O04": false
+      },
+      "calls": 20,
+      "reported_tokens": 112580,
+      "reads": 18,
+      "first_ms": [
+        1908,
+        5550
+      ],
+      "final_ms": [
+        4616,
+        8186
+      ]
+    }
+  ],
+  "repair": [
+    {
+      "file": "repair-1.jsonl",
+      "passed": 1,
+      "total": 2,
+      "checks": {
+        "X03": true,
+        "O04": false
+      },
+      "calls": 5,
+      "reported_tokens": 31385,
+      "reads": 6,
+      "first_ms": [
+        2670,
+        2682
+      ],
+      "final_ms": [
+        6033,
+        7707
+      ]
+    },
+    {
+      "file": "repair-2.jsonl",
+      "passed": 1,
+      "total": 2,
+      "checks": {
+        "O04": false,
+        "X03": true
+      },
+      "calls": 4,
+      "reported_tokens": 24300,
+      "reads": 7,
+      "first_ms": [
+        2386,
+        2743
+      ],
+      "final_ms": [
+        4614,
+        5778
+      ]
+    },
+    {
+      "file": "repair-3.jsonl",
+      "passed": 2,
+      "total": 2,
+      "checks": {
+        "X03": true,
+        "O04": true
+      },
+      "calls": 4,
+      "reported_tokens": 24355,
+      "reads": 6,
+      "first_ms": [
+        2342,
+        2790
+      ],
+      "final_ms": [
+        5434,
+        5438
+      ]
+    }
+  ],
+  "window": [
+    {
+      "file": "window-1.jsonl",
+      "passed": 1,
+      "total": 1,
+      "checks": {
+        "O04": true
+      },
+      "calls": 2,
+      "reported_tokens": 12090,
+      "reads": 3,
+      "first_ms": [
+        2163,
+        2163
+      ],
+      "final_ms": [
+        4590,
+        4590
+      ]
+    },
+    {
+      "file": "window-2.jsonl",
+      "passed": 1,
+      "total": 1,
+      "checks": {
+        "O04": true
+      },
+      "calls": 2,
+      "reported_tokens": 12099,
+      "reads": 3,
+      "first_ms": [
+        2333,
+        2333
+      ],
+      "final_ms": [
+        4815,
+        4815
+      ]
+    },
+    {
+      "file": "window-3.jsonl",
+      "passed": 1,
+      "total": 1,
+      "checks": {
+        "O04": true
+      },
+      "calls": 2,
+      "reported_tokens": 12108,
+      "reads": 3,
+      "first_ms": [
+        1947,
+        1947
+      ],
+      "final_ms": [
+        4500,
+        4500
+      ]
+    }
+  ],
+  "C02": [
+    {
+      "turn": 1,
+      "status": "answered",
+      "first_ms": 2618,
+      "final_ms": 5146,
+      "usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 13056,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "turn": 2,
+      "status": "answered",
+      "first_ms": 2830,
+      "final_ms": 5546,
+      "usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 14037,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "turn": 3,
+      "status": "answered",
+      "first_ms": 2050,
+      "final_ms": 5938,
+      "usage": {
+        "calls": 2,
+        "stages": [
+          "main",
+          "main"
+        ],
+        "tokens": 13308,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 0
+      }
+    },
+    {
+      "turn": 4,
+      "status": "answered",
+      "first_ms": 3573,
+      "final_ms": 10135,
+      "usage": {
+        "calls": 4,
+        "stages": [
+          "main",
+          "data_plan",
+          "main",
+          "main"
+        ],
+        "tokens": 23840,
+        "tokens_reported": true,
+        "tool_calls": 2,
+        "reads": 1
+      }
+    },
+    {
+      "turn": 5,
+      "status": "answered",
+      "first_ms": 6752,
+      "final_ms": 6753,
+      "usage": {
+        "calls": 1,
+        "stages": [
+          "main"
+        ],
+        "tokens": 7802,
+        "tokens_reported": true,
+        "tool_calls": 0,
+        "reads": 0
+      }
+    },
+    {
+      "turn": 6,
+      "status": "answered",
+      "first_ms": 2750,
+      "final_ms": 4391,
+      "usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 17083,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "turn": 7,
+      "status": "answered",
+      "first_ms": 2613,
+      "final_ms": 4738,
+      "usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 17018,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "turn": 8,
+      "status": "answered",
+      "first_ms": 1753,
+      "final_ms": 4166,
+      "usage": {
+        "calls": 2,
+        "stages": [
+          "main",
+          "main"
+        ],
+        "tokens": 16241,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 0
+      }
+    },
+    {
+      "turn": 9,
+      "status": "answered",
+      "first_ms": 1679,
+      "final_ms": 1679,
+      "usage": {
+        "calls": 1,
+        "stages": [
+          "main"
+        ],
+        "tokens": 8273,
+        "tokens_reported": true,
+        "tool_calls": 0,
+        "reads": 0
+      }
+    },
+    {
+      "turn": 10,
+      "status": "answered",
+      "first_ms": 2350,
+      "final_ms": 2350,
+      "usage": {
+        "calls": 1,
+        "stages": [
+          "main"
+        ],
+        "tokens": 8336,
+        "tokens_reported": true,
+        "tool_calls": 0,
+        "reads": 0
+      }
+    }
+  ],
+  "C03": [
+    {
+      "turn": 1,
+      "status": "answered",
+      "first_ms": 2006,
+      "final_ms": 4624,
+      "usage": {
+        "calls": 2,
+        "stages": [
+          "main",
+          "main"
+        ],
+        "tokens": 11647,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 2
+      }
+    },
+    {
+      "turn": 2,
+      "status": "answered",
+      "first_ms": 2484,
+      "final_ms": 6364,
+      "usage": {
+        "calls": 2,
+        "stages": [
+          "main",
+          "main"
+        ],
+        "tokens": 13273,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "turn": 3,
+      "status": "answered",
+      "first_ms": 3290,
+      "final_ms": 3290,
+      "usage": {
+        "calls": 1,
+        "stages": [
+          "main"
+        ],
+        "tokens": 6671,
+        "tokens_reported": true,
+        "tool_calls": 0,
+        "reads": 0
+      }
+    }
+  ],
+  "browser": [
+    {
+      "width": 1440,
+      "first_ms": 4009,
+      "done_ms": 5704,
+      "status": "answered",
+      "case": "B01",
+      "source": "SamplePorts",
+      "partial_ms": 4009,
+      "model_usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 11801,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "width": 1440,
+      "first_ms": 4296,
+      "done_ms": 6486,
+      "status": "answered",
+      "case": "O01",
+      "source": "SamplePorts",
+      "partial_ms": 4296,
+      "model_usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 12591,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "width": 1440,
+      "first_ms": 2792,
+      "done_ms": 7813,
+      "status": "answered",
+      "case": "window",
+      "source": "SamplePorts",
+      "partial_ms": 2792,
+      "model_usage": {
+        "calls": 2,
+        "stages": [
+          "main",
+          "main"
+        ],
+        "tokens": 12700,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 4
+      }
+    },
+    {
+      "width": 1440,
+      "first_ms": 3430,
+      "done_ms": 6080,
+      "status": "answered",
+      "case": "diagnosis",
+      "source": "SamplePorts",
+      "partial_ms": 3430,
+      "model_usage": {
+        "calls": 3,
+        "stages": [
+          "main",
+          "data_plan",
+          "main"
+        ],
+        "tokens": 12435,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 1
+      }
+    },
+    {
+      "width": 1440,
+      "first_ms": 1491,
+      "done_ms": 5464,
+      "status": "answered",
+      "case": "diagnosis",
+      "source": "SamplePorts",
+      "partial_ms": 1491,
+      "model_usage": {
+        "calls": 2,
+        "stages": [
+          "main",
+          "main"
+        ],
+        "tokens": 12253,
+        "tokens_reported": true,
+        "tool_calls": 1,
+        "reads": 0
+      }
+    }
+  ]
+}

@@ -46,7 +46,7 @@ from app.schemas.chat import (  # noqa: E402
     ResultTable,
     SemanticMetric,
     SemanticSummary,
-    StageStep,
+    ChatOutput,
     TableColumn,
     VerifyCheck,
 )
@@ -264,7 +264,7 @@ class AgentSettingsTests(unittest.TestCase):
         self.assertEqual(cfg.llm_model, "deepseek-chat")
         self.assertEqual(cfg.chat_turn_timeout_sec, 60)
         self.assertEqual(cfg.chat_max_concurrency, 4)
-        self.assertEqual(cfg.chat_default_mode, "auto")
+        self.assertEqual(cfg.chat_sql_budget, 2)
         self.assertEqual(cfg.nl2sql_max_rows, 500)
         self.assertAlmostEqual(cfg.forecast_overload_ratio, 0.9)
         self.assertAlmostEqual(cfg.forecast_queue_ratio, 0.8)
@@ -529,10 +529,9 @@ class AgentPortsAndProbeTests(unittest.TestCase):
 
 
 class ChatSchemaExtensionTests(unittest.TestCase):
-    def test_backward_compatibility_and_highlight_from_alias(self) -> None:
-        req = ChatTurnRequest(session_id="s1", message="test")
-        self.assertEqual(req.mode, "auto")
-        self.assertIsNone(req.parent_turn_id)
+    def test_v2_contract_and_highlight_from_alias(self) -> None:
+        req = ChatTurnRequest(contract_version=2, session_id="s1", message="test")
+        self.assertIsNone(req.focus_ref)
         self.assertIsNone(req.resume)
 
         hl = ChartHighlight(field="slot", from_=69, to=80, label="故障窗口")
@@ -554,6 +553,7 @@ class ChatSchemaExtensionTests(unittest.TestCase):
                 slot="metric",
                 options=[ClarifyOption(id="daily", label="日均功率", hint="ads_district_supply")],
             ),
+            outputs=[ChatOutput(result_id="r1", title="负荷", status="ok", query_method="semantic", answer="ok",
             table=ResultTable(
                 columns=[TableColumn(key="slot", label="时段", role="time")],
                 rows=[{"slot": 73}],
@@ -564,11 +564,10 @@ class ChatSchemaExtensionTests(unittest.TestCase):
                 metrics=[SemanticMetric(key="charge_load_kw", label="充电负荷", unit="kW")],
                 tables=["dws_panel"],
             ),
-            steps=[StageStep(stage="understand", status="ok", elapsed_ms=1.2)],
-            checks=[VerifyCheck(name="no_nan", passed=True)],
+            checks=[VerifyCheck(name="no_nan", passed=True)])],
         )
         dumped = data.model_dump()
-        self.assertEqual(dumped["chart_spec"]["highlights"][0]["from"], 69)
+        self.assertEqual(dumped["outputs"][0]["chart_spec"]["highlights"][0]["from"], 69)
         self.assertEqual(dumped["status"], "clarify")
 
 

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { StageStep } from '@/api/models';
 import {
   isVisualResult,
   isVisualTurn,
@@ -16,12 +15,7 @@ import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
 import InlineCompactTable from './InlineCompactTable.vue';
 import MiniChartThumb from './MiniChartThumb.vue';
-import {
-  formatStepDuration,
-  getTagTone,
-  normalizeStageSteps,
-  STAGE_ICON_PATHS,
-} from './StageProgress.vue';
+import StageProgress from './StageProgress.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -43,30 +37,19 @@ const emit = defineEmits<{
   (e: 'toggleFavorite', turnId: string): void;
 }>();
 
-// Completed turns default to collapsed 1-line Apple capsule; independent per turn.
 const manualExpanded = ref(false);
-const isStepsExpanded = computed(() => manualExpanded.value);
-
-const rawSteps = computed<StageStep[]>(() => props.turn.result.steps ?? []);
-const normalizedSteps = computed(() => normalizeStageSteps(rawSteps.value));
+const progress = computed(() => props.turn.result.progress);
 const selected = computed(() => projectOutput(props.turn));
-const hasMultiOutputs = computed(() => (props.turn.result.outputs?.length ?? 0) > 1);
-const selectedVisual = computed(() => isVisualTurn(selected.value));
-const visual = computed(
-  () =>
-    isVisualTurn(props.turn) ||
-    selectedVisual.value ||
-    Boolean(props.turn.result.outputs?.some((o) => isVisualResult(o))) ||
-    hasMultiOutputs.value,
-);
+const selectedVisual = computed(() => isVisualResult(selected.value.result));
+const visual = computed(() => isVisualTurn(props.turn));
+const modelSummary = computed(() => {
+  const u = props.turn.result.usage;
+  if (!u) return '';
+  const tokens = u.tokens_reported ? ' · ' + u.tokens + ' tokens' : '';
+  return '模型请求 ' + u.calls + ' 次 · 工具调用 ' + u.tool_calls + ' 次 · 数据读取 ' + u.reads + ' 次' + tokens;
+});
 const normalized = computed(() => normalizeSpec(selected.value.result));
-const activeOutputId = computed(
-  () =>
-    props.turn.view?.selectedOutputId ??
-    props.turn.result.primary_output_id ??
-    props.turn.result.outputs?.[0]?.output_id ??
-    '',
-);
+const activeOutputId = computed(() => selected.value.result.result_id ?? '');
 
 const isUncertified = computed(() => isUncertifiedResult(selected.value.result));
 
@@ -83,91 +66,17 @@ const visualChartLabel = computed(() => {
   return MARK_LABELS[mark] || '图表预览';
 });
 
-const totalElapsedMs = computed(() =>
-  props.turn.result.elapsed_ms ??
-    rawSteps.value.reduce((sum, s) => sum + (typeof s.elapsed_ms === 'number' ? s.elapsed_ms : 0), 0),
-);
-
-const formattedTotalMs = computed(() =>
-  totalElapsedMs.value > 0 ? formatStepDuration(totalElapsedMs.value) : '',
-);
-
-const primaryTableTag = computed(() => {
-  const actual = selected.value.result.sources?.map(s => s.name);
-  if (selected.value.result.outputs?.length && actual?.length) return actual.join('、');
-  const tables = props.turn.result.semantic?.tables;
-  if (tables?.length) return `⊞ ${tables[0]}`;
-  for (const s of rawSteps.value) {
-    const found = s.tags?.find((t) => t.startsWith('⊞'));
-    if (found) return found;
-  }
-  return '';
+const formattedTotalMs = computed(() => {
+  const ms = props.turn.result.elapsed_ms;
+  return ms == null ? '' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' 秒';
 });
-
-const rowCount = computed(() => {
-  const fromTable = normalized.value.table.row_count || normalized.value.table.rows.length;
-  if (fromTable > 0) return fromTable;
-  for (const s of rawSteps.value) {
-    for (const tag of s.tags ?? []) {
-      const m = tag.match(/^(\d+)\s*行$/);
-      if (m) return Number(m[1]);
-    }
-  }
-  return 0;
-});
-
-const directBadge = computed<{ text: string; tone: 'teal' | 'slate' | 'amber' } | null>(() => {
-  const res = props.turn.result;
-  const allTags = (res.steps ?? []).flatMap((s) => s.tags ?? []);
-
-  if (
-    res.status === 'boundary' ||
-    res.intent === 'boundary' ||
-    allTags.some((t) => /边界/.test(t))
-  ) {
-    return { text: '边界说明', tone: 'amber' };
-  }
-  if (res.status === 'clarify' || res.intent === 'clarify') {
-    return { text: '口径确认', tone: 'amber' };
-  }
-  if (res.intent === 'concept' || allTags.some((t) => /概念口径/.test(t))) {
-    return { text: '概念口径', tone: 'slate' };
-  }
-  if (
-    res.intent === 'chat' ||
-    res.intent === 'chitchat' ||
-    allTags.some((t) => /闲聊直答/.test(t))
-  ) {
-    return { text: '闲聊直答', tone: 'teal' };
-  }
-  return null;
-});
-
-const capsuleSource = computed<{ text: string; isTable: boolean } | null>(() => {
-  if (primaryTableTag.value) {
-    const suffix = rowCount.value > 0 ? ` (${rowCount.value}行)` : '';
-    return { text: `${primaryTableTag.value}${suffix}`, isTable: true };
-  }
-  if (directBadge.value) {
-    return { text: directBadge.value.text, isTable: false };
-  }
-  const understandStep = normalizedSteps.value.find((s) => s.stage === 'understand');
-  const firstTag = understandStep?.tags?.find((t) => !t.startsWith('⊞'));
-  if (firstTag) {
-    return { text: firstTag, isTable: false };
-  }
-  if (!visual.value && rawSteps.value.some((s) => s.tags?.some((t) => t.includes('0 查库')))) {
-    return { text: '0 查库', isTable: false };
-  }
-  return null;
-});
-
+const rowCount = computed(() => normalized.value.table.row_count || normalized.value.table.rows.length);
+const labels = {boundary: '范围说明', partial: '部分完成', failed: '查询失败', cancelled: '已停止',
+  clarify: '口径确认', answered: ''};
+const stateLabel = computed(() => props.turn.result.archived ? '历史归档' : labels[props.turn.result.status]);
+const capsuleSource = computed(() => selected.value.result.sources?.map(s => s.name).join('、'));
 const fullAnswer = computed(() =>
   humanizeClockText(props.turn.result.answer || selected.value.result.answer || '').trim(),
-);
-
-const cleanDirectAnswer = computed(() =>
-  humanizeClockText(props.turn.result.answer || selected.value.result.answer || ''),
 );
 
 function toggleSteps() {
@@ -190,36 +99,33 @@ function onToggleFavorite() {
     :class="{ active: isActive, latest: isLatest, visual }"
     :data-turn-id="turn.id"
   >
-    <!-- Stage 1: Right-aligned Apple conversational question bubble -->
     <div class="prompt-row">
       <div class="prompt-bubble" :title="turn.time ? `提问时间 ${turn.time}` : undefined">
         <p class="prompt-text">{{ turn.question }}</p>
       </div>
     </div>
 
-    <!-- Stage 2: Reasoning & Tool Steps (Default 1-line Apple capsule -> Expanded compact step cards) -->
-    <div v-if="normalizedSteps.length && (visual || turn.result.trace?.length || turn.result.plan?.length)" class="steps-row">
+    <div v-if="!turn.result.archived && (progress.length || modelSummary)" class="steps-row">
       <button
-        v-if="!isStepsExpanded"
+        v-if="!manualExpanded"
         type="button"
         class="steps-collapsed-pill"
         :aria-expanded="false"
-        :aria-label="`展开执行记录，共 ${normalizedSteps.length} 步`"
+        :aria-label="`展开执行记录，共 ${progress.length} 步`"
         @click="toggleSteps"
       >
         <span class="capsule-main">
           <span class="capsule-spark" aria-hidden="true">✦</span>
           <span class="capsule-title">执行记录</span>
           <span class="pill-sep" aria-hidden="true">·</span>
-          <span class="pill-count">{{ normalizedSteps.length }} 步</span>
+          <span class="pill-count">{{ progress.length }} 步</span>
           <template v-if="capsuleSource">
             <span class="pill-sep" aria-hidden="true">·</span>
             <span
-              class="capsule-source"
-              :class="{ 'pill-table': capsuleSource.isTable }"
-              :title="capsuleSource.text"
+              class="capsule-source pill-table"
+              :title="capsuleSource"
             >
-              {{ capsuleSource.text }}
+              {{ capsuleSource }}
             </span>
           </template>
           <template v-if="formattedTotalMs">
@@ -237,7 +143,7 @@ function onToggleFavorite() {
         <div class="steps-expanded-bar">
           <span class="steps-bar-label">
             <span class="capsule-spark" aria-hidden="true">✦</span>
-            <span>执行记录 · {{ normalizedSteps.length }} 步</span>
+            <span>执行记录 · {{ progress.length }} 步</span>
           </span>
           <button
             type="button"
@@ -251,60 +157,16 @@ function onToggleFavorite() {
           </button>
         </div>
 
-        <ol class="step-list">
-          <li
-            v-for="step in normalizedSteps"
-            :key="step.key"
-            class="step-item"
-            :class="[`status-${step.status}`, `tone-${step.meta.tone}`]"
-            :title="step.detail || undefined"
-          >
-            <span class="step-icon" aria-hidden="true">
-              <svg
-                width="13.5"
-                height="13.5"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path v-for="(d, pIdx) in STAGE_ICON_PATHS[step.meta.iconName]" :key="pIdx" :d="d" />
-              </svg>
-            </span>
-
-            <div class="step-body">
-              <div class="step-head">
-                <span class="step-title">{{ step.title }}</span>
-                <span v-if="step.status === 'failed'" class="step-status-badge failed">失败</span>
-                <span v-else-if="step.status === 'skipped'" class="step-status-badge skipped">跳过</span>
-                <span v-if="step.elapsed_ms != null" class="step-ms">
-                  {{ formatStepDuration(step.elapsed_ms) }}
-                </span>
-              </div>
-              <div v-if="step.tags.length" class="step-tags">
-                <span
-                  v-for="(tag, tIdx) in step.tags"
-                  :key="tIdx"
-                  class="step-tag"
-                  :class="`tag-${getTagTone(tag)}`"
-                >
-                  {{ tag }}
-                </span>
-              </div>
-              <p v-if="step.detail && step.detail !== step.title && (!step.tags.length || step.status === 'failed' || step.stage === 'observe')"
-                 class="step-detail" :class="{failed: step.status === 'failed'}">
-                {{ step.detail }}
-              </p>
-            </div>
-          </li>
-        </ol>
+        <p v-if="modelSummary" class="model-summary">{{ modelSummary }}</p>
+        <StageProgress :progress="progress" :model-calls="turn.result.usage?.calls" />
       </div>
     </div>
 
-    <!-- Stage 3: Complete Polished Answer + Inline Compact Preview -->
     <div class="output-row">
+      <div v-if="stateLabel || turn.result.unmet.length" class="turn-status" :data-status="turn.result.status">
+        <strong v-if="stateLabel">{{ stateLabel }}</strong>
+        <p v-for="(reason,i) in turn.result.unmet" :key="i">{{ reason }}</p>
+      </div>
       <p v-if="turn.interrupted" role="status" class="interrupted-note">
         仅保留已核验的分项，服务器保存状态未确认。
       </p>
@@ -329,6 +191,7 @@ function onToggleFavorite() {
           </span>
           <button
             type="button"
+            :disabled="turn.result.archived"
             class="fav-btn"
             :class="{ saved: turn.favorite }"
             :aria-label="turn.favorite ? '取消收藏' : '收藏'"
@@ -390,11 +253,8 @@ function onToggleFavorite() {
             <Icon name="chat" :size="13" />
             <span>沪电助手</span>
           </span>
-          <span v-if="directBadge" class="direct-badge" :class="`tone-${directBadge.tone}`">
-            {{ directBadge.text }}
-          </span>
         </div>
-        <p class="direct-answer">{{ cleanDirectAnswer }}</p>
+        <p class="direct-answer">{{ fullAnswer }}</p>
       </div>
     </div>
   </article>
@@ -413,6 +273,14 @@ function onToggleFavorite() {
   margin: 0 0 8px;
   font-size: 13px;
   color: var(--ink-sub);
+}
+
+.model-summary {
+  margin: 0 4px 6px;
+  color: var(--ink-sub, #3d5250);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .prompt-row,
@@ -620,186 +488,12 @@ function onToggleFavorite() {
   outline-offset: 2px;
 }
 
-.step-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 6px;
+.turn-status {
+  color:#8b4918; background:#fff7e8; padding:9px 12px; line-height:1.6; font-size:13px;
+  border-radius:10px; margin-bottom:6px; overflow-wrap:anywhere;
 }
-
-.step-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 7px 10px;
-  border-radius: 12px;
-  border: 1px solid var(--rule, rgba(25, 47, 50, 0.09));
-  background: var(--card-bg, #fffefa);
-  box-shadow: 0 1px 2px rgba(25, 47, 50, 0.03);
-}
-
-.step-item.status-failed {
-  border-color: rgba(217, 56, 41, 0.28);
-  background: #fff9f6;
-}
-
-.step-item.status-skipped {
-  opacity: 0.76;
-}
-
-.step-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  background: var(--surface-subtle, #f0efe9);
-  color: var(--ink-sub, #3d5250);
-}
-
-.step-item.tone-teal .step-icon {
-  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
-  color: var(--teal, #087c78);
-}
-
-.step-item.tone-slate .step-icon {
-  background: var(--slate-soft, rgba(91, 107, 130, 0.10));
-  color: var(--slate, #5b6b82);
-}
-
-.step-item.tone-blue .step-icon {
-  background: rgba(59, 114, 196, 0.10);
-  color: #3567b3;
-}
-
-.step-item.tone-green .step-icon {
-  background: rgba(52, 199, 89, 0.12);
-  color: #1f8a42;
-}
-
-.step-item.tone-amber .step-icon {
-  background: var(--amber-soft, rgba(178, 106, 30, 0.10));
-  color: var(--amber, #b26a1e);
-}
-
-.step-item.status-failed .step-icon {
-  background: var(--fault-bg, rgba(255, 59, 48, 0.10));
-  color: var(--fault-ink, #d93829);
-}
-
-.step-body {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  gap: 4px;
-}
-
-.step-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.step-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--ink, #192f32);
-  line-height: 1.3;
-  letter-spacing: -0.005em;
-}
-
-.step-item.status-failed .step-title {
-  color: var(--fault-ink, #d93829);
-}
-
-.step-status-badge {
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: var(--radius-pill, 999px);
-  font-weight: 600;
-  line-height: 1.35;
-}
-
-.step-status-badge.failed {
-  background: var(--fault-bg, rgba(255, 59, 48, 0.10));
-  color: var(--fault-ink, #d93829);
-}
-
-.step-status-badge.skipped {
-  background: var(--surface-subtle, #f0efe9);
-  color: var(--ink-muted, #617575);
-}
-
-.step-ms {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--ink-muted, #617575);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  flex-shrink: 0;
-}
-
-.step-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.step-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill, 999px);
-  font-size: 11px;
-  line-height: 1.35;
-  border: 1px solid transparent;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-
-.step-tag.tag-table {
-  color: #42597a;
-  background: var(--slate-soft, rgba(91, 107, 130, 0.09));
-  border-color: rgba(91, 107, 130, 0.18);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  font-weight: 600;
-}
-
-.step-tag.tag-slot {
-  color: var(--ink-sub, #3d5250);
-  background: var(--surface-subtle, #f0efe9);
-  border-color: var(--rule-soft, rgba(25, 47, 50, 0.07));
-}
-
-.step-tag.tag-teal {
-  color: #076c68;
-  background: var(--teal-soft, rgba(8, 124, 120, 0.09));
-  border-color: rgba(8, 124, 120, 0.18);
-}
-
-.step-tag.tag-amber {
-  color: var(--amber, #b26a1e);
-  background: var(--amber-soft, rgba(178, 106, 30, 0.09));
-  border-color: rgba(178, 106, 30, 0.20);
-  font-weight: 500;
-}
-
-.step-detail {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.42;
-  color: var(--ink-muted, #617575);
-  overflow-wrap: anywhere;
-}
-
-.step-detail.failed {
-  color: var(--fault-ink, #d93829);
-}
-
-/* Stage 3A: Visual / Data Result Card */
+.turn-status p { margin:2px 0 0; }
+.turn-status[data-status="answered"] { color:var(--ink-sub); background:var(--card-bg); }
 .result-card {
   display: grid;
   gap: 10px;

@@ -1,0 +1,992 @@
+"""Unified Main Agent verification, output building, fact checking, and direct presentation."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+import math
+from typing import Any
+
+
+from app.agents.analysis.operators.curve_diagnostics import curve_reading, curve_summary
+from app.agents.chart import build_table_and_spec, legacy_chart, sanitize_value, slot_to_time_label
+from app.agents.evidence.verify import (
+    sanitize_and_check_rows,
+    verify_analysis_finding,
+)
+
+from app.agents.lexicon import VALID_DATE_MAX
+from app.agents.query.errors import display_error as _display_error
+from app.agents.semantic.metrics import METRIC_REGISTRY
+from app.schemas.chat import ChatOutput, Evidence
+
+_ANALYSIS_COLUMN_META: dict[str, dict[str, str]] = {
+    "charge_load_kw": {"label": "观测负荷", "unit": "kW", "role": "measure"},
+    "delta_kw": {"label": "较上时段", "unit": "kW", "role": "measure"},
+    "baseline_load_kw": {"label": "同期均值", "unit": "kW", "role": "measure"},
+    "gap_kw": {"label": "较同期", "unit": "kW", "role": "measure"},
+    "observed_count": {"label": "有效网格", "unit": "个", "role": "measure"},
+    "common_count": {"label": "共同网格", "unit": "个", "role": "measure"},
+    "grid_count": {"label": "范围网格", "unit": "个", "role": "measure"},
+    "missing_count": {"label": "缺测网格", "unit": "个", "role": "measure"},
+    "load_pct": {"label": "预测负载率", "unit": "%", "role": "measure"},
+    "queue_pct": {"label": "预测排队率", "unit": "%", "role": "measure"},
+    "warning": {"label": "风险判断", "unit": "", "role": "dimension"},
+    "risk": {"label": "风险等级", "unit": "", "role": "dimension"},
+    "predicted_charge_load_kw": {"label": "预测功率", "unit": "kW", "role": "measure"},
+    "predicted_charging_veh_count": {"label": "预测充电车", "unit": "辆", "role": "measure"},
+    "pile_count": {"label": "充电桩数", "unit": "根", "role": "measure"},
+    "rank": {"label": "排名", "unit": "", "role": "dimension"},
+    "diff_from_leader": {"label": "距首位差值", "unit": "", "role": "measure"},
+    "ratio_to_leader": {"label": "占首位比", "unit": "", "role": "measure"},
+    "share_pct": {"label": "占比", "unit": "%", "role": "measure"},
+    "missing_rate_pct": {"label": "缺测率", "unit": "%", "role": "measure"},
+}
+
+def _format_value(val: Any, unit: str) -> str:
+    if val is None or isinstance(val, bool):
+        return "—"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if unit == "kWh":
+        return f"{Decimal(str(val)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f} kWh"
+    if unit == "ratio":
+        return f"{num * 100:.2f}%"
+    if unit == "%":
+        return f"{num:.2f}%"
+    if unit in ("根", "个", "条", "辆", "座"):
+        if abs(num - round(num)) < 1e-6:
+            return f"{int(round(num)):,} {unit}"
+        return f"{num:,.2f} {unit}"
+    if unit:
+        return f"{num:,.2f} {unit}" if abs(num - round(num)) >= 1e-4 else f"{int(round(num)):,} {unit}"
+    return f"{num:,.2f}" if abs(num - round(num)) >= 1e-4 else f"{int(round(num)):,}"
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return dict(val) if isinstance(val, dict) else {}
+
+
+def _build_lightweight_evidence(ev_dict: dict[str, Any], *, rows_ref: str = "") -> Evidence:
+    """Convert internal server EvidenceRecord (with raw rows) to lightweight public Evidence (ZERO raw rows)."""
+    return Evidence(
+        evidence_id=str(ev_dict.get("evidence_id") or "ev"),
+        task_id=str(ev_dict.get("task_id") or "query"),
+        expected_source=str(ev_dict.get("expected_source") or "mysql"),
+        actual_source=str(ev_dict.get("actual_source") or "未执行"),
+        mode=str(ev_dict.get("mode") or "real"),  # type: ignore[arg-type]
+        scope=_as_dict(ev_dict.get("scope")),
+        window=_as_dict(ev_dict.get("window")),
+        coverage=_as_dict(ev_dict.get("coverage")),
+        unit=str(ev_dict.get("unit") or ""),
+        metric=str(ev_dict.get("metric") or ""),
+        strategy=str(ev_dict.get("strategy") or ""),
+        certified=bool(ev_dict.get("certified", True)),
+        question=str(ev_dict.get("question") or ""),
+        rows_ref=rows_ref,
+        error=_display_error(ev_dict.get("error"), ev_dict.get("error_code") or ""),
+    )
+
+
+def _describe_analysis(
+    operator_id: str,
+    facts: dict[str, Any],
+    window: dict[str, Any],
+    scope: dict[str, Any],
+    unit: str,
+    metric: str,
+) -> str:
+    name = scope.get("grid_id") or (
+        f"{scope.get('district', '')}{scope.get('street', '')}" if scope.get("street") else scope.get("district")
+    ) or "全市"
+    mlabel = METRIC_REGISTRY[metric].label if metric in METRIC_REGISTRY else metric
+
+    if operator_id == "curve_diagnostics":
+        return f"{name} {curve_summary(facts)}"
+
+    if operator_id == "period_compare":
+        start = slot_to_time_label(int(window["slot"])) if window.get("slot") else ""
+        prefix = f"{name} {window.get('date', '')} {start}".strip()
+        common_only = bool(facts.get("common_only"))
+        sample = f"固定 {facts.get('common_count')} 个共同网格" if common_only else "按各日有记录的网格合计"
+        cur_txt = _format_value(facts.get("current_value"), unit)
+        base_txt = _format_value(facts.get("baseline_value"), unit)
+        pct = facts.get("change_pct")
+        if pct is None:
+            delta_v = float(facts.get("delta_value") or 0.0)
+            relative = f"相差 {delta_v:+,.2f} {unit}，基线为零，无法计算变化率".strip()
+        elif facts.get("direction") == "持平":
+            relative = "持平"
+        else:
+            relative = f"{facts.get('direction')} {abs(float(pct)):.2f}%"
+        text = f"{prefix}，{sample}，{mlabel}为 {cur_txt}，比前 {facts.get('days')} 天同期均值 {base_txt} {relative}。"
+        if common_only and facts.get("direction_diverged"):
+            text += "与按各日观测汇总的方向不同，不能据此认定真实需求变化。"
+        elif not common_only and facts.get("same_keys") is True:
+            text += "各日有效网格集合已核实一致，无需另取明细。"
+        elif not common_only and facts.get("same_keys") is False:
+            text += ("各日有效网格数不同，缺测可能影响对比。" if len(set(facts.get("observed_counts") or [])) > 1
+                     else "各日有效网格数量相同，但网格集合不同，样本变化可能影响对比。")
+        elif not common_only:
+            text += "尚未核实各日有效网格集合是否一致。"
+        return text
+
+    if operator_id == "forecast_risk":
+        start = slot_to_time_label(int(window["slot"])) if window.get("slot") else ""
+        prefix = f"{name} {window.get('date', '')} {start}".strip()
+        horizon = int(facts.get("horizon") or window.get("horizon") or 1)
+        period = f"第 {window.get('slot')} 段" if horizon == 1 else f"起的 {horizon} 个时段"
+        unit_obj = "个网格" if horizon == 1 else "个网格时段（网格 × 时段）"
+        text = f"{prefix} {period}覆盖 {facts.get('grid_count')} 个网格"
+        if facts.get("overload_enabled"):
+            ov_th = float(facts["overload_threshold"]) * 100
+            text += f"，预计有 {facts['overload_count']} {unit_obj}超过容量阈值（{ov_th:g}%）"
+        else:
+            text += "，过载规则未启用，无法判断过载风险"
+        if facts.get("queue_enabled"):
+            q_cnt = facts.get("queue_trigger_count", facts["queue_count"])
+            q_th = float(facts["queue_threshold"]) * 100
+            text += f"，{q_cnt} {unit_obj}触发排队预警（{q_th:g}%）"
+        if facts.get("batch_id"):
+            text += f"（预测批次 {facts['batch_id']}，起报时段 {window.get('origin_slot', '未提供')}）"
+        if not facts.get("queue_enabled"):
+            text += "。未提供完整的排队字段或规则，无法判断排队风险"
+        text += "。"
+        if facts.get("dual_risk_cells"):
+            text += f"其中 {len(facts['dual_risk_cells'])} 个网格时段同时触发过载与排队阈值。"
+        return text
+
+    if operator_id == "fault_missing":
+        fw = facts.get("fault_window") or [69, 80]
+        when = facts.get("fault_window_time") or "17:00-19:45"
+        parts = [f"{facts.get('date', '')} {when}（第 {fw[0]} 至 {fw[1]} 段）".strip()]
+        if facts.get("actual_window_avg_kw") is not None and facts.get("baseline_window_avg_kw") is not None:
+            dev_kw = float(facts.get("window_deviation_kw") or 0.0)
+            dev_pct = facts.get("window_deviation_pct")
+            pct_s = f"（{dev_pct:+.2f}%）" if dev_pct is not None else ""
+            baseline = (f"{facts['baseline_start']} 至 {facts['baseline_end']} 同期"
+                        if facts.get("baseline_start") else "基准期")
+            parts.append(
+                f"全市观测平均负荷为 {facts['actual_window_avg_kw']:,.2f} kW，"
+                f"{baseline}均值为 {facts['baseline_window_avg_kw']:,.2f} kW，偏差 {dev_kw:+,.2f} kW{pct_s}。"
+            )
+        if facts.get("fault_window_missing_power") is not None:
+            miss_n = int(facts["fault_window_missing_power"])
+            piled_pct = facts.get("piled_missing_rate_pct")
+            full_pct = facts.get("full_grid_missing_rate_pct")
+            rate_desc = []
+            if piled_pct is not None:
+                rate_desc.append(f"有桩网格缺测率 {piled_pct:.2f}%")
+            if full_pct is not None:
+                rate_desc.append(f"全量网格口径 {full_pct:.2f}%")
+            extra = f"（{'，'.join(rate_desc)}）" if rate_desc else ""
+            parts.append(f"窗口内网侧累计缺测 {miss_n:,} 条{extra}。")
+            if miss_n and facts.get("baseline_start"):
+                parts.append("缺测可能拉低观测负荷，不能据此认定真实需求下降。")
+        if facts.get("dual_capacity"):
+            dc = facts["dual_capacity"]
+            parts.append(
+                f"额定容量双口径：全量桩 {dc['all_capacity_kw']:,.2f} kW，正常桩 {dc['normal_capacity_kw']:,.2f} kW，相差 {dc['capacity_diff_pct']:.2f}%。"
+            )
+        if facts.get("district_ranking") and facts["district_ranking"][0]["missing_power_count"]:
+            top_d = [f"{d['district']}({d['missing_power_count']:,} 条)" for d in facts["district_ranking"][:3] if d["missing_power_count"]]
+            parts.append(f"缺测较多的行政区：{'、'.join(top_d)}。")
+        return "".join(parts)
+
+    if operator_id == "supply_gap":
+        if facts.get("method") == "energy" and facts.get("top_energy_kwh") is not None:
+            return (f"按电量初筛有桩网格，首位为 {facts['top_grid']}，"
+                    f"{facts['top_energy_kwh']:,.2f} kWh。仅按电量排序，不能据此判定扩容需求。")
+        parts = ["榜单内的供需缺口与空闲桩诊断结果："]
+        if facts.get("top_grid") and facts.get("top_gap_score") is not None:
+            parts.append(
+                f"缺口得分最高的候选网格为 {facts.get('top_district', '')}{facts.get('top_street', '')} {facts['top_grid']}（得分 {facts['top_gap_score']:.2f}），共识别 {facts.get('high_gap_count', 0)} 个高缺口网格。"
+            )
+        if facts.get("district_summary"):
+            ds = [
+                f"{d['district']}({d['high_gap_grid_count']} 个)"
+                for d in facts["district_summary"][:3]
+                if d.get("district")
+            ]
+            if ds:
+                parts.append(f"高缺口网格集中分布于：{'、'.join(ds)}。")
+        if facts.get("idle_candidates"):
+            ic = facts["idle_candidates"][0]
+            parts.append(
+                f"有桩闲置候选首位为 {ic['grid_id']}（{ic.get('district', '')}{ic.get('street', '')}，闲置得分 {ic['idle_score']:.2f}，{ic['pile_count']} 根桩）。"
+            )
+        return "".join(parts)
+
+    # multi_compare (current or multi-item comparison)
+    if facts.get("mode") == "current":
+        start = slot_to_time_label(int(window["slot"])) if window.get("slot") else ""
+        prefix = f"{name} {window.get('date', '')} {start}".strip()
+        return f"{prefix} 已完成窗口的实测{mlabel}为 {_format_value(facts.get('current_value'), unit)}。"
+
+    max_item = facts.get("max_item") or {}
+    min_item = facts.get("min_item") or {}
+    text = (
+        f"共对比 {facts.get('item_count', 0)} 项{mlabel}："
+        f"最高为 {max_item.get('label')}（{_format_value(max_item.get('value'), unit)}），"
+        f"最低为 {min_item.get('label')}（{_format_value(min_item.get('value'), unit)}），"
+        f"极差 {_format_value(facts.get('spread'), unit)}。"
+    )
+    if facts.get("max_to_min_ratio") is not None:
+        text += f"最大值约为最小值的 {facts['max_to_min_ratio']:.2f} 倍。"
+    return text
+
+
+def _describe_series(name, date_txt, interval, rows, metric, label, unit, facts, slot_window=None) -> str:
+    """Describe the measured slots without adding power or averaging ratios across time."""
+    valid = [r for r in rows if isinstance(r.get(metric), (int, float))]
+    if not valid:
+        return "查询时段没有有效观测。"
+    prefix = f"{name} " + (f"{interval[0]} 至 {interval[1]} " if interval else date_txt)
+    if slot_window:
+        prefix += f"{slot_to_time_label(slot_window[0])}–{slot_to_time_label(slot_window[1])} "
+    text = f"{prefix}{label}共 {len(valid)} 条有效观测"
+    if any(r.get("missing_count") for r in rows) or len(valid) < len(rows):
+        text += "，存在缺测，仅按有效观测统计"
+    full = len(valid) == 96 and not interval and {r["slot"] for r in valid} == set(range(1, 97))
+    if full and metric in ("veh_count", "charging_veh_count", "energy_kwh"):
+        facts["total"] = math.fsum(r[metric] for r in valid)
+        text += f"，各时段合计 {_format_value(facts['total'], unit)}"
+        if metric != "energy_kwh":
+            text += "（按时段累计，未跨时段去重）"
+    if len({r[metric] for r in valid}) == 1:
+        return text + f"，各时段均为 {_format_value(valid[0][metric], unit)}。"
+    for key, term, pick in (("peak", "最高", max), ("min", "最低", min)):
+        value = pick(r[metric] for r in valid)
+        tied = [r for r in valid if r[metric] == value]
+        r = tied[0]
+        facts.update({key + "_value": value, key + "_slot": r["slot"], key + "_count": len(tied)})
+        when = (str(r.get("date", "")) + " " if interval else "") + slot_to_time_label(int(r["slot"]))
+        if len(tied) > 1:
+            when += f" 等 {len(tied)} 个时段并列"
+        text += f"，{term}为 {_format_value(value, unit)}（{when}）"
+    return text + "。"
+
+
+def _describe_query_output(
+    task: dict[str, Any],
+    ev: dict[str, Any],
+    rows: list[dict[str, Any]],
+    table: dict[str, Any],
+    chart_spec: dict[str, Any],
+    facts: dict[str, Any],
+) -> str:
+    goal = str(task.get("goal") or "")
+    scope = _as_dict(ev.get("scope"))
+    window = _as_dict(ev.get("window"))
+    unit = str(chart_spec.get("unit") or ev.get("unit") or "")
+    name = scope.get("grid_id") or (
+        f"{scope.get('district', '')}{scope.get('street', '')}" if scope.get("street") else scope.get("district")
+    ) or "全市"
+    date_txt = f"{window['date']} " if window.get("date") else ""
+    slot_txt = f"slot {window['slot']}（{slot_to_time_label(int(window['slot']))}）" if window.get("slot") else ""
+
+    if not slot_txt and window.get("slot_window"):
+        start_slot, end_slot = window["slot_window"]
+        slot_txt = f"{slot_to_time_label(int(start_slot))}–{slot_to_time_label(int(end_slot))}"
+    conditions = (ev.get("semantic") or {}).get("query_spec") or task.get("query_spec") or {}
+    if goal == "curve" and facts.get("curve") and conditions.get("intent") != "time":
+        obs = sum(r.get("charge_load_kw") is not None for r in rows)
+        pk_slot = facts.get("peak_slot")
+        pk_val = facts.get("peak_value")
+        avg_val = facts.get("avg_value")
+        pk_desc = (
+            f"，峰值出现在 slot {pk_slot}（{slot_to_time_label(int(pk_slot))}，{_format_value(pk_val, 'kW')}）"
+            if pk_slot is not None and pk_val is not None
+            else ""
+        )
+        avg_label = "平均负荷" if facts.get("complete_coverage") else "有效观测的平均负荷"
+        avg_desc = f"，{avg_label} {_format_value(avg_val, 'kW')}" if avg_val is not None else ""
+        cnt_desc = f"共 {len(rows)} 段" if obs == len(rows) else f"共 {len(rows)} 段（其中 {obs} 段有效）"
+        coverage_note = "部分时段存在网格缺测。" if facts.get("partial_slot_count") else ""
+        return f"{name} {date_txt}全天充电负荷曲线{cnt_desc}{avg_desc}{pk_desc}。{coverage_note}"
+
+    if goal == "grid_latest":
+        r = rows[0]
+        return (
+            f"网格 {r.get('grid_id')}（{r.get('district', '')}{r.get('street', '')}）最新日均负荷为 "
+            f"{_format_value(r.get('avg_charge_load_kw'), 'kW')}，负载率 {_format_value(r.get('load_ratio'), 'ratio')}。"
+        )
+
+    if goal == "street_daily":
+        r = rows[0]
+        return f"{name} {date_txt}日充电量为 {_format_value(r.get('energy_kwh'), 'kWh')}。"
+
+    if str(ev.get("expected_source") or "") == "forecast":
+        first = rows[0]
+        if "rule_id" in first:
+            names = {"F-OVERLOAD": "过载", "F-QUEUE": "排队"}
+            return "当前预测预警规则为" + "、".join(
+                f"{names.get(r.get('rule_id'), r.get('rule_id'))} {_format_value(r.get('threshold'), 'ratio')}"
+                f"（{'启用' if r.get('enabled', True) else '停用'}）"
+                for r in rows
+            ) + "。"
+        if "wape" in first:
+            base_wape = first.get("baseline_wape")
+            base_part = f"同段均值基线 WAPE 为 {_format_value(base_wape, 'ratio')}。" if base_wape is not None else ""
+            return (
+                f"{name} {date_txt}预测评估指标：有效样本 {_format_value(first.get('valid_count'), '条')}，"
+                f"WAPE {_format_value(first.get('wape'), 'ratio')}，"
+                f"MAE {_format_value(first.get('mae_kw'), 'kW')}，"
+                f"RMSE {_format_value(first.get('rmse_kw'), 'kW')}。{base_part}"
+            )
+        if any("predicted_kw" in r or "predicted_charge_load_kw" in r for r in rows):
+            pairs = [r for r in rows if r.get("error_kw") is not None]
+            if len(rows) == 1:
+                sl = first.get("slot") or first.get("target_slot")
+                t_lbl = slot_to_time_label(int(sl)) if sl is not None else ""
+                pred = first.get("predicted_kw", first.get("predicted_charge_load_kw"))
+                detail = f"{name} {date_txt}{t_lbl} 预测负荷 {_format_value(pred, 'kW')}。"
+                if pairs:
+                    detail += f"实测 {_format_value(first.get('actual_kw'), 'kW')}，预测减实测为 {float(first['error_kw']):+,.2f} kW。"
+                return detail
+            if pairs:
+                worst = max(pairs, key=lambda r: abs(float(r["error_kw"])))
+                mean_err = sum(abs(float(r["error_kw"])) for r in pairs) / len(pairs)
+                w_slot = worst.get("slot") or worst.get("target_slot")
+                w_lbl = slot_to_time_label(int(w_slot)) if w_slot is not None else ""
+                return (
+                    f"{name} {date_txt}预测与实测对比：{len(pairs)} 个有效时段的平均绝对误差为 {mean_err:,.2f} kW，"
+                    f"最大偏差出现在 {w_lbl}，预测减实测为 {float(worst['error_kw']):+,.2f} kW。"
+                )
+        return f"{name} {date_txt}共查询到 {len(rows)} 条预测记录。"
+
+    if str(ev.get("expected_source") or "") == "realtime":
+        first = rows[0]
+        if "rule_id" in first:
+            return "当前实时告警规则共 " + f"{len(rows)} 条。"
+        val = first.get("charge_load_kw")
+        if val is not None:
+            stale_note = "（实时流已过期/回放状态）" if window.get("stale") or first.get("stale") else ""
+            return f"{name} {date_txt}{slot_txt}实时充电负荷为 {_format_value(val, 'kW')}{stale_note}。"
+        return f"{name} 共查询到 {len(rows)} 条实时记录。"
+
+    cols = list(table.get("columns") or [])
+    primary_metric = facts.get("primary_metric")
+    metric_label = primary_metric or "指标"
+    for c in cols:
+        if c.get("key") == primary_metric:
+            metric_label = str(c.get("label") or primary_metric)
+            unit = unit or str(c.get("unit") or "")
+            break
+
+    interval = window.get("date_range") or conditions.get("date_range")
+    if primary_metric and rows[0].get("slot") and conditions.get("intent") == "ranking":
+        direction = "最低" if conditions.get("direction") == "ASC" else "最高"
+        labels = [f"{slot_to_time_label(int(r['slot']))}（{_format_value(r.get(primary_metric), unit)}）" for r in rows]
+        facts.update(direction=direction, extreme_slot=rows[0]["slot"], extreme_value=rows[0].get(primary_metric))
+        if len(rows) == 1:
+            return f"{name} {date_txt}{metric_label}{direction}的时段为 {labels[0]}。"
+        return f"{name} {date_txt}{metric_label}{direction}的 {len(rows)} 个时段依次为{'、'.join(labels)}。"
+    if primary_metric and rows[0].get("slot") and (interval or conditions.get("group_by") == ["slot"] or goal == "curve"):
+        return _describe_series(name, date_txt, interval, rows, primary_metric, metric_label, unit, facts,
+                                window.get("slot_window") or conditions.get("slot_window"))
+    if interval and not rows[0].get("date"):
+        date_txt = f"{interval[0]} 至 {interval[1]} "
+    if primary_metric and interval and rows[0].get("date"):
+        valid = [r for r in rows if isinstance(r.get(primary_metric), (int, float))]
+        if not valid:
+            return "没有找到相关数据。"
+        low = conditions.get("direction") == "ASC" or "最低" in task.get("question", "")
+        best = (min if low else max)(valid, key=lambda r: r[primary_metric])
+        days = (date.fromisoformat(interval[1]) - date.fromisoformat(interval[0])).days + 1
+        missing_dates = (ev.get("coverage") or {}).get("missing_dates")
+        missing = len(missing_dates) if missing_dates is not None else days - len(valid)
+        facts.update(extreme_date=best["date"], extreme_value=best[primary_metric],
+                     direction="最低" if low else "最高", missing_days=missing)
+        details = "、".join(f"{r['date']} {_format_value(r[primary_metric], unit)}" for r in valid)
+        caveat = f"区间缺少 {missing} 天，仅按已观测日期统计，" if missing else ""
+        if len(valid) == 1:
+            return f"{caveat}{name}{metric_label}{facts['direction']}的是 {best['date']}，为 {_format_value(best[primary_metric], unit)}。"
+        return f"{name}{metric_label}分别为 {details}，{caveat}{best['date']} {facts['direction']}。"
+    if len(rows) == 1 and primary_metric and not conditions.get("top_n", 0):
+
+        val_str = _format_value(rows[0].get(primary_metric), unit)
+        dim_parts = [
+            str(rows[0][k]) + (" 年建成的充电桩" if k == "build_year" else "")
+            for k in ("district", "street", "grid_id", "date", "build_year", "operator")
+            if rows[0].get(k) is not None and k != primary_metric
+        ]
+        subj = " ".join(dim_parts) if dim_parts else f"{name} {date_txt}{slot_txt}".strip()
+        if dim_parts and not rows[0].get("date") and primary_metric not in ("pile_count", "piled_grid_count", "grid_count"):
+            subj = f"{subj} {date_txt}{slot_txt}".strip()
+        rank = (ev.get("semantic") or {}).get("ranked_by") or {}
+        if (rank.get("field") == primary_metric and rank.get("limit") == 1
+                and rank.get("direction") in ("DESC", "ASC") and dim_parts):
+            word = "最高" if rank["direction"] == "DESC" else "最低"
+            facts.update(direction=word, ranked_first=True)
+            return f"按{metric_label}排序，{subj}{word}，为 {val_str}。"
+        if primary_metric == "veh_count" and not window.get("slot"):
+            return f"{subj}各时段车流量合计 {val_str}（未跨时段去重）。"
+        return f"{subj}的{metric_label}为 {val_str}。"
+
+    if primary_metric:
+        spec_x = (chart_spec.get("encoding") or {}).get("x")
+        if len(rows) == 96 and spec_x == "slot" and facts.get("peak_slot") is not None:
+            return (
+                f"{name} {date_txt}{metric_label}共 96 段，"
+                f"峰值为 {_format_value(facts.get('peak_value'), unit)}，"
+                f"出现在 {slot_to_time_label(int(facts['peak_slot']))}。"
+            )
+        dim_key = spec_x if spec_x and spec_x != primary_metric else next(
+            (c["key"] for c in cols if c.get("role") in ("dimension", "time") and c.get("key") != primary_metric),
+            None,
+        )
+        if dim_key:
+            if len(rows) > 20:
+                return f"{name} {date_txt}{metric_label}共 {len(rows)} 条，详见数据表。"
+            items = []
+            for r in rows:
+                label = r.get("street") or r.get(dim_key)
+                if r.get("street") and r.get("district"):
+                    label = r["district"] + r["street"]
+                items.append(f"{label}（{_format_value(r.get(primary_metric), unit)}）")
+            n = conditions.get("top_n")
+            short = f"仅返回 {len(rows)} 项，不足 {n} 项。" if n and len(rows) < n else ""
+            if short:
+                facts["shortfall"] = n - len(rows)
+            return f"{date_txt}{slot_txt}{metric_label}依次为{'、'.join(items)}。{short}"
+
+    return f"查询完成，共返回 {len(rows)} 条记录。"
+
+
+def _build_query_link(ev: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not rows:
+        return None
+    src = str(ev.get("expected_source") or "mysql")
+    page = "realtime" if src == "realtime" else ("forecast" if src == "forecast" else "history")
+    scope = _as_dict(ev.get("scope"))
+    window = _as_dict(ev.get("window"))
+    first = rows[0]
+
+    focus = scope.get("district") or first.get("district")
+    street = scope.get("street") or first.get("street")
+    grid_id = scope.get("grid_id") or first.get("grid_id")
+    slot = window.get("slot") if window.get("slot") is not None else (0 if len(rows) == 96 else first.get("slot") or first.get("target_slot"))
+    date = window.get("date") or first.get("date") or first.get("target_date") or VALID_DATE_MAX
+    metric = ev.get("metric") or ("predicted_charge_load_kw" if page == "forecast" else "charge_load_kw")
+
+    return {
+        "page": page,
+        "date": str(date)[:10] if date else None,
+        "focus": str(focus) if focus else None,
+        "street": str(street) if street else None,
+        "grid_id": str(grid_id) if grid_id else None,
+        "slot": int(slot) if isinstance(slot, (int, float)) and 0 <= int(slot) <= 96 else None,
+        "metric": str(metric) if metric else None,
+    }
+
+
+def _curve_facts(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply the same zero/missing rules as a later calculation on the saved evidence."""
+    values, missing, partial = {}, [], []
+    flags_known = True
+    for row in rows:
+        slot = row["slot"]
+        value, gaps = curve_reading(row)
+        if value is None:
+            row["charge_load_kw"] = None
+            missing.append(slot)
+            continue
+        values[slot] = value
+        if gaps is None:
+            flags_known = False
+        elif gaps:
+            partial.append(slot)
+    if not values:
+        raise ValueError("全天负荷均缺测，无法计算日均或峰值。")
+    peak, low = max(values, key=values.get), min(values, key=values.get)
+    return {
+        "curve": True, "valid_slots": len(values),
+        "avg_value": round(math.fsum(values.values()) / len(values), 4),
+        "peak_slot": peak, "peak_value": round(values[peak], 4),
+        "min_slot": low, "min_value": round(values[low], 4),
+        "missing_slot_count": len(missing), "missing_slots": sorted(missing)[:8],
+        "partial_slot_count": len(partial), "partial_slots": sorted(partial)[:8],
+        "complete_coverage": flags_known and not missing and not partial,
+    }
+
+
+def verify_and_build_output(
+    task: dict[str, Any],
+    *,
+    finding: dict[str, Any] | None,
+    relevant_evidence: dict[str, Any],
+    offline: bool = False,
+) -> dict[str, Any]:
+    """Unified acceptance & ChatOutput builder for BOTH query outputs and analysis outputs."""
+    result_id = str(task.get("result_id") or task.get("task_id") or "main")
+    title = str(task.get("title") or task.get("summary") or "查询结果")
+    is_analysis = task.get("role") == "analysis" and finding is not None
+
+    ev_list = [e for e in relevant_evidence.values() if isinstance(e, dict)]
+    light_evidence = [_build_lightweight_evidence(e, rows_ref=f"{result_id}.table") for e in ev_list]
+    sources = [
+        {
+            "name": str(e.get("actual_source") or "cpw_app"),
+            "source_type": str(e.get("expected_source") or "mysql"),
+            "mode": str(e.get("mode") or "real"),
+            "data_time": e.get("data_time"),
+        }
+        for e in ev_list
+        if e.get("actual_source") and e.get("actual_source") != "未执行"
+    ]
+    traces = [dict(t) for e in ev_list for t in (e.get("traces") or [e.get("trace")]) if isinstance(t, dict)]
+    for index, trace in enumerate(traces, 1):
+        trace["step"] = index
+    sql = next((t.get("sql") for t in reversed(traces) if t.get("sql")), None)
+
+    limitations: list[str] = []
+    for e in ev_list:
+        for lim in e.get("limitations") or []:
+            if lim and lim not in limitations:
+                limitations.append(str(lim))
+    if light_evidence and all(e.mode == "mock" for e in light_evidence):
+        limitations.append("本项使用本地样例数据。")
+    if offline:
+        note = "模型未参与本项解读，使用已校验的规则/算子模板。"
+        if note not in limitations:
+            limitations.append(note)
+    if any(e.mode == "replay" for e in light_evidence):
+        limitations.append("使用业务时间回放，不代表当前实况。")
+    if any(e.mode == "mock" for e in light_evidence) and any(
+        e.mode != "mock" and e.actual_source != "未执行" for e in light_evidence
+    ):
+        limitations.append("本项混用了样例与已接入来源，仅供联调，不能用于实况判断。")
+
+    # ------------------------------------------------------------------
+    # Branch A: Business calculation
+    # ------------------------------------------------------------------
+    if is_analysis:
+        assert finding is not None
+        op_id = str(finding.get("operator_id") or task.get("operator_id") or "auto")
+        status = str(finding.get("status") or "insufficient")
+        for lim in finding.get("limitations") or []:
+            if lim and lim not in limitations:
+                limitations.append(str(lim))
+
+        ref_ev = (
+            relevant_evidence.get("forecast")
+            or relevant_evidence.get("latest")
+            or relevant_evidence.get("history")
+            or (ev_list[0] if ev_list else {})
+        )
+        if op_id == "curve_diagnostics" and (finding.get("facts") or {}).get("date"):
+            target = finding["facts"]["date"]
+            ref_ev = next((e for e in ev_list if (e.get("window") or {}).get("date") == target), ref_ev)
+        scope = _as_dict(ref_ev.get("scope")) or _as_dict(_as_dict(task.get("inputs")).get("scope"))
+        window = _as_dict(ref_ev.get("window"))
+        if op_id == "curve_diagnostics" and (finding.get("facts") or {}).get("date"):
+            f = finding["facts"]
+            window = {"date": f["date"]}
+            if f.get("slot_from") and f.get("slot_to"):
+                window["slot_window"] = [f["slot_from"], f["slot_to"]]
+        if op_id == "forecast_risk" and not relevant_evidence.get("forecast"):
+            window = {}
+
+        if status != "ok":
+            err_msg = _display_error(finding.get("error")) or "证据不足，未能完成分析。"
+            if op_id == "forecast_risk" and "超时" in err_msg and any(
+                e.get("expected_source") == "forecast" and e.get("status") != "ok" for e in ev_list
+            ):
+                err_msg = "预测查询超时，暂时无法判断后续时段的风险。"
+            elif op_id == "period_compare" and (task.get("params") or {}).get("common_only") and "超时" in err_msg:
+                err_msg = "查询超时，未能核实共同网格口径的变化。"
+            checks = [{"name": "scope_window_coverage", "passed": False, "detail": err_msg}]
+            return ChatOutput(
+                result_id=result_id,
+                title=title,
+                status=status if status in ("empty", "unavailable", "out_of_range", "timeout", "unverified",
+                                            "unsupported", "rejected") else "insufficient",  # type: ignore[arg-type]
+                query_method="analysis",
+                answer=err_msg,
+                window=window,
+                table=None,
+                chart_spec=None,
+                chart_type="none",
+                chart=None,
+                link=None,
+                sql=sql,
+                semantic=None,
+                checks=checks,
+                sources=sources,
+                trace=traces,
+                evidence_ids=[e.evidence_id for e in light_evidence],
+                evidence=light_evidence,
+                facts={},
+                limitations=limitations,
+                follow_up_questions=[],
+            ).model_dump()
+
+        # Sanitize rows + independent operator verification
+        clean_rows, checks, rows_ok = sanitize_and_check_rows(list(finding.get("rows") or []))
+        verified_ok, verify_detail = verify_analysis_finding(op_id, finding, relevant_evidence)
+        checks.append({"name": "operator_recomputed", "passed": verified_ok, "detail": verify_detail})
+
+        if not (rows_ok and verified_ok) or not clean_rows:
+            err_msg = "发现与源记录无法相互验证，暂不展示结论。" if not verified_ok else "数据未通过时段或数值核验，暂不展示结论。"
+            return ChatOutput(
+                result_id=result_id,
+                title=title,
+                status="insufficient",
+                query_method="analysis",
+                answer=err_msg,
+                window=window,
+                table=None,
+                chart_spec=None,
+                chart_type="none",
+                chart=None,
+                link=None,
+                sql=sql,
+                semantic=None,
+                checks=checks,
+                sources=sources,
+                trace=traces,
+                evidence_ids=[e.evidence_id for e in light_evidence],
+                evidence=light_evidence,
+                facts={},
+                limitations=limitations,
+                follow_up_questions=[],
+            ).model_dump()
+
+        facts = sanitize_value(_as_dict(finding.get("facts")))
+        unit = str(finding.get("unit") or "")
+        metric = str(finding.get("metric") or "")
+        chart_hint = _as_dict(finding.get("chart_hint"))
+        is_fault = op_id == "fault_missing"
+
+        # Special rich dual-curve chart for fault_window when actual + baseline curves exist
+        display_rows = clean_rows
+        color_field = None
+        if (
+            is_fault
+            and relevant_evidence.get("actual")
+            and relevant_evidence.get("baseline")
+            and relevant_evidence["actual"].get("rows")
+            and relevant_evidence["baseline"].get("rows")
+        ):
+            act_map = {int(r["slot"]): r.get("charge_load_kw") for r in relevant_evidence["actual"]["rows"] if r.get("slot")}
+            base_map = {int(r["slot"]): r.get("baseline_load_kw") for r in relevant_evidence["baseline"]["rows"] if r.get("slot")}
+            dual_rows = []
+            for s in sorted(set(act_map) | set(base_map)):
+                tl = slot_to_time_label(s)
+                if s in act_map:
+                    dual_rows.append({"slot": s, "time_label": tl, "series": "实际负荷", "charge_load_kw": act_map[s]})
+                if s in base_map:
+                    dual_rows.append({"slot": s, "time_label": tl, "series": "基线负荷", "charge_load_kw": base_map[s]})
+            display_rows = dual_rows
+            color_field = "series"
+            chart_hint = {
+                "mark": "line",
+                "x": "slot",
+                "y": "charge_load_kw",
+                "highlights": [{"field": "slot", "from": facts["fault_window"][0],
+                                "to": facts["fault_window"][1], "label": facts["fault_window_time"]}],
+                "alternatives": ["area", "bar", "table"],
+            }
+            unit = "kW"
+            metric = "charge_load_kw"
+            window = {"date": facts["date"], "slot_window": facts["fault_window"]}
+
+        table, spec = build_table_and_spec(
+            display_rows,
+            title=title,
+            unit=unit,
+            metric_meta=_ANALYSIS_COLUMN_META,
+            mark_hint=chart_hint.get("mark"),
+            x_field=chart_hint.get("x"),
+            y_field=chart_hint.get("y"),
+            color_field=color_field,
+            highlights=chart_hint.get("highlights"),
+            alternatives=chart_hint.get("alternatives"),
+            sort=chart_hint.get("sort"),
+        )
+        chart_type, legacy_c = legacy_chart(table, spec)
+        answer = _describe_analysis(op_id, facts, window, scope, unit, metric)
+
+        # Accurate P1 dashboard link
+        if op_id == "forecast_risk":
+            link = {
+                "page": "forecast",
+                "date": window.get("date") or VALID_DATE_MAX,
+                "focus": scope.get("district"),
+                "street": scope.get("street"),
+                "grid_id": scope.get("grid_id"),
+                "slot": int(window["slot"]) if window.get("slot") is not None else None,
+                "metric": "predicted_charge_load_kw",
+            }
+        elif op_id == "supply_gap":
+            link = {
+                "page": "history",
+                "date": window.get("date") or VALID_DATE_MAX,
+                "focus": facts.get("top_district") or scope.get("district"),
+                "street": facts.get("top_street") or scope.get("street"),
+                "grid_id": facts.get("top_grid") or scope.get("grid_id"),
+                "slot": 0,
+                "metric": metric,
+            }
+        elif op_id == "fault_missing":
+            top_d = (facts.get("district_ranking") or [{}])[0].get("district")
+            link = {
+                "page": "history",
+                "date": window.get("date") or VALID_DATE_MAX,
+                "focus": top_d or scope.get("district"),
+                "street": scope.get("street"),
+                "grid_id": scope.get("grid_id"),
+                "slot": facts["fault_window"][0],
+                "metric": "charge_load_kw",
+            }
+        else:
+            link = {
+                "page": "history",
+                "date": window.get("date") or VALID_DATE_MAX,
+                "focus": scope.get("district"),
+                "street": scope.get("street"),
+                "grid_id": scope.get("grid_id"),
+                "slot": int(window["slot"]) if window.get("slot") is not None else 0,
+                "metric": metric or "charge_load_kw",
+            }
+
+        certified = bool(finding.get("certified", True)) and all(e.certified for e in light_evidence)
+        semantic = {
+            "metrics": [
+                {
+                    "key": metric or op_id,
+                    "label": title,
+                    "formula": str(finding.get("formula") or ""),
+                    "unit": unit,
+                }
+            ],
+            "filters": {**scope, **window},
+            "grain": "15min" if is_fault or op_id in (
+                "period_compare", "forecast_risk", "multi_compare", "curve_diagnostics"
+            ) else "grid",
+            "tables": list(dict.fromkeys(e.actual_source for e in light_evidence if e.actual_source != "未执行")),
+            "certified": certified,
+        }
+
+        return ChatOutput(
+            result_id=result_id,
+            title=title,
+            status="ok",
+            query_method="analysis",
+            answer=answer,
+            window=window,
+            table=table,
+            chart_spec=spec,
+            chart_type=chart_type,
+            chart=legacy_c,
+            link=link,
+            sql=sql,
+            semantic=semantic,
+            checks=checks,
+            sources=sources,
+            trace=traces,
+            evidence_ids=[e.evidence_id for e in light_evidence],
+            evidence=light_evidence,
+            facts=facts,
+            limitations=limitations,
+            follow_up_questions=[],
+        ).model_dump()
+
+    # ------------------------------------------------------------------
+    # Branch B: Direct Query Sub-Agent output (simple query skipped Analysis)
+    # ------------------------------------------------------------------
+    ev = ev_list[0] if ev_list else {}
+    ev_status = str(ev.get("status") or "unavailable")
+    strategy = str(ev.get("strategy") or "semantic")
+    query_method = (
+        "model_sql"
+        if strategy == "model_sql"
+        else ("semantic" if strategy == "semantic" else ("tool_lookup" if strategy == "tool_lookup" else "template"))
+    )
+    window = _as_dict(ev.get("window"))
+
+    if ev_status != "ok":
+        err_code = str(ev.get("error_code") or "")
+        raw_err = _display_error(ev.get("error"), err_code)
+        if err_code == "SQL_EXECUTION_ERROR":
+            err_msg = raw_err
+            out_status = "insufficient"
+        elif err_code == "LLM_UNAVAILABLE":
+            err_msg = raw_err or "当前问题超出受控模板范围，且未启用模型 SQL 生成，未执行数据库查询。"
+            out_status = "unavailable"
+        elif ev_status == "empty":
+            err_msg = raw_err or "没有找到相关数据。"
+            out_status = "empty"
+        elif ev_status == "out_of_range":
+            err_msg = raw_err or "请求超出系统数据覆盖范围。"
+            out_status = "out_of_range"
+        elif ev_status == "insufficient":
+            err_msg = raw_err or "证据不足，无法完成查询。"
+            out_status = "insufficient"
+        else:
+            err_msg = raw_err or "数据源当前不可用，请稍后重试。"
+            out_status = "unavailable"
+        checks = [
+            {
+                "name": "non_empty_or_honest",
+                "passed": False,
+                "detail": err_msg,
+            }
+        ]
+        empty_table = (
+            {"columns": [], "rows": [], "row_count": 0, "truncated": False}
+            if out_status in ("empty", "unavailable", "insufficient")
+            else None
+        )
+        return ChatOutput(
+            result_id=result_id,
+            title=title,
+            status=out_status,  # type: ignore[arg-type]
+            query_method=query_method,  # type: ignore[arg-type]
+            answer=err_msg,
+            window=window,
+            table=empty_table,
+            chart_spec=None,
+            chart_type="none",
+            chart=None,
+            link=None,
+            sql=sql,
+            semantic=ev.get("semantic") or None,
+            checks=checks,
+            sources=sources,
+            trace=traces,
+            evidence_ids=[e.evidence_id for e in light_evidence],
+            evidence=light_evidence,
+            facts={"error_code": err_code} if err_code else {},
+            limitations=limitations,
+            follow_up_questions=[],
+        ).model_dump()
+
+    clean_rows, checks, rows_ok = sanitize_and_check_rows(list(ev.get("rows") or []))
+    goal = str(task.get("goal") or "")
+    curve_facts = {}
+    metric = str(ev.get("metric") or "")
+    if (rows_ok and len(clean_rows) == 96 and (metric == "charge_load_kw" or
+            (not metric and goal == "curve" and "charge_load_kw" in clean_rows[0]))
+            and {r.get("slot") for r in clean_rows} == set(range(1, 97))
+            and len({r.get("date") for r in clean_rows if r.get("date")}) <= 1):
+        try:
+            curve_facts = _curve_facts(clean_rows)
+        except ValueError as exc:
+            checks.append({"name": "curve_coverage", "passed": False, "detail": str(exc)})
+            rows_ok = False
+    if not rows_ok or not clean_rows:
+        err_msg = "数据未通过时段或数值核验，未展示未核实的结论。" if not rows_ok else "没有找到相关数据。"
+        return ChatOutput(
+            result_id=result_id,
+            title=title,
+            status="insufficient" if not rows_ok else "empty",
+            query_method=query_method,  # type: ignore[arg-type]
+            answer=err_msg,
+            window=window,
+            table={"columns": [], "rows": [], "row_count": 0, "truncated": False},
+            chart_spec=None,
+            chart_type="none",
+            chart=None,
+            link=None,
+            sql=sql,
+            semantic=ev.get("semantic") or None,
+            checks=checks,
+            sources=sources,
+            trace=traces,
+            evidence_ids=[e.evidence_id for e in light_evidence],
+            evidence=light_evidence,
+            facts={},
+            limitations=limitations,
+            follow_up_questions=[],
+        ).model_dump()
+
+    checks.append({"name": "non_empty_or_honest", "passed": True, "detail": f"返回 {len(clean_rows)} 条有效记录"})
+
+    unit = str(ev.get("unit") or "")
+    mark_hint = "line" if goal == "curve" else None
+    x_field: str | None = "slot" if goal == "curve" else None
+    if x_field is None and len(clean_rows) > 1:
+        first_keys = set(clean_rows[0].keys())
+        if "slot" in first_keys:
+            x_field = "slot"
+        elif "street" in first_keys and len({r.get("street") for r in clean_rows if r.get("street")}) > 1:
+            x_field = "street"
+        elif "grid_id" in first_keys and len({r.get("grid_id") for r in clean_rows if r.get("grid_id")}) > 1:
+            x_field = "grid_id"
+    y_field = metric if metric and metric in clean_rows[0] else ("charge_load_kw" if curve_facts else None)
+
+    table, spec = build_table_and_spec(
+        clean_rows,
+        title=title if title != "数据查询" else (str(task.get("question") or "查询结果")[:40]),
+        unit=unit,
+        mark_hint=mark_hint,
+        x_field=x_field,
+        y_field=y_field,
+        color_field="date" if x_field == "slot" and len({r.get("date") for r in clean_rows}) > 1 else None,
+    )
+    chart_type, legacy_c = legacy_chart(table, spec)
+
+    # Extract deterministic facts from verified rows
+    cols = list(table.get("columns") or [])
+    primary_metric = y_field or next((c["key"] for c in cols if c.get("role") == "measure"), None)
+    facts: dict[str, Any] = {"row_count": len(clean_rows), **curve_facts}
+    if primary_metric:
+        facts["primary_metric"] = primary_metric
+        if len(clean_rows) == 1:
+            facts["single_value"] = clean_rows[0].get(primary_metric)
+        elif not curve_facts and len(clean_rows) == 96 and "slot" in clean_rows[0]:
+            valid_pts = [
+                (int(r["slot"]), float(r[primary_metric]))
+                for r in clean_rows
+                if r.get("slot") is not None and type(r.get(primary_metric)) in (int, float)
+            ]
+            if valid_pts:
+                pk_s, pk_v = max(valid_pts, key=lambda kv: kv[1])
+                facts["peak_slot"] = pk_s
+                facts["peak_value"] = round(pk_v, 4)
+                facts["avg_value"] = round(math.fsum(v for _, v in valid_pts) / len(valid_pts), 4)
+
+    answer = _describe_query_output(task, ev, clean_rows, table, spec, facts)
+    link = _build_query_link(ev, clean_rows)
+
+    sem_raw = _as_dict(ev.get("semantic"))
+    if sem_raw.get("correction"):
+        answer = f"{sem_raw['correction']}。{answer}"
+    certified = bool(ev.get("certified", False))
+    semantic = {
+        "query_spec": _as_dict(sem_raw.get("query_spec")),
+        "correction": sem_raw.get("correction"),
+        "metrics": list(sem_raw.get("metrics") or []),
+        "filters": _as_dict(sem_raw.get("filters")) or _as_dict(ev.get("scope")),
+        "grain": str(sem_raw.get("grain") or strategy),
+        "tables": list(sem_raw.get("tables") or []),
+        "certified": certified,
+    }
+
+    return ChatOutput(
+        result_id=result_id,
+        title=spec.get("title") or title,
+        status="ok",
+        query_method=query_method,  # type: ignore[arg-type]
+        answer=answer,
+        window=window,
+        table=table,
+        chart_spec=spec,
+        chart_type=chart_type,
+        chart=legacy_c,
+        link=link,
+        sql=sql,
+        semantic=semantic,
+        checks=checks,
+        sources=sources,
+        trace=traces,
+        evidence_ids=[e.evidence_id for e in light_evidence],
+        evidence=light_evidence,
+        facts=facts,
+        limitations=limitations,
+        follow_up_questions=[],
+    ).model_dump()

@@ -57,6 +57,7 @@ _COMMON_COLUMN_META: dict[str, tuple[str, str, str]] = {
     "baseline_wape": ("同段均值基线 WAPE", "ratio", "measure"),
     "mae_kw": ("平均绝对误差", "kW", "measure"),
     "rmse_kw": ("均方根误差", "kW", "measure"),
+    "missing_count": ("缺测网格数", "个", "measure"),
     "valid_count": ("有效样本", "条", "measure"),
     "lower_kw": ("误差带下界", "kW", "measure"),
     "upper_kw": ("误差带上界", "kW", "measure"),

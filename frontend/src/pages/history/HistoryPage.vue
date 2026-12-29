@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { request } from '@/api/request';
+import { useChatThreadStore } from '@/stores/chatThread';
 import { format, timeLabel, type Card, type Detail } from '@/api/models';
 import { useDismissible } from '@/composables/useDismissible';
 import ShanghaiMap from '@/components/map/ShanghaiMap.vue';
@@ -102,6 +103,16 @@ const pileLabels: Record<string, string> = { ac: '交流', dc: '直流', v2g: 'V
 const groupColors = ['#0b7c77', '#637fa0', '#8971a4', '#b06932'];
 const fields = ['count_share', 'capacity_share'] as const;
 const question = '网格 125_120 在 18 点的充电负荷是多少？';
+const chat = useChatThreadStore();
+const recentAnswer = computed(() => {
+  if (chat.loadedDemo !== s.mockEnabled) return null;
+  const turns = chat.sessionTurns;
+  const last = turns[turns.length - 1];
+  if (!last || last.result.archived || !['answered','partial'].includes(last.result.status)) return null;
+  const {outputs, primary_result_id, answer} = last.result;
+  const primary = outputs.find(item => item.result_id === primary_result_id);
+  return {question: last.question, answer: answer || primary?.answer || ''};
+});
 
 const explain = ref('');
 const explainOpen = computed(() => Boolean(explain.value));
@@ -453,10 +464,12 @@ function commit() {
             </div>
           </template>
         </section>
-        <RouterLink class="panel ask" :to="{ path: '/chat', query: { q: s.lastQuestion || question } }">
+        <RouterLink class="panel ask" :to="recentAnswer ? '/chat' : { path: '/chat', query: { q: question } }">
           <Icon name="chat" :size="27" />
           <div class="ask-copy">
-            <b>智能问数</b><small>{{ s.lastQuestion || question }}</small>
+            <b>智能问数</b>
+            <small v-if="recentAnswer" :title="recentAnswer.answer">{{ recentAnswer.question }} · {{ recentAnswer.answer }}</small>
+            <small v-else>{{ question }}</small>
           </div>
           <Icon name="forward" :size="21" />
         </RouterLink>

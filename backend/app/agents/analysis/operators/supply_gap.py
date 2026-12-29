@@ -83,6 +83,9 @@ class SupplyGapOperator(BaseAnalysisOperator):
         if not evidence_map:
             raise ValueError("缺少供需缺口或闲置候选证据。")
 
+        if "energy" in evidence_map:
+            return _shortlist_by_energy(evidence_map["energy"], params["top_n"])
+
         buckets = _classify_supply_evidence(evidence_map)
         if not buckets["gap"] and not buckets["idle"] and not buckets["districts"]:
             raise ValueError("证据中缺少可识别的供需缺口（gap_score）或闲置（idle_score）记录。")
@@ -239,7 +242,9 @@ class SupplyGapOperator(BaseAnalysisOperator):
             else None
         )
 
-        limitations = [ZERO_PILE_DEGENERACY_CAVEAT]
+        limitations = [ZERO_PILE_DEGENERACY_CAVEAT, "候选排名只适合作为初筛依据，需结合站址、变压器余量及现场核实。"]
+        if buckets["gap"] and not buckets["districts"]:
+            limitations.append("高缺口数量和分区统计仅针对本次候选榜单。")
         if degeneracy_old_formula_detected:
             limitations.append(
                 "检测到无桩网格缺口得分均为 25.0 常数，疑似采用旧公式（chg=0 导致公式退化），请核查数据源是否已切换为车流修正口径。"
@@ -349,6 +354,8 @@ class SupplyGapOperator(BaseAnalysisOperator):
 
         exp_rows = expected["rows"]
         exp_facts = expected["facts"]
+        if "energy" in evidence_map:
+            return facts == exp_facts and rows == exp_rows and finding.get("metric") == "energy_kwh"
         if len(rows) != len(exp_rows):
             return False
 
@@ -417,3 +424,29 @@ class SupplyGapOperator(BaseAnalysisOperator):
                     if av is None or not math.isclose(av, er[score_key], abs_tol=1e-3):
                         return False
         return True
+
+
+def _shortlist_by_energy(receipt: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Keep high utilization screening separate from the official supply-gap score."""
+    rows = []
+    seen = set()
+    for item in receipt.get("rows") or []:
+        grid = item.get("grid_id")
+        value = safe_float(item.get("energy_kwh"))
+        count = safe_int(item.get("pile_count"))
+        if (not grid or grid in seen or value is None or not math.isfinite(value)
+                or value < 0 or count is None or count <= 0):
+            raise ValueError("电量初筛缺少有效网格、桩数或充电量。")
+        seen.add(grid)
+        rows.append({k: item.get(k) for k in ("grid_id", "district", "street", "energy_kwh", "pile_count")})
+    if not rows or not 1 <= limit <= 20 or len(rows) > limit:
+        raise ValueError("电量初筛没有符合条件的候选或超出榜单长度。")
+    rows.sort(key=lambda row: (-float(row["energy_kwh"]), row["grid_id"]))
+    return {
+        "rows": [{"rank": i, **r} for i, r in enumerate(rows, 1)],
+        "facts": {"method": "energy", "candidate_count": len(rows), "top_n": limit,
+                  "top_grid": rows[0]["grid_id"], "top_energy_kwh": rows[0]["energy_kwh"]},
+        "metric": "energy_kwh", "unit": "kWh", "formula": "有桩网格按当日充电量降序排列。",
+        "limitations": ["仅按电量初筛，无法衡量无桩网格的潜在需求或直接据此决定扩容。"],
+        "chart_hint": {"mark": "bar_horizontal", "x": "grid_id", "y": "energy_kwh", "sort": "desc"},
+    }

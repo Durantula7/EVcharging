@@ -279,6 +279,21 @@ class PeriodCompareOperator(BaseAnalysisOperator):
             "direction_diverged": False,
             **observed,
         }
+        proof = evidence_map.get("coverage")
+        if proof is not None:
+            rows = proof.get("rows") or []
+            if (len(rows) != 1 or not counts or len(set(counts)) != 1
+                    or proof.get("metric") != metric or proof.get("mode") != history.get("mode")
+                    or not windows_compatible(proof.get("window"), history.get("window"))
+                    or (proof.get("coverage") or {}).get("days") != len(daily) - 1):
+                raise ValueError("有效网格集合证明与原汇总口径不一致。")
+            union = safe_int(rows[0].get("union_count"))
+            total = safe_int(rows[0].get("observed_total"))
+            if total != sum(counts) or union is None or not counts[0] <= union <= total:
+                raise ValueError("网格并集大小或总观测数与原汇总不一致。")
+            # All sets have cardinality n. Their union has size n iff every set is identical.
+            facts["same_keys"] = union == counts[0]
+            facts["union_count"] = union
         limitations: list[str] = []
         if has_counts and (len(set(counts)) > 1 or any(d["observed_count"] < d["grid_count"] for d in daily)):
             limitations.append("各日覆盖存在缺测，日合计的变化不能单独证明真实需求变化。")
@@ -322,6 +337,10 @@ class PeriodCompareOperator(BaseAnalysisOperator):
             shared = set.intersection(*(set(grids[d["date"]].keys()) for d in daily))
             if not shared:
                 raise ValueError("没有每天都有有效观测的共同网格。")
+            same_keys = all(set(grids[d["date"]]) == shared for d in daily)
+            if facts["same_keys"] is not None and facts["same_keys"] != same_keys:
+                raise ValueError("明细与汇总的样本覆盖证明不一致。")
+            facts["same_keys"] = same_keys
 
             common_values: list[float] = []
             for d in daily:
@@ -444,6 +463,8 @@ class PeriodCompareOperator(BaseAnalysisOperator):
         if facts.get("direction") != exp_facts["direction"]:
             return False
         if facts.get("days") != exp_facts["days"]:
+            return False
+        if any(facts.get(k) != exp_facts.get(k) for k in ("same_keys", "union_count")):
             return False
         if exp_facts["observed_counts"] and facts.get("observed_counts") != exp_facts["observed_counts"]:
             return False

@@ -7,8 +7,7 @@ import {
   type ChartMark,
   type ChartSpec,
   type ChatLink,
-  type ChatMode,
-  type ChatTurnData,
+  type ResultViewData,
   type KpiHighlight,
   type Overview,
   type ResultTable,
@@ -37,9 +36,8 @@ import WorkbenchWelcome, { type WelcomeOverviewItem } from './WorkbenchWelcome.v
 export type WorkbenchTurn = {
   id: string;
   question: string;
-  result: ChatTurnData;
+  result: ResultViewData;
   date?: string;
-  mode?: ChatMode | 'mock' | string;
   favorite?: boolean;
   time?: string;
   view?: ChartViewConfig;
@@ -66,7 +64,7 @@ const OVERVIEW_KEYS: ReadonlyArray<readonly [string, string]> = [
 const props = withDefaults(
   defineProps<{
     visualTurn: WorkbenchTurn | null;
-    focusedTurn?: WorkbenchTurn | null;
+    archived?: boolean;
     isFallbackVisual?: boolean;
     isStreaming?: boolean;
     overview?: Overview | Record<string, Card> | Card[] | null;
@@ -79,7 +77,7 @@ const props = withDefaults(
     mockEnabled?: boolean;
   }>(),
   {
-    focusedTurn: null,
+    archived: false,
     isFallbackVisual: false,
     isStreaming: false,
     overview: null,
@@ -109,8 +107,8 @@ const exportAnchorRef = ref<HTMLElement>();
 const exportBtnRef = ref<HTMLButtonElement>();
 
 const initialTab = (): EvidenceTab => {
-  const output = props.visualTurn?.result.outputs?.[0];
-  if (!output) return 'map';
+  const output = props.visualTurn?.result;
+  if (!output || (output.status === 'ok' && output.link?.grid_id && output.chart_type === 'single')) return 'map';
   return output.status === 'ok' ? 'table' : 'evidence';
 };
 const activeTab = ref<EvidenceTab>(initialTab());
@@ -142,7 +140,7 @@ function closePopovers() {
 }
 
 watch(
-  [() => props.visualTurn?.id, () => props.visualTurn?.result.outputs?.[0]?.output_id],
+  [() => props.visualTurn?.id, () => props.visualTurn?.result.result_id],
   () => {
     closePopovers();
     activeTab.value = initialTab();
@@ -256,7 +254,7 @@ const quickMarkSegments = computed(() => {
 });
 
 const hasVisualData = computed(() => {
-  if (!activeResult.value) return false;
+  if (!activeResult.value || (activeResult.value.status && !['ok','partial'].includes(activeResult.value.status))) return false;
   return (
     activeResult.value.chart_type !== 'none' &&
     (table.value.rows.length > 0 || Boolean(activeResult.value.chart))
@@ -470,7 +468,7 @@ function onJumpDashboard() {
     <div v-else class="studio-shell wb-enter">
       <div class="studio-scroll">
         <!-- 1. Hero Full-Width Chart Floating Card -->
-        <section v-if="hasVisualData || !activeResult?.outputs?.length" class="studio-card apple-card" aria-label="主图表工作室">
+        <section v-if="hasVisualData || !activeResult?.result_id" class="studio-card apple-card" aria-label="主图表工作室">
           <header class="studio-header">
             <div class="header-title-wrap">
               <h3 class="studio-title">
@@ -695,7 +693,7 @@ function onJumpDashboard() {
         <section
           class="conclusion-block apple-card"
           :class="{
-            boundary: !hasPendingVisual && visualTurn?.result.status === 'boundary',
+            boundary: !hasPendingVisual && !!activeResult?.status && !['ok','empty'].includes(activeResult.status),
           }"
           aria-label="结论与深度解读"
         >
@@ -724,9 +722,9 @@ function onJumpDashboard() {
           />
 
           <p class="conclusion-text">
-            {{ conclusionText || '已完成取数，可查看下方数据明细与 SQL 口径。' }}
+            {{ conclusionText || (activeResult?.status === 'empty' ? '所选范围内暂无符合条件的记录。' : '请查看下方数据明细与查询记录。') }}
           </p>
-          <p v-for="note of activeResult?.outputs?.[0]?.limitations" :key="note" class="result-note"
+          <p v-for="note of activeResult?.limitations" :key="note" class="result-note"
             :class="{neutral: note.includes('模板')}">{{ note }}</p>
 
           <p v-if="showBaselineNoteDetail" class="baseline-note-bar" role="note">
@@ -748,6 +746,7 @@ function onJumpDashboard() {
           :map-focus-summary="mapFocusSummary"
           :has-map-override="Boolean(mapOverride)"
           :evidence-footer-text="evidenceFooterText"
+          :archived="archived"
           :resolved-favorite="resolvedFavorite"
           :mock-enabled="mockEnabled"
           @toggle-favorite="onToggleFavorite"
