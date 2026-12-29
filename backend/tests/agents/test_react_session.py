@@ -207,6 +207,44 @@ def test_model_cannot_change_original_date_after_district_clarification(agent, d
     asyncio.run(run())
 
 
+def test_scope_followup_uses_immediate_previous_turn_not_stale_topic(agent):
+    async def run():
+        sid = "scope-latest"
+        await agent.handle_turn(ChatTurnRequest(session_id=sid, message="杨浦区负载率超过1%的网格有几个"))
+        await agent.handle_turn(ChatTurnRequest(session_id=sid, message="那浦东新区呢"))
+        await agent.handle_turn(ChatTurnRequest(session_id=sid, message="杨浦区日充电量最高的3个街道"))
+        agent.llm_client.enabled = True
+        agent.llm_client.api_key = "test-key"
+        stale_plan = {
+            "action": "execute",
+            "tasks": [{
+                "task_id": "Q1", "role": "query",
+                "question": "2026-09-07 浦东新区负载率超过1%的网格有几个",
+                "query_spec": {
+                    "district": "浦东新区", "date": "2026-09-07", "metric": "load_ratio",
+                    "intent": "filter", "threshold": 0.01, "op": ">", "count_of": "grid_id",
+                },
+            }],
+        }
+        with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=stale_plan)) as llm:
+            data = (await agent.handle_turn(ChatTurnRequest(session_id=sid, message="那浦东新区呢"))).data
+        llm.assert_not_awaited()
+        assert data.status == "answered"
+        out = data.outputs[0]
+        spec = out.semantic.query_spec
+        assert spec["district"] == "浦东新区"
+        assert spec["metric"] == "energy_kwh"
+        assert spec["intent"] == "ranking"
+        assert spec["top_n"] == 3
+        assert "street" in spec["group_by"]
+        assert "负载率" not in out.title and "网格" not in out.title
+        active = data.snapshot["active_state"]
+        assert active["metric"] == "energy_kwh" and active["intent"] == "ranking"
+        assert active.get("threshold") is None and active.get("count_of") is None
+
+    asyncio.run(run())
+
+
 def test_direct_turns_do_not_displace_ordered_data_reference(agent):
     async def run():
         sid = "long"

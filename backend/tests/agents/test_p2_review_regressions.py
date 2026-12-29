@@ -12,7 +12,12 @@ import pytest
 
 from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, _new_requirement_cues, main_plan_node
 from app.agents.graph.nodes.verify import checked_reply, grounded_answer
-from app.agents.graph.planning import fallback_plan, normalize_metric_key, validate_dag
+from app.agents.graph.planning import (
+    fallback_plan,
+    is_pure_scope_followup,
+    normalize_metric_key,
+    validate_dag,
+)
 from app.agents.lexicon import extract_slots
 from app.agents.llm import LLMClient, turn_usage
 from app.agents.local_ports import SamplePorts
@@ -188,6 +193,52 @@ def test_map_spec_is_only_emitted_for_matching_spatial_results():
               {"district": "杨浦区", "street": "长海路街道", "charge_load_kw": 2}],
         query_method="semantic", metric_hint="charge_load_kw",
     ) is None
+
+
+def test_pure_scope_followup_inherits_latest_turn_and_never_reuses_stale_topic():
+    active = {
+        "district": "杨浦区", "data_date": "2026-09-07", "metric": "energy_kwh",
+        "intent": "ranking", "group_by": "street", "top_n": 3, "direction": "DESC",
+    }
+    for message in ("那浦东新区呢", "浦东新区呢？", "换成浦东呢", "那全市呢"):
+        assert is_pure_scope_followup(message, active)
+    for message in ("浦东新区的负载率呢", "杨浦区和浦东新区对比呢", "那浦东新区呢？再查网格"):
+        assert not is_pure_scope_followup(message, active)
+
+    stale_plan = {
+        "action": "execute",
+        "tasks": [{
+            "task_id": "Q1", "role": "query",
+            "question": "2026-09-07 浦东新区负载率超过 1% 的网格有几个",
+            "query_spec": {
+                "district": "浦东新区", "date": "2026-09-07", "metric": "load_ratio",
+                "intent": "filter", "threshold": 0.01, "op": ">", "count_of": "grid_id",
+            },
+        }],
+    }
+    state = {
+        "message": "那浦东新区呢",
+        "memory": {"active_state": active, "messages": [], "evidence_index": []},
+        "context": {},
+    }
+    model = LLMClient(enabled=True, api_key="local-test", model="test")
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=stale_plan)) as llm:
+        result = asyncio.run(main_plan_node(state, {"configurable": {"llm_client": model}}))
+    llm.assert_not_awaited()
+    assert result["action"] == "execute"
+    task = result["tasks"][0]
+    assert "浦东新区" in task["question"]
+    assert "充电量" in task["question"] and "排名前 3 的街道" in task["question"]
+    assert "负载率" not in task["question"] and "网格" not in task["question"]
+    assert task["extra_params"]["scope"] == {"district": "浦东新区"}
+    assert task["extra_params"]["metric"] == "energy_kwh"
+    assert result["active_state"]["metric"] == "energy_kwh"
+    assert result["active_state"]["intent"] == "ranking"
+    assert result["active_state"]["group_by"] == "street"
+    assert result["active_state"]["top_n"] == 3
+    assert result["active_state"].get("threshold") is None
+    assert result["used_fallback_planner"] is True
+    assert result["model_error"] == ""
 
 
 def test_range_compound_slot_extremes_keep_date_and_slot_in_every_answer():

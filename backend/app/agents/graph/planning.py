@@ -589,6 +589,44 @@ def _ends_with_ne(message: str) -> bool:
     return stripped.endswith("呢")
 
 
+_PURE_SCOPE_PREFIX_RE = re.compile(
+    r"^(?:那如果|那么|那|如果|要是|换成|换到|改看|改成|改查|再看|看看|看下)+"
+)
+_PURE_SCOPE_SUFFIX_RE = re.compile(r"(?:的情况)?(?:呢|怎么样|如何)$")
+_PURE_SCOPE_TAIL_RE = re.compile(r"(?:的情况|那边|那里)$")
+_NON_QUERY_ACTIVE_KINDS = frozenset({
+    "curve", "fault_window", "data_quality", "supply_gap", "period_compare",
+    "forecast_risk", "realtime_risk", "window_combo",
+})
+
+
+def is_pure_scope_followup(message: str, active_state: dict[str, Any] | None) -> bool:
+    """True only for short scope-only switches such as '那浦东新区呢' / '那全市呢'.
+
+    These must inherit the immediately preceding verified query state instead of
+    letting a model pick an older topic from the conversation window.
+    """
+    active = active_state if isinstance(active_state, dict) else {}
+    if not active or active.get("last_kind") in _NON_QUERY_ACTIVE_KINDS:
+        return False
+    if not any(
+        active.get(key) is not None
+        for key in ("metric", "top_n", "threshold", "count_of", "compare_districts")
+    ):
+        return False
+    compact = re.sub(r"\s+", "", message or "").strip("？?！!。.,，")
+    if not compact or len(compact) > 20:
+        return False
+    compact = _PURE_SCOPE_PREFIX_RE.sub("", compact)
+    compact = _PURE_SCOPE_SUFFIX_RE.sub("", compact)
+    compact = _PURE_SCOPE_TAIL_RE.sub("", compact)
+    if not compact:
+        return False
+    if compact in {"全市", "上海市", "上海", "全上海", "全部"}:
+        return True
+    return normalize_district(compact) in SHANGHAI_DISTRICTS
+
+
 def _contains_forbidden(obj: Any) -> bool:
     if isinstance(obj, str):
         return bool(_FORBIDDEN_OBJECT_RE.search(obj))
@@ -2386,6 +2424,7 @@ __all__ = [
     "find_reusable_evidence",
     "fallback_plan",
     "is_chitchat",
+    "is_pure_scope_followup",
     "match_concept_topic",
     "normalize_context",
     "normalize_metric_key",

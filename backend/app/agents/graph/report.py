@@ -1508,7 +1508,7 @@ async def verify_and_present_node(state: TurnState, config: RunnableConfig) -> d
         parts[0] = "样例数据中，" + parts[0]
     if state.get("limit_reason"):
         parts.append(state["limit_reason"])
-    if state.get("used_fallback_planner"):
+    if state.get("used_fallback_planner") and state.get("model_error"):
         parts.append(FALLBACK_NOTICE + "。")
     answer = " ".join(dict.fromkeys(parts)) or "没有找到相关数据。"
     step = emit_step("verify_and_present", "ok", title="核对结果",

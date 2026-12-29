@@ -12,7 +12,12 @@ from langchain_core.runnables import RunnableConfig
 
 from app.agents.graph.events import emit_plan, emit_step, upsert_step
 from app.agents.graph.nodes.clarify import clarification_query_message, fallback_clarification_message
-from app.agents.graph.planning import fallback_plan, query_task_signature, validate_dag
+from app.agents.graph.planning import (
+    fallback_plan,
+    is_pure_scope_followup,
+    query_task_signature,
+    validate_dag,
+)
 from app.agents.graph.state import TurnState
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
 from app.agents.llm import generate_json, turn_usage
@@ -41,7 +46,7 @@ analysis用operator_id与params，period_compare依赖latest和history，params.
 [{{"task_id":"G","role":"query","goal":"details","depends_on":["A"],"extra_params":{{"days":3}}}},
 {{"task_id":"C","role":"analysis","operator_id":"period_compare","depends_on":["A","B","G"],"params":{{"common_only":true}}}}]
 风险另加 forecast 和 forecast_risk。示例中的3天为占位，days必须与用户指定天数一致。不要重复填写可从上游继承的日期、范围。
-切换日期、范围、重新排名需要 execute 重新查询，不能直接复用旧结果；用户未指定来源而上一轮来源超时，按默认 auto 选源重查，不得用上轮超时说明作答。全市即清区，沿用指标和阈值。昨天按active_state.data_date减一天，越界也不能代换。未指定区间只要最高日时用top_n=1，不加date_range。解释来源结合项目实际端口能力和分析需要的证据。
+切换日期、范围、重新排名需要 execute 重新查询，不能直接复用旧结果；用户未指定来源而上一轮来源超时，按默认 auto 选源重查，不得用上轮超时说明作答。全市即清区，沿用指标和阈值。昨天按active_state.data_date减一天，越界也不能代换。未指定区间只要最高日时用top_n=1，不加date_range。解释来源结合项目实际端口能力和分析需要的证据。“那浦东新区呢/那全市呢”等只切换范围的追问，必须严格继承最近一轮 active_state 的指标、意图、分组、TopN、阈值和方向，禁止回退到更早轮次的话题。
 - 对已有实体列表换日，例如“它们前一天怎样”，用 query_spec.street_keys 原样复制 previous_street_keys，question 写成“指定街镇在该日的电量”，省略 top_n。只有用户要新榜才用排名。
 - 条件任务只派条件判断之前的工作。若用户要求视覆盖差异再做下一步，未观察前禁止提前读明细，首批只派 A、B、C，用 common_only=false，return_direct=false，等待观察。"""
 
@@ -306,7 +311,15 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     if decision > getattr(settings, "chat_max_decisions", 3):
         return {"action": "direct", "direct_reply": "本轮决策额度已用完，请重新提问。", "tasks": tasks,
                 "limit_reason": "本轮决策额度已用完。", "direct_intent": "boundary"}
-    if client and client.is_configured:
+    deterministic_followup = (
+        not tasks
+        and is_pure_scope_followup(source_message, memory.get("active_state") or {})
+    )
+    if deterministic_followup:
+        offline = True
+        if not (client and client.is_configured):
+            failure = "disabled"
+    elif client and client.is_configured:
         timeout = min(float(client.timeout_sec or 15), deadline - start - .1)
         try:
             async with asyncio.timeout(max(0, timeout)):
@@ -322,10 +335,11 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
         if not isinstance(raw, dict):
             failures = (turn_usage.get() or {}).get("failures") or []
             failure = failure or (failures[-1]["kind"] if failures else "empty")
+        offline = bool(failure)
     else:
         failure = "disabled"
+        offline = True
 
-    offline = bool(failure)
     if offline:
         raw = _offline(state, cfg) if not tasks else {"action": "direct", "direct_reply": ""}
     raw = raw or {}
