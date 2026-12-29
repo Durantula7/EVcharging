@@ -5,6 +5,7 @@ import {
   areasFrom,
   cameraProjection,
   drawTerrain,
+  fitCameraToPoints,
   footprint,
   grade,
   pickHit,
@@ -82,6 +83,44 @@ describe('projected city', () => {
     const scene = render(o);
     expect(scene.hits).toHaveLength(16);
     expect(scene.hits.every((p) => Number.isFinite(p.x) && Number.isFinite(p.top))).toBe(true);
+  });
+  it('fits a selected street bounds into the viewport without exceeding the zoom cap', () => {
+    const points = [
+      { lng: 121.38, lat: 31.24 },
+      { lng: 121.42, lat: 31.28 },
+    ];
+    expect(fitCameraToPoints([], { width: 900, height: 500, camera: startView() })).toBeNull();
+    const fitted = fitCameraToPoints(points, {
+      width: 900,
+      height: 500,
+      camera: startView(),
+      flat: true,
+    })!;
+    expect(fitted).not.toBeNull();
+    expect(fitted.zoom).toBeGreaterThan(1);
+    expect(fitted.zoom).toBeLessThanOrEqual(9);
+    const projection = cameraProjection({
+      width: 900,
+      height: 500,
+      camera: fitted,
+      flat: true,
+    });
+    const xs = points.map((p) => projection.project(p.lng, p.lat)[0]);
+    const ys = points.map((p) => projection.project(p.lng, p.lat)[1]);
+    expect((Math.min(...xs) + Math.max(...xs)) / 2).toBeCloseTo(450, 1);
+    expect((Math.min(...ys) + Math.max(...ys)) / 2).toBeCloseTo(250, 1);
+    expect(Math.min(...xs)).toBeGreaterThanOrEqual(0);
+    expect(Math.max(...xs)).toBeLessThanOrEqual(900);
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(0);
+    expect(Math.max(...ys)).toBeLessThanOrEqual(500);
+    const capped = fitCameraToPoints(
+      [
+        { lng: 121.399, lat: 31.249 },
+        { lng: 121.401, lat: 31.251 },
+      ],
+      { width: 900, height: 500, camera: startView(), flat: true, maxZoom: 9 },
+    )!;
+    expect(capped.zoom).toBe(9);
   });
 });
 

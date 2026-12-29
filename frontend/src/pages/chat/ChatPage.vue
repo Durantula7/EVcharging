@@ -860,6 +860,7 @@ watch(
           @jump-dashboard="onJumpDashboard"
           @chart-point-select="onChartPointSelect"
           @retry-overview="retryOverview"
+          @clear-map-override="mapOverride = null"
         />
       </section>
     </div>

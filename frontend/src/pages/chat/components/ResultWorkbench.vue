@@ -100,6 +100,7 @@ const emit = defineEmits<{
   (e: 'jumpDashboard', turn: WorkbenchTurn): void;
   (e: 'chartPointSelect', payload: DatumClickPayload): void;
   (e: 'retryOverview'): void;
+  (e: 'clearMapOverride'): void;
 }>();
 
 const canvasRef = ref<InstanceType<typeof ChartCanvas> | null>(null);
@@ -755,6 +756,7 @@ function onJumpDashboard() {
           :mock-enabled="mockEnabled"
           @toggle-favorite="onToggleFavorite"
           @jump-dashboard="onJumpDashboard"
+          @clear-map-override="emit('clearMapOverride')"
         />
       </div>
     </div>

@@ -720,6 +720,98 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
+  it('QuestionMap focuses a linked street and clears back to the whole city', async () => {
+    stubCanvasForMap();
+    const shanghaiGeo = readFileSync('public/assets/shanghai.json', 'utf8');
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (String(url).includes('shanghai.json')) return new Response(shanghaiGeo, { status: 200 });
+      return new Response('[]', { status: 200 });
+    });
+
+    mockRequest.mockReset();
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path !== '/history/heatmap') throw new Error(`unexpected request ${path}`);
+      return makeEnvelope({
+        points: [
+          {
+            grid_id: 'pt1',
+            district: '普陀区',
+            street: '桃浦镇',
+            lng: 121.39,
+            lat: 31.25,
+            value: 70000,
+            unit: 'kWh',
+            quality: 'ok',
+          },
+          {
+            grid_id: 'pt2',
+            district: '普陀区',
+            street: '长征镇',
+            lng: 121.38,
+            lat: 31.24,
+            value: 60000,
+            unit: 'kWh',
+            quality: 'ok',
+          },
+          {
+            grid_id: 'cn1',
+            district: '长宁区',
+            street: '新泾镇',
+            lng: 121.36,
+            lat: 31.21,
+            value: 50000,
+            unit: 'kWh',
+            quality: 'ok',
+          },
+        ],
+        color_domain: { max: 70000 },
+        unit: 'kWh',
+        metric: 'energy_kwh',
+        mode: 'grid',
+        slot: 0,
+      });
+    });
+
+    const clearMapOverride = vi.fn();
+    const mounted = mountComp(QuestionMap, {
+      mapSpec: {
+        page: 'history',
+        date: '2026-09-07',
+        slot: 0,
+        metric: 'energy_kwh',
+        mode: 'grid',
+        focus: '普陀区',
+        street: '桃浦镇',
+        grid_id: null,
+      },
+      onClearMapOverride: clearMapOverride,
+    });
+
+    await vi.waitFor(() => {
+      const caption = mounted.root.querySelector('.map-caption')?.textContent || '';
+      expect(caption).toContain('普陀区');
+      expect(caption).toContain('桃浦镇');
+      expect(caption).toContain('日充电量');
+    });
+    expect(mounted.root.querySelector('.map-note')?.textContent).toContain('1 个网格');
+    const showCity = mounted.root.querySelector<HTMLButtonElement>('.map-note button');
+    expect(showCity).not.toBeNull();
+    showCity!.click();
+    await nextTick();
+    await vi.waitFor(() => {
+      const caption = mounted.root.querySelector('.map-caption')?.textContent || '';
+      expect(caption).not.toContain('桃浦镇');
+      expect(caption).toContain('上海市');
+      expect(caption).toContain('日充电量');
+    });
+    expect(mounted.root.querySelector('.map-note')?.textContent).toContain('3 个网格');
+    expect(mounted.root.querySelector('.map-note button')).toBeNull();
+    expect(clearMapOverride).toHaveBeenCalledTimes(1);
+    expect(mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap')).toHaveLength(1);
+
+    mounted.unmount();
+  });
+
   it('useLive keeps the previous window visible, renders progressively, skips slot-independent series refetch and reuses cached heatmaps', async () => {
     setActivePinia(createPinia());
     const router = createRouter({

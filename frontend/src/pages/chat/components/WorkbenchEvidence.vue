@@ -34,6 +34,7 @@ const emit = defineEmits<{
   (e: 'update:activeTab', tab: EvidenceTab): void;
   (e: 'toggleFavorite'): void;
   (e: 'jumpDashboard'): void;
+  (e: 'clearMapOverride'): void;
 }>();
 
 const TAB_ORDER = computed<EvidenceTab[]>(() =>
@@ -153,7 +154,7 @@ function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
           <span>已按图表选点联动：{{ mapFocusSummary }}</span>
         </div>
         <div class="map-frame">
-          <QuestionMap :map-spec="mapSpec" />
+          <QuestionMap :map-spec="mapSpec" @clear-map-override="emit('clearMapOverride')" />
         </div>
       </div>
 
