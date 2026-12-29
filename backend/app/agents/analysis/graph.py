@@ -119,17 +119,8 @@ def _auto_select_operator(
     if "history" in evidence and len(evidence["history"].get("rows") or []) >= 2:
         return "period_compare", eff_params
 
-    # 2. Question intent cues when schema alone is generic
-    if any(k in q for k in ("过载", "排队", "预测风险", "预警")):
-        return "forecast_risk", eff_params
-    if any(k in q for k in ("故障窗口", "缺测", "数据质量", "容量双口径", "为何异常", "异常原因")):
-        return "fault_missing", eff_params
-    if any(k in q for k in ("扩容", "供需缺口", "缺口", "闲置桩", "空闲桩")):
-        return "supply_gap", eff_params
-    if any(k in q for k in ("同期", "环比", "共同网格", "固定样本", "前五天", "前5天", "前三天", "前3天")):
-        return "period_compare", eff_params
-
-    # 3. Generic cross-entity comparison or single current-window summary
+    # 2. Generic cross-entity comparison or single current-window summary.
+    # Operator choice is driven by typed evidence / the compiled task, not question keywords.
     total_rows = sum(len(ev.get("rows") or []) for ev in evidence.values())
     if "latest" in evidence and len(evidence) == 1 and total_rows == 1:
         eff_params.setdefault("mode", "current")

@@ -255,6 +255,20 @@ class AgentOrchestrator:
         anchor = data_reference(data, active, previous)
         if anchor is not None:
             data["snapshot"]["active_state"] = anchor
+        else:
+            snap_active = (data.get("snapshot") or {}).get("active_state")
+            prior_active = previous if isinstance(previous, dict) else {}
+            if isinstance(snap_active, dict) and "pending_offer" in snap_active:
+                changed = snap_active.get("pending_offer") != prior_active.get("pending_offer")
+                if changed or (snap_active.get("pending_offer") and not prior_active):
+                    merged = {**prior_active, **snap_active}
+                    for key in ("outputs", "output_id", "primary_output_id", "turn_id"):
+                        if prior_active.get(key) is not None:
+                            merged[key] = prior_active[key]
+                    if prior_active.get("entities") and not merged.get("entities"):
+                        merged["entities"] = prior_active["entities"]
+                    anchor = merged
+                    data["snapshot"]["active_state"] = merged
         store = self.memory_manager.store
         try:
             with store.transaction():

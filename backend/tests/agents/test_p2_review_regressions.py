@@ -10,17 +10,16 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, _new_requirement_cues, main_plan_node
-from app.agents.graph.nodes.verify import checked_reply, grounded_answer
-from app.agents.graph.planning import (
-    fallback_plan,
-    is_fixed_history_comparison,
-    is_latest_window_comparison,
-    is_pure_scope_followup,
-    normalize_metric_key,
-    short_affirmation_plan,
-    validate_dag,
+from app.agents.graph.context import (
+    ConversationFrame,
+    PendingOffer,
+    QueryFrame,
+    extra_requirements,
+    resolve_turn,
 )
+from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, main_plan_node
+from app.agents.graph.nodes.verify import checked_reply, grounded_answer
+from app.agents.graph.planning import fallback_plan, normalize_metric_key, validate_dag
 from app.agents.lexicon import extract_slots
 from app.agents.llm import LLMClient, turn_usage
 from app.agents.local_ports import SamplePorts
@@ -200,10 +199,15 @@ def test_map_spec_is_only_emitted_for_matching_spatial_results():
 
 def test_fixed_anchor_history_comparison_skips_latest_and_stale_llm_plan():
     question = "长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？"
-    assert is_fixed_history_comparison(question)
-    assert is_fixed_history_comparison("杨浦区 2026-09-07 18:00 的负荷比前 3 天同期高还是低？")
-    assert not is_fixed_history_comparison("长海路街道最新负荷比前五天同期怎样？")
-    assert not is_fixed_history_comparison("长海路街道 2026-09-07 的充电量是多少？")
+    fixed = resolve_turn(question, {}, {})
+    assert fixed.kind == "comparison" and fixed.deterministic
+    assert fixed.frame.anchor_mode == "fixed" and fixed.frame.historical is True
+    fixed3 = resolve_turn("杨浦区 2026-09-07 18:00 的负荷比前 3 天同期高还是低？", {}, {})
+    assert fixed3.frame.anchor_mode == "fixed" and fixed3.frame.days == 3
+    latest = resolve_turn("长海路街道最新负荷比前五天同期怎样？", {}, {})
+    assert latest.frame.anchor_mode == "latest_window" and latest.frame.historical is False
+    plain = resolve_turn("长海路街道 2026-09-07 的充电量是多少？", {}, {})
+    assert plain.frame.comparison is False and not plain.deterministic
 
     stale_llm_plan = {
         "action": "execute",
@@ -248,9 +252,10 @@ def test_fixed_anchor_history_comparison_skips_latest_and_stale_llm_plan():
 
 def test_latest_window_comparison_executes_fresh_latest_history_and_analysis():
     question = "长海路街道最新负荷比前五天同期怎样？"
-    assert is_latest_window_comparison(question)
-    assert not is_latest_window_comparison("长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？")
-    assert not is_latest_window_comparison("长海路街道最新负荷是多少？")
+    fresh_compare = resolve_turn(question, {}, {})
+    assert fresh_compare.kind == "comparison" and fresh_compare.frame.anchor_mode == "latest_window"
+    assert resolve_turn("长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？", {}, {}).frame.anchor_mode == "fixed"
+    assert resolve_turn("长海路街道最新负荷是多少？", {}, {}).frame.comparison is False
     active = {
         "district": "杨浦区", "street": "长海路街道", "data_date": "2026-09-07",
         "slot": 73, "metric": "charge_load_kw", "days": 5, "historical": True,
@@ -296,18 +301,27 @@ def test_short_affirmation_after_fixed_sample_offer_recomputes_common_grids():
         "slot": 73, "metric": "charge_load_kw", "days": 5, "historical": True,
         "last_kind": "period_compare",
     }
+    offer_frame = QueryFrame(
+        metric="charge_load_kw", scope={"district": "杨浦区", "street": "长海路街道"},
+        data_date="2026-09-07", slot=73, days=5, anchor_mode="fixed",
+        comparison=True, common_only=True, historical=True, plan_kind="comparison",
+    )
+    conv = ConversationFrame.from_active_state(active)
+    conv.pending_offer = PendingOffer(
+        kind="common_grid_recompute", frame=offer_frame, turn_id="prev-turn",
+        prompt="可按固定样本（共同网格）口径重算，是否继续？",
+    )
     memory = {
-        "active_state": active,
+        "active_state": conv.to_active_state(),
         "messages": [
             {"user": "长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？",
              "assistant": "上一轮结果里，长海路街道 18:00 为 4,777 kW，比前 5 天同期均值下降 13.56%。"},
             {"user": "长海路街道最新负荷比前五天同期怎样？",
-             "assistant": "上一轮对比中各日有效网格数不同；要确认是否真的下降，可以只取 6 天都有记录的同一批网格重新合计，"
-                          "需要我按这个固定样本口径重算吗？"},
+             "assistant": "上一轮对比中各日有效网格数不同，可按固定样本口径重算。"},
         ],
         "evidence_index": [],
     }
-    assert short_affirmation_plan(question, memory) is not None
+    assert resolve_turn(question, memory, {}).deterministic is True
     wrong_llm_plan = {
         "action": "execute",
         "tasks": [{
@@ -345,9 +359,10 @@ def test_pure_scope_followup_inherits_latest_turn_and_never_reuses_stale_topic()
         "intent": "ranking", "group_by": "street", "top_n": 3, "direction": "DESC",
     }
     for message in ("那浦东新区呢", "浦东新区呢？", "换成浦东呢", "那全市呢"):
-        assert is_pure_scope_followup(message, active)
+        resolved = resolve_turn(message, {"active_state": active}, {})
+        assert resolved.kind == "scope_patch", message
     for message in ("浦东新区的负载率呢", "杨浦区和浦东新区对比呢", "那浦东新区呢？再查网格"):
-        assert not is_pure_scope_followup(message, active)
+        assert resolve_turn(message, {"active_state": active}, {}).kind != "scope_patch", message
 
     stale_plan = {
         "action": "execute",
@@ -931,12 +946,12 @@ def test_parser_conditions_split_and_explicit_aggregate_wins():
 
 
 def test_rewrite_fidelity_guard_blocks_added_extremes_but_allows_real_goals():
-    assert _new_requirement_cues(
+    assert extra_requirements(
         "长海路街道把刚结束的用电读数单列，跟往常三日相同刻度比一比，再附日内折线",
         "查询长海路街道前 3 天历史同期负荷",
         {"role": "query", "goal": "history"},
     ) == []
-    assert _new_requirement_cues(
+    assert extra_requirements(
         "2026-09-07 全市车流量的总量",
         "2026-09-07 全市车流量的总量与最高/最低时段",
         {"role": "query"},

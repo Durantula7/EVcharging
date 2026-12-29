@@ -1435,45 +1435,200 @@ def build_turn_data_from_outputs(
     return turn_data, meta_status, meta_mode, (str(data_time) if data_time else None), stale, placeholder
 
 
+def _select_active_card(
+    ok_cards: list[dict[str, Any]], tasks: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    task_by_output = {
+        str(t.get("output_id")): t for t in tasks or [] if isinstance(t, dict) and t.get("output_id")
+    }
+    for card in ok_cards:
+        task = task_by_output.get(str(card.get("output_id"))) or {}
+        if task.get("operator_id") == "period_compare":
+            return card, task
+    for card in ok_cards:
+        task = task_by_output.get(str(card.get("output_id"))) or {}
+        if task.get("role") == "analysis":
+            return card, task
+    card = ok_cards[0]
+    return card, task_by_output.get(str(card.get("output_id"))) or {}
+
+
+def _build_pending_offer(
+    frame: "QueryFrame", card: dict[str, Any], task: dict[str, Any],
+    evidence: list[dict[str, Any]], state: dict[str, Any],
+) -> "PendingOffer | None":
+    from app.agents.graph.context import PendingOffer
+
+    if task.get("operator_id") != "period_compare":
+        return None
+    facts = card.get("facts") or {}
+    if bool(facts.get("common_only")):
+        return None
+    observed = facts.get("observed_counts") or []
+    differs = facts.get("same_keys") is False or len(set(observed)) > 1
+    if not differs:
+        return None
+    win = _as_dict(card.get("window"))
+    if not win.get("date") or win.get("slot") is None:
+        return None
+    offer_frame = frame.clone()
+    offer_frame.comparison = True
+    offer_frame.common_only = True
+    offer_frame.historical = True
+    offer_frame.anchor_mode = "fixed"
+    offer_frame.plan_kind = "comparison"
+    offer_frame.data_date = str(win["date"])[:10]
+    offer_frame.slot = int(win["slot"])
+    try:
+        offer_frame.days = int(facts.get("days") or offer_frame.days or 5)
+    except (TypeError, ValueError):
+        offer_frame.days = 5
+    if facts.get("metric"):
+        offer_frame.metric = str(facts["metric"])
+    for ev in evidence or []:
+        if ev.get("evidence_id") in (card.get("evidence_ids") or []) and ev.get("scope"):
+            offer_frame.scope = dict(ev["scope"])
+            break
+    return PendingOffer(
+        kind="common_grid_recompute",
+        frame=offer_frame,
+        turn_id=str(state.get("turn_id") or ""),
+        prompt="可按固定样本（共同网格）口径重算，是否继续？",
+        options=["confirm", "reject"],
+    )
+
+
 def verified_active_state(state: TurnState) -> dict[str, Any]:
+    from app.agents.graph.context import ConversationFrame, QueryFrame
+
     outputs = state.get("outputs") or []
     ok = [o for o in outputs if o.get("status") == "ok"]
     evidence = state.get("evidence_records") or []
-    prior = (state.get("memory") or {}).get("active_state") or {}
-    active = {}
+    memory = state.get("memory") or {}
+    prior = memory.get("active_state") or {}
+    current_conv = ConversationFrame.from_active_state(state.get("active_state") or {})
+    active: dict[str, Any] = {}
     if ok:
-        card = ok[0]
+        tasks = state.get("tasks") or []
+        card, task = _select_active_card(ok, tasks)
+        base = current_conv.query if current_conv.query.is_meaningful() else QueryFrame()
+        frame = base.clone() if base.is_meaningful() else QueryFrame()
         spec = _as_dict((card.get("semantic") or {}).get("query_spec"))
-        rec = next((e for e in evidence if e.get("evidence_id") in card["evidence_ids"]), {})
-        active = {**_as_dict(state.get("active_state")), **_as_dict(rec.get("scope")), **spec}
-        task = next((t for t in state.get("tasks", []) if t.get("output_id") == card["output_id"]), {})
+        task_spec = _as_dict(task.get("query_spec"))
+        extra = _as_dict(task.get("extra_params"))
+        merged_spec = {**extra, **task_spec, **{k: v for k, v in spec.items() if v is not None}}
+        rec = next((e for e in evidence if e.get("evidence_id") in (card.get("evidence_ids") or [])), {})
+        rec_scope = _as_dict(rec.get("scope"))
+        if not rec_scope:
+            for ev in evidence:
+                if ev.get("evidence_id") in (card.get("evidence_ids") or []) and ev.get("scope"):
+                    rec_scope = _as_dict(ev.get("scope"))
+                    break
+        if rec_scope:
+            frame.scope = {k: str(v) for k, v in rec_scope.items() if k in ("district", "street", "grid_id") and v}
+        elif isinstance(merged_spec.get("scope"), dict):
+            frame.scope = {k: str(v) for k, v in merged_spec["scope"].items()
+                           if k in ("district", "street", "grid_id") and v}
+        else:
+            for key in ("district", "street", "grid_id"):
+                val = merged_spec.get(key)
+                if isinstance(val, str) and val.strip():
+                    frame.scope[key] = val.strip()
+        metric = (card.get("facts") or {}).get("metric") or merged_spec.get("metric") or rec.get("metric")
+        if isinstance(metric, str) and metric:
+            frame.metric = metric
+        win = _as_dict(card.get("window")) or _as_dict(rec.get("window"))
+        if win.get("date"):
+            frame.data_date = str(win["date"])[:10]
+        if win.get("slot") is not None:
+            try:
+                frame.slot = int(win["slot"])
+            except (TypeError, ValueError):
+                pass
+        if isinstance(merged_spec.get("date"), str) and merged_spec["date"]:
+            frame.data_date = str(merged_spec["date"])[:10]
+        if isinstance(merged_spec.get("date_range"), list) and len(merged_spec["date_range"]) == 2:
+            frame.date_range = [str(x)[:10] for x in merged_spec["date_range"]]
+        if merged_spec.get("intent"):
+            frame.intent = "ranking" if merged_spec["intent"] == "rank" else str(merged_spec["intent"])
+        group = merged_spec.get("group_by")
+        if isinstance(group, list) and group:
+            frame.group_by = [str(x) for x in group]
+        elif isinstance(group, str) and group:
+            frame.group_by = [group]
+        for key, attr in (("top_n", "top_n"), ("direction", "direction"), ("threshold", "threshold"),
+                          ("op", "op"), ("count_of", "count_of")):
+            if merged_spec.get(key) is not None:
+                setattr(frame, attr, merged_spec[key])
+        if isinstance(merged_spec.get("compare_districts"), list):
+            frame.compare_districts = list(merged_spec["compare_districts"])
+        if isinstance(merged_spec.get("street_keys"), list):
+            frame.street_keys = [list(x) for x in merged_spec["street_keys"]]
+
+        operators = [str(t.get("operator_id") or "") for t in tasks if isinstance(t, dict)]
+        goals = [str(t.get("goal") or "") for t in tasks if isinstance(t, dict) and t.get("role") == "query"]
+        has_latest = "latest" in goals
+        has_history = "history" in goals
+        has_compare = "period_compare" in operators or task.get("operator_id") == "period_compare"
+        has_risk = "forecast_risk" in operators
+        if has_compare:
+            facts = card.get("facts") or {}
+            frame.comparison = True
+            frame.common_only = bool(facts.get("common_only", frame.common_only))
+            try:
+                frame.days = int(facts.get("days") or frame.days or 5)
+            except (TypeError, ValueError):
+                frame.days = 5
+            if base.anchor_mode in ("fixed", "latest_window") and base.comparison:
+                anchor = base.anchor_mode
+            else:
+                anchor = "latest_window" if has_latest else ("fixed" if has_history else base.anchor_mode)
+            frame.anchor_mode = anchor if anchor != "none" else "latest_window"
+            frame.historical = frame.anchor_mode == "fixed"
+            frame.risk = bool(has_risk or base.risk)
+            frame.last_kind = "window_combo" if frame.risk else "period_compare"
+            frame.plan_kind = "window_risk" if frame.risk else "comparison"
+        elif has_risk:
+            frame.risk = True
+            frame.comparison = False
+            frame.anchor_mode = "latest_window" if has_latest else frame.anchor_mode
+            frame.historical = False
+            frame.last_kind = "forecast_risk"
+            frame.plan_kind = "window_risk"
+        elif card.get("query_method") == "analysis" and (merged_spec.get("mode") == "current" or task.get("operator_id") == "multi_compare"):
+            frame.risk = False
+            frame.comparison = False
+            frame.last_kind = "current"
+            frame.anchor_mode = "latest_window" if has_latest else frame.anchor_mode
+            frame.historical = False
+        else:
+            goal = str(task.get("goal") or "")
+            if goal == "curve":
+                frame.last_kind = "curve"
+            elif goal == "grid_latest":
+                frame.last_kind = "grid_latest"
+            elif base.last_kind in ("fault_window", "data_quality", "supply_gap"):
+                frame.last_kind = base.last_kind
+            else:
+                frame.last_kind = "single"
+            frame.comparison = False
+            frame.risk = False
+            frame.plan_kind = "diagnostic" if frame.last_kind in ("fault_window", "data_quality", "supply_gap") else "query"
         if task.get("goal") == "curve":
-            active["last_kind"] = "curve"
-        if rec.get("metric") and not spec.get("metric"):
-            active["metric"] = rec["metric"]
-        anchor = spec.get("date") or (rec.get("window") or {}).get("date")
-        if anchor:
-            active["data_date"] = anchor
-        if active.get("intent") == "rank":
-            active["intent"] = "ranking"
-        group = active.get("group_by")
-        if isinstance(group, list):
-            active["group_by"] = group[-1] if group else None
-        if card.get("query_method") == "analysis":
-            active.update({k: v for k, v in card["facts"].items() if k in ("metric", "days", "horizon")})
-            if "common_only" in card["facts"]:
-                active["last_kind"] = "period_compare"
+            frame.last_kind = "curve"
+        offer = _build_pending_offer(frame, card, task, evidence, state)
+        conv = ConversationFrame(query=frame, pending_offer=offer)
+        active = conv.to_active_state()
         active["output_id"] = card["output_id"]
         active["turn_id"] = state["turn_id"]
         active.pop("entities", None)
-        if spec.get("street_keys"):
-            active["locked_entities"] = [dict(district=d, street=s) for d, s in spec["street_keys"]]
-    elif not any(o["status"] == "empty" for o in outputs):
+        if merged_spec.get("street_keys"):
+            active["locked_entities"] = [dict(district=d, street=s) for d, s in merged_spec["street_keys"]]
+    elif not any(o.get("status") == "empty" for o in outputs):
         active = dict(prior)
     # Source restrictions apply only to the turn whose wording requested them.
     active.pop("source", None)
     active.pop("source_hint", None)
-
     return active
 
 
