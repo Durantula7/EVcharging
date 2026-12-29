@@ -292,7 +292,8 @@ def aggregate(district, cells):
 
 def agent_rows(kind, filters):
     date = filters.get("date") or DATE
-    with ForecastQuery() as query:
+    experiment = "blind" if filters.get("experiment") == "blind" else "rolling"
+    with ForecastQuery(experiment=experiment) as query:
         if kind == "rules":
             return list(query.rules.values())
         if date != DATE:
@@ -307,8 +308,10 @@ def agent_rows(kind, filters):
             return [{k: v for k, v in dict(query.metrics, date=date).items()
                      if k not in ("batch_id", "periods", "benchmarks")}]
         if kind == "series":
-            data = query.series(date, scope, key)
-            return [dict(p, model_name=query.model, placeholder=False) for p in data["points"]]
+            slot = filters.get("slot")
+            start = end = int(slot) if slot is not None else None
+            data = query.series(date, scope, key, start or 1, end or 96)
+            return [dict(p, model_name=query.model, experiment=experiment, placeholder=False) for p in data["points"]]
         start = int(filters.get("from_slot") or filters.get("slot") or 73)
         return [cell for h in range(1, int(filters.get("horizon") or 1) + 1)
                 for cell in query.cells(*target(date, start + h - 1), h, scope, key)]

@@ -29,8 +29,9 @@ class Check(ClosedInput):
 
 _CHECKS = TypeAdapter(list[Check])
 _EXTREMA_RE = re.compile(r"最高|最低|最大|最小|最多|最少|排名|前\s*[一二三四五六七八九十\d]+|极值|首位|末位")
-_DETAIL_LIST_RE = re.compile(r"列出|清单|明细|逐个|编号及其|各自负载率")
+_DETAIL_LIST_RE = re.compile(r"列出|清单|明细|逐个|编号及其|各自负载率|网格编号|各自|具体名单")
 _COUNT_RE = re.compile(r"数量|个数|几个|多少个|总数|共几")
+_TOTAL_RE = re.compile(r"总量|合计|累计|总计|全天总")
 _FILTER_RE = re.compile(r"超过|高于|低于|大于|小于|不低于|不超过|阈值|超阈值|[<>]=?")
 
 
@@ -149,6 +150,21 @@ def _infer_checks_when_omitted(items: list[dict], ev: dict) -> list[Check]:
             continue
 
         req_slots = extract_slots(text)
+        # Region consistency guard: a receipt for District A cannot satisfy a requirement naming District B.
+        ev_scope = ev.get("scope") or {}
+        if req_slots.district:
+            row_districts = {r.get("district") for r in rows if isinstance(r, dict) and r.get("district")}
+            if ev_scope.get("district") and ev_scope["district"] != req_slots.district and req_slots.district not in row_districts:
+                continue
+            if not ev_scope.get("district") and row_districts and req_slots.district not in row_districts:
+                continue
+        if req_slots.street:
+            row_streets = {r.get("street") for r in rows if isinstance(r, dict) and r.get("street")}
+            if ev_scope.get("street") and ev_scope["street"] != req_slots.street and req_slots.street not in row_streets:
+                continue
+            if not ev_scope.get("street") and row_streets and req_slots.street not in row_streets:
+                continue
+
         req_metric = req_slots.metric
         if req_metric and req_metric not in {ev_metric, spec_metric} and req_metric not in row_keys:
             continue
@@ -156,7 +172,9 @@ def _infer_checks_when_omitted(items: list[dict], ev: dict) -> list[Check]:
             if not (_EXTREMA_RE.search(text) and (spec.get("intent") in ("time", "ranking") or dims)):
                 continue
 
-        if _EXTREMA_RE.search(text):
+        if _TOTAL_RE.search(text) and (spec.get("intent") == "time" or "slot" in dims or "date" in dims):
+            inferred.append(Check(id=rid, kind="total", field=ev_metric))
+        elif _EXTREMA_RE.search(text):
             kind = "extrema" if spec.get("intent") == "time" else "ranking"
             inferred.append(Check(id=rid, kind=kind, field=ev_metric))
         elif spec.get("intent") == "time" or "date" in dims or "slot" in dims:
@@ -173,8 +191,17 @@ def attach_coverage(items: list[dict], receipts: list[dict]) -> None:
     outcomes = {}
     for ev, checks in zip(receipts, explicit_per_receipt, strict=True):
         effective = checks if has_explicit else _infer_checks_when_omitted(items, ev)
+        # Count distinct requirement IDs sharing the exact same (kind, field) on this single receipt.
+        shared_ids: dict[tuple[str, str | None], set[str]] = {}
+        for c in effective:
+            shared_ids.setdefault((c.kind, c.field), set()).add(c.id)
+        rows_count = len(ev.get("rows") or [])
         for check in effective:
             state, reason = _evaluate(check, ev)
+            if state == "met" and check.kind in ("metric", "ranking", "extrema", "grouped"):
+                need = len(shared_ids[(check.kind, check.field)])
+                if need > 1 and rows_count < need:
+                    state, reason = "unmet", f"仅返回 {rows_count} 行，不足以同时满足 {need} 项独立要求"
             outcomes.setdefault(check.id, []).append((state, reason, ev["evidence_id"]))
     ledger, unmet = [], []
     for item in items:

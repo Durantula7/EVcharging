@@ -51,6 +51,7 @@ def test_closed_actions_reject_unregistered_fields_and_bounds_before_read(cfg):
         (RISK, {"queue_threshold": .5}), (RISK, {"horizon": True}), (RISK, {"horizon": 5}),
         (RISK, {"scope": {"date": "2026-09-08"}}), (RISK, {"scope": {"slot": 95}, "horizon": 4}),
         (RISK, {"method": "overview", "scope": SCOPE}), (RISK, {"method": "rules", "scope": {"slot": 73}}),
+        (RISK, {"method": "risk", "experiment": "blind"}),
         (LOAD, {"baseline_days": 7}), (LOAD, {"scope": {"street": "长海路街道", "district": "浦东新区"}}),
         (LOAD, {"scope": {"slot_window": [1, 2]}}), (LOAD, {"sample_policy": "dynamic"}),
         (FAULT, {"scope": SCOPE}), (FAULT, {"scope": {"date": "2026-09-04"}, "baseline_days": 4}),
@@ -241,3 +242,33 @@ def test_curve_requires_authorized_curves_and_never_reads(cfg):
     denied, = call(cfg, CURVE, method="same_slot", resolved_refs=refs, source={"exclude": ["hbase"]})
     assert card(denied)["status"] != "ok"
     assert not ports(cfg)
+
+
+def test_forecast_series_blind_experiment_passthrough_and_paired_count_disclosure(cfg):
+    orig = cfg["ports"].forecast_read
+    seen = []
+
+    async def spy_forecast(kind, filters=None):
+        seen.append((kind, dict(filters or {})))
+        res = await orig(kind, filters)
+        rows = [
+            dict(r, model_name="lightgbm_day_ahead", valid_count=4108, expected_count=5000, forecast_total_kw=205000.0)
+            for r in (res.get("rows") or [])
+        ]
+        return {**res, "rows": rows}
+
+    cfg["ports"].forecast_read = spy_forecast
+    part, = call(cfg, RISK, method="series", experiment="blind", scope={"date": DAY, "slot": 73})
+    result = card(part)
+    assert result["status"] == "ok"
+    assert seen and seen[0][1].get("experiment") == "blind"
+    assert any("4,108/5,000" in lim and "lightgbm_day_ahead" in lim for lim in result.get("limitations") or [])
+
+
+def test_fault_clamps_default_baseline_days_on_early_date(cfg):
+    # On 2026-09-02 only 1 prior day (2026-09-01) exists; omitted baseline_days clamps cleanly to 1
+    parts = call(cfg, FAULT, scope={"date": "2026-09-02", "slot_window": [69, 80]})
+    assert card(parts[0])["status"] == "ok"
+    assert parts[0]["evidence"]["baseline"]["window"]["date"] == "2026-09-02"
+    assert parts[0]["evidence"]["baseline"]["window"]["baseline_start"] == "2026-09-01"
+

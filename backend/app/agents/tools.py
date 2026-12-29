@@ -748,6 +748,7 @@ class ForecastLookupTool(BaseAgentTool):
             "horizon": {"type": "integer", "minimum": 1, "maximum": 4},
             "issued_before": {"type": "string", "format": "date-time"},
             "scope": {"type": "string", "enum": ["city", "district", "street", "grid"]},
+            "experiment": {"type": "string", "enum": ["rolling", "blind"]},
             "id": {"type": "string"},
             "district": {"type": "string"},
             "street": {"type": "string"},
@@ -980,7 +981,7 @@ class ForecastLookupTool(BaseAgentTool):
             }
 
         filters: dict[str, Any] = {}
-        for key in ("date", "slot", "from_slot", "horizon", "scope", "id", "district", "street", "grid_id", "issued_before"):
+        for key in ("date", "slot", "from_slot", "horizon", "scope", "id", "district", "street", "grid_id", "issued_before", "experiment"):
             val = params.get(key)
             if val is not None and val != "":
                 filters[key] = val

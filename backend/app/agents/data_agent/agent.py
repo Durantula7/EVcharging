@@ -1,6 +1,7 @@
 """Ephemeral data agent. Each delegation sees only its objective and validated references."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -26,9 +27,9 @@ query_standard_metric 仅用于标准指标及 standard_dimensions 里的维度�
 可选 intent=aggregate/time/ranking/compare/filter，group_by 是维度键列表。
 date 仅指运行数据的观测日，slot 仅指日内 15 分钟观测时段。静态设备/站点属性绝不等于观测日期。
 严禁近似替换、丢掉分组、把设备属性映射到时间序列、把额定值当作实时观测值。
-排名使用 top_n 1..20、direction ASC/DESC。比较用 compare_districts；
-阈值计数用 op、threshold（比例用小数）、count_of=grid_id。全天总量和极值可取完整 slot 序列。
-lookup_hbase 仅支持 lookup_type=street_15min（某区街镇单日负荷曲线）、street_daily（电量）或 grid_latest。
+排名使用 top_n 1..20、direction ASC/DESC；多日区间内查最高/最低时段传 group_by=["date","slot"]、intent="ranking"、top_n。比较用 compare_districts；
+阈值计数用 op（>、>=、<、<=、=、!=）、threshold（比例用小数如 0.01 代表 1%）、count_of=grid_id（支持单日及日度区间去重计数）。全天总量和极值可取完整 slot 序列。
+lookup_hbase 仅支持 lookup_type=street_15min（某区街镇单日负荷曲线）、street_daily（电量）或 grid_latest；无 street/grid_id 范围或要做区级排名时禁止选 lookup_hbase。
 已确认条件和原名单由系统绑定，不得改范围、重排或补人。不得伪造来源、表名、结果或 SQL。
 candidate_schema 是获准候选表，含真实字段及业务解释。用户需要这些表里的非标准维度、跨表运算
 或自定义统计时，必须直接选 submit_read_query。无需先查标准指标。arguments 可给
@@ -56,6 +57,8 @@ _CONDITIONS = _SCOPE | {
 }
 _LOOKUPS = {"street_15min": "curve", "street_daily": "street_daily", "grid_latest": "grid_latest"}
 _READ = {"query_standard_metric", "lookup_hbase", "submit_read_query"}
+_PURE_REALTIME_RE = re.compile(r"实时|最新(?:完整)?窗口|当前实时|刚结束(?:的)?窗口|最新一期")
+_OFFLINE_CUE_RE = re.compile(r"历史|同期|前\s*[0-9一二两三四五六七八九十]+\s*[天日]|昨[天日]|2026-09-0[1-7]|桩数|充电桩|网格数|额定功率|容量|曲线")
 
 
 def local_conditions(question: str) -> dict[str, Any]:
@@ -188,6 +191,13 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
         kind = params.get("lookup_type")
         if not isinstance(kind, str) or kind not in _LOOKUPS or "hbase" not in request.source.allowed():
             raise ValueError("该点查类型或来源不在授权范围内。")
+        merged_lookup = {**confirmed, **spec}
+        if merged_lookup.get("intent") == "ranking" or merged_lookup.get("top_n") or merged_lookup.get("direction"):
+            raise ValueError("HBase 点查不支持排名统计，请改用 query_standard_metric。")
+        if kind == "grid_latest" and not merged_lookup.get("grid_id"):
+            raise ValueError("HBase 网格点查缺少 grid_id，请改用 query_standard_metric。")
+        if kind in ("street_15min", "street_daily") and not merged_lookup.get("street"):
+            raise ValueError("HBase 街道点查缺少 street 范围，请改用 query_standard_metric。")
         confirmed["lookup_type"] = kind
         goal, hint = _LOOKUPS[kind], "hbase"
     else:
@@ -235,6 +245,10 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         original = str(args.get("original_question") or request.objective)
         if _FORBIDDEN_OBJECT_RE.search(original) or _FORBIDDEN_OBJECT_RE.search(request.objective):
             return [_failure(args, "仅允许授权业务数据的只读查询。", "rejected")]
+        if _PURE_REALTIME_RE.search(original) and not _OFFLINE_CUE_RE.search(original):
+            obj_slots = extract_slots(request.objective)
+            if obj_slots.metric in (None, "charge_load_kw", "veh_count", "charging_veh_count"):
+                return [_failure(args, "实时窗口读数只能通过实时业务工具获取，不能由历史离线表替代。", "out_of_range")]
         policy = parse_source_policy(original)
         if policy["required"] and request.source.required not in (None, policy["required"]):
             raise ValueError("委派与原问指定的数据源不一致。")
@@ -251,6 +265,11 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                        metrics=metric_capabilities(), date_coverage=[VALID_DATE_MIN, VALID_DATE_MAX])
         if "street_keys" in confirmed:
             payload["ordered_entities"] = len(confirmed["street_keys"])
+        has_point_scope = bool(confirmed.get("street") or confirmed.get("grid_id"))
+        if has_point_scope or request.source.required == "hbase":
+            payload["available_tools"] = ["query_standard_metric", "lookup_hbase", "submit_read_query"]
+        else:
+            payload["available_tools"] = ["query_standard_metric", "submit_read_query"]
         tables = getattr(getattr(cfg.get("budget"), "policy", cfg.get("access")), "tables", frozenset(TABLE_CATALOG))
         decide = cfg.get("decide")
         if callable(decide) and request.source.allowed().intersection({"hive", "mysql"}):

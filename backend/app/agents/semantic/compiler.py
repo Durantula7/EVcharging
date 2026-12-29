@@ -246,12 +246,23 @@ def compile_queryspec(
     for hpred in having_preds:
         select_ast = select_ast.having(hpred, copy=False)
 
-    if spec.count_of == "grid_id" and having_preds and not group_cols:
+    if spec.count_of == "grid_id" and having_preds:
         # Apply aggregate thresholds per grid before counting passing groups.
         grid = _col_expr("grid_id", primary, secondary)
-        select_ast.set("expressions", [grid])
-        grouped = select_ast.group_by(grid).subquery("eligible")
-        select_ast = exp.select(exp.alias_(exp.Count(this=exp.Star()), "grid_count")).from_(grouped)
+        if not group_cols:
+            select_ast.set("expressions", [grid])
+            grouped = select_ast.group_by(grid).subquery("eligible")
+            select_ast = exp.select(exp.alias_(exp.Count(this=exp.Star()), "grid_count")).from_(grouped)
+        else:
+            grp_exprs = [_col_expr(g, primary, secondary) for g in group_cols]
+            select_ast.set("expressions", [*grp_exprs, grid])
+            grouped = select_ast.group_by(*grp_exprs, grid).subquery("eligible")
+            outer_cols = [exp.column(g, table="eligible") for g in group_cols]
+            select_ast = (
+                exp.select(*outer_cols, exp.alias_(exp.Count(this=exp.Star()), "grid_count"))
+                .from_(grouped)
+                .group_by(*outer_cols)
+            )
 
     if locked_order is not None:
         select_ast = select_ast.order_by(locked_order, copy=False)

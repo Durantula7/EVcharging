@@ -364,3 +364,48 @@ async def test_boundary_honest_refusal_with_time_span_is_preserved():
     res = (await agent(decide=decide).handle_turn(req("查最新窗口与前5天同期"))).data
     assert res.status == "boundary"
     assert "前5天同期对比暂无法完成" in res.answer
+
+
+async def test_realtime_mismatch_blocks_offline_load_fallback_but_allows_static_metrics():
+    from app.agents.local_ports import SamplePorts
+    ports = SamplePorts()
+    orig_rt = ports.realtime_read
+
+    async def mismatch_rt(kind, filters=None):
+        res = await orig_rt(kind, filters)
+        # Force latest window to be 2026-09-07 slot 72 (17:45), so asking for 18:00 (slot 73) mismatches
+        res = dict(res)
+        if res.get("rows"):
+            res["rows"] = [dict(res["rows"][0], date="2026-09-07", slot=72)]
+        return res
+
+    ports.realtime_read = mismatch_rt
+    main_step = [0]
+    seen_notes = []
+
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
+        main_step[0] += 1
+        seen_notes.append(list(payload.get("notes") or []))
+        obs = payload["observations"]
+        if main_step[0] == 1:
+            return call("compare_realtime_load", "对比 18:00 最新实时负荷",
+                        sample_policy="current", scope={"date": "2026-09-07", "slot": 73})
+        if main_step[0] == 2:
+            # Attempt illegal fallback to dws_panel for load alongside a legitimate static pile_count query
+            return dict(action="call", calls=[
+                dict(tool="query_data", arguments={"objective": "改查历史 18:00 充电负荷"}),
+                dict(tool="query_data", arguments={"objective": "查全市充电桩数"}),
+            ])
+        ok_id = next(o["result_id"] for o in obs if o.get("status") == "ok")
+        return dict(action="answer", answer="实时窗口尚未到 18:00，全市共有 250 根充电桩。",
+                    refs=[ok_id], unmet=["18:00 实时负荷暂未出数"])
+
+    res = (await agent(ports, decide).handle_turn(req("现在18:00最新实时负荷和全市有多少根充电桩？"))).data
+    assert any(p.status == "skipped" and "实时最新窗口不匹配" in p.detail for p in res.progress)
+    assert any("实时最新窗口不匹配" in note for note in seen_notes[2])
+    assert not any(c["port"] == "mysql" and "dws_panel" in str(c.get("sql") or "") for c in ports.calls)
+    assert any(o.status == "ok" for o in res.outputs)
+    assert res.status == "partial"
+

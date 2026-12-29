@@ -357,8 +357,10 @@ REQUIRED_METRIC_KEYS: tuple[str, ...] = (
 
 def metric_capabilities() -> str:
     """Public metric names for the planner, without table names or query expressions."""
-    return "、".join(f"{metric.key}={metric.label}({'%' if metric.ratio_display else metric.unit})"
-                    for metric in METRIC_REGISTRY.values())
+    return "、".join(
+        f"{metric.key}={metric.label}({'%/比例阈值用小数如0.01代表1%' if metric.ratio_display else metric.unit})"
+        for metric in METRIC_REGISTRY.values()
+    )
 
 
 def get_metric(key: str) -> MetricDef | None:

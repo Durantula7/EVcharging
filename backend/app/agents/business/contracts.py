@@ -16,6 +16,7 @@ class LoadComparison(DataRequest):
 
 class ForecastRisk(DataRequest):
     method: Literal["risk", "series", "overview", "rules"] = "risk"
+    experiment: Literal["rolling", "blind"] = "rolling"
     horizon: int = Field(1, ge=1, le=4)
     risk_type: Literal["both", "overload", "queue"] = "both"
 
@@ -55,8 +56,8 @@ common 固定共同网格，common_if_different 先汇总，仅在证明覆盖�
 仅用户授权检查键集合时启用 check_coverage。复用原窗及已有汇总请引用原结果，use 为 window。
 analyze_forecast_risk 以最新完整窗口或引用的 window 起报，horizon 为未来 1 至 4 段，默认 1。
 risk_type 可选 both、overload、queue。预测和同期请求共享同一窗口。
-仅查询预测与实测的历史对比用 method=series，可指定网格、区、街道、日期或时段。
-全市 WAPE、MAE、RMSE 预测评估用 overview，预警阈值及启用状态用 rules。这三种方法不读实时。
+仅查询预测与实测的历史对比用 method=series，可指定网格、区、街道、日期或时段；问整日盲测/前一日盲测/日前预测时传 experiment=blind，滚动预测默认 experiment=rolling。
+全市 WAPE、MAE、RMSE 预测评估用 overview（可传 experiment=blind 或 rolling），预警阈值及启用状态用 rules。这三种方法不读实时。
 diagnose_fault_window 仅支持全市，scope 给 date 和 slot_window，默认 69 到 80 段。
 基准选 baseline_days 或明确给 baseline_start 和 baseline_end。
 analyze_supply_gap 接受日期、区和街镇。method 用 gap 查缺口、idle 查有桩闲置、energy 按电量初筛，top_n 为 1 至 20。

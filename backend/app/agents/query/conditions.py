@@ -11,10 +11,30 @@ from app.agents.lexicon import MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, Extrac
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
 from app.agents.semantic.dsl import ALLOWED_GROUP_BY_FIELDS, FilterSpec, MeasureFilterSpec, OrderSpec, QuerySpec
-from app.agents.semantic.synonyms import parse_chinese_or_arabic_int
+from app.agents.semantic.synonyms import FILTER_OP_SYNONYMS, parse_chinese_or_arabic_int
 
 _CITY = {"上海市", "全市", "上海", "city", "all", "shanghai"}
 _SOURCES = {"auto", "mysql", "hive", "hbase", "realtime", "forecast"}
+_DAILY_HEATMAP_METRICS = frozenset({
+    "load_ratio", "energy_kwh", "avg_charge_load_kw",
+    "avg_veh_count", "avg_charging_veh_count", "pile_count",
+})
+_OP_ALIASES: dict[str, str] = {
+    **{k.lower(): v for k, v in FILTER_OP_SYNONYMS},
+    "gt": ">", "gte": ">=", "ge": ">=", "lt": "<", "lte": "<=", "le": "<=",
+    "eq": "=", "ne": "!=", "neq": "!=", "==": "=", "<>": "!=",
+    "≥": ">=", "≤": "<=", "＞": ">", "＜": "<", "＝": "=", "!＝": "!=",
+    "greater_than": ">", "greater_or_equal": ">=", "greater_than_or_equal": ">=",
+    "less_than": "<", "less_or_equal": "<=", "less_than_or_equal": "<=",
+    "equal": "=", "equals": "=", "not_equal": "!=", "not_equals": "!=",
+}
+
+
+def _normalize_op(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return _OP_ALIASES.get(cleaned.lower(), _OP_ALIASES.get(cleaned, cleaned))
+    return value
 FAULT_GOALS = {"fault_actual", "fault_baseline", "fault_slots", "fault_districts"}
 _RANGE_SEPARATOR = r"\s*[-~～–—至到]\s*"
 _CLOCK = r"\d{1,2}[:：]\d{2}"
@@ -31,6 +51,7 @@ _SPEC_FIELDS = {
 _TOOL_FIELDS = {
     "require_hbase", "require_hive", "query", "lookup_type", "issued_before", "from_slot", "details_only",
     "goal", "fault_slot_from", "fault_slot_to", "baseline_start", "baseline_end", "high_gap_threshold",
+    "experiment",
 }
 
 
@@ -295,19 +316,24 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                     value = round(float(value[:-1]) / 100, 6)
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise ValueError("阈值必须是有效数值。")
+                # Normalize ratio thresholds when the user wrote e.g. "1%" and model passed 1 instead of 0.01.
+                if key == "threshold":
+                    raw_text = str(task.get("original_question") or task.get("question") or "")
+                    metric_hint = (
+                        conditions.get("metric")
+                        or (task.get("query_spec") or {}).get("metric")
+                        or (task.get("extra_params") or {}).get("metric")
+                        or slots.metric
+                    )
+                    if metric_hint in ("load_ratio", "missing_rate") and float(value) > 0:
+                        pct_mentions = [float(p) for p in re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[%％]", raw_text)]
+                        if pct_mentions:
+                            for pm in pct_mentions:
+                                if pm != 100.0 and math.isclose(float(value), pm, abs_tol=1e-6):
+                                    value = round(pm / 100.0, 6)
+                                    break
             elif key == "op":
-                op_map = {
-                    "gt": ">", "gte": ">=", "ge": ">=", "lt": "<", "lte": "<=", "le": "<=",
-                    "eq": "=", "ne": "!=", "neq": "!=",
-                    "大于": ">", "超过": ">", "高于": ">",
-                    "大于等于": ">=", "不低于": ">=", "不少于": ">=",
-                    "小于": "<", "低于": "<",
-                    "小于等于": "<=", "不超过": "<=", "不高于": "<=",
-                    "等于": "=", "不等于": "!=",
-                }
-                if isinstance(value, str):
-                    cleaned_op = value.strip().lower()
-                    value = op_map.get(cleaned_op, value.strip())
+                value = _normalize_op(value)
                 if value not in ("=", "!=", ">", "<", ">=", "<="):
                     raise ValueError("阈值比较符无效。")
             elif key == "intent":
@@ -330,7 +356,12 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
 
     if goal == "curve" and (conditions.get("date_range") or raw.date_range or slots.date_range):
         put("group_by", ["date", "slot"])
-    series = conditions.get("group_by") == ["date", "slot"]
+    series = (
+        conditions.get("group_by") == ["date", "slot"]
+        and conditions.get("intent") != "ranking"
+        and "top_n" not in conditions
+        and "direction" not in conditions
+    )
     required = required_source(task)
     excluded = set(task.get("exclude_sources") or []) if structured else set(parse_source_policy(original)["exclude"])
     for text in (() if structured else {original, question}):
@@ -507,9 +538,10 @@ def standard_spec(c: dict[str, Any], default_date: str) -> QuerySpec:
             raise ValueError("不能混用范围与比较条件")
         groups = groups or ["district"]
     if "threshold" in c:
-        if not count or groups not in ([], ["grid_id"]):
+        if not count or groups not in ([], ["grid_id"], ["district"], ["district", "street"]):
             raise ValueError("当前阈值仅支持统计满足条件的网格数")
-        groups = []
+        if groups == ["grid_id"]:
+            groups = []
     if c.get("intent") == "time" and not groups and c.get("slot") is None:
         groups = ["date"] if "date_range" in c else ["slot"]
     if groups == ["slot"] and c.get("slot") is not None:
@@ -553,14 +585,39 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
             raise ValueError("指定时段与时段区间冲突。")
         spec.filters.append(FilterSpec(field="slot", op="BETWEEN", value=slots.slot_window))
     if "date_range" in conditions:
-        if spec.measure_filters or spec.compare_values or groups not in (
-            [], ["date"], ["date", "slot"], ["district"], ["district", "street"]
+        if groups == ["slot"]:
+            groups = ["date", "slot"]
+        range_grid_filter = (
+            spec.intent == "filter"
+            and spec.count_of == "grid_id"
+            and not spec.compare_values
+            and groups in ([], ["grid_id"], ["district"], ["district", "street"])
+            and all(mf.metric in _DAILY_HEATMAP_METRICS for mf in spec.measure_filters)
+        )
+        if (spec.measure_filters and not range_grid_filter) or spec.compare_values or groups not in (
+            [], ["date"], ["date", "slot"], ["district"], ["district", "street"], ["grid_id"]
         ):
             raise ValueError("当前查询不支持该区间的筛选或分组。")
         spec.date = None
         spec.filters = [f for f in spec.filters if f.field != "date"]
         spec.filters.append(FilterSpec(field="date", op="BETWEEN", value=conditions["date_range"]))
-        if groups in (["date"], ["date", "slot"]) or re.search("哪天|哪一天|每天|逐日|按日", question):
+        wants_slot_rank = (
+            groups == ["date", "slot"]
+            and (
+                requested == "ranking"
+                or spec.intent == "ranking"
+                or "top_n" in conditions
+                or "direction" in conditions
+            )
+        )
+        asks_date_series = (
+            not wants_slot_rank
+            and (
+                groups in (["date"], ["date", "slot"])
+                or (not groups and re.search("哪天|哪一天|每天|逐日|按日", question))
+            )
+        )
+        if asks_date_series:
             _check_direction(conditions.get("direction"), question, standalone)
             spec.group_by = ["date", "slot"] if groups == ["date", "slot"] else ["date"]
             spec.intent = "time"

@@ -149,6 +149,8 @@ class Turn:
         self.receipts = set()
         self.unavailable = []
         self.failed_query_sigs: set[str] = set()
+        self.realtime_mismatch: list[tuple[dict, dict]] = []
+        self.guard_notes: list[str] = []
         self.unmet = []
         self.transient_cards = {}
         self.query_succeeded = False
@@ -181,15 +183,30 @@ class Turn:
         if card["status"] not in {"ok", "empty", "partial"}:
             self.unmet.append(card["answer"])
 
-    def prior_failure(self, name, spec, refs, source=None):
+    def prior_failure(self, name, spec, refs, source=None) -> str:
         """A failed physical window or timed-out query cannot be retried as a differently worded goal."""
         if name == "query_data":
+            if self.realtime_mismatch:
+                from app.agents.business.reader import location
+                try:
+                    q_region = location(spec.scope.model_dump())
+                except ValueError:
+                    q_region = {k: v for k, v in spec.scope.model_dump().items() if k in ("district", "street", "grid_id") and v}
+                q_slots = extract_slots(spec.objective, street_cache=self.owner.street_cache)
+                # Only block load/flow metrics matching the failed realtime scope/window; allow static metrics like pile_count.
+                if q_slots.metric in (None, "charge_load_kw", "veh_count", "charging_veh_count"):
+                    for r_scope, r_win in self.realtime_mismatch:
+                        if q_region == r_scope:
+                            q_slot = spec.scope.slot or q_slots.slot
+                            r_slot = r_win.get("slot")
+                            if not r_slot or not q_slot or q_slot == r_slot:
+                                return "实时最新窗口不匹配，禁止改查离线表替代实时负荷；请直接说明实际最新窗口时间，静态指标可单独查询。"
             if source is None or not self.failed_query_sigs:
-                return False
+                return ""
             qsig = _query_call_signature(spec, source, self.context, self.owner.street_cache)
-            return qsig in self.failed_query_sigs
+            return "该范围的数据源本轮已失败，未重复访问" if qsig in self.failed_query_sigs else ""
         if name not in {"compare_realtime_load","analyze_forecast_risk"}:
-            return False
+            return ""
         from app.agents.business.reader import location
         region = location(spec.scope.model_dump()) or (refs[0].get("scope") if refs else {})
         scope = spec.scope
@@ -203,10 +220,10 @@ class Turn:
                 continue
             if name == "compare_realtime_load":
                 if spec.metric == model.metric and spec.baseline_days == model.baseline_days:
-                    return True
+                    return "该范围的数据源本轮已失败，未重复访问"
             elif spec.method == model.method and spec.horizon == model.horizon:
-                return True
-        return False
+                return "该范围的数据源本轮已失败，未重复访问"
+        return ""
 
     async def execute(self, invocation, position):
         name, args = invocation.tool, invocation.arguments
@@ -231,8 +248,11 @@ class Turn:
                 return
             self.seen.add(key)
             refs = self.history.resolve(spec.references, source.allowed())
-            if self.prior_failure(name, spec, refs, source):
-                self.stage(call_id, actor, title, "skipped", "该范围的数据源本轮已失败，未重复访问")
+            skip_reason = self.prior_failure(name, spec, refs, source)
+            if skip_reason:
+                self.stage(call_id, actor, title, "skipped", skip_reason)
+                if skip_reason not in self.guard_notes:
+                    self.guard_notes.append(skip_reason)
                 return
             args = spec.model_dump(exclude_unset=True)
             if "scope" in args:
@@ -306,6 +326,13 @@ class Turn:
                     self.unavailable.append((name, first.get("scope") or {}, first.get("window") or {}, spec))
                     if name == "query_data":
                         self.failed_query_sigs.add(_query_call_signature(spec, source, self.context, self.owner.street_cache))
+                if name == "compare_realtime_load" and card["status"] in ("out_of_range", "insufficient", "unavailable", "rejected"):
+                    err_txt = str(card.get("answer") or first.get("error") or "")
+                    if ("实时" in err_txt or "最新已完成窗口" in err_txt) and "不符" in err_txt:
+                        self.realtime_mismatch.append((
+                            first.get("scope") or {k: v for k, v in spec.scope.model_dump().items() if k in ("district", "street", "grid_id") and v},
+                            {"date": spec.scope.date, "slot": spec.scope.slot},
+                        ))
                 self.order[card["result_id"]] = position
                 self.add_result(card, evs, name, dict(conditions), ports, spec.references)
                 if name == "query_data":
@@ -327,6 +354,12 @@ class Turn:
         except (PermissionError, ValueError) as exc:
             message = "工具参数不符合约定，已停止本次调用。" if isinstance(exc, ValidationError) else str(exc)[:240]
             status = "rejected"
+            if name == "compare_realtime_load" and "实时" in message and "不符" in message:
+                raw_scope = args.get("scope") if isinstance(args, dict) and isinstance(args.get("scope"), dict) else {}
+                self.realtime_mismatch.append((
+                    {k: v for k, v in raw_scope.items() if k in ("district", "street", "grid_id") and v},
+                    {"date": raw_scope.get("date"), "slot": raw_scope.get("slot")},
+                ))
         except TimeoutError:
             status, message = "timeout", title+"超时。"
         except Exception:
@@ -363,9 +396,12 @@ class Turn:
             if not self.offline:
                 cid = new_id()
                 self.stage(cid,"main","核对问题和证据","running")
-                raw = await self.decide(MAIN + BUSINESS_GUIDE, dict(h.payload(), question=normalize_calendar_day(h.question),
-                                         no_reads=self.no_reads, scope_hints=hints,
-                                         remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"]), "main")
+                payload = dict(h.payload(), question=normalize_calendar_day(h.question),
+                               no_reads=self.no_reads, scope_hints=hints,
+                               remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"])
+                if self.guard_notes:
+                    payload["notes"] = list(self.guard_notes)
+                raw = await self.decide(MAIN + BUSINESS_GUIDE, payload, "main")
                 self.stage(cid,"main","核对问题和证据","ok" if raw else "failed")
                 if not raw and h.cards:
                     self.unmet.append("主模型未能继续核对，以下为已核实的分项。")

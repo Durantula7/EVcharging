@@ -122,7 +122,13 @@ class Reader:
             ev = await pending
             if ev.get("status") == "ok":
                 if scope.slot and ev["window"].get("slot") != scope.slot:
-                    raise ValueError("最新完整窗口与指定时段不符。")
+                    from app.agents.analysis.operators._common import slot_to_time_label
+                    actual_slot = ev["window"].get("slot")
+                    actual_txt = (
+                        f"{ev['window'].get('date', '')} {slot_to_time_label(int(actual_slot))}（第 {actual_slot} 段）".strip()
+                        if actual_slot is not None else "未知时刻"
+                    )
+                    raise ValueError(f"最新完整实时窗口为 {actual_txt}，与指定时段不符，不能用历史表替代实时读数。")
                 return deepcopy(ev)
             return ev
         finally:

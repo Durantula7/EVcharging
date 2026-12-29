@@ -55,15 +55,16 @@ def shortcut(history, no_reads):
     def add(name, **kwargs):
         calls.append(dict(tool=name, arguments=dict(objective=q, scope=scope, **kwargs)))
 
+    exp = "blind" if re.search(r"整日盲测|盲测|日前预测|前一日盲测", q) else "rolling"
     if re.search(r"WAPE|MAE|RMSE|预测精度|预测误差",q,re.I):
-        add("analyze_forecast_risk", method="overview")
+        add("analyze_forecast_risk", method="overview", experiment=exp)
         return dict(action="call", calls=calls), {}
     if "预测" in q and re.search("阈值|规则",q):
         scope = {}
         add("analyze_forecast_risk", method="rules")
         return dict(action="call", calls=calls), {}
-    if "预测" in q and re.search("实际|实测|序列|曲线",q):
-        add("analyze_forecast_risk", method="series")
+    if "预测" in q and re.search("实际|实测|序列|曲线|盲测|整日盲测|负荷是多少",q):
+        add("analyze_forecast_risk", method="series", experiment=exp)
         return dict(action="call", calls=calls), {}
     fixed = re.search("共同网格|六天都有|共同样本", q)
     if fixed and not focus and not scope.get("slot"):
@@ -80,7 +81,7 @@ def shortcut(history, no_reads):
             window_mode="latest" if "最新" in q else "auto")
     if re.search("风险|预测|会不会过载|可能过载", q):
         add("analyze_forecast_risk", horizon=4 if re.search("未来[四4]个?时段",q) else 1)
-    if not calls and re.search("故障窗口|故障时段", q):
+    if not calls and re.search("故障窗口|故障时段|为何异常|为什么异常|负荷异常", q):
         add("diagnose_fault_window")
     if not calls and re.search("供需缺口|扩容|闲置", q) and not re.search("街道|街镇|行政区",q):
         add("analyze_supply_gap", method="idle" if "闲置" in q else "gap", top_n=slots.get("top_n") or 10)

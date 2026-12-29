@@ -261,7 +261,15 @@ def bind_generated_sql(sql, slots, question="", *, metadata=None):
         if expected_date or dates or date_in_sets or date_ranges != [tuple(interval)]:
             raise ValueError("模型查询日期与已确认的范围不一致")
     elif expected_date:
-        if dates != {str(expected_date)} or date_ranges or date_in_sets:
+        # Static dim_* tables have no date column; allow default date omission when querying purely static tables.
+        static_default_ok = (
+            not dated
+            and str(expected_date) == VALID_DATE_MAX
+            and not dates
+            and not date_ranges
+            and not date_in_sets
+        )
+        if not static_default_ok and (dates != {str(expected_date)} or date_ranges or date_in_sets):
             raise ValueError("模型查询日期与已确认的范围不一致")
     elif is_date_grouped:
         # A request for a multi-day series must not be pinned to a single day.

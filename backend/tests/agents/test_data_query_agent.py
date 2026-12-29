@@ -370,3 +370,55 @@ def test_shared_checks_extrema_and_omitted_checks_recovery(db):
     }
     ev, _ = run(db, wrong_req, action(metric="energy_kwh"))
     assert ev["status"] == "ok" and [r["state"] for r in ev["requirements"]] == ["unmet"]
+
+
+def test_wave3_range_threshold_count_slot_ranking_ratio_norm_hbase_guard_and_coverage(db):
+    # 1. Interval threshold distinct grid count (1adb421) + percentage 1% -> 0.01 normalization (T06)
+    rng_req = {
+        "objective": "9月1日至9月7日全市负载率超过1%的网格有多少个",
+        "scope": {"date_range": ["2026-09-01", DAY]},
+    }
+    ev, _ = run(db, rng_req, action(metric="load_ratio", intent="filter", op="≥", threshold=1, count_of="grid_id"))
+    assert ev["status"] == "ok" and "COUNT(DISTINCT" in (ev["sql"] or "")
+    assert "区间内按每日阈值筛选并去重统计网格" in (ev.get("semantic") or {}).get("correction", "")
+
+    # 2. Multi-day (date, slot) ranking stays ranking (does not blow up 500-row series check)
+    slot_req = {
+        "objective": "9月1日至9月7日充电负荷最高的3个时段",
+        "scope": {"date_range": ["2026-09-01", DAY]},
+    }
+    ev_slot, _ = run(db, slot_req, action(metric="charge_load_kw", intent="ranking", group_by=["date", "slot"], top_n=3, direction="DESC"))
+    assert ev_slot["status"] == "ok" and len(ev_slot["rows"]) == 3
+    assert all("date" in r and "slot" in r for r in ev_slot["rows"])
+
+    # 3. HBase lookup rejected cleanly when district-level ranking has no street/grid_id (B4)
+    b4_req = {"objective": "浦东新区9月7日充电量前五的街镇", "scope": {"district": "浦东新区", "date": DAY}}
+    ev_b4, _ = run(db, b4_req, {"tool": "lookup_hbase", "arguments": {"lookup_type": "street_daily", "district": "浦东新区", "top_n": 5}})
+    assert ev_b4["status"] == "insufficient" and "query_standard_metric" in ev_b4["error"]
+
+    # 4. Single-row receipt cannot satisfy two distinct shared requirements (coverage.py hardening)
+    one_row_req = {
+        "objective": "浦东新区和杨浦区的桩数对比",
+        "scope": {"district": "浦东新区", "date": DAY},
+        "requirements": [
+            {"id": "pd_piles", "text": "浦东新区充电桩总数"},
+            {"id": "yp_piles", "text": "杨浦区充电桩总数"},
+        ],
+    }
+    ev_one, _ = run(db, one_row_req, {
+        **action(metric="pile_count"),
+        "checks": [
+            {"id": "pd_piles", "kind": "metric", "field": "pile_count"},
+            {"id": "yp_piles", "kind": "metric", "field": "pile_count"},
+        ],
+    })
+    assert [r["state"] for r in ev_one["requirements"]] == ["unmet", "unmet"]
+
+    # 5. Pure static dim_* SQL skips default date requirement (T02)
+    from app.agents.query.sql import bind_generated_sql
+    sql_out, _ = bind_generated_sql(
+        "SELECT COUNT(*) AS grid_count FROM dim_grid_pile_profile LIMIT 1",
+        {"data_date": DAY},
+        "统计有桩网格数",
+    )
+    assert "dim_grid_pile_profile" in sql_out

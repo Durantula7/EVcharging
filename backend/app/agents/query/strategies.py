@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 
+from app.agents.chart import slot_to_time_label
 from app.agents.context import retrieve_relevant_tables
 from app.agents.guard import validate_sql_ast
 from app.agents.lexicon import (
@@ -744,7 +745,10 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             goal = "forecast"
         else:
             day = str(extra.get("date") or slots.data_date or VALID_DATE_MAX)[:10]
+            experiment = "blind" if str(extra.get("experiment") or "").lower() == "blind" else "rolling"
             fc_params = {"query": fc_query, **scope, "date": day}
+            if fc_query in ("series", "overview"):
+                fc_params["experiment"] = experiment
             if fc_query == "alerts":
                 first_slot = _safe_slot_int(extra.get("from_slot")) or _safe_slot_int(extra.get("slot")) or slots.slot or 73
                 fc_params["from_slot"] = first_slot
@@ -762,6 +766,8 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                 "target_date": day,
                 "target_slots": list(range(first, last + 1)) if fc_query in ("alerts", "grid") else [],
             }
+            if fc_query in ("series", "overview"):
+                fc_window["experiment"] = experiment
             if fc_query != "rules" and (day != VALID_DATE_MAX or not 1 <= first <= last <= 96):
                 return _finish_error(
                     f"预测发布范围为 {VALID_DATE_MAX} 第 1 至 96 段，请选择范围内的时段。",
@@ -774,7 +780,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                 )
             goal = f"forecast_{fc_query}"
 
-        eff_metric = metric or "charge_load_kw"
+        eff_metric = "predicted_kw" if goal == "forecast_series" else (metric or "charge_load_kw")
         eff_unit = _UNIT_BY_METRIC.get(eff_metric, "kW")
 
         return {
@@ -991,7 +997,18 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                 return _finish_error("标准口径无法完整表达这些条件，请核对指标、分组和筛选范围。", code="INVALID_TASK")
         else:
             rule_spec, confidence = parse_rule_based(question or "查询", slots, default_date=default_date)
-            if rule_spec:
+            if (
+                rule_spec is None
+                and extra.get("intent") == "time"
+                and extra.get("metric")
+                and "top_n" not in extra
+                and "direction" not in extra
+            ):
+                try:
+                    rule_spec, confidence = standard_spec(extra, default_date), 1.0
+                except (KeyError, ValueError):
+                    rule_spec = None
+            elif rule_spec:
                 try:
                     rule_spec = apply_conditions(rule_spec, extra, slots, original, question)
                 except ValueError as exc:
@@ -1036,6 +1053,8 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                     semantic["correction"] = "业务目录中没有车道维度，已按街镇统计"
                 if slots.date_range and not metric:
                     semantic["correction"] = "未指定指标，本次按日充电量比较"
+                if slots.date_range and rule_spec.measure_filters and rule_spec.intent == "filter":
+                    semantic["correction"] = "区间内按每日阈值筛选并去重统计网格"
                 semantic["query_spec"] = confirmed
 
                 return {
@@ -1203,7 +1222,10 @@ async def _generate_and_execute_model_sql(
     budget["started"] = True
     llm_out = await configurable["decide"](system_prompt, payload, "sql_repair" if is_repair else "sql")
     if not isinstance(llm_out, dict) or not isinstance(llm_out.get("sql"), str) or not llm_out["sql"].strip():
-        err_msg = "模型未返回有效 SQL JSON"
+        if is_repair and state.get("error"):
+            # Preserve the original BIND_REJECTED / SQL_EXECUTION_ERROR rather than masking it with EMPTY_SQL.
+            return {"repair_attempts": 1}
+        err_msg = "模型未返回有效 SQL"
 
         return {
             "raw_sql": None,
@@ -1519,9 +1541,15 @@ def _validate_realtime_completed(
     if not (VALID_DATE_MIN <= day <= VALID_DATE_MAX) or not (1 <= slot <= 96):
         raise ValueError("实时窗口超出业务时间范围。")
     if window.get("requested_date") and day != window["requested_date"]:
-        raise ValueError("实时窗口与指定日期不符。")
+        raise ValueError(
+            f"最新完整实时窗口为 {day} {slot_to_time_label(slot)}（第 {slot} 段），"
+            "与指定日期不符，不能用历史表替代实时读数。"
+        )
     if window.get("requested_slot") is not None and slot != int(window["requested_slot"]):
-        raise ValueError("最新已完成窗口与指定时段不符，未执行后续查询。")
+        raise ValueError(
+            f"最新完整实时窗口为 {day} {slot_to_time_label(slot)}（第 {slot} 段），"
+            "与指定时段不符，不能用历史表替代实时读数。"
+        )
 
     expected_start = datetime.fromisoformat(day).replace(tzinfo=SHANGHAI_TZ) + timedelta(minutes=(slot - 1) * 15)
     expected_end = expected_start + timedelta(minutes=15)
@@ -1963,6 +1991,23 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                 elif goal.startswith("forecast_"):
                     if res.get("placeholder") or res.get("baseline_note"):
                         limitations.append(str(res.get("baseline_note") or "占位预测/基线结果，不作为正式预警依据。"))
+                    if goal == "forecast_series" and rows:
+                        r0 = rows[0]
+                        model_name = r0.get("model_name") or res.get("model_name")
+                        exp_mode = r0.get("experiment") or window.get("experiment") or "rolling"
+                        if model_name:
+                            coverage["model_name"] = str(model_name)
+                        coverage["experiment"] = str(exp_mode)
+                        vc, ec = r0.get("valid_count"), r0.get("expected_count")
+                        if isinstance(vc, int) and isinstance(ec, int) and ec > 0:
+                            coverage["valid_count"] = vc
+                            coverage["expected_count"] = ec
+                            if vc < ec:
+                                tot = r0.get("forecast_total_kw")
+                                tot_note = f"（全网格预测合计 {tot:,.2f} kW）" if isinstance(tot, (int, float)) else ""
+                                limitations.append(
+                                    f"模型 {model_name or exp_mode}：预测与实测对比仅统计 {vc:,}/{ec:,} 个配对有实测网格{tot_note}。"
+                                )
                 elif goal.startswith("realtime_"):
                     if rows:
                         r0 = rows[0]

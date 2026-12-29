@@ -71,7 +71,17 @@ async def _compare(req: LoadComparison, reader: Reader) -> list[Record]:
     if req.window_mode == "fixed" and (policy == "current" or not scope.slot and not reader.refs):
         raise ValueError("固定窗口需要指定历史时段或复用已有同窗结果。")
     if policy == "current":
-        latest = await reader.anchor(metric)
+        try:
+            latest = await reader.anchor(metric)
+        except ValueError as exc:
+            # Preserve realtime window title and rt_grid_15min provenance when requested slot != latest window
+            err_ev = {
+                "kind": "latest", "evidence_id": f"{cfg['turn_id']}.{reader.next_id()}",
+                "task_id": reader.next_id(), "status": "out_of_range", "error": str(exc),
+                "expected_source": "realtime", "actual_source": "cpw_app.rt_grid_15min",
+                "engine": "realtime", "scope": reader.scope, "window": {}, "rows": [],
+            }
+            return [_result(cfg, "multi_compare", {"latest": err_ev}, error=str(exc), status="out_of_range", mode="current", metric=metric)]
         return [_result(cfg, "multi_compare", {"latest": latest}, mode="current", metric=metric)]
     previous = reader.reference("history", date=scope.date, slot=scope.slot)
     if previous and "baseline_days" not in req.model_fields_set:
@@ -153,6 +163,8 @@ async def _risk(req: ForecastRisk, reader: Reader) -> list[Record]:
         raise ValueError("请给出单一起报窗口和未来 1 至 4 段的跨度。")
     if req.scope.date and req.scope.date != VALID_DATE_MAX:
         raise OutsideCoverage(f"当前预测批次仅覆盖 {VALID_DATE_MAX}。")
+    if req.method == "risk" and req.experiment == "blind":
+        raise ValueError("实时风险预判仅支持已发布的滚动预测（rolling），整日盲测（blind）请使用 method=series 或 overview。")
     if req.method != "risk":
         if reader.refs or req.horizon != 1 or req.risk_type != "both":
             raise ValueError("静态预测查询不接受起报引用、未来跨度或风险筛选。")
@@ -160,11 +172,19 @@ async def _risk(req: ForecastRisk, reader: Reader) -> list[Record]:
             raise ValueError("评估指标与规则当前只提供全市数据。")
         if req.scope.grid_id and len(reader.scope) > 1:
             raise ValueError("网格预测不能同时指定未经核实的区或街道。")
-        ev = await reader.read("forecast", query=req.method, date=req.scope.date, slot=req.scope.slot)
+        ev = await reader.read(
+            "forecast", query=req.method, date=req.scope.date, slot=req.scope.slot,
+            experiment=req.experiment,
+        )
         goal = ev["kind"] = "forecast_" + req.method
         if ev.get("status") == "ok" and (ev.get("mode") == "placeholder" or "历史同段均值基线" in ev.get("actual_source", "")):
             ev.update(status="insufficient", error="当前仅有替代基线，无法核实指定的预测结果。", rows=[])
-        title = {"series": "预测与实测负荷对比", "overview": "全市预测评估指标", "rules": "预测告警规则"}
+        exp_label = "整日盲测" if req.experiment == "blind" else "滚动预测"
+        title = {
+            "series": f"{exp_label}与实测负荷对比",
+            "overview": f"全市{exp_label}评估指标",
+            "rules": "预测告警规则",
+        }
         task = dict(role="query", task_id=ev.get("task_id") or reader.next_id(), title=title[req.method], goal=goal)
         return [dict(task=task, finding=None, evidence={goal: ev})]
     if req.scope.slot and req.scope.slot + req.horizon > 96:
@@ -197,7 +217,13 @@ async def _fault(req: FaultWindow, reader: Reader) -> list[Record]:
             raise ValueError("请给出完整的基准期起止日期或比较天数。")
         start, end = date.fromisoformat(req.baseline_start), date.fromisoformat(req.baseline_end)
     else:
-        start, end = target - timedelta(days=req.baseline_days), target - timedelta(days=1)
+        avail_days = (target - date.fromisoformat(VALID_DATE_MIN)).days
+        eff_days = (
+            req.baseline_days
+            if "baseline_days" in req.model_fields_set
+            else min(req.baseline_days, max(1, avail_days))
+        )
+        start, end = target - timedelta(days=eff_days), target - timedelta(days=1)
     if not date.fromisoformat(VALID_DATE_MIN) <= start <= end < target <= date.fromisoformat(VALID_DATE_MAX):
         raise OutsideCoverage("基准期须早于目标日，且完整落在历史覆盖范围内。")
     bounds = scope.slot_window or [69, 80]

@@ -387,18 +387,32 @@ def parse_rule_based(
         else:
             group_by = ["district"]
 
-        direction = "ASC" if any(k in q for k in _ASC_CUES) else "DESC"
+        asc_cue = any(k in q for k in _ASC_CUES)
+        desc_cue = any(k in q for k in ("最高", "最多", "最大", "峰值", "榜首"))
+        if asc_cue and desc_cue:
+            # Compound extreme request (both max and min) must not guess ASC.
+            return None, 0.3
+        direction = "ASC" if asc_cue else "DESC"
         if slots.top_n:
             limit = slots.top_n
         elif group_by == ["slot"] and any(k in q for k in ("哪些时段", "哪几个时段", "哪些时刻", "集中")):
             limit = 10
-        elif group_by == ["slot"] or any(k in q for k in ("哪一天", "哪天", "哪个", "哪一时段")):
+        elif group_by == ["slot"] and any(k in q for k in ("时段", "时刻")) and not any(
+            k in q for k in ("哪些", "哪几", "前", "top", "TOP", "Top", "排名", "排行", "几个", "集中")
+        ):
+            limit = 1
+        elif group_by == ["slot"] or any(k in q for k in ("哪一天", "哪天", "哪个", "哪一时段", "是什么")):
             limit = 1
         else:
             limit = 10
 
         filters = _build_spatial_filters(slots)
         date_val = None if group_by == ["date"] else (slots.data_date or default_date)
+        if slots.date_range and group_by == ["slot"]:
+            # Multi-day slot ranking preserves exact date alongside slot.
+            group_by = ["date", "slot"]
+            filters = [*filters, FilterSpec(field="date", op="BETWEEN", value=slots.date_range)]
+            date_val = None
 
         spec = QuerySpec(
             intent="ranking",
