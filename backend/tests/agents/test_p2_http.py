@@ -114,6 +114,10 @@ async def test_archived_history_is_view_only(restart):
         assert "mode" not in session["turns"][0]["result"]
         r = await http.post(BASE+"/turn", json=dict(contract_version=2, session_id="legacy",message="全市桩数"))
         assert r.status_code == 409 and not agent.ports.calls
+        p = await http.patch(BASE+"/turns/old", json=dict(favorite=True))
+        assert p.status_code == 409 and p.json()["error"]["code"] == "SESSION_ARCHIVED"
+        missing = await http.patch(BASE+"/turns/does-not-exist", json=dict(favorite=True))
+        assert missing.status_code == 404
         d = await http.delete(BASE+"/sessions/legacy")
         assert d.status_code == 200 and d.json()["data"]["deleted"] is True
         assert (await http.get(BASE+"/sessions")).json()["data"]["sessions"] == []

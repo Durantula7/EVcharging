@@ -181,6 +181,18 @@ class ChatLink(BaseModel):
     metric: str | None = None
 
 
+class MapSpec(BaseModel):
+    page: LinkTargetPage = "history"
+    date: str
+    date_range: list[str] | None = None
+    slot: int = 0
+    metric: str
+    mode: Literal["grid", "district"] = "grid"
+    focus: str | None = None
+    street: str | None = None
+    grid_id: str | None = None
+
+
 class Evidence(BaseModel):
     evidence_id: str
     task_id: str
@@ -195,6 +207,7 @@ class Evidence(BaseModel):
     strategy: str = ""
     certified: bool = True
     question: str = ""
+    engine: str | None = None
     rows_ref: str = ""
     error: str = ""
 
@@ -211,6 +224,7 @@ class ChatOutput(BaseModel):
     chart_type: ChatChartType = "none"
     chart: dict[str, Any] | None = None
     link: ChatLink | None = None
+    map_spec: MapSpec | None = None
     sql: str | None = None
     semantic: SemanticSummary | None = None
     checks: list[VerifyCheck] = Field(default_factory=list)

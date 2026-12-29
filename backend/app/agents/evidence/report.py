@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 import math
+import re
 from typing import Any
 
 
@@ -85,6 +86,7 @@ def _build_lightweight_evidence(ev_dict: dict[str, Any], *, rows_ref: str = "") 
         strategy=str(ev_dict.get("strategy") or ""),
         certified=bool(ev_dict.get("certified", True)),
         question=str(ev_dict.get("question") or ""),
+        engine=str(ev_dict.get("engine")) if ev_dict.get("engine") else None,
         rows_ref=rows_ref,
         error=_display_error(ev_dict.get("error"), ev_dict.get("error_code") or ""),
     )
@@ -377,19 +379,27 @@ def _describe_query_output(
             break
 
     interval = window.get("date_range") or conditions.get("date_range")
-    if primary_metric and rows[0].get("slot") and conditions.get("intent") == "ranking":
+    if primary_metric and rows[0].get("slot") is not None and conditions.get("intent") == "ranking":
         direction = "最低" if conditions.get("direction") == "ASC" else "最高"
-        labels = [f"{slot_to_time_label(int(r['slot']))}（{_format_value(r.get(primary_metric), unit)}）" for r in rows]
+        if interval and not date_txt:
+            date_txt = f"{interval[0]} 至 {interval[1]} "
+        labels = [
+            f"{(str(r['date']) + ' ') if r.get('date') else ''}{slot_to_time_label(int(r['slot']))}"
+            f"（{_format_value(r.get(primary_metric), unit)}）"
+            for r in rows
+        ]
         facts.update(direction=direction, extreme_slot=rows[0]["slot"], extreme_value=rows[0].get(primary_metric))
+        if rows[0].get("date"):
+            facts["extreme_date"] = str(rows[0]["date"])[:10]
         if len(rows) == 1:
             return f"{name} {date_txt}{metric_label}{direction}的时段为 {labels[0]}。"
         return f"{name} {date_txt}{metric_label}{direction}的 {len(rows)} 个时段依次为{'、'.join(labels)}。"
-    if primary_metric and rows[0].get("slot") and (interval or conditions.get("group_by") == ["slot"] or goal == "curve"):
+    if primary_metric and rows[0].get("slot") is not None and (interval or conditions.get("group_by") == ["slot"] or goal == "curve"):
         return _describe_series(name, date_txt, interval, rows, primary_metric, metric_label, unit, facts,
                                 window.get("slot_window") or conditions.get("slot_window"))
     if interval and not rows[0].get("date"):
         date_txt = f"{interval[0]} 至 {interval[1]} "
-    if primary_metric and interval and rows[0].get("date"):
+    if primary_metric and interval and rows[0].get("date") and rows[0].get("slot") is None:
         valid = [r for r in rows if isinstance(r.get(primary_metric), (int, float))]
         if not valid:
             return "没有找到相关数据。"
@@ -492,31 +502,221 @@ def _describe_query_output(
     return f"查询完成，共返回 {len(rows)} 条记录。"
 
 
-def _build_query_link(ev: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _build_query_link(
+    ev: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    facts: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     if not rows:
         return None
     src = str(ev.get("expected_source") or "mysql")
     page = "realtime" if src == "realtime" else ("forecast" if src == "forecast" else "history")
     scope = _as_dict(ev.get("scope"))
     window = _as_dict(ev.get("window"))
+    fact_map = facts or {}
     first = rows[0]
 
     focus = scope.get("district") or first.get("district")
     street = scope.get("street") or first.get("street")
     grid_id = scope.get("grid_id") or first.get("grid_id")
-    slot = window.get("slot") if window.get("slot") is not None else (0 if len(rows) == 96 else first.get("slot") or first.get("target_slot"))
-    date = window.get("date") or first.get("date") or first.get("target_date") or VALID_DATE_MAX
-    metric = ev.get("metric") or ("predicted_charge_load_kw" if page == "forecast" else "charge_load_kw")
+    if fact_map.get("extreme_slot") is not None:
+        slot = fact_map.get("extreme_slot")
+    elif window.get("slot") is not None:
+        slot = window.get("slot")
+    elif len(rows) == 96:
+        slot = 0
+    else:
+        slot = first.get("slot") or first.get("target_slot")
+    date_val = (
+        fact_map.get("extreme_date")
+        or window.get("date")
+        or first.get("date")
+        or first.get("target_date")
+        or VALID_DATE_MAX
+    )
+    if page == "forecast":
+        metric = "predicted_charge_load_kw"
+    else:
+        metric = ev.get("metric") or "charge_load_kw"
 
     return {
         "page": page,
-        "date": str(date)[:10] if date else None,
+        "date": str(date_val)[:10] if date_val else None,
         "focus": str(focus) if focus else None,
         "street": str(street) if street else None,
         "grid_id": str(grid_id) if grid_id else None,
         "slot": int(slot) if isinstance(slot, (int, float)) and 0 <= int(slot) <= 96 else None,
         "metric": str(metric) if metric else None,
     }
+
+
+_MAP_DAILY_METRICS = frozenset({
+    "energy_kwh", "avg_charge_load_kw", "load_ratio",
+    "avg_veh_count", "avg_charging_veh_count", "pile_count",
+})
+_MAP_RANGE_METRICS = frozenset({"energy_kwh", "load_ratio"})
+_MAP_SLOT_METRICS = frozenset({
+    "charge_load_kw", "load_ratio", "veh_count", "charging_veh_count",
+    "station_load_kw", "pv_gen_kw",
+})
+
+
+def _build_map_spec(
+    *,
+    ev: dict[str, Any],
+    conditions: dict[str, Any],
+    window: dict[str, Any],
+    rows: list[dict[str, Any]],
+    query_method: str,
+    metric_hint: str = "",
+) -> dict[str, Any] | None:
+    """Return an explicit map payload only when this result has a matching geography layer."""
+    row_dicts = [r for r in rows if isinstance(r, dict)]
+    if not row_dicts or query_method not in ("semantic", "template", "tool_lookup"):
+        return None
+    expected_source = str(ev.get("expected_source") or "")
+    if expected_source in ("realtime", "forecast"):
+        return None
+    if any(conditions.get(k) is not None for k in (
+        "threshold", "op", "compare_districts", "count_of", "street_keys",
+    )):
+        return None
+    intent = str(conditions.get("intent") or "")
+    if intent in ("filter", "compare"):
+        return None
+    raw_range = window.get("date_range") or conditions.get("date_range")
+    date_range: list[str] | None = None
+    if raw_range is not None:
+        if not isinstance(raw_range, (list, tuple)) or len(raw_range) != 2:
+            return None
+        start, end = (str(part).strip()[:10] for part in raw_range)
+        if (
+            not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end)
+            or start > end
+        ):
+            return None
+        date_range = [start, end]
+        date_val = end
+    else:
+        date_val = window.get("date") or conditions.get("date")
+        if not date_val:
+            dates = {
+                str(r.get("date"))[:10] for r in row_dicts
+                if isinstance(r.get("date"), str) and r.get("date")
+            }
+            if len(dates) == 1:
+                date_val = next(iter(dates))
+    if not isinstance(date_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val.strip()):
+        return None
+    date_val = date_val.strip()[:10]
+    slot_raw = window.get("slot") if window.get("slot") is not None else conditions.get("slot")
+    try:
+        slot = int(slot_raw) if slot_raw is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if slot != 0 and not 1 <= slot <= 96:
+        return None
+    if date_range and slot != 0:
+        return None
+    metric = str(conditions.get("metric") or metric_hint or ev.get("metric") or "")
+    if date_range:
+        if metric not in _MAP_RANGE_METRICS:
+            return None
+    else:
+        allowed = _MAP_SLOT_METRICS if slot else _MAP_DAILY_METRICS
+        if metric not in allowed:
+            return None
+    scope = _as_dict(ev.get("scope"))
+    grouped = conditions.get("group_by") or []
+    if isinstance(grouped, str):
+        grouped = [grouped]
+    has_spatial_group = any(k in ("district", "street", "grid_id") for k in grouped)
+    scope_grid = str(scope.get("grid_id") or "")
+    scope_district = str(scope.get("district") or "")
+    row_grid = any(r.get("grid_id") for r in row_dicts)
+    districts = {str(r.get("district")) for r in row_dicts if r.get("district")}
+    streets = {
+        (str(r.get("district") or ""), str(r.get("street")))
+        for r in row_dicts if r.get("street")
+    }
+    if len(row_dicts) == 1 and intent != "ranking" and not row_grid and not scope_grid:
+        return None
+    spatial_relevant = (
+        has_spatial_group or row_grid or bool(scope_grid)
+        or len(districts) >= 2 or len(streets) >= 2
+    )
+    if not spatial_relevant:
+        return None
+    focus = scope_district or None
+    if not focus and len(districts) == 1:
+        focus = next(iter(districts))
+    if not focus and len(row_dicts) == 1 and row_dicts[0].get("district") and has_spatial_group:
+        focus = str(row_dicts[0]["district"])
+    street = str(scope.get("street") or "") or None
+    grid_id = scope_grid or (
+        str(row_dicts[0].get("grid_id"))
+        if len(row_dicts) == 1 and row_dicts[0].get("grid_id") else None
+    )
+    spec: dict[str, Any] = {
+        "page": "history",
+        "date": date_val,
+        "slot": slot,
+        "metric": metric,
+        "mode": "grid",
+        "focus": focus,
+        "street": street,
+        "grid_id": grid_id,
+    }
+    if date_range:
+        spec["date_range"] = date_range
+    return spec
+
+
+def _build_analysis_map_spec(
+    op_id: str,
+    facts: dict[str, Any],
+    window: dict[str, Any],
+    scope: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Emit map_spec for Branch A ONLY when the underlying map layer matches the operator metric."""
+    date_val = str(window.get("date") or "")[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val):
+        return None
+    if op_id == "forecast_risk":
+        horizon = int(facts.get("horizon") or window.get("horizon") or 1)
+        slot_raw = window.get("slot")
+        if horizon != 1 or slot_raw is None:
+            return None
+        try:
+            slot = int(slot_raw)
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= slot <= 96:
+            return None
+        return {
+            "page": "forecast",
+            "date": date_val,
+            "slot": slot,
+            "metric": "predicted_charge_load_kw",
+            "mode": "grid",
+            "focus": scope.get("district"),
+            "street": scope.get("street"),
+            "grid_id": scope.get("grid_id"),
+        }
+    if op_id == "supply_gap" and facts.get("method") == "energy":
+        return {
+            "page": "history",
+            "date": date_val,
+            "slot": 0,
+            "metric": "energy_kwh",
+            "mode": "grid",
+            "focus": facts.get("top_district") or scope.get("district"),
+            "street": facts.get("top_street") or scope.get("street"),
+            "grid_id": facts.get("top_grid") or scope.get("grid_id"),
+        }
+    return None
 
 
 def _curve_facts(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -573,7 +773,15 @@ def verify_and_build_output(
         for e in ev_list
         if e.get("actual_source") and e.get("actual_source") != "未执行"
     ]
-    traces = [dict(t) for e in ev_list for t in (e.get("traces") or [e.get("trace")]) if isinstance(t, dict)]
+    traces = []
+    for e in ev_list:
+        ev_engine = str(e.get("engine")) if e.get("engine") else None
+        for t in (e.get("traces") or [e.get("trace")]):
+            if isinstance(t, dict):
+                td = dict(t)
+                if not td.get("engine") and ev_engine:
+                    td["engine"] = ev_engine
+                traces.append(td)
     for index, trace in enumerate(traces, 1):
         trace["step"] = index
     sql = next((t.get("sql") for t in reversed(traces) if t.get("sql")), None)
@@ -807,6 +1015,7 @@ def verify_and_build_output(
             "certified": certified,
         }
 
+        analysis_map_spec = _build_analysis_map_spec(op_id, facts, window, scope)
         return ChatOutput(
             result_id=result_id,
             title=title,
@@ -819,6 +1028,7 @@ def verify_and_build_output(
             chart_type=chart_type,
             chart=legacy_c,
             link=link,
+            map_spec=analysis_map_spec,
             sql=sql,
             semantic=semantic,
             checks=checks,
@@ -942,18 +1152,61 @@ def verify_and_build_output(
 
     checks.append({"name": "non_empty_or_honest", "passed": True, "detail": f"返回 {len(clean_rows)} 条有效记录"})
 
+    sem_raw = _as_dict(ev.get("semantic"))
+    conditions = _as_dict(sem_raw.get("query_spec")) or _as_dict(task.get("query_spec"))
+    slot_values = {
+        int(r["slot"]) for r in clean_rows
+        if r.get("slot") is not None and not isinstance(r.get("slot"), bool)
+    }
+    distinct_dates = {str(r.get("date"))[:10] for r in clean_rows if r.get("date")}
+    complete_day = len(clean_rows) == 96 and slot_values == set(range(1, 97)) and len(distinct_dates) <= 1
+    is_ranking = (
+        conditions.get("intent") == "ranking"
+        or (
+            conditions.get("intent") != "time"
+            and bool(conditions.get("top_n") or conditions.get("direction"))
+        )
+    )
+    if not is_ranking and complete_day and "slot" in clean_rows[0]:
+        clean_rows = sorted(clean_rows, key=lambda r: int(r.get("slot") or 0))
+
     unit = str(ev.get("unit") or "")
-    mark_hint = "line" if goal == "curve" else None
+    mark_hint: str | None = "line" if goal == "curve" else None
     x_field: str | None = "slot" if goal == "curve" else None
+    if clean_rows and "date" in clean_rows[0] and "slot" in clean_rows[0]:
+        if len(clean_rows) == 1:
+            x_field = "slot"
+            mark_hint = "kpi"
+        elif x_field is None:
+            x_field = "slot"
+            if mark_hint is None and is_ranking:
+                mark_hint = "bar_horizontal"
     if x_field is None and len(clean_rows) > 1:
         first_keys = set(clean_rows[0].keys())
         if "slot" in first_keys:
             x_field = "slot"
+            if mark_hint is None and is_ranking:
+                mark_hint = "bar_horizontal"
         elif "street" in first_keys and len({r.get("street") for r in clean_rows if r.get("street")}) > 1:
             x_field = "street"
         elif "grid_id" in first_keys and len({r.get("grid_id") for r in clean_rows if r.get("grid_id")}) > 1:
             x_field = "grid_id"
-    y_field = metric if metric and metric in clean_rows[0] else ("charge_load_kw" if curve_facts else None)
+    if mark_hint is None and conditions.get("intent") == "compare" and len(clean_rows) >= 2:
+        mark_hint = "table"
+
+    is_forecast_src = str(ev.get("expected_source") or "") == "forecast"
+    if is_forecast_src and "predicted_kw" in clean_rows[0]:
+        y_field: str | None = "predicted_kw"
+    elif is_forecast_src and "predicted_charge_load_kw" in clean_rows[0]:
+        y_field = "predicted_charge_load_kw"
+    else:
+        y_field = metric if metric and metric in clean_rows[0] else ("charge_load_kw" if curve_facts else None)
+
+    color_field = (
+        "date"
+        if x_field == "slot" and not is_ranking and len({r.get("date") for r in clean_rows if r.get("date")}) > 1
+        else None
+    )
 
     table, spec = build_table_and_spec(
         clean_rows,
@@ -962,23 +1215,44 @@ def verify_and_build_output(
         mark_hint=mark_hint,
         x_field=x_field,
         y_field=y_field,
-        color_field="date" if x_field == "slot" and len({r.get("date") for r in clean_rows}) > 1 else None,
+        color_field=color_field,
     )
     chart_type, legacy_c = legacy_chart(table, spec)
 
     # Extract deterministic facts from verified rows
     cols = list(table.get("columns") or [])
     primary_metric = y_field or next((c["key"] for c in cols if c.get("role") == "measure"), None)
-    facts: dict[str, Any] = {"row_count": len(clean_rows), **curve_facts}
+    facts: dict[str, Any] = {
+        "row_count": len(clean_rows),
+        "slot_count": len(slot_values),
+        "complete_day": complete_day,
+        **curve_facts,
+    }
+    if conditions.get("direction"):
+        facts["order_direction"] = conditions["direction"]
+    if conditions.get("top_n"):
+        facts["order_top_n"] = conditions["top_n"]
+    if conditions.get("intent"):
+        facts["intent"] = conditions["intent"]
     if primary_metric:
         facts["primary_metric"] = primary_metric
         if len(clean_rows) == 1:
-            facts["single_value"] = clean_rows[0].get(primary_metric)
-        elif not curve_facts and len(clean_rows) == 96 and "slot" in clean_rows[0]:
+            row0 = clean_rows[0]
+            forecast_measure_keys = [
+                k for k in ("predicted_kw", "predicted_charge_load_kw", "actual_kw", "error_kw", "forecast_total_kw")
+                if row0.get(k) is not None
+            ]
+            if is_forecast_src and len(forecast_measure_keys) >= 2:
+                for fk in forecast_measure_keys:
+                    facts[fk] = row0[fk]
+            else:
+                facts["single_value"] = row0.get(primary_metric)
+        elif not curve_facts and (goal == "curve" or complete_day) and slot_values:
             valid_pts = [
                 (int(r["slot"]), float(r[primary_metric]))
                 for r in clean_rows
-                if r.get("slot") is not None and type(r.get(primary_metric)) in (int, float)
+                if r.get("slot") is not None and isinstance(r.get(primary_metric), (int, float))
+                and not isinstance(r.get(primary_metric), bool)
             ]
             if valid_pts:
                 pk_s, pk_v = max(valid_pts, key=lambda kv: kv[1])
@@ -987,9 +1261,16 @@ def verify_and_build_output(
                 facts["avg_value"] = round(math.fsum(v for _, v in valid_pts) / len(valid_pts), 4)
 
     answer = _describe_query_output(task, ev, clean_rows, table, spec, facts)
-    link = _build_query_link(ev, clean_rows)
+    link = _build_query_link(ev, clean_rows, facts=facts)
+    map_spec = _build_map_spec(
+        ev=ev,
+        conditions=conditions,
+        window=window,
+        rows=clean_rows,
+        query_method=query_method,
+        metric_hint=str(primary_metric or metric or ""),
+    )
 
-    sem_raw = _as_dict(ev.get("semantic"))
     if sem_raw.get("correction"):
         answer = f"{sem_raw['correction']}。{answer}"
     certified = bool(ev.get("certified", False))
@@ -1015,6 +1296,7 @@ def verify_and_build_output(
         chart_type=chart_type,
         chart=legacy_c,
         link=link,
+        map_spec=map_spec,
         sql=sql,
         semantic=semantic,
         checks=checks,

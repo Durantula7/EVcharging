@@ -15,12 +15,14 @@ from app.agents.conversation.history import History
 from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, MAIN
 from app.agents.conversation.offline import question_for_user, shortcut
 from app.agents.data_agent import run_data, local_conditions
+from app.agents.chart import slot_to_time_label
 from app.agents.evidence.verify import _CURVE_CLAIM, checked_reply_detail, has_empirical_claim
 from app.agents.evidence.report import verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import extract_slots, normalize_calendar_day
 from app.agents.query.conditions import OutsideCoverage, parse_source_policy
 from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
+from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.tools import build_default_tool_registry
 from app.schemas.chat import ChatTurnData, ChatOutput, Progress
 
@@ -88,15 +90,73 @@ def _partial_reply_acceptable(
     return True
 
 
+def _short_md(date_str: str) -> str:
+    m = re.fullmatch(r"\d{4}-(\d{2})-(\d{2})", str(date_str or "")[:10])
+    return f"{int(m.group(1))}/{int(m.group(2))}" if m else str(date_str or "")[:10]
+
+
 def _concise_query_title(objective: str, ev: dict) -> str:
-    """Keep card/chart titles concise instead of leaking long internal delegation prompts."""
+    """Build a concise (<=24 chars) structured title from verified evidence metadata."""
+    sem = ev.get("semantic") if isinstance(ev.get("semantic"), dict) else {}
+    qspec = sem.get("query_spec") if isinstance(sem.get("query_spec"), dict) else {}
+    metric_key = str(qspec.get("metric") or ev.get("metric") or "")
+    mdef = METRIC_REGISTRY.get(metric_key)
+    scope = ev.get("scope") if isinstance(ev.get("scope"), dict) else {}
+    window = ev.get("window") if isinstance(ev.get("window"), dict) else {}
+    if mdef or metric_key in ("predicted_kw", "predicted_charge_load_kw"):
+        mlabel = mdef.label if mdef else "预测负荷"
+        cmp_districts = qspec.get("compare_districts") or []
+        if isinstance(cmp_districts, list) and len(cmp_districts) >= 2:
+            place = "/".join(str(d).replace("新区", "").replace("区", "") for d in cmp_districts[:2])
+        else:
+            place = str(scope.get("grid_id") or scope.get("street") or scope.get("district") or "全市")
+        dr = window.get("date_range") or qspec.get("date_range")
+        if isinstance(dr, (list, tuple)) and len(dr) == 2:
+            when = f"{_short_md(dr[0])}-{_short_md(dr[1])}"
+        elif window.get("date"):
+            when = _short_md(window["date"])
+        else:
+            when = ""
+        if window.get("slot") is not None:
+            try:
+                t_lbl = slot_to_time_label(int(window["slot"]))
+                when = f"{when} {t_lbl}".strip()
+            except (TypeError, ValueError):
+                pass
+        intent = str(qspec.get("intent") or "")
+        suffix = ""
+        if intent == "ranking":
+            top_n = qspec.get("top_n")
+            if top_n == 1:
+                suffix = "最低" if qspec.get("direction") == "ASC" else "最高"
+            elif top_n:
+                suffix = f"Top{top_n}"
+            else:
+                suffix = "排名"
+        elif intent == "compare":
+            suffix = "对比"
+        elif intent == "filter" and qspec.get("count_of") == "grid_id":
+            suffix = "阈值网格数"
+        elif ev.get("kind") == "curve" or qspec.get("group_by") == ["slot"]:
+            suffix = "分时曲线"
+        elif qspec.get("group_by") == ["date"]:
+            suffix = "日走势"
+        candidate = f"{place} {when} {mlabel}{suffix}".strip()
+        candidate = re.sub(r"\s+", " ", candidate)
+        if len(candidate) <= 24:
+            return candidate
+        # Drop date prefix if slightly long so place + metric + suffix stays intact
+        compact = f"{place}{mlabel}{suffix}".strip()
+        if len(compact) <= 24:
+            return compact
+        return compact[:23] + "…"
     text = " ".join((objective or "").split()).strip()
-    if len(text) <= 28:
+    if len(text) <= 24:
         return text or "数据查询"
     head = re.split(r"[，。；,;]", text, maxsplit=1)[0].strip()
-    if 4 <= len(head) <= 32:
+    if 4 <= len(head) <= 24:
         return head
-    return text[:28].rstrip("，。；,;、 ") + "…"
+    return text[:23].rstrip("，。；,;、 ") + "…"
 
 
 def _query_call_signature(spec, source, context: dict, street_cache=None) -> str:
@@ -295,7 +355,7 @@ class Turn:
                     card["facts"]["requirements"] = checks
                     if card["status"] == "ok" and all(item["state"] == "unmet" for item in checks):
                         card.update(status="unverified", answer="查询结果未覆盖所需指标或维度，无法据此回答。", facts={"requirements": checks},
-                                    table=None, chart=None, chart_spec=None, chart_type="none", link=None)
+                                    table=None, chart=None, chart_spec=None, chart_type="none", link=None, map_spec=None)
                 for gap in first.get("unmet") or []:
                     if gap not in self.unmet:
                         self.unmet.append(gap)

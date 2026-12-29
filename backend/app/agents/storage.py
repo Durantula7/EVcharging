@@ -226,10 +226,22 @@ class ChatHistoryStore:
         # Read-only projection leaves the original history intact for rollback.
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT result_json FROM chat_turns WHERE session_id=? ORDER BY turn_index LIMIT 1",
+                "SELECT json_extract(result_json, '$.contract_version') AS cv, 1 AS has_row "
+                "FROM chat_turns WHERE session_id=? ORDER BY turn_index LIMIT 1",
                 (session_id,),
             ).fetchone()
-        return bool(row and _loads_json_dict(row[0]).get("contract_version") != 2)
+        return bool(row and row["cv"] != 2)
+
+    def get_turn_session_id(self, turn_id: str) -> str | None:
+        tid = str(turn_id or "").strip()
+        if not tid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM chat_turns WHERE turn_id = ?",
+                (tid,),
+            ).fetchone()
+        return str(row["session_id"]) if row is not None else None
 
     @staticmethod
     def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
@@ -281,8 +293,9 @@ class ChatHistoryStore:
                 SELECT
                     s.session_id,
                     s.title,
-                    (SELECT t.result_json FROM chat_turns t WHERE t.session_id=s.session_id
-                        ORDER BY t.turn_index LIMIT 1) AS first_result,
+                    (SELECT json_extract(t.result_json, '$.contract_version')
+                        FROM chat_turns t WHERE t.session_id=s.session_id
+                        ORDER BY t.turn_index LIMIT 1) AS first_cv,
                     s.created_at,
                     s.updated_at,
                     (SELECT COUNT(*) FROM chat_turns t WHERE t.session_id = s.session_id) AS turn_count,
@@ -307,7 +320,7 @@ class ChatHistoryStore:
                 "session_id": str(r["session_id"]),
                 "title": str(r["title"]),
                 "turn_count": int(r["turn_count"]),
-                "archived": bool(r["first_result"] and _loads_json_dict(r["first_result"]).get("contract_version") != 2),
+                "archived": bool(int(r["turn_count"]) > 0 and r["first_cv"] != 2),
                 "created_at": str(r["created_at"]),
                 "updated_at": str(r["updated_at"]),
                 "last_question": str(r["last_question"] or ""),
@@ -338,13 +351,16 @@ class ChatHistoryStore:
                 """,
                 (sid,),
             ).fetchall()
+        archived = bool(
+            turn_rows and _loads_json_dict(turn_rows[0]["result_json"]).get("contract_version") != 2
+        )
         return {
             "session_id": str(srow["session_id"]),
             "title": str(srow["title"]),
             "created_at": str(srow["created_at"]),
             "updated_at": str(srow["updated_at"]),
-            "archived": self.is_archived(sid),
-            "pause_turn_id": None if self.is_archived(sid) else _loads_json_dict(srow["pause_json"]).get("turn_id"),
+            "archived": archived,
+            "pause_turn_id": None if archived else _loads_json_dict(srow["pause_json"]).get("turn_id"),
             "turns": [self._row_to_turn(r) for r in turn_rows],
         }
 

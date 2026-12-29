@@ -298,12 +298,18 @@ async def delete_chat_session(session_id: str, request: Request):
 @router.patch("/turns/{turn_id}", include_in_schema=False, response_model=None)
 async def patch_chat_turn(turn_id: str, payload: ChatTurnPatchRequest, request: Request):
     """Update persisted chart view config and/or favorite flag for a turn."""
+    rid = getattr(request.state, "request_id", None) or new_request_id()
+    store = get_chat_history_store()
     if payload.cancel_pause:
-        rid = getattr(request.state, "request_id", None) or new_request_id()
         sid = (payload.session_id or "").strip()
         try:
             with exclusive_session(sid, rid):
-                updated = get_chat_history_store().cancel_pause(sid, turn_id)
+                if sid and store.is_archived(sid):
+                    raise ChatTurnError(
+                        code="SESSION_ARCHIVED", message="历史会话仅供回看，不支持修改。",
+                        request_id=rid, status_code=409,
+                    )
+                updated = store.cancel_pause(sid, turn_id)
                 if not updated:
                     raise ChatTurnError(
                         code="PAUSE_EXPIRED", message=EXPIRED_MESSAGE, request_id=rid, status_code=409,
@@ -311,7 +317,15 @@ async def patch_chat_turn(turn_id: str, payload: ChatTurnPatchRequest, request: 
                 return {"data": {"turn": updated}}
         except ChatTurnError as exc:
             return _error_response(exc)
-    updated = get_chat_history_store().patch_turn(
+    turn_sid = store.get_turn_session_id(turn_id)
+    if turn_sid is None:
+        raise HTTPException(status_code=404, detail=f"对话轮次不存在：{turn_id}")
+    if store.is_archived(turn_sid):
+        return _error_response(ChatTurnError(
+            code="SESSION_ARCHIVED", message="历史会话仅供回看，不支持修改。",
+            request_id=rid, status_code=409,
+        ))
+    updated = store.patch_turn(
         turn_id,
         view=payload.view,
         favorite=payload.favorite,

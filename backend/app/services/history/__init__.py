@@ -230,7 +230,19 @@ class HistoryService:
     def get_heatmap(
         self, date: str, metric: str, slot: int = 0, mode: str = "grid",
         zoom: float | None = None, bbox: str | None = None, limit: int = 28110,
+        from_date: str | None = None, to_date: str | None = None,
     ) -> dict[str, Any]:
+        if (from_date is None) != (to_date is None):
+            raise HTTPException(status_code=422, detail="from_date 与 to_date 需同时提供")
+        date_range: tuple[str, str] | None = None
+        if from_date is not None and to_date is not None:
+            if slot != 0:
+                raise HTTPException(status_code=422, detail="日期区间热力图仅支持日度指标（slot=0）")
+            _validate_date(from_date)
+            _validate_date(to_date)
+            if from_date > to_date:
+                raise HTTPException(status_code=422, detail="from_date 不能晚于 to_date")
+            date_range = (from_date, to_date)
         _validate_date(date)
         allowed = HISTORY_DAILY_METRICS if slot == 0 else HISTORY_SLOT_METRICS
         if metric not in allowed:
@@ -250,9 +262,13 @@ class HistoryService:
                 raise HTTPException(status_code=422, detail="bbox 格式应为 min_lng,min_lat,max_lng,max_lat")
 
         if mode == "grid":
-            points, aggregation, total_count = self._heatmap_grid(date, metric, slot, unit)
+            points, aggregation, total_count = self._heatmap_grid(
+                date, metric, slot, unit, date_range=date_range,
+            )
         else:
-            points, aggregation, total_count = self._heatmap_district(date, metric, slot, unit)
+            points, aggregation, total_count = self._heatmap_district(
+                date, metric, slot, unit, date_range=date_range,
+            )
         if bbox_tuple is not None:
             min_lng, min_lat, max_lng, max_lat = bbox_tuple
             points = [
@@ -269,7 +285,8 @@ class HistoryService:
         else:
             vmax = 0.0
         return {
-            "date": date,
+            "date": date_range[1] if date_range else date,
+            "date_range": list(date_range) if date_range else None,
             "slot": slot,
             "metric": metric,
             "unit": unit,
@@ -281,16 +298,42 @@ class HistoryService:
             "total_count": total_count,
         }
 
-    def _heatmap_grid(self, date: str, metric: str, slot: int, unit: str) -> tuple[list[dict], str, int]:
+    def _heatmap_grid(
+        self, date: str, metric: str, slot: int, unit: str,
+        *, date_range: tuple[str, str] | None = None,
+    ) -> tuple[list[dict], str, int]:
         if slot == 0:
-            rows = self.repo.fetch_all(
-                f"SELECT g.grid_id, g.lng, g.lat, g.district, g.street, h.{metric} AS value,"
-                " h.capacity_kw, h.valid_slots"
-                " FROM dim_grid g LEFT JOIN ads_grid_heatmap h"
-                " ON h.grid_id = g.grid_id AND h.date = %s"
-                " ORDER BY g.grid_id",
-                (date,),
-            )
+            if date_range is not None:
+                start, end = date_range
+                if metric == "load_ratio":
+                    val_expr = (
+                        "SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.avg_charge_load_kw ELSE 0 END)"
+                        " / NULLIF(SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.capacity_kw ELSE 0 END), 0)"
+                    )
+                elif metric == "pile_count":
+                    val_expr = "MAX(h.pile_count)"
+                elif metric in ("avg_charge_load_kw", "avg_veh_count", "avg_charging_veh_count"):
+                    val_expr = f"AVG(h.{metric})"
+                else:
+                    val_expr = f"SUM(h.{metric})"
+                rows = self.repo.fetch_all(
+                    f"SELECT g.grid_id, g.lng, g.lat, g.district, g.street, {val_expr} AS value,"
+                    " MAX(h.capacity_kw) AS capacity_kw, SUM(COALESCE(h.valid_slots, 0)) AS valid_slots"
+                    " FROM dim_grid g LEFT JOIN ads_grid_heatmap h"
+                    " ON h.grid_id = g.grid_id AND h.date BETWEEN %s AND %s"
+                    " GROUP BY g.grid_id, g.lng, g.lat, g.district, g.street"
+                    " ORDER BY g.grid_id",
+                    (start, end),
+                )
+            else:
+                rows = self.repo.fetch_all(
+                    f"SELECT g.grid_id, g.lng, g.lat, g.district, g.street, h.{metric} AS value,"
+                    " h.capacity_kw, h.valid_slots"
+                    " FROM dim_grid g LEFT JOIN ads_grid_heatmap h"
+                    " ON h.grid_id = g.grid_id AND h.date = %s"
+                    " ORDER BY g.grid_id",
+                    (date,),
+                )
             points: list[dict] = []
             for r in rows:
                 val = _num(r["value"])
@@ -347,24 +390,58 @@ class HistoryService:
             })
         return points, "grid_center", 5000
 
-    def _heatmap_district(self, date: str, metric: str, slot: int, unit: str) -> tuple[list[dict], str, int]:
+    def _heatmap_district(
+        self, date: str, metric: str, slot: int, unit: str,
+        *, date_range: tuple[str, str] | None = None,
+    ) -> tuple[list[dict], str, int]:
         if slot == 0:
-            if metric == "load_ratio":
-                expr = (
-                    "SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.avg_charge_load_kw ELSE 0 END)"
-                    " / NULLIF(SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.capacity_kw ELSE 0 END),0)"
-                )
-            elif metric in ("avg_charge_load_kw", "avg_veh_count", "avg_charging_veh_count"):
-                expr = f"AVG(h.{metric})"
+            if date_range is not None:
+                start, end = date_range
+                if metric == "pile_count":
+                    # Static pile count per grid: deduplicate across dates first so N-day range does not multiply by N.
+                    rows = self.repo.fetch_all(
+                        "SELECT g.district, COUNT(*) AS count, SUM(COALESCE(gp.val, 0)) AS value"
+                        " FROM dim_grid g LEFT JOIN ("
+                        "  SELECT grid_id, MAX(pile_count) AS val FROM ads_grid_heatmap"
+                        "  WHERE date BETWEEN %s AND %s GROUP BY grid_id"
+                        ") gp ON gp.grid_id = g.grid_id"
+                        " GROUP BY g.district ORDER BY g.district",
+                        (start, end),
+                    )
+                else:
+                    if metric == "load_ratio":
+                        expr = (
+                            "SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.avg_charge_load_kw ELSE 0 END)"
+                            " / NULLIF(SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.capacity_kw ELSE 0 END), 0)"
+                        )
+                    elif metric in ("avg_charge_load_kw", "avg_veh_count", "avg_charging_veh_count"):
+                        expr = f"SUM(h.{metric}) / NULLIF(COUNT(DISTINCT h.date), 0)"
+                    else:
+                        expr = f"SUM(COALESCE(h.{metric}, 0))"
+                    rows = self.repo.fetch_all(
+                        f"SELECT g.district, COUNT(DISTINCT g.grid_id) AS count, {expr} AS value"
+                        " FROM dim_grid g LEFT JOIN ads_grid_heatmap h"
+                        " ON h.grid_id=g.grid_id AND h.date BETWEEN %s AND %s"
+                        " GROUP BY g.district ORDER BY g.district",
+                        (start, end),
+                    )
             else:
-                expr = f"SUM(COALESCE(h.{metric}, 0))"
-            rows = self.repo.fetch_all(
-                f"SELECT g.district, COUNT(*) AS count, {expr} AS value"
-                " FROM dim_grid g LEFT JOIN ads_grid_heatmap h"
-                " ON h.grid_id=g.grid_id AND h.date=%s"
-                " GROUP BY g.district ORDER BY g.district",
-                (date,),
-            )
+                if metric == "load_ratio":
+                    expr = (
+                        "SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.avg_charge_load_kw ELSE 0 END)"
+                        " / NULLIF(SUM(CASE WHEN h.capacity_kw>0 AND h.valid_slots>0 THEN h.capacity_kw ELSE 0 END),0)"
+                    )
+                elif metric in ("avg_charge_load_kw", "avg_veh_count", "avg_charging_veh_count"):
+                    expr = f"AVG(h.{metric})"
+                else:
+                    expr = f"SUM(COALESCE(h.{metric}, 0))"
+                rows = self.repo.fetch_all(
+                    f"SELECT g.district, COUNT(*) AS count, {expr} AS value"
+                    " FROM dim_grid g LEFT JOIN ads_grid_heatmap h"
+                    " ON h.grid_id=g.grid_id AND h.date=%s"
+                    " GROUP BY g.district ORDER BY g.district",
+                    (date,),
+                )
         else:
             if metric == "load_ratio":
                 expr = (

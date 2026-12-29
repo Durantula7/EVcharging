@@ -97,6 +97,42 @@ class HistoryApiTests(unittest.TestCase):
         self.assertEqual(len(dd["points"]), 16)
         self.assertEqual(set(dd["points"][0].keys()), {"district", "count", "value", "unit", "quality"})
 
+    def test_heatmap_range_aggregation(self) -> None:
+        days = [f"2026-09-0{i}" for i in range(1, 8)]
+        daily_by_day = {}
+        for day in days:
+            d = self._get(
+                "/api/v1/history/heatmap",
+                {"date": day, "slot": 0, "metric": "energy_kwh", "mode": "district"},
+            )
+            daily_by_day[day] = {p["district"]: p["value"] for p in d["points"]}
+        expected = {name: sum(day[name] for day in daily_by_day.values()) for name in daily_by_day[days[0]]}
+        rd = self._get(
+            "/api/v1/history/heatmap",
+            {
+                "date": "2026-09-07", "from_date": "2026-09-01", "to_date": "2026-09-07",
+                "slot": 0, "metric": "energy_kwh", "mode": "district",
+            },
+        )
+        self.assertEqual(rd["date_range"], ["2026-09-01", "2026-09-07"])
+        self.assertEqual(rd["date"], "2026-09-07")
+        range_vals = {p["district"]: p["value"] for p in rd["points"]}
+        for name, total in expected.items():
+            self.assertAlmostEqual(range_vals[name], total, places=1)
+        bad = self.client.get(
+            "/api/v1/history/heatmap",
+            params={"date": "2026-09-07", "from_date": "2026-09-01", "metric": "energy_kwh"},
+        )
+        self.assertEqual(bad.status_code, 422)
+        bad_slot = self.client.get(
+            "/api/v1/history/heatmap",
+            params={
+                "date": "2026-09-07", "from_date": "2026-09-01", "to_date": "2026-09-07",
+                "slot": 73, "metric": "charge_load_kw",
+            },
+        )
+        self.assertEqual(bad_slot.status_code, 422)
+
     def test_timeseries_grid_and_city(self) -> None:
         d = self._get(
             "/api/v1/history/timeseries",
@@ -180,6 +216,93 @@ class HistoryApiTests(unittest.TestCase):
         pts = {p["date"]: p for p in d["points"]}
         self.assertAlmostEqual(pts["2026-09-07"]["energy_kwh"], 2465487.45, places=2)
         self.assertAlmostEqual(pts["2026-09-07"]["peak_load_kw"], 204550.6, places=1)
+
+
+class HistoryRangeHeatmapUnitTests(unittest.TestCase):
+    """Offline SQLite unit tests verifying corrected N-day aggregation for all daily heatmap metrics."""
+
+    def setUp(self) -> None:
+        import sqlite3
+        from app.services.history import HistoryService
+
+        self.db = sqlite3.connect(":memory:")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(
+            """
+            CREATE TABLE dim_grid (grid_id TEXT, lng REAL, lat REAL, district TEXT, street TEXT);
+            CREATE TABLE ads_grid_heatmap (
+                date TEXT, grid_id TEXT, energy_kwh REAL, avg_charge_load_kw REAL,
+                load_ratio REAL, avg_veh_count REAL, avg_charging_veh_count REAL,
+                pile_count INTEGER, capacity_kw REAL, valid_slots INTEGER
+            );
+            INSERT INTO dim_grid VALUES ('1_1', 121.5, 31.2, '浦东新区', '张江镇');
+            INSERT INTO dim_grid VALUES ('1_2', 121.51, 31.21, '浦东新区', '张江镇');
+            -- 2 days for grid 1_1 (pile_count=10, cap=100) and grid 1_2 (pile_count=20, cap=200)
+            INSERT INTO ads_grid_heatmap VALUES ('2026-09-01', '1_1', 100.0, 10.0, 0.10, 50.0, 5.0, 10, 100.0, 96);
+            INSERT INTO ads_grid_heatmap VALUES ('2026-09-02', '1_1', 140.0, 30.0, 0.30, 70.0, 9.0, 10, 100.0, 96);
+            INSERT INTO ads_grid_heatmap VALUES ('2026-09-01', '1_2', 200.0, 20.0, 0.10, 80.0, 10.0, 20, 200.0, 96);
+            INSERT INTO ads_grid_heatmap VALUES ('2026-09-02', '1_2', 260.0, 40.0, 0.20, 100.0, 14.0, 20, 200.0, 96);
+            """
+        )
+
+        class _SqliteRepo:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def fetch_all(self, sql: str, params=()):
+                rows = self.conn.execute(sql.replace("%s", "?"), params).fetchall()
+                return [dict(r) for r in rows]
+
+        self.svc = HistoryService(repo=_SqliteRepo(self.db))
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_interval_aggregation_semantics_for_grid_and_district(self) -> None:
+        kw = dict(date="2026-09-02", from_date="2026-09-01", to_date="2026-09-02", slot=0)
+        # energy_kwh -> SUM across days
+        eg = {p["grid_id"]: p["value"] for p in self.svc.get_heatmap(metric="energy_kwh", mode="grid", **kw)["points"]}
+        self.assertAlmostEqual(eg["1_1"], 240.0)
+        self.assertAlmostEqual(eg["1_2"], 460.0)
+        ed = self.svc.get_heatmap(metric="energy_kwh", mode="district", **kw)
+        self.assertEqual(ed["date_range"], ["2026-09-01", "2026-09-02"])
+        self.assertEqual(ed["points"][0]["count"], 2)
+        self.assertAlmostEqual(ed["points"][0]["value"], 700.0)
+
+        # pile_count -> MAX per grid, SUM(per-grid MAX) per district (must NOT multiply by 2 days!)
+        pg = {p["grid_id"]: p["value"] for p in self.svc.get_heatmap(metric="pile_count", mode="grid", **kw)["points"]}
+        self.assertEqual(pg["1_1"], 10.0)
+        self.assertEqual(pg["1_2"], 20.0)
+        pd = self.svc.get_heatmap(metric="pile_count", mode="district", **kw)["points"][0]
+        self.assertEqual(pd["count"], 2)
+        self.assertAlmostEqual(pd["value"], 30.0)
+
+        # avg_charge_load_kw -> grid AVG, district SUM/COUNT(DISTINCT date)
+        ag = {p["grid_id"]: p["value"] for p in self.svc.get_heatmap(metric="avg_charge_load_kw", mode="grid", **kw)["points"]}
+        self.assertAlmostEqual(ag["1_1"], 20.0)
+        self.assertAlmostEqual(ag["1_2"], 30.0)
+        ad = self.svc.get_heatmap(metric="avg_charge_load_kw", mode="district", **kw)["points"][0]
+        self.assertAlmostEqual(ad["value"], 50.0)
+
+        # load_ratio -> capacity-weighted ratio SUM(avg_charge_load_kw)/SUM(capacity_kw)
+        lg = {p["grid_id"]: p["value"] for p in self.svc.get_heatmap(metric="load_ratio", mode="grid", **kw)["points"]}
+        self.assertAlmostEqual(lg["1_1"], 40.0 / 200.0)
+        self.assertAlmostEqual(lg["1_2"], 60.0 / 400.0)
+        ld = self.svc.get_heatmap(metric="load_ratio", mode="district", **kw)["points"][0]
+        self.assertAlmostEqual(ld["value"], 100.0 / 600.0)
+
+    def test_interval_validation_errors(self) -> None:
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as ctx1:
+            self.svc.get_heatmap("2026-09-02", "energy_kwh", slot=0, from_date="2026-09-01")
+        self.assertEqual(ctx1.exception.status_code, 422)
+        with self.assertRaises(HTTPException) as ctx2:
+            self.svc.get_heatmap("2026-09-02", "charge_load_kw", slot=73, from_date="2026-09-01", to_date="2026-09-02")
+        self.assertEqual(ctx2.exception.status_code, 422)
+        with self.assertRaises(HTTPException) as ctx3:
+            self.svc.get_heatmap("2026-09-02", "energy_kwh", slot=0, from_date="2026-09-05", to_date="2026-09-02")
+        self.assertEqual(ctx3.exception.status_code, 422)
 
 
 if __name__ == "__main__":
