@@ -24,6 +24,7 @@ export type Heat = {
   metric: string;
   mode: 'grid' | 'district';
   slot: number;
+  date_range?: [string, string] | null;
 };
 export type Ranked = { name: string; district: string; value: Value };
 export type Structure = { group_key: string; count_share: number; capacity_share: number };
@@ -106,6 +107,7 @@ export type SemanticMetric = {
 };
 
 export type SemanticSummary = {
+  query_spec?: Record<string, unknown>;
   metrics: SemanticMetric[];
   filters?: Record<string, unknown>;
   grain?: string;
@@ -278,6 +280,7 @@ export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_outp
 export type MapSpec = {
   page: 'history' | 'realtime' | 'forecast';
   date: string;
+  date_range?: [string, string] | null;
   slot?: number;
   metric: string;
   mode?: 'grid' | 'district';

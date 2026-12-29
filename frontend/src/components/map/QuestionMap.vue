@@ -54,8 +54,17 @@ const focusedCount = computed(() => {
   ).length;
 });
 const date = computed(() => props.mapSpec.date);
+const dateRange = computed<[string, string] | null>(() => specRange(props.mapSpec));
+const dateLabel = computed(() =>
+  dateRange.value ? `${dateRange.value[0]} 至 ${dateRange.value[1]}` : date.value,
+);
 const title = computed(() => names[map.value?.metric || props.mapSpec.metric] || '地理分布');
 let ignoreNextSpecSync = false;
+
+function specRange(spec: MapSpec): [string, string] | null {
+  const range = spec.date_range;
+  return Array.isArray(range) && range.length === 2 ? [range[0], range[1]] : null;
+}
 
 function isAbort(cause: unknown): boolean {
   if (!cause || typeof cause !== 'object') return false;
@@ -111,7 +120,9 @@ watch(
   [
     () => {
       const spec = props.mapSpec;
-      return `${spec.page || 'history'}|${spec.date}|${Number(spec.slot ?? 0)}|${spec.metric}|${spec.mode || 'grid'}`;
+      const range = specRange(spec);
+      const rangeKey = range ? `${range[0]}~${range[1]}` : '';
+      return `${spec.page || 'history'}|${spec.date}|${rangeKey}|${Number(spec.slot ?? 0)}|${spec.metric}|${spec.mode || 'grid'}`;
     },
     reload,
   ],
@@ -125,6 +136,7 @@ watch(
     const spec = props.mapSpec;
     const page = spec.page || 'history';
     const slot = Number(spec.slot ?? 0);
+    const range = specRange(spec);
     busy.value = true;
     error.value = '';
     map.value = null;
@@ -134,7 +146,12 @@ watch(
           ? { date: spec.date, target_slot: slot || 73, metric: spec.metric }
           : page === 'realtime'
             ? { date: slot ? spec.date : undefined, slot: slot || undefined, metric: spec.metric }
-            : { date: spec.date, slot, metric: spec.metric };
+            : {
+                date: spec.date,
+                ...(range ? { from_date: range[0], to_date: range[1] } : {}),
+                slot,
+                metric: spec.metric,
+              };
       const result = await request<Heat>(
         '/' + page + '/heatmap',
         { ...params, mode: spec.mode || 'grid' },
@@ -166,7 +183,7 @@ watch(
   <section class="question-map">
     <div class="map-caption">
       <strong>{{ place || '上海市' }}<template v-if="focusStreet"> · {{ focusStreet }}</template> · {{ title }}</strong>
-      <span>{{ date }}　{{ timeLabel(map?.slot ?? props.mapSpec.slot ?? 0) }}</span>
+      <span>{{ dateLabel }}　{{ timeLabel(map?.slot ?? props.mapSpec.slot ?? 0) }}</span>
     </div>
     <ShanghaiMap
       :heat="map"

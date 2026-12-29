@@ -1953,10 +1953,18 @@ function deriveMockMapSpec(data: ChatTurnData): MapSpec | null {
   const allowed = slot ? MOCK_SLOT_MAP_METRICS : MOCK_DAILY_MAP_METRICS;
   if (!allowed.has(link.metric)) return null;
   const filters = (data.semantic?.filters ?? {}) as Record<string, unknown>;
+  const querySpec = (data.semantic?.query_spec ?? {}) as Record<string, unknown>;
+  const rawRange = querySpec.date_range ?? filters.date_range;
+  const dateRange =
+    Array.isArray(rawRange) && rawRange.length === 2
+      ? ([String(rawRange[0]), String(rawRange[1])] as [string, string])
+      : null;
+  const date = dateRange ? dateRange[1] : link.date;
+  const rangeField = dateRange ? { date_range: dateRange } : {};
   const grid = link.grid_id || (typeof filters.grid_id === 'string' ? filters.grid_id : '');
   if (grid) {
     return {
-      page: 'history', date: link.date, slot, metric: link.metric, mode: 'grid',
+      page: 'history', date, ...rangeField, slot, metric: link.metric, mode: 'grid',
       focus: link.focus || null, street: link.street || null, grid_id: grid,
     };
   }
@@ -1965,7 +1973,7 @@ function deriveMockMapSpec(data: ChatTurnData): MapSpec | null {
   const streets = new Set(rows.map((r) => r.street).filter(Boolean).map(String));
   if (districts.size < 2 && streets.size < 2) return null;
   return {
-    page: 'history', date: link.date, slot, metric: link.metric, mode: 'grid',
+    page: 'history', date, ...rangeField, slot, metric: link.metric, mode: 'grid',
     focus: districts.size === 1 ? [...districts][0] : null,
     street: null, grid_id: null,
   };

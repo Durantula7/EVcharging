@@ -161,6 +161,34 @@ def test_map_spec_is_only_emitted_for_matching_spatial_results():
     assert grid_map and grid_map["grid_id"] == "125_120" and grid_map["focus"] == "杨浦区"
     assert grid_map["metric"] == "avg_charge_load_kw" and grid_map["date"] == "2026-09-07"
 
+    # Range spatial ranking -> aggregate range map bound to the same date window.
+    range_street_map = _build_map_spec(
+        ev={"expected_source": "mysql", "scope": {}},
+        conditions={"date_range": ["2026-09-01", "2026-09-07"], "metric": "energy_kwh",
+                    "intent": "ranking", "group_by": ["district", "street"],
+                    "direction": "DESC", "top_n": 10},
+        window={"date_range": ["2026-09-01", "2026-09-07"]},
+        rows=[{"district": "普陀区", "street": "桃浦镇", "energy_kwh": 495763.02},
+              {"district": "杨浦区", "street": "长海路街道", "energy_kwh": 466909.95}],
+        query_method="semantic", metric_hint="energy_kwh",
+    )
+    assert range_street_map == {
+        "page": "history", "date": "2026-09-07",
+        "date_range": ["2026-09-01", "2026-09-07"],
+        "slot": 0, "metric": "energy_kwh", "mode": "grid",
+        "focus": None, "street": None, "grid_id": None,
+    }
+    # Range slot ranking remains hidden (range heatmaps only cover daily metrics).
+    assert _build_map_spec(
+        ev={"expected_source": "mysql", "scope": {}},
+        conditions={"date_range": ["2026-09-01", "2026-09-07"], "metric": "charge_load_kw",
+                    "intent": "ranking", "group_by": ["district", "street"], "slot": 73},
+        window={"date_range": ["2026-09-01", "2026-09-07"]},
+        rows=[{"district": "普陀区", "street": "桃浦镇", "charge_load_kw": 1},
+              {"district": "杨浦区", "street": "长海路街道", "charge_load_kw": 2}],
+        query_method="semantic", metric_hint="charge_load_kw",
+    ) is None
+
 
 def test_range_compound_slot_extremes_keep_date_and_slot_in_every_answer():
     message = "9月1日到9月7日全市车流量的总量与最高或最低时段"

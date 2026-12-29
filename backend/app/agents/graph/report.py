@@ -582,8 +582,6 @@ def _build_map_spec(
     expected_source = str(ev.get("expected_source") or "")
     if expected_source in ("realtime", "forecast"):
         return None
-    if window.get("date_range") or conditions.get("date_range"):
-        return None
     if any(conditions.get(k) is not None for k in (
         "threshold", "op", "compare_districts", "count_of", "street_keys",
     )):
@@ -591,14 +589,29 @@ def _build_map_spec(
     intent = str(conditions.get("intent") or "")
     if intent in ("filter", "compare"):
         return None
-    date_val = window.get("date") or conditions.get("date")
-    if not date_val:
-        dates = {
-            str(r.get("date"))[:10] for r in row_dicts
-            if isinstance(r.get("date"), str) and r.get("date")
-        }
-        if len(dates) == 1:
-            date_val = next(iter(dates))
+    raw_range = window.get("date_range") or conditions.get("date_range")
+    date_range: list[str] | None = None
+    if raw_range is not None:
+        if not isinstance(raw_range, (list, tuple)) or len(raw_range) != 2:
+            return None
+        start, end = (str(part).strip()[:10] for part in raw_range)
+        if (
+            not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end)
+            or start > end
+        ):
+            return None
+        date_range = [start, end]
+        date_val = end
+    else:
+        date_val = window.get("date") or conditions.get("date")
+        if not date_val:
+            dates = {
+                str(r.get("date"))[:10] for r in row_dicts
+                if isinstance(r.get("date"), str) and r.get("date")
+            }
+            if len(dates) == 1:
+                date_val = next(iter(dates))
     if not isinstance(date_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val.strip()):
         return None
     date_val = date_val.strip()[:10]
@@ -608,6 +621,8 @@ def _build_map_spec(
     except (TypeError, ValueError):
         return None
     if slot != 0 and not 1 <= slot <= 96:
+        return None
+    if date_range and slot != 0:
         return None
     metric = str(conditions.get("metric") or metric_hint or ev.get("metric") or "")
     allowed = _MAP_SLOT_METRICS if slot else _MAP_DAILY_METRICS
@@ -644,7 +659,7 @@ def _build_map_spec(
         str(row_dicts[0].get("grid_id"))
         if len(row_dicts) == 1 and row_dicts[0].get("grid_id") else None
     )
-    return {
+    spec = {
         "page": "history",
         "date": date_val,
         "slot": slot,
@@ -654,6 +669,9 @@ def _build_map_spec(
         "street": street,
         "grid_id": grid_id,
     }
+    if date_range:
+        spec["date_range"] = date_range
+    return spec
 
 
 def verify_and_build_output(

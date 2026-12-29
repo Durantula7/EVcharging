@@ -73,6 +73,8 @@ def get_history_overview(
 def get_history_heatmap(
     request: Request,
     date: str = Query(...),
+    from_date: str | None = Query(default=None, description="区间起始日期 YYYY-MM-DD（可选，仅 slot=0）"),
+    to_date: str | None = Query(default=None, description="区间结束日期 YYYY-MM-DD（可选，仅 slot=0）"),
     metric: str = Query(...),
     slot: int = Query(default=0, ge=0, le=96),
     mode: MapMode = Query(default="grid"),
@@ -84,6 +86,8 @@ def get_history_heatmap(
         "heatmap",
         {
             "date": date,
+            "from_date": from_date,
+            "to_date": to_date,
             "metric": metric,
             "slot": slot,
             "mode": mode,
@@ -91,10 +95,17 @@ def get_history_heatmap(
             "bbox": bbox,
             "limit": limit,
         },
-        lambda: HistoryService().get_heatmap(date, metric, slot, mode, zoom, bbox, limit),
+        lambda: HistoryService().get_heatmap(
+            date, metric, slot, mode, zoom, bbox, limit,
+            from_date=from_date, to_date=to_date,
+        ),
     )
     source = "mysql.ads_grid_heatmap" if slot == 0 else "mysql.dws_panel"
-    data_time = f"{date}T23:45:00+08:00" if slot == 0 else f"{date}T{_slot_time(slot)}:00+08:00"
+    anchor_date = to_date or date
+    data_time = (
+        f"{anchor_date}T23:45:00+08:00" if slot == 0
+        else f"{anchor_date}T{_slot_time(slot)}:00+08:00"
+    )
     return _wrap(request, data, source, data_time)
 
 

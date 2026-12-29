@@ -97,6 +97,54 @@ class HistoryApiTests(unittest.TestCase):
         self.assertEqual(len(dd["points"]), 16)
         self.assertEqual(set(dd["points"][0].keys()), {"district", "count", "value", "unit", "quality"})
 
+    def test_heatmap_range_aggregation(self) -> None:
+        days = [f"2026-09-0{i}" for i in range(1, 8)]
+        daily_by_day = {}
+        for day in days:
+            d = self._get(
+                "/api/v1/history/heatmap",
+                {"date": day, "slot": 0, "metric": "energy_kwh", "mode": "district"},
+            )
+            daily_by_day[day] = {p["district"]: p["value"] for p in d["points"]}
+        expected = {name: sum(day[name] for day in daily_by_day.values()) for name in daily_by_day[days[0]]}
+        rd = self._get(
+            "/api/v1/history/heatmap",
+            {
+                "date": "2026-09-07", "from_date": "2026-09-01", "to_date": "2026-09-07",
+                "slot": 0, "metric": "energy_kwh", "mode": "district",
+            },
+        )
+        self.assertEqual(rd["date_range"], ["2026-09-01", "2026-09-07"])
+        self.assertEqual(rd["date"], "2026-09-07")
+        range_vals = {p["district"]: p["value"] for p in rd["points"]}
+        for name, total in expected.items():
+            self.assertAlmostEqual(range_vals[name], total, places=1)
+        dg = self._get(
+            "/api/v1/history/heatmap",
+            {
+                "date": "2026-09-07", "from_date": "2026-09-01", "to_date": "2026-09-07",
+                "slot": 0, "metric": "energy_kwh",
+            },
+        )
+        self.assertEqual(dg["date_range"], ["2026-09-01", "2026-09-07"])
+        self.assertEqual(dg["total_count"], 28110)
+        self.assertEqual(len(dg["points"]), 28110)
+        self.assertTrue(any((p["value"] or 0) > 0 for p in dg["points"]))
+        # One-sided or slot-level range heatmap requests are rejected.
+        bad = self.client.get(
+            "/api/v1/history/heatmap",
+            params={"date": "2026-09-07", "from_date": "2026-09-01", "metric": "energy_kwh"},
+        )
+        self.assertEqual(bad.status_code, 422)
+        bad_slot = self.client.get(
+            "/api/v1/history/heatmap",
+            params={
+                "date": "2026-09-07", "from_date": "2026-09-01", "to_date": "2026-09-07",
+                "slot": 73, "metric": "charge_load_kw",
+            },
+        )
+        self.assertEqual(bad_slot.status_code, 422)
+
     def test_timeseries_grid_and_city(self) -> None:
         d = self._get(
             "/api/v1/history/timeseries",

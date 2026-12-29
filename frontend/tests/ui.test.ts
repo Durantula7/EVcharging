@@ -812,6 +812,83 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
+  it('QuestionMap requests a date-range heatmap and shows the range in the caption', async () => {
+    stubCanvasForMap();
+    const shanghaiGeo = readFileSync('public/assets/shanghai.json', 'utf8');
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (String(url).includes('shanghai.json')) return new Response(shanghaiGeo, { status: 200 });
+      return new Response('[]', { status: 200 });
+    });
+
+    mockRequest.mockReset();
+    mockRequest.mockImplementation(async (path: string, params: Record<string, unknown>) => {
+      if (path !== '/history/heatmap') throw new Error(`unexpected request ${path}`);
+      expect(params).toMatchObject({
+        date: '2026-09-07',
+        from_date: '2026-09-01',
+        to_date: '2026-09-07',
+        slot: 0,
+        metric: 'energy_kwh',
+        mode: 'grid',
+      });
+      return makeEnvelope({
+        points: [
+          {
+            grid_id: 'pt1',
+            district: '普陀区',
+            street: '桃浦镇',
+            lng: 121.39,
+            lat: 31.25,
+            value: 495763.02,
+            unit: 'kWh',
+            quality: 'ok',
+          },
+          {
+            grid_id: 'yp1',
+            district: '杨浦区',
+            street: '长海路街道',
+            lng: 121.52,
+            lat: 31.3,
+            value: 466909.95,
+            unit: 'kWh',
+            quality: 'ok',
+          },
+        ],
+        color_domain: { max: 495763.02 },
+        unit: 'kWh',
+        metric: 'energy_kwh',
+        mode: 'grid',
+        slot: 0,
+        date_range: ['2026-09-01', '2026-09-07'],
+      });
+    });
+
+    const mounted = mountComp(QuestionMap, {
+      mapSpec: {
+        page: 'history',
+        date: '2026-09-07',
+        date_range: ['2026-09-01', '2026-09-07'],
+        slot: 0,
+        metric: 'energy_kwh',
+        mode: 'grid',
+        focus: null,
+        street: null,
+        grid_id: null,
+      },
+    });
+
+    await vi.waitFor(() => {
+      const caption = mounted.root.querySelector('.map-caption')?.textContent || '';
+      expect(caption).toContain('2026-09-01 至 2026-09-07');
+      expect(caption).toContain('日充电量');
+    });
+    expect(mounted.root.querySelector('.map-note')?.textContent).toContain('2 个网格');
+    expect(mounted.root.querySelector('.mini-load')).toBeNull();
+    expect(mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap')).toHaveLength(1);
+
+    mounted.unmount();
+  });
+
   it('useLive keeps the previous window visible, renders progressively, skips slot-independent series refetch and reuses cached heatmaps', async () => {
     setActivePinia(createPinia());
     const router = createRouter({

@@ -171,6 +171,7 @@ const activeMapSpec = computed<MapSpec | null>(() => {
   return {
     page: ov.page ?? normalized.page,
     date: ov.date ?? normalized.date,
+    ...(normalized.date_range ? { date_range: normalized.date_range } : {}),
     slot: ov.slot !== undefined ? ov.slot : normalized.slot,
     metric: ov.metric ?? normalized.metric,
     mode: normalized.mode,

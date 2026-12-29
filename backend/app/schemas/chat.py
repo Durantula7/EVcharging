@@ -197,6 +197,7 @@ class MapSpec(BaseModel):
 
     page: Literal["history", "realtime", "forecast"] = "history"
     date: str
+    date_range: list[str] | None = None
     slot: int = Field(default=0, ge=0, le=96)
     metric: str
     mode: Literal["grid", "district"] = "grid"
