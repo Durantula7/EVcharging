@@ -263,3 +263,45 @@ async def test_failed_window_cannot_be_reread_by_rephrasing_as_history(second):
     assert result.status=="partial" and len(result.outputs)==2
     assert len(attempts)==2 and [c["port"] for c in ports.calls]==["realtime","hive","hive"]
     assert "超时" in result.answer and "4.04" in result.answer
+
+
+async def test_resolved_transient_invalid_task_does_not_pollute_final_answer():
+    step = {"n": 0}
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            step["n"] += 1
+            if step["n"] == 1:
+                # Invalid check references an unknown id -> INVALID_TASK before any DB read
+                return {
+                    "tool": "query_standard_metric",
+                    "arguments": {"metric": "pile_count"},
+                    "checks": [{"id": "nonexistent", "kind": "metric", "field": "pile_count"}],
+                }
+            return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
+        obs = payload["observations"]
+        if not obs:
+            return call("query_data", "查询全市充电桩总数，给出数值及口径说明",
+                        requirements=[{"id": "piles", "text": "全市充电桩总数"}])
+        valid = [c for c in obs if c["status"] == "ok"]
+        if not valid:
+            return call("query_data", "查询全市充电桩总数")
+        return dict(action="answer", answer="全市共有 250 根充电桩。", refs=[valid[0]["result_id"]], unmet=[])
+
+    r = await agent(decide=decide).handle_turn(req("全市有多少根充电桩"))
+    assert r.data.status == "answered"
+    assert r.data.unmet == []
+    assert r.data.answer == "全市共有 250 根充电桩。"
+    assert len(r.data.outputs[0].title) <= 28
+
+
+async def test_page_defaults_strips_dashboard_slot_and_clears_followup_context():
+    seen = []
+    async def decide(system, payload, purpose):
+        seen.append(payload["page_defaults"])
+        return dict(action="answer", answer="好的。")
+
+    a = agent(decide=decide)
+    await a.handle_turn(req("你好", context={"page": "realtime", "date": "2026-09-07", "slot": 8}))
+    await a.handle_turn(req("再问一句", context={"date": "2026-09-06"}))
+    assert "slot" not in seen[0] and seen[0]["date"] == "2026-09-07"
+    assert seen[1] == {}

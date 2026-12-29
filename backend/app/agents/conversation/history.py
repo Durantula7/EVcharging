@@ -48,8 +48,14 @@ class History:
             self.question = self.pause["original_message"] + "。补充：" + reply
             self.rounds = self.pause.get("clarify_count", 0) + 1
             self.focus = self.pause.get("focus")
-        self.context = ((request.context.model_dump(exclude_none=True) if request.context else {})
-                        if not self.messages else {})
+        raw_ctx = request.context.model_dump(exclude_none=True) if request.context else {}
+        if not self.messages:
+            # Never let a dashboard playback slot silently hijack a brand-new question.
+            raw_ctx.pop("slot", None)
+            self.context = raw_ctx
+        else:
+            # Follow-up turns resolve dates from conversation memory / user text, never an implicit header picker.
+            self.context = {}
         if request.resume:
             self.context = self.pause.get("context") or {}
 
