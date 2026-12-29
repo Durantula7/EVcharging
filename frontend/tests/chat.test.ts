@@ -605,10 +605,14 @@ describe('聊天状态与历史', () => {
     expect(store.activeTurn?.favorite).toBe(true);
     store.referenceResult('old','old-card');
     expect(store.focus).toBeNull();
-    await store.deleteSession(store.session);
     expect(await store.ask('不能继续')).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
-    store.startOver();
+
+    fetcher.mockResolvedValueOnce(new Response(JSON.stringify({data:{deleted:true,session_id:'sess-1'}}),{status:200,headers:{'content-type':'application/json'}}));
+    await store.deleteSession('sess-1');
+    expect(fetcher).toHaveBeenCalledWith(expect.stringContaining('/chat/sessions/sess-1'), expect.objectContaining({method:'DELETE'}));
+    expect(store.order).toEqual([]);
+    expect(store.sessions).toEqual([]);
     expect(store.archived).toBe(false);
   });
 
@@ -694,6 +698,24 @@ describe('问数交互', () => {
       expect(root.querySelectorAll('.step-item')).toHaveLength(3);
       expect(root.querySelector('.result-card')).toBeNull();
     } finally {app.unmount();}
+  });
+
+  it('deduplicates unmet lines already shown in turn-status from the rendered answer body', () => {
+    const root = document.createElement('div');
+    const data = makeAnsweredTurn('dedup', {
+      status: 'partial',
+      answer: '无法给出车流量极值。\n每日车流量（缺少可核验的结果）\n最高车流量（缺少可核验的结果）',
+      unmet: ['每日车流量（缺少可核验的结果）', '最高车流量（缺少可核验的结果）'],
+      outputs: [],
+    });
+    const app = createApp(AgentTimelineTurn, { turn: node('dedup', 'sess-1', data) });
+    app.mount(root);
+    try {
+      expect(root.querySelector('.turn-status')?.textContent).toContain('每日车流量（缺少可核验的结果）');
+      expect(root.querySelector('.direct-answer')?.textContent?.trim()).toBe('无法给出车流量极值。');
+    } finally {
+      app.unmount();
+    }
   });
 
   it('allows selecting a suggestion or submitting text without inventing a default clarification', async () => {

@@ -1038,7 +1038,6 @@ export const useChatThreadStore = defineStore('chatThread', {
     },
 
     async deleteSession(sessionId: string): Promise<void> {
-      if (this.sessions.find(s => s.id === sessionId)?.archived) return;
       if (this.pending || !sessionId) return;
       const seq = ++switchSeq;
       if (!isDemoStorage()) {

@@ -542,7 +542,7 @@ watch(
                   <button
                     type="button"
                     class="session-del"
-                    :disabled="s.archived || !!chatThread.pending"
+                    :disabled="!!chatThread.pending"
                     aria-label="删除会话"
                     title="删除此会话"
                     @click.stop="onDeleteSession(s.id)"
