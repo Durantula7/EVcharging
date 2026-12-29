@@ -23,7 +23,17 @@ class TurnState(TypedDict, total=False):
     clarify: dict[str, Any] | None
     clarify_count: int
     restore_resume: dict[str, Any] | None
+    mode: str
+    clarification: dict[str, Any] | None
     tasks: list[dict[str, Any]]
+    batch: list[dict[str, Any]]
+    batch_id: int
+    decisions: int
+    observations: list[dict[str, Any]]
+    return_direct: bool
+    reply_refs: list[str]
+    limit_reason: str
+    model_error: str
     evidence_map: dict[str, Any]
     evidence_records: list[dict[str, Any]]
     findings: dict[str, Any]

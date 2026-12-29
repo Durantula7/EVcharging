@@ -337,6 +337,13 @@ def last_json_probe() -> LLMCapability | None:
     return cached_json_mode_capability()
 
 
+def _json_options(client: LLMClient) -> dict[str, Any]:
+    # Apply the same fast JSON mode to the cold capability probe and the actual decision.
+    if client.model.startswith("deepseek-v4"):
+        return {"extra_body": {"thinking": {"type": "disabled"}}}
+    return {}
+
+
 async def probe_json_mode(
     client: LLMClient | None = None,
     *,
@@ -393,6 +400,7 @@ async def probe_json_mode(
                 response_format={"type": "json_object"},
                 max_tokens=attempt_max_tokens,
                 temperature=0,
+                **_json_options(eff_client),
             )
             _count_tokens(resp)
             raw_content = resp.choices[0].message.content if resp.choices else None
@@ -451,6 +459,12 @@ async def probe_json_mode(
     return cap
 
 
+def _record_failure(purpose: str, kind: str) -> None:
+    usage = turn_usage.get()
+    if usage is not None:
+        usage.setdefault("failures", []).append({"stage": purpose, "kind": kind})
+
+
 async def generate_json(
     system_prompt: str,
     user_prompt: str,
@@ -464,6 +478,7 @@ async def generate_json(
     eff_client = client or LLMClient.from_settings()
     cap = await probe_json_mode(eff_client)
     if not cap.json_mode_supported:
+        _record_failure(purpose, "probe_failed")
         return None
 
     eff_timeout = float(timeout_sec) if timeout_sec is not None else float(eff_client.timeout_sec)
@@ -478,17 +493,26 @@ async def generate_json(
             "response_format": {"type": "json_object"},
             "temperature": 0,
         }
+        req_kwargs.update(_json_options(eff_client))
         if max_tokens is not None and int(max_tokens) > 0:
             req_kwargs["max_tokens"] = int(max_tokens)
         _count_request(purpose)
         resp = await async_client.chat.completions.create(**req_kwargs)
         _count_tokens(resp)
         content = resp.choices[0].message.content if resp.choices else None
-        if not content:
+        if not content or not content.strip():
+            _record_failure(purpose, "empty")
             return None
         parsed = json.loads(_strip_code_fence(content))
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
+        if not isinstance(parsed, dict):
+            _record_failure(purpose, "invalid_json")
+            return None
+        return parsed
+    except json.JSONDecodeError:
+        _record_failure(purpose, "invalid_json")
+        return None
+    except Exception as exc:
+        _record_failure(purpose, "timeout" if "Timeout" in type(exc).__name__ else "unavailable")
         _mark_unreported()
         return None
 

@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -86,7 +86,10 @@ class AgentSettings(BaseSettings):
     chat_history_db_path: str = ""
     chat_turn_timeout_sec: int = 60
     chat_max_concurrency: int = 4
-    chat_max_tasks: int = 6
+    chat_max_tasks: int = Field(6, ge=0, le=6)
+    chat_max_batches: int = Field(2, ge=0, le=2)
+    chat_max_decisions: int = Field(3, ge=1, le=3)
+    chat_sql_budget: int = Field(1, ge=0, le=1)
     chat_memory_window: int = 8
     chat_evidence_index_limit: int = 20
     chat_default_mode: Literal["auto", "strict", "explore"] = "auto"

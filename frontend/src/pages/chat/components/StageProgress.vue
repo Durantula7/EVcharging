@@ -62,6 +62,8 @@ export const STAGE_ICON_PATHS: Record<StageIconName, string[]> = {
 };
 
 export const STAGE_META: Record<string, StageMeta> = {
+  decide: { iconName: 'compass', label: '确定下一步', tone: 'teal' },
+  observe: { iconName: 'check', label: '核对已返回的结果', tone: 'green' },
   understand: { iconName: 'compass', label: '意图识别与规划', tone: 'teal' },
   main_plan: { iconName: 'compass', label: '主 Agent 理解与规划', tone: 'teal' },
   plan: { iconName: 'layers', label: '校验任务计划', tone: 'slate' },
@@ -172,7 +174,7 @@ export function normalizeStageSteps(steps: StageStep[]): NormalizedStep[] {
 
   return steps.map((step, idx) => {
     const meta = getStageMeta(step.stage);
-    const title = formatHumanClockText(step.title?.trim() || meta.label);
+    const title = formatHumanClockText(step.title?.trim() || (step.step_id && step.detail?.trim()) || meta.label);
     const detail = step.detail ? formatHumanClockText(step.detail) : undefined;
 
     const rawTags = (step.tags ?? [])
@@ -230,8 +232,10 @@ export function normalizeStageSteps(steps: StageStep[]): NormalizedStep[] {
         finalTags.unshift(role);
       }
     }
+    const batch = step.batch_id ?? 1;
+    if (step.batch_id != null) finalTags.unshift('第 ' + String(batch).replace(/^b/, '') + ' 批');
     return {
-      key: [step.task_id, step.attempt ?? 1, step.stage, idx].join('-'),
+      key: [batch, step.step_id ?? [step.task_id, step.attempt ?? 1, step.stage, idx].join('-')].join('-'),
       stage: step.stage,
       title: (step.attempt ?? 1) > 1 ? title + ' · 第 ' + step.attempt + ' 次' : title,
       meta,
@@ -307,22 +311,7 @@ onUnmounted(() => {
 
 const formattedElapsed = computed(() => `${elapsedSec.value.toFixed(1)}s`);
 
-const displaySteps = computed<NormalizedStep[]>(() => {
-  if (props.live && props.steps.length === 0) {
-    return [
-      {
-        key: 'init-understand',
-        stage: 'understand',
-        title: '意图识别与规划',
-        meta: getStageMeta('understand'),
-        status: 'running',
-        detail: '正在解析问题意图与上下文…',
-        tags: [],
-      },
-    ];
-  }
-  return normalizeStageSteps(props.steps);
-});
+const displaySteps = computed(() => normalizeStageSteps(props.steps));
 
 function onCancel() {
   emit('cancel');
@@ -350,7 +339,7 @@ function onCancel() {
       <button type="button" class="cancel-btn" @click="onCancel">停止</button>
     </div>
     <div v-for="task in plan?.filter(t => t.status === 'pending' && !steps.some(
-      s => s.task_id === t.task_id && (s.attempt ?? 1) === (t.attempt ?? 1) && ['query', 'analyze'].includes(s.stage)))"
+      s => s.task_id === t.task_id && (s.attempt ?? 1) === (t.attempt ?? 1) && ['query', 'analysis', 'analyze'].includes(s.stage)))"
       :key="[task.task_id ?? task.step, task.attempt ?? 1].join('-')" class="queued">
       {{ task.task_id ?? task.step }} · 待执行 · {{ task.summary }}
       <span v-if="task.depends_on?.length">（等待 {{ task.depends_on.join('、') }}）</span>
@@ -404,8 +393,8 @@ function onCancel() {
               {{ tag }}
             </span>
           </div>
-          <p v-else-if="item.detail" class="node-detail">{{ item.detail }}</p>
-          <p v-if="item.status === 'failed' && item.tags.length && item.detail" class="node-detail failed">
+          <p v-if="item.detail && item.detail !== item.title && (!item.tags.length || item.status === 'failed' || item.stage === 'observe')"
+             class="node-detail" :class="{failed: item.status === 'failed'}">
             {{ item.detail }}
           </p>
         </div>
@@ -414,7 +403,7 @@ function onCancel() {
 
     <div v-if="live && hasPartial" class="partial-hint">
       <span class="partial-dot" aria-hidden="true" />
-      <span>图表已生成，正在撰写深度解读…</span>
+      <span>已有分项通过核验</span>
     </div>
   </div>
 </template>
@@ -459,11 +448,15 @@ function onCancel() {
 
 /* Streaming bar with live timer + Apple pill Cancel button */
 .working-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--rail-bg);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 2px 0;
+  padding: 4px 2px;
 }
 
 .working-status {

@@ -163,6 +163,8 @@ def emit_step(
     task_id: str | None = None,
     role: str = "main",
     attempt: int = 1,
+    step_id: str | None = None,
+    batch_id: int | None = None,
 ) -> dict[str, Any]:
     clean_tags = _normalize_tags(tags)
     ev = build_step_event(
@@ -175,6 +177,10 @@ def emit_step(
     )
     ev.update(task_id=task_id, role=role, attempt=attempt)
     ev.update(task_ref.get())
+    if batch_id is not None:
+        ev["batch_id"] = batch_id
+    if step_id is not None:
+        ev["step_id"] = step_id
     _safe_stream_write(ev)
     return {k: v for k, v in ev.items() if k != "type"}
 
@@ -242,7 +248,9 @@ def upsert_step(steps: list[dict[str, Any]] | None, step: dict[str, Any]) -> lis
     stage = new_step.get("stage")
     for idx, existing in enumerate(out):
         if (
-            existing.get("stage") == stage
+            existing.get("step_id") == step.get("step_id")
+            and existing.get("batch_id") == step.get("batch_id")
+            and existing.get("stage") == stage
             and existing.get("task_id") == step.get("task_id")
             and existing.get("attempt", 1) == step.get("attempt", 1)
         ):

@@ -13,30 +13,6 @@ from app.agents.settings import AgentSettings
 from app.agents.storage import reset_chat_history_store
 
 
-def _make_sse_response(chunks: list[str], *, model: str = "p2-fixture") -> httpx.Response:
-    lines = []
-    for idx, text in enumerate(chunks):
-        evt = {
-            "id": "stream-test",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": model,
-            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
-        }
-        lines.append(f"data: {json.dumps(evt, ensure_ascii=False)}\n\n")
-    done_evt = {
-        "id": "stream-test",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16},
-    }
-    lines.append(f"data: {json.dumps(done_evt, ensure_ascii=False)}\n\n")
-    lines.append("data: [DONE]\n\n")
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(lines).encode("utf-8"))
-
-
 def build(monkeypatch, tmp_path, handler):
     monkeypatch.setenv("CHAT_HISTORY_DB_PATH", str(tmp_path / "llm.db"))
     reset_chat_history_store()
@@ -56,7 +32,7 @@ def build(monkeypatch, tmp_path, handler):
     return AgentOrchestrator(ports=SamplePorts(), settings=settings)
 
 
-def test_adapter_planning_sql_repair_and_streaming_polish(monkeypatch, tmp_path):
+def test_adapter_sql_budget_and_verified_observation(monkeypatch, tmp_path):
     calls = []
     sql = (
         "SELECT build_year, SUM(rated_power_kw) AS total_power_kw FROM dim_pile_info "
@@ -67,14 +43,14 @@ def test_adapter_planning_sql_repair_and_streaming_polish(monkeypatch, tmp_path)
         payload = json.loads(request.content)
         system, user = [m["content"] for m in payload["messages"]]
         calls.append((system, user, payload.get("response_format"), bool(payload.get("stream"))))
-        if payload.get("stream"):
-            # Return hallucinated number to verify grounded_answer rejects & emits answer_replace
-            return _make_sse_response(["这是一条缺乏依据的描述，", "额定功率为 888888888 kW。"])
+        assert not payload.get("stream")
         if "minimal valid JSON" in system:
             data = {"ok": True}
         elif "主 Agent" in system:
             msg = json.loads(user)["message"]
-            if "建成年份" in msg:
+            if json.loads(user)["observations"]:
+                data = {"action": "direct", "direct_reply": "额定功率为 888888888 kW。"}
+            elif "建成年份" in msg:
                 data = {
                     "action": "execute",
                     "tasks": [
@@ -83,7 +59,7 @@ def test_adapter_planning_sql_repair_and_streaming_polish(monkeypatch, tmp_path)
                             "role": "query",
                             "title": "按建成年份统计总额定功率",
                             "question": "哪个建成年份的充电桩总额定功率最大",
-                            "source_hint": "hive",
+                            "source_hint": "mysql",
                             "output_id": "main",
                         }
                     ],
@@ -127,7 +103,7 @@ def test_adapter_planning_sql_repair_and_streaming_polish(monkeypatch, tmp_path)
         elif "选择同期比较口径" in system:
             data = {"common_only": False, "need_data": None}
         elif "ONE read-only MySQL" in system:
-            data = {"sql": sql if "上一次生成" in user else "SELECT unknown FROM dim_pile_info"}
+            data = {"sql": sql}
         else:
             data = {"ok": True}
         return httpx.Response(
@@ -152,15 +128,15 @@ def test_adapter_planning_sql_repair_and_streaming_polish(monkeypatch, tmp_path)
         agent = build(monkeypatch, tmp_path, handler)
         question = "哪个建成年份的充电桩总额定功率最大"
         events = [e async for e in agent.stream_turn(ChatTurnRequest(session_id="p2-model", message=question))]
-        assert any(e.get("type") == "answer_delta" for e in events)
-        assert any(e.get("type") == "answer_replace" for e in events)
+        assert not any(e.get("type") in {"answer_delta", "answer_replace"} for e in events)
+        assert any(e["type"] == "partial" and e["output"]["status"] == "ok" for e in events)
         final_data = events[-1]["data"]
         assert final_data["outputs"][0]["query_method"] == "model_sql"
         assert final_data["semantic"]["certified"] is False
         assert "888888888" not in final_data["answer"]
         usage = final_data["snapshot"]["model_usage"]
-        assert usage["stages"] == ["probe", "main_plan", "sql", "sql_repair", "present"]
-        assert usage["calls"] == 5 and usage["tokens_reported"]
+        assert usage["stages"] == ["probe", "main_plan", "sql", "main_plan"]
+        assert usage["calls"] == 4 and usage["tokens_reported"]
 
         # Multi-source DAG planned by Main Agent LLM + isolated Analysis Sub-Agent
         comp = await agent.handle_turn(
@@ -172,10 +148,8 @@ def test_adapter_planning_sql_repair_and_streaming_polish(monkeypatch, tmp_path)
         assert comp.data.outputs[0].facts["days"] == 3
         assert comp.data.plan[0].task_id == "clock"
         assert "main_plan" in comp.data.snapshot["model_usage"]["stages"]
-        assert "analysis" in comp.data.snapshot["model_usage"]["stages"]
-        # Verify analysis prompt never leaks SQL or API keys
-        analysis_call = next(c for c in calls if "选择同期比较口径" in c[0])
-        assert "SELECT" not in analysis_call[1] and "test-only" not in analysis_call[1]
+        assert comp.data.snapshot["model_usage"]["stages"] == ["main_plan", "main_plan"]
+        assert "SELECT" not in calls[-1][1] and "test-only" not in calls[-1][1]
 
     asyncio.run(run())
 

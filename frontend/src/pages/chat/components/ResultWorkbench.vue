@@ -45,13 +45,6 @@ export type WorkbenchTurn = {
   view?: ChartViewConfig;
 };
 
-export type PendingPartialVisual = {
-  table?: ResultTable | null;
-  chart_spec?: ChartSpec | null;
-  answer?: string;
-  question?: string;
-};
-
 export type MapOverridePayload = {
   page?: Screen;
   date?: string;
@@ -75,7 +68,6 @@ const props = withDefaults(
     visualTurn: WorkbenchTurn | null;
     focusedTurn?: WorkbenchTurn | null;
     isFallbackVisual?: boolean;
-    pendingPartial?: PendingPartialVisual | null;
     isStreaming?: boolean;
     overview?: Overview | Record<string, Card> | Card[] | null;
     overviewPending?: boolean;
@@ -89,7 +81,6 @@ const props = withDefaults(
   {
     focusedTurn: null,
     isFallbackVisual: false,
-    pendingPartial: null,
     isStreaming: false,
     overview: null,
     overviewPending: false,
@@ -151,13 +142,6 @@ function closePopovers() {
 }
 
 watch(
-  () => props.pendingPartial,
-  (val) => {
-    if (!val) partialLocalView.value = undefined;
-  },
-);
-
-watch(
   [() => props.visualTurn?.id, () => props.visualTurn?.result.outputs?.[0]?.output_id],
   () => {
     closePopovers();
@@ -165,33 +149,9 @@ watch(
   },
 );
 
-const hasPendingVisual = computed(() => {
-  const p = props.pendingPartial;
-  if (!p) return false;
-  return Boolean((p.table && (p.table.rows.length > 0 || p.table.columns.length > 0)) || p.chart_spec);
-});
-
-watch(hasPendingVisual, (next, prev) => {
-  if (next && !prev) {
-    activeTab.value = 'map';
-  }
-});
-
-const showWelcome = computed(() => !hasPendingVisual.value && !props.visualTurn);
-
-const activeResult = computed<ChatTurnData | null>(() => {
-  if (hasPendingVisual.value && props.pendingPartial) {
-    return {
-      answer: props.pendingPartial.answer || '',
-      link: null,
-      sources: [],
-      trace: [],
-      table: props.pendingPartial.table ?? null,
-      chart_spec: props.pendingPartial.chart_spec ?? null,
-    };
-  }
-  return props.visualTurn?.result ?? null;
-});
+const hasPendingVisual = computed(() => props.visualTurn?.id === 'stream');
+const showWelcome = computed(() => !props.visualTurn);
+const activeResult = computed(() => props.visualTurn?.result ?? null);
 
 const effectiveDate = computed(() => props.visualTurn?.date || props.date || '2026-09-07');
 
@@ -305,7 +265,6 @@ const hasVisualData = computed(() => {
 
 const chartTitle = computed(() => {
   if (spec.value.title) return spec.value.title;
-  if (hasPendingVisual.value && props.pendingPartial?.question) return props.pendingPartial.question;
   return props.visualTurn?.question || '分析结果';
 });
 
@@ -319,12 +278,7 @@ const isUncertified = computed(() => isUncertifiedResult(activeResult.value));
 
 const baselineFallbackNote = computed(() => extractBaselineFallbackNote(activeResult.value));
 
-const conclusionText = computed(() => {
-  const raw = hasPendingVisual.value
-    ? props.pendingPartial?.answer?.trim() || ''
-    : props.visualTurn?.result.answer?.trim() || '';
-  return humanizeClockText(raw);
-});
+const conclusionText = computed(() => humanizeClockText(activeResult.value?.answer?.trim() ?? ''));
 
 const showBaselineNoteDetail = computed(() => {
   if (!baselineFallbackNote.value || hasPendingVisual.value) return false;
@@ -358,7 +312,6 @@ const kpiHighlights = computed<KpiHighlight[]>(() =>
   }),
 );
 
-const showStreamingSkeleton = computed(() => hasPendingVisual.value && !conclusionText.value);
 
 const resolvedFavorite = computed(() =>
   props.isFavorite !== undefined ? props.isFavorite : Boolean(props.visualTurn?.favorite),
@@ -529,7 +482,7 @@ function onJumpDashboard() {
               <div class="header-badges">
                 <span v-if="hasPendingVisual" class="badge badge-live">
                   <span class="badge-dot" aria-hidden="true" />
-                  实时图表预览
+                  已核验分项
                 </span>
                 <span
                   v-else
@@ -557,7 +510,7 @@ function onJumpDashboard() {
                   v-else-if="isStreaming && !hasPendingVisual"
                   class="badge badge-syncing"
                 >
-                  正在执行新一轮查询…
+                  正在处理新问题…
                 </span>
               </div>
             </div>
@@ -742,13 +695,12 @@ function onJumpDashboard() {
         <section
           class="conclusion-block apple-card"
           :class="{
-            streaming: showStreamingSkeleton,
             boundary: !hasPendingVisual && visualTurn?.result.status === 'boundary',
           }"
           aria-label="结论与深度解读"
         >
           <dl
-            v-if="!showStreamingSkeleton && kpiHighlights.length > 0"
+            v-if="kpiHighlights.length > 0"
             class="kpi-highlight-strip"
             :style="{ '--kpi-cols': kpiHighlights.length }"
             data-testid="kpi-highlight-strip"
@@ -767,22 +719,11 @@ function onJumpDashboard() {
           </dl>
 
           <div
-            v-if="!showStreamingSkeleton && kpiHighlights.length > 0"
+            v-if="kpiHighlights.length > 0"
             class="insight-divider"
           />
 
-          <div v-if="showStreamingSkeleton" class="streaming-hint" role="status">
-            <div class="streaming-status">
-              <span class="pulse-dot" aria-hidden="true" />
-              <span>正在基于核验数据生成深度解读…</span>
-            </div>
-            <div class="skeleton-lines" aria-hidden="true">
-              <span class="sk-line long" />
-              <span class="sk-line short" />
-            </div>
-          </div>
-
-          <p v-else class="conclusion-text">
+          <p class="conclusion-text">
             {{ conclusionText || '已完成取数，可查看下方数据明细与 SQL 口径。' }}
           </p>
           <p v-for="note of activeResult?.outputs?.[0]?.limitations" :key="note" class="result-note"
@@ -1246,52 +1187,6 @@ function onJumpDashboard() {
   flex-shrink: 0;
 }
 
-.streaming-hint {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--teal, #087C78);
-}
-
-.streaming-status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-weight: 500;
-}
-
-.pulse-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--teal, #087C78);
-  flex-shrink: 0;
-  animation: wb-pulse 1.3s ease-in-out infinite;
-}
-
-.skeleton-lines {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.sk-line {
-  display: block;
-  height: 10px;
-  border-radius: 999px;
-  background: var(--surface-subtle, #F0EFE9);
-}
-
-.sk-line.long {
-  width: 78%;
-}
-
-.sk-line.short {
-  width: 48%;
-}
-
 @keyframes wb-pulse {
   0%,
   100% {
@@ -1374,7 +1269,7 @@ function onJumpDashboard() {
 
 @media (prefers-reduced-motion: reduce) {
   .wb-enter,
-  .pulse-dot {
+  .badge-live .badge-dot {
     animation: none;
   }
   .apple-pop-enter-active,

@@ -7,7 +7,6 @@ const props = defineProps<{
   outputs: ChatOutput[];
   selected: ChatOutput;
   busy: boolean;
-  overview?: string;
 }>();
 defineEmits<{ select: [key: string] }>();
 
@@ -22,33 +21,15 @@ const methods: Record<string, string> = {
   unknown: '未记录查询方式',
 };
 const sources = computed(() => {
-  return [...new Set(props.selected.sources.map(s => [sourceModes[s.mode] ?? s.mode, s.name].join(' · ')))].join(' / ');
-});
-const summary = computed(() => {
-  const parts = props.outputs.map(item => {
-    if (item.status !== 'ok') return item.title + states[item.status];
-    const f = item.facts;
-    if (item.output_id === 'comparison' && typeof f?.change_pct === 'number') {
-      return `${f.common_count ? '共同网格' : '实测负荷'}较前 ${f.days} 天同期${f.direction} ${Math.abs(f.change_pct).toFixed(2)}%`;
-    }
-    if (item.output_id === 'risk' && typeof f?.overload_count === 'number') {
-      const horizon = Number(item.window?.horizon ?? 1);
-      const unit = horizon === 1 ? '网格' : '网格时段';
-      const prefix = horizon === 1 ? '下一时段' : `未来 ${horizon} 段`;
-      const queueCount = typeof f.queue_count === 'number' ? f.queue_count : 0;
-      const overloadText = f.overload_count ? `预计 ${f.overload_count} 个${unit}过载` : '未预测到过载';
-      return queueCount ? `${prefix}${overloadText}、${queueCount} 个${unit}排队` : `${prefix}${overloadText}`;
-    }
-    return item.title + states.ok;
-  });
-  return parts.length ? parts.join('，') + '。' : props.overview;
+  const sources = props.selected.sources?.length ? props.selected.sources
+    : props.selected.evidence?.map(item => ({name: item.actual_source, mode: item.mode})) ?? [];
+  return [...new Set(sources.map(s => [sourceModes[s.mode] ?? s.mode, s.name].join(' · ')))].join(' / ');
 });
 </script>
 
 <template>
   <section class="output-summary" aria-label="本轮结果" aria-live="polite">
-    <p v-if="busy" class="overview">已返回 {{ outputs.length }} 项，其他任务仍在执行</p>
-    <p v-else-if="outputs.length > 1" class="overview">{{ summary }}</p>
+    <p v-if="busy" class="overview">已返回 {{ outputs.length }} 项</p>
     <div v-if="outputs.length > 1" class="choices" role="group" aria-label="选择分项结果">
       <button v-for="item of outputs" :key="item.output_id" type="button"
         :aria-pressed="selected.output_id === item.output_id" :data-output="item.output_id"

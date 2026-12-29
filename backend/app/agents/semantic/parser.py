@@ -107,6 +107,8 @@ _DISTRICT_RANK_CUES: tuple[str, ...] = (
 )
 
 _STREET_RANK_CUES: tuple[str, ...] = (
+    "街镇",
+    "乡镇",
     "各街道",
     "各个街道",
     "按街道",
@@ -281,6 +283,21 @@ def parse_rule_based(
     if any(cue in q for cue in _PLAYBOOK_OR_REALTIME_CUES):
         return None, 0.2
 
+    # A requested interval must survive compilation. The card computes extrema
+    # from the complete chronological series, never from a truncated Top 1.
+    if slots.date_range and any(cue in q for cue in (*_DATE_RANK_CUES, "逐日", "按日")):
+        metric = slots.metric or "energy_kwh"
+        if metric not in METRIC_REGISTRY or slots.compare_districts or slots.threshold is not None:
+            return None, 0.0
+        return QuerySpec(
+            intent="time",
+            metrics=[metric],
+            group_by=["date"],
+            filters=[*_build_spatial_filters(slots), FilterSpec(field="date", op="BETWEEN", value=slots.date_range)],
+            slot=slots.slot,
+            order=OrderSpec(field="date", direction="ASC"),
+        ), 0.96
+
     # 1. Compare intent (e.g. "对比浦东新区和杨浦区的充电桩数")
     if len(slots.compare_districts) >= 2:
         metric = slots.metric or "pile_count"
@@ -380,10 +397,7 @@ def parse_rule_based(
         else:
             limit = 10
 
-        if group_by in (["date"], ["slot"], ["district", "street"], ["grid_id"]):
-            filters = _build_spatial_filters(slots)
-        else:
-            filters = []
+        filters = _build_spatial_filters(slots)
         date_val = None if group_by == ["date"] else (slots.data_date or default_date)
 
         spec = QuerySpec(

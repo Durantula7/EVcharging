@@ -1,8 +1,17 @@
-import { timeLabel, type ChatTraceStep, type Evidence } from '@/api/models';
+import { timeLabel, type ChatOutput, type ChatTraceStep, type Evidence } from '@/api/models';
 
 export const sourceModes: Record<string, string> = {
   mock: '样例', replay: '业务回放', placeholder: '占位预测', real: '实际数据源',
 };
+
+export function dataNotice(outputs: ChatOutput[] = []) {
+  const modes = new Set(outputs.flatMap(output => [
+    ...(output.sources ?? []).map(source => source.mode),
+    ...(output.evidence ?? []).map(evidence => evidence.mode),
+  ]));
+  return [...modes].filter(mode => mode !== 'real').map(mode => sourceModes[mode] ?? mode).join('、');
+}
+
 export const engineNames: Record<string, string> = {
   mysql: 'MySQL', hive: 'Hive', hbase: 'HBase', realtime: '实时统计', forecast: '预测结果',
 };
@@ -38,12 +47,12 @@ export function fields(values: Record<string, unknown> = {}) {
 }
 
 export function windowLabel(evidence: Evidence) {
-  const w = evidence.window;
+  const w = evidence.window ?? {};
   const periods = Array.isArray(w.target_slots) ? w.target_slots : [];
   const start = Number(periods[0] ?? w.slot);
   const end = Number(periods[periods.length - 1] ?? start);
   const day = w.target_date ?? w.date;
-  const scope = Object.values(evidence.scope).filter(Boolean).join(' / ') || '全市';
+  const scope = Object.values(evidence.scope ?? {}).filter(Boolean).join(' / ') || '全市';
   const time = start > 0 && end <= 96 ? timeLabel(start) + '–' + timeLabel(end + 1) : '';
   return [scope, day, time, w.completed ? '已完成' : '', w.stale ? '已过期' : ''].filter(Boolean).join(' · ');
 }

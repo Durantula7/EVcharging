@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
-SourceHint = Literal["auto", "hive", "hbase", "realtime", "forecast"]
+SourceHint = Literal["auto", "mysql", "hive", "hbase", "realtime", "forecast"]
 QueryStrategy = Literal["tool_lookup", "semantic", "model_sql", "fallback"]
 
 
@@ -16,7 +16,12 @@ class QueryTaskInput(TypedDict, total=False):
     """Self-contained query sub-task dispatched by the Main Agent."""
 
     task_id: str
+    batch_id: int
     question: str
+    original_question: str
+    query_spec: dict[str, Any] | None
+    sibling_districts: list[str]
+    input_refs: list[str]
     source_hint: SourceHint | str | None
     window_ref: dict[str, Any] | None
     extra_params: dict[str, Any]
@@ -84,7 +89,6 @@ class QueryState(TypedDict, total=False):
     raw_sql: str | None
     sql_bindings: dict[str, Any]
     candidate_tables: list[str]
-    fallback_spec: dict[str, Any] | None
     tool_result: dict[str, Any]
     out_of_range: bool
 

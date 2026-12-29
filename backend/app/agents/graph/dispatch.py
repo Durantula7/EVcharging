@@ -1,12 +1,4 @@
-"""Unified 1..N DAG concurrent dispatcher for Query Sub-Agent and isolated Analysis Sub-Agent.
-
-Key guarantees:
-- Concurrency bounded by `Semaphore(min(4, settings.chat_max_concurrency))` under shared turn deadline.
-- Evidence pool reuse from `SessionMemoryManager.get_evidence` skips duplicate DB reads cleanly.
-- Controlled 1-shot follow-up approval (`approve_followup`) when Analysis Sub-Agent returns `need_data`.
-- Graceful partial failure isolation: NEVER raises `RuntimeError` that discards already-verified outputs.
-- Registers live verified outputs & evidence records into `turn_collector` for disconnect/timeout persistence.
-"""
+"""Execute one ready queue. The main model alone decides whether to schedule another."""
 
 from __future__ import annotations
 
@@ -21,8 +13,7 @@ from langchain_core.runnables import RunnableConfig
 from app.agents.analysis.graph import build_unified_analysis_graph, sanitize_evidence_map
 from app.agents.graph.events import emit_output, emit_plan, emit_step, emit_trace, upsert_step
 from app.agents.graph.memory import SessionMemoryManager
-from app.agents.graph.planning import find_reusable_evidence
-from app.agents.graph.report import verify_and_build_output
+from app.agents.graph.report import verified_active_state, verify_and_build_output
 from app.agents.graph.state import TurnState
 from app.agents.llm import turn_usage
 from app.agents.query.graph import build_unified_query_graph
@@ -34,74 +25,77 @@ def _as_dict(val: Any) -> dict[str, Any]:
     return dict(val) if isinstance(val, dict) else {}
 
 
-def approve_followup(
-    need: dict[str, Any] | None,
-    evidence_map: dict[str, Any],
-    approved_set: set[str],
-    remaining: float,
-) -> bool:
-    """Approve at most 1 business follow-up per turn (same scope & window, remaining budget > 0)."""
-    if not isinstance(need, dict) or approved_set or remaining <= 0:
-        return False
-    if need.get("goal") != "details":
-        return False
-    if "details" in evidence_map and (evidence_map["details"] or {}).get("status") == "ok":
-        return False
-
-    anchor = evidence_map.get("latest") or evidence_map.get("history") or {}
-    if not isinstance(anchor, dict) or anchor.get("status") != "ok":
-        return False
-
-    anchor_scope = anchor.get("scope") or {}
-    need_scope = need.get("scope") or {}
-    if anchor_scope != need_scope:
-        return False
-
-    anchor_win = anchor.get("window") or {}
-    need_win = need.get("window") or {}
-    if anchor_win.get("date") != need_win.get("date"):
-        return False
-    if anchor_win.get("slot") is not None and anchor_win.get("slot") != need_win.get("slot"):
-        return False
-
-    approved_set.add("details")
-    return True
+def _matches_scope(request: Any, scope: dict[str, Any]) -> bool:
+    if isinstance(request, str):
+        # A dimension name can refer to an explicit upstream entity at that grain.
+        level = next((k for k in ("grid_id", "street", "district") if scope.get(k)), "city")
+        return request in (level, scope.get(level))
+    return request == scope
 
 
-def _collect_relevant_evidence(
-    task: dict[str, Any],
-    evidence_by_task: dict[str, dict[str, Any]],
-    evidence_by_key: dict[str, dict[str, Any]],
-    memory_manager: SessionMemoryManager,
-    session_id: str,
-) -> dict[str, dict[str, Any]]:
-    """Build the named evidence dict (`latest`, `history`, `details`, `forecast`, etc.) for an analysis task."""
-    relevant: dict[str, dict[str, Any]] = {}
+def _check_conditions(rec: dict[str, Any], task: dict[str, Any]) -> None:
+    params = {**_as_dict(task.get("params")), **_as_dict(task.get("extra_params")), **_as_dict(task.get("query_spec"))}
+    scope = rec.get("scope") or {}
+    window = rec.get("window") or {}
+    requested = {**_as_dict(task.get("window_ref")), **params}
+    if task.get("role") == "analysis" and params.get("metric") and params["metric"] != rec.get("metric"):
+        raise ValueError("分析指标与引用的证据不一致。")
+    if "scope" in params and not _matches_scope(params["scope"], scope):
+        raise ValueError("引用与查询范围不一致。")
+    for key in ("district", "street", "grid_id", "slot", "date"):
+        if key in requested and requested[key] != {**scope, **window}.get(key):
+            raise ValueError("引用与指定范围或窗口不一致。")
 
-    for dep_id in [*task.get("depends_on", []), *task.get("optional_depends_on", [])]:
-        ev = evidence_by_task.get(dep_id)
-        if isinstance(ev, dict):
-            ev_key = str(ev.get("_evidence_key") or dep_id)
-            relevant[ev_key] = ev
 
-    for eid in task.get("reuse_evidence_ids") or []:
-        rec = memory_manager.get_evidence(session_id, str(eid))
-        if isinstance(rec, dict) and rec.get("status") == "ok":
-            ev_key = str(rec.get("_evidence_key") or rec.get("task_id") or eid)
-            relevant[ev_key] = rec
+def _check_reference(rec: dict[str, Any], task: dict[str, Any], cfg: dict[str, Any]) -> None:
+    if not rec or rec.get("status") != "ok" or not rec.get("rows"):
+        raise ValueError("指定的证据不可用，未改用其他来源。")
+    if rec.get("mode") == "placeholder" or rec.get("window", {}).get("stale"):
+        raise ValueError("指定证据已过期或为占位数据。")
+    if cfg.get("mode") == "strict" and rec.get("strategy") == "model_sql":
+        raise ValueError("严格模式不复用模型 SQL 的结果。")
+    if rec.get("version") != _version(cfg):
+        raise ValueError("数据来源或版本已变更，请重新查询。")
+    _check_conditions(rec, task)
+    params = {**_as_dict(task.get("extra_params")), **_as_dict(task.get("query_spec"))}
+    if task.get("role") == "query" and task.get("reuse_evidence_id"):
+        if task["evidence_key"] != rec.get("_evidence_key"):
+            raise ValueError("引用与目标证据粒度不一致。")
+        source = params.get("source") or task.get("source_hint")
+        if source not in (None, "auto", rec.get("expected_source")):
+            raise ValueError("引用与指定数据源不一致。")
+        if params.get("metric") and params["metric"] != rec.get("metric"):
+            raise ValueError("引用与目标指标不一致。")
+        if params.get("days") and params["days"] + 1 != (rec.get("coverage") or {}).get("days"):
+            raise ValueError("引用的天数与目标不一致。")
+        spec = (rec.get("semantic") or {}).get("query_spec") or {}
+        for key in ("group_by", "direction", "top_n", "threshold", "op", "date_range", "street_keys",
+                    "intent", "compare_districts", "count_of"):
+            if key in params and params[key] != spec.get(key):
+                raise ValueError("引用的查询条件不一致。")
 
-    op_id = str(task.get("operator_id") or "")
-    # For forecast_risk, include `latest` if available so grid coverage cross-check runs
-    if op_id == "forecast_risk" and "latest" not in relevant and "latest" in evidence_by_key:
-        if evidence_by_key["latest"].get("status") == "ok":
-            relevant["latest"] = evidence_by_key["latest"]
 
-    # For period_compare, include `details` if already fetched in this turn
-    if op_id == "period_compare" and "details" not in relevant and "details" in evidence_by_key:
-        if evidence_by_key["details"].get("status") == "ok":
-            relevant["details"] = evidence_by_key["details"]
+def _version(cfg: dict[str, Any]) -> str:
+    ports = cfg.get("ports")
+    return "|".join([str(getattr(ports, "mode", "real")), ",".join(sorted(getattr(ports, "sources", ()))),
+                     str(getattr(ports, "data_version", "") or getattr(ports, "version", "") or getattr(ports, "scenario", ""))])
 
-    return relevant
+
+def _observation(batch, records, outputs, findings):
+    """Bound the feedback to facts, provenance, coverage and gaps. Never expose raw tool state."""
+    keys = ("task_id", "evidence_id", "_evidence_key", "actual_source", "mode", "scope", "window", "metric",
+            "unit", "coverage", "status", "error")
+    return {
+        "batch_id": batch[0]["batch_id"],
+        "evidence": [{k: r[k] for k in keys if k in r} for r in records],
+        "outputs": [
+            {**{k: o[k] for k in ("output_id", "status", "answer", "limitations", "evidence_ids")},
+             "facts": {k: v for k, v in o["facts"].items()
+                       if not isinstance(v, dict) and (not isinstance(v, list) or len(v) <= 7)},
+             "need_data": (findings.get(o["output_id"]) or {}).get("need_data")}
+            for o in outputs
+        ],
+    }
 
 
 def _failure_finding(task: dict[str, Any], reason: str, status: str = "unavailable") -> dict[str, Any]:
@@ -130,11 +124,12 @@ def build_dispatch():
     async def dispatch_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]:
         cfg = (config or {}).get("configurable") or {}
         tasks = deepcopy(list(state.get("tasks") or []))
+        batch = tasks[-len(state["batch"]):]
+        for item in batch:
+            item.setdefault("batch_id", 1)
         steps = list(state.get("steps") or [])
         session_id = str(state.get("session_id") or "")
         turn_id = str(state.get("turn_id") or "")
-        memory = _as_dict(state.get("memory"))
-        evidence_index = list(memory.get("evidence_index") or [])
         memory_manager: SessionMemoryManager = cfg.get("memory_manager") or SessionMemoryManager()
         collector: dict[str, Any] | None = cfg.get("turn_collector")
 
@@ -150,18 +145,38 @@ def build_dispatch():
         query_config = {
             "configurable": {
                 k: cfg.get(k)
-                for k in ("ports", "tools", "deadline", "settings", "llm_client")
+                for k in ("ports", "tools", "deadline", "settings", "llm_client", "street_cache", "mode", "sql_budget")
                 if k in cfg
             }
         }
 
         evidence_by_task: dict[str, dict[str, Any]] = {}
-        evidence_by_key: dict[str, dict[str, Any]] = {}
-        evidence_records: list[dict[str, Any]] = []
-        outputs_by_id: dict[str, dict[str, Any]] = {}
-        findings_by_id: dict[str, dict[str, Any]] = {}
-        trace: list[dict[str, Any]] = []
-        approved_followups: set[str] = set()
+        evidence_records = list(state.get("evidence_records") or [])
+        previous = {e["evidence_id"]: e for e in evidence_records}
+        outputs_by_id = {o["output_id"]: o for o in state.get("outputs") or []}
+        findings_by_id = dict(state.get("findings") or {})
+        trace = list(state.get("trace") or [])
+
+        def _relevant(task):
+            relevant = {}
+            for dep in [*task["depends_on"], *task["optional_depends_on"]]:
+                ev = evidence_by_task.get(dep)
+                if ev and ev.get("status") == "ok":
+                    if task["role"] == "analysis":
+                        _check_conditions(ev, task)
+                    key = ev["_evidence_key"]
+                    if key in relevant:
+                        raise ValueError("多个上游证据重名，请分别计算。")
+                    relevant[key] = ev
+            for eid in [*task["input_refs"], *task["reuse_evidence_ids"]]:
+                rec = previous.get(eid) if eid in task["input_refs"] else memory_manager.get_evidence(session_id, eid)
+                _check_reference(rec, task, cfg)
+                key = rec["_evidence_key"]
+                if key in relevant and relevant[key]["evidence_id"] != eid:
+                    raise ValueError("所引用的证据存在歧义。")
+                relevant[key] = rec
+            return relevant
+
         started: dict[tuple[str, int], float] = {}
 
         def _sync_collector() -> None:
@@ -170,6 +185,9 @@ def build_dispatch():
             ordered = _ordered_outputs()
             collector["tasks"] = deepcopy(tasks)
             collector["outputs"] = ordered
+            if ordered:
+                collector["active_state"] = verified_active_state({**state, "outputs": ordered,
+                                                                     "evidence_records": evidence_records})
             collector["evidence_records"] = list(evidence_records)
             collector["steps"] = list(steps)
             collector["trace"] = list(trace)
@@ -208,6 +226,7 @@ def build_dispatch():
                 detail=detail,
                 tags=tags or [str(task.get("tool") or task["role"])],
                 task_id=str(task["task_id"]),
+                batch_id=task["batch_id"],
                 role="main" if verify else str(task["role"]),
                 attempt=int(task.get("attempt") or 1),
             )
@@ -243,7 +262,7 @@ def build_dispatch():
             if finding is not None:
                 findings_by_id[oid] = finding
             # Only stream `partial` preview once verified!
-            if output["status"] == "ok" or len([t for t in tasks if t.get("output_id")]) > 1:
+            if output["status"] == "ok":
                 emit_output(output)
             _sync_collector()
             return output
@@ -253,43 +272,42 @@ def build_dispatch():
             ev_key = str(task.get("evidence_key") or task["task_id"])
             reuse_id = task.get("reuse_evidence_id")
 
-            # 1. Try reusing verified evidence from session pool (skips DB read!)
-            if reuse_id and session_id:
-                cached_rec = memory_manager.get_evidence(session_id, str(reuse_id))
-                if isinstance(cached_rec, dict) and cached_rec.get("status") == "ok":
-                    rec = deepcopy(cached_rec)
-                    rec["_evidence_key"] = ev_key
-                    rec["task_id"] = str(task["task_id"])
-                    rec_trace = _as_dict(rec.get("trace"))
-                    rec_trace.update(
-                        task_id=str(task["task_id"]),
-                        step=int(task.get("step") or 1),
-                        status="skipped",
-                        elapsed_ms=0.0,
-                        summary="复用会话证据池，未重复读取数据源",
-                    )
-                    rec["trace"] = rec_trace
-                    _mark(task, "skipped", "复用会话证据池", tags=["复用证据"])
-                    evidence_by_task[task["task_id"]] = rec
-                    evidence_by_key[ev_key] = rec
-                    trace.append(rec_trace)
-                    emit_trace(rec_trace)
-                    _sync_collector()
-                    return rec
-
-            # 2. Propagate upstream completed window_ref (e.g. from `latest` to `history` / `forecast` / `details`)
-            win_ref = deepcopy(task.get("window_ref")) if isinstance(task.get("window_ref"), dict) else None
+            deps = _relevant(task)
+            win_ref = deepcopy(task.get("window_ref"))
             extra_params = deepcopy(_as_dict(task.get("extra_params")))
-            if win_ref is None and task.get("goal") in ("history", "details", "forecast"):
-                for dep_id in task.get("depends_on") or []:
-                    dep_ev = evidence_by_task.get(dep_id)
-                    if isinstance(dep_ev, dict) and isinstance(dep_ev.get("window"), dict) and dep_ev.get("window"):
-                        win_ref = deepcopy(dep_ev["window"])
-                        if not extra_params.get("scope") and isinstance(dep_ev.get("scope"), dict) and dep_ev.get("scope"):
-                            extra_params["scope"] = deepcopy(dep_ev["scope"])
-                        break
-                if win_ref is None and "latest" in evidence_by_key and isinstance(evidence_by_key["latest"].get("window"), dict) and evidence_by_key["latest"].get("window"):
-                    win_ref = deepcopy(evidence_by_key["latest"]["window"])
+            if task.get("goal") in ("history", "details", "forecast"):
+                for ev in deps.values():
+                    win = ev.get("window") or {}
+                    if not win.get("slot") or not win.get("date"):
+                        raise ValueError("缺少明确的窗口证据。")
+                    if win_ref and any(win.get(k) != win_ref[k] for k in ("slot", "date") if k in win_ref):
+                        raise ValueError("引用的时间窗口不一致。")
+                    if "scope" in extra_params and not _matches_scope(extra_params["scope"], ev["scope"]):
+                        raise ValueError("引用的查询范围不一致。")
+                    if task["goal"] == "details" and ev["_evidence_key"] == "history":
+                        observed_days = (ev.get("coverage") or {}).get("days")
+                        if not observed_days or observed_days < 2:
+                            raise ValueError("同期证据缺少可比日期。")
+                        if extra_params.setdefault("days", observed_days - 1) != observed_days - 1:
+                            raise ValueError("所请求的明细天数与引用的同期汇总不一致。")
+                    win_ref = win
+                    extra_params["scope"] = ev["scope"]
+                    if task["goal"] != "forecast" and ev.get("metric"):
+                        extra_params.setdefault("metric", ev["metric"])
+                if not win_ref or (task["goal"] == "forecast" and not deps):
+                    raise ValueError("缺少显式引用的时间锚点。")
+            if reuse_id:
+                rec = memory_manager.get_evidence(session_id, str(reuse_id))
+                _check_reference(rec, {**task, "window_ref": win_ref, "extra_params": extra_params}, cfg)
+                rec_trace = {**rec["trace"], "task_id": task["task_id"], "batch_id": task["batch_id"],
+                             "step": task["step"], "status": "skipped", "elapsed_ms": 0,
+                             "summary": "复用本会话已核验证据"}
+                task["tool"] = rec_trace["tool"]
+                evidence_by_task[task["task_id"]] = rec
+                trace.append(rec_trace)
+                emit_trace(rec_trace)
+                _mark(task, "skipped", "复用本会话已核验证据")
+                return rec
 
             if win_ref:
                 task.setdefault("inputs", {})["window"] = win_ref
@@ -297,6 +315,12 @@ def build_dispatch():
             q_input = {
                 "task_id": str(task["task_id"]),
                 "question": str(task.get("question") or ""),
+                "original_question": task.get("original_question") or state["message"],
+                "query_spec": task.get("query_spec"),
+                "sibling_districts": [(t.get("query_spec") or {}).get("district") for t in batch
+                                      if t["role"] == "query" and (t.get("query_spec") or {}).get("district")],
+                "input_refs": task.get("input_refs") or [],
+                "batch_id": task.get("batch_id", 1),
                 "source_hint": str(task.get("source_hint") or "auto"),
                 "window_ref": win_ref,
                 "extra_params": extra_params,
@@ -320,11 +344,15 @@ def build_dispatch():
             rec = _as_dict(res.get("evidence"))
             rec["_evidence_key"] = ev_key
             rec_trace = _as_dict(rec.get("trace"))
+            if rec_trace:
+                task["tool"] = rec_trace["tool"]
+                rec_trace["batch_id"] = task.get("batch_id", 1)
+                rec["trace"] = rec_trace
             t_status = str(rec_trace.get("status") or ("ok" if rec.get("status") == "ok" else "failed"))
             _mark(task, t_status, str(rec_trace.get("summary") or rec.get("error") or "查询完成"))
 
             evidence_by_task[task["task_id"]] = rec
-            evidence_by_key[ev_key] = rec
+            rec["version"] = _version(cfg)
             evidence_records.append(rec)
             if rec_trace:
                 trace.append(rec_trace)
@@ -333,139 +361,30 @@ def build_dispatch():
             return rec
 
         async def _execute_analysis(task: dict[str, Any]) -> dict[str, Any]:
-            current_task = task
-            op_id = str(current_task.get("operator_id") or "auto")
-            params = _as_dict(current_task.get("params"))
-
-            # Pre-check session evidence pool for existing `details` when `common_only=True`
-            if op_id == "period_compare" and params.get("common_only") and "details" not in evidence_by_key:
-                anchor = evidence_by_key.get("latest") or evidence_by_key.get("history") or {}
-                reused_details_meta = find_reusable_evidence(
-                    evidence_index,
-                    kind="details",
-                    scope=anchor.get("scope"),
-                    window=anchor.get("window"),
-                    metric=params.get("metric") or anchor.get("metric"),
-                    days=params.get("days"),
-                )
-                if reused_details_meta and session_id:
-                    cached_det = memory_manager.get_evidence(session_id, str(reused_details_meta["evidence_id"]))
-                    if isinstance(cached_det, dict) and cached_det.get("status") == "ok":
-                        det = deepcopy(cached_det)
-                        det["_evidence_key"] = "details"
-                        det_trace = _as_dict(det.get("trace"))
-                        det_trace.update(status="skipped", elapsed_ms=0.0, summary="复用会话证据池网格明细")
-                        det["trace"] = det_trace
-                        evidence_by_key["details"] = det
-                        trace.append(det_trace)
-                        emit_trace(det_trace)
-
-            for attempt in (1, 2):
-                _mark(current_task, "running", "基于授权证据执行确定性计算")
-                relevant = _collect_relevant_evidence(
-                    current_task,
-                    evidence_by_task,
-                    evidence_by_key,
-                    memory_manager,
-                    session_id,
-                )
-                sanitized_ev = sanitize_evidence_map(relevant)
-                analyzed = await analysis_graph.ainvoke(
-                    {
-                        "question": str(state.get("message") or ""),
-                        "operator_id": op_id,
-                        "params": params,
-                        "evidence": sanitized_ev,
-                        "attempt": attempt,
-                    },
-                    config={"configurable": {"llm_client": client}},
-                )
-                finding = _as_dict(analyzed.get("finding"))
-                need = finding.get("need_data")
-
-                if not need or not approve_followup(need, relevant, approved_followups, deadline - time.monotonic()):
-                    f_status = str(finding.get("status") or "insufficient")
-                    _mark(
-                        current_task,
-                        "ok" if f_status == "ok" else "failed",
-                        str(finding.get("error") or "计算完成"),
-                        tags=["模型选取口径" if analyzed.get("suggested_by") == "llm" else "确定性算子"],
-                    )
-                    if current_task.get("output_id"):
-                        _publish(current_task, finding, relevant)
-                    return finding
-
-                # Approved 1-shot follow-up query for missing grid-level details!
-                _mark(current_task, "skipped", "缺少网格明细，主 Agent 已批准 1 次同窗口补查", tags=["审批补查"])
-                det_id = "details"
-                existing_ids = {t["task_id"] for t in tasks}
-                while det_id in existing_ids:
-                    det_id += "_1"
-
-                followup_task: dict[str, Any] = {
-                    "task_id": det_id,
-                    "role": "query",
-                    "step": len(tasks) + 1,
-                    "tool": "hive_query",
-                    "goal": "details",
-                    "title": "补查各日网格明细",
-                    "summary": "补查各日网格明细",
-                    "question": str(need.get("question") or "补查同范围同窗口网格明细"),
-                    "source_hint": "hive",
-                    "evidence_key": "details",
-                    "window_ref": _as_dict(need.get("window")),
-                    "extra_params": {
-                        "details_only": True,
-                        "scope": _as_dict(need.get("scope")),
-                        "days": int(need.get("days") or params.get("days") or 5),
-                        "metric": str(need.get("metric") or params.get("metric") or "charge_load_kw"),
-                    },
-                    "depends_on": list(current_task.get("depends_on") or []),
-                    "optional_depends_on": [],
-                    "output_id": None,
-                    "attempt": 1,
-                    "status": "pending",
-                    "inputs": {"scope": _as_dict(need.get("scope")), "window": _as_dict(need.get("window"))},
-                }
-                retry_task = {
-                    **deepcopy(current_task),
-                    "step": len(tasks) + 2,
-                    "attempt": 2,
-                    "status": "pending",
-                    "title": "共同网格对比" if op_id == "period_compare" else current_task.get("title"),
-                    "summary": "共同网格对比" if op_id == "period_compare" else current_task.get("summary"),
-                    "depends_on": [*current_task.get("depends_on", []), det_id],
-                    "params": {**params, "common_only": True},
-                }
-                params = dict(retry_task["params"])
-                tasks.extend([followup_task, retry_task])
-                emit_plan(tasks)
-
-                det_rec = await _execute_query(followup_task)
-                if det_rec.get("status") != "ok":
-                    fail = _failure_finding(
-                        retry_task,
-                        "补查未能提供足够证据。" + str(det_rec.get("error") or ""),
-                        "insufficient",
-                    )
-                    _mark(retry_task, "skipped", fail["error"])
-                    if retry_task.get("output_id"):
-                        _publish(retry_task, fail, _collect_relevant_evidence(retry_task, evidence_by_task, evidence_by_key, memory_manager, session_id))
-                    return fail
-
-                current_task = retry_task
-
-            return _failure_finding(current_task, "分析重算次数已达上限。", "insufficient")
+            relevant = _relevant(task)
+            _mark(task, "running", "根据指定证据计算")
+            async with sem:
+                result = await analysis_graph.ainvoke({
+                    "question": task.get("question") or task.get("title") or "",
+                    "operator_id": task["operator_id"], "params": task["params"],
+                    "evidence": sanitize_evidence_map(relevant),
+                }, config={"configurable": {}})
+            finding = result["finding"]
+            _mark(task, "ok" if finding["status"] == "ok" else "failed", finding.get("error") or "计算完成")
+            if task["output_id"]:
+                _publish(task, finding, relevant)
+            return finding
 
         done: dict[str, dict[str, Any]] = {}
-        waiting: dict[str, dict[str, Any]] = {t["task_id"]: t for t in tasks}
+        waiting: dict[str, dict[str, Any]] = {t["task_id"]: t for t in batch}
         running: dict[asyncio.Task[Any], dict[str, Any]] = {}
 
         def _stop_task(task: dict[str, Any], reason: str, status: str = "unavailable", *, skipped: bool = True) -> dict[str, Any]:
             _mark(task, "skipped" if skipped else "failed", reason)
             fail = _failure_finding(task, reason, status)
             if task.get("output_id") and task["output_id"] not in outputs_by_id:
-                rel = _collect_relevant_evidence(task, evidence_by_task, evidence_by_key, memory_manager, session_id)
+                rel = {evidence_by_task[k]["_evidence_key"]: evidence_by_task[k]
+                       for k in task["depends_on"] if k in evidence_by_task}
                 if task["role"] == "analysis":
                     _publish(task, fail, rel)
                 else:
@@ -502,6 +421,8 @@ def build_dispatch():
                 return rec
             except asyncio.CancelledError:
                 raise
+            except ValueError as exc:
+                return _stop_task(task, str(exc), "insufficient", skipped=False)
             except Exception:
                 logger.exception("Unified dispatch task %s failed", task["task_id"])
                 return _stop_task(
@@ -515,7 +436,7 @@ def build_dispatch():
             while waiting or running:
                 for tid, task in list(waiting.items()):
                     all_deps = [*task.get("depends_on", []), *task.get("optional_depends_on", [])]
-                    if all(dep in done for dep in all_deps):
+                    if len(running) < max(1, min(4, max_conc)) and all(dep in done for dep in all_deps):
                         running[asyncio.create_task(_run_task(task))] = waiting.pop(tid)
 
                 if not running:
@@ -554,7 +475,7 @@ def build_dispatch():
                 await asyncio.gather(*running.keys(), return_exceptions=True)
 
         # Mark any remaining pending/running tasks as timed out without dropping already-verified outputs
-        for task in tasks:
+        for task in batch:
             if task.get("status") in ("pending", "running"):
                 _stop_task(
                     task,
@@ -570,9 +491,23 @@ def build_dispatch():
         if saw_timeout and not any(o.get("status") == "ok" for o in ordered_outputs):
             raise TimeoutError("turn deadline exceeded before any output verified")
 
+        records = [evidence_by_task[t["task_id"]] for t in batch if t["task_id"] in evidence_by_task]
+        cards = [outputs_by_id[t["output_id"]] for t in batch if t["output_id"] in outputs_by_id]
+        observation = _observation(batch, records, cards, findings_by_id)
+        complete = bool(cards) and all(
+            card["status"] == "ok" and not card["facts"].get("missing_days")
+            and not card["facts"].get("shortfall") and not card["window"].get("stale")
+            and not any(not check["passed"] for check in card["checks"])
+            and not any("缺测" in note or "缺失" in note or "不足" in note for note in card["limitations"])
+            for card in ordered_outputs
+        ) and all(t["status"] == "ok" or t["status"] == "skipped" and t.get("reuse_evidence_id") for t in tasks)
+        should_finish = state.get("used_fallback_planner") or state.get("return_direct") and complete
+        exhausted = state.get("decisions", 1) >= getattr(settings, "chat_max_decisions", 3) or deadline <= time.monotonic()
         return {
-            "tasks": tasks,
-            "evidence_map": evidence_by_key,
+            "tasks": tasks, "batch": [],
+            "observations": [*state.get("observations", []), observation],
+            "return_direct": bool(should_finish or exhausted),
+            "limit_reason": "本轮决策额度或处理时间已用完，以下仅列出已核验结果。" if exhausted and not should_finish else "",
             "evidence_records": evidence_records,
             "findings": findings_by_id,
             "outputs": ordered_outputs,
@@ -583,4 +518,4 @@ def build_dispatch():
     return dispatch_node
 
 
-__all__ = ["approve_followup", "build_dispatch"]
+__all__ = ["build_dispatch"]

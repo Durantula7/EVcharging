@@ -927,7 +927,7 @@ def test_multi_compare_cross_district_cross_slot_non_additive_and_current():
 # ---------------------------------------------------------------------------
 
 
-def test_unified_analysis_graph_auto_selection_need_data_and_llm_suggestion():
+def test_unified_analysis_graph_auto_selection_need_data_without_llm():
     graph = build_unified_analysis_graph()
 
     async def run() -> None:
@@ -944,14 +944,14 @@ def test_unified_analysis_graph_auto_selection_need_data_and_llm_suggestion():
             is_configured = True
 
         with patch(
-            "app.agents.analysis.graph.generate_json",
+            "app.agents.llm.generate_json",
             AsyncMock(return_value={"common_only": True, "need_data": "details"}),
         ) as mock_gen:
-            # Question mentions "缺测" & "影响" -> LLM suggestion accepted -> triggers need_data
+            # Explicit common_only triggers need_data without any model call.
             out_need = await graph.ainvoke(
                 {
                     "question": "排除缺测影响后长海路街道负荷还在下降吗？",
-                    "operator_id": "auto",
+                    "operator_id": "period_compare", "params": {"common_only": True},
                     "attempt": 1,
                     "evidence": poisoned,
                 },
@@ -965,13 +965,11 @@ def test_unified_analysis_graph_auto_selection_need_data_and_llm_suggestion():
             assert finding["need_data"]["goal"] == "details"
             assert finding["need_data"]["days"] == 5
             assert finding["need_data"]["metric"] == "charge_load_kw"
-            assert out_need["suggested_by"] == "llm"
-            # Verify LLM never received SQL or credentials
-            llm_user_prompt = mock_gen.await_args.args[1]
-            assert "SELECT" not in llm_user_prompt
-            assert "TOP_SECRET" not in llm_user_prompt
+            assert out_need["suggested_by"] == "template"
+            mock_gen.assert_not_awaited()
+            assert "sql" not in str(out_need["evidence"]).lower()
+            assert "TOP_SECRET" not in str(out_need["evidence"])
 
-            # Question does NOT mention sample/missing cues -> LLM common_only flip is blocked!
             out_obs = await graph.ainvoke(
                 {
                     "question": "长海路街道最新负荷比前五天同期怎样？",

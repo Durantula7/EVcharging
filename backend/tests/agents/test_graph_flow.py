@@ -424,7 +424,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(r_def.data.status, "answered")
 
-        # 3. Max-2-clarify cap: 2 unresolved replies auto-apply default on round 2
+        # 3. Two ambiguous replies end the pause without inventing an unconfirmed metric.
         p_cap = asyncio.run(
             orc.handle_turn(ChatTurnRequest(session_id="clarify-s3", message="杨浦区的负荷是多少？"))
         )
@@ -449,6 +449,8 @@ class GraphFlowEndToEndTests(unittest.TestCase):
             )
         )
         self.assertEqual(r_cap_done.data.status, "answered")
+        self.assertFalse(r_cap_done.data.outputs)
+        self.assertFalse(orc.memory_manager.load("clarify-s3")["pause"])
 
         # 4. Lost checkpoint graceful fallback -> clean boundary
         r_lost = asyncio.run(
@@ -496,6 +498,9 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(t3.data.status, "answered")
         self.assertEqual(t3.data.semantic.filters.get("district"), "杨浦区")
         self.assertEqual(t3.data.semantic.filters.get("street"), "长海路街道")
+        self.assertEqual(t3.data.semantic.filters.get("date"), "2026-09-06")
+        self.assertEqual(t3.data.trace[0].tool, "hbase_lookup")
+        self.assertEqual(ports.street_scan_calls[-1], ("杨浦区", "长海路街道", "2026-09-06", False))
 
         # District change clears old street/grid!
         t4 = asyncio.run(
@@ -543,7 +548,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertIsNotNone(make_thread_id("a", "b"))
         self.assertIsNotNone(real_cp)
 
-    def test_boundaries_and_model_sql_one_retry_repair(self) -> None:
+    def test_boundaries_and_model_sql_single_shared_budget(self) -> None:
         ports = GraphFakePorts()
         orc_offline = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
 
@@ -582,28 +587,20 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(b_fallback.data.outputs[0].status, "unavailable")
         self.assertIn(FALLBACK_NOTICE, b_fallback.data.answer)
 
-        # 4. Model SQL with 1-retry guardrail repair -> strategy="llm", certified=False
+        # 4. A valid model SELECT is guarded and bound, with a single generation budget.
         orc_explore = AgentOrchestrator(
             ports=ports,
             llm_client=LLMClient(enabled=True, api_key="sk-test"),
             settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test"),
         )
         llm_side_effects = [
-            {"sql": "SELECT * FROM dim_grid", "explanation": "查询网格"},
             {"sql": V2G_SHARE, "explanation": "各运营商支持 V2G 的充电站占比"},
         ]
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
 
-        async def _empty_stream(*args, **kwargs):
-            if False:
-                yield ""
-
         with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-            patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch("app.agents.query.strategies.generate_json", new=AsyncMock(side_effect=llm_side_effects)) as gen_mock,
         ):
             r_exp = asyncio.run(
@@ -614,24 +611,22 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                     )
                 )
             )
-        self.assertEqual(gen_mock.await_count, 2)
-        self.assertIn("禁止使用 SELECT *", gen_mock.await_args_list[1].args[1])
+        self.assertEqual(gen_mock.await_count, 1)
+        self.assertEqual(gen_mock.await_args.kwargs["purpose"], "sql")
+        self.assertEqual(len(ports.select_calls), 1)
         self.assertEqual(r_exp.data.status, "answered")
         self.assertEqual(r_exp.data.trace[0].strategy, "llm")
         self.assertFalse(r_exp.data.semantic.certified)
         self.assertEqual(len(r_exp.data.table.rows), 2)
         self.assertEqual(r_exp.data.table.rows[0], {"operator": "甲", "v2g_ratio": 0.5})
 
-        # 5. Model SQL fails guard twice -> clean insufficient, 0 fabricated rows
+        # 5. A rejected SELECT consumes the single generation/repair allowance. No retry or DB access.
         with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-            patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
                 "app.agents.query.strategies.generate_json",
-                new=AsyncMock(return_value={"sql": "SELECT * FROM mysql.user", "explanation": "bad"}),
+                new=AsyncMock(return_value={"sql": "SELECT * FROM dim_grid", "explanation": "bad"}),
             ) as gen_fail_mock,
         ):
             r_exp_fail = asyncio.run(
@@ -642,13 +637,15 @@ class GraphFlowEndToEndTests(unittest.TestCase):
                     )
                 )
             )
-        self.assertEqual(gen_fail_mock.await_count, 2)
+        self.assertEqual(gen_fail_mock.await_count, 1)
+        self.assertEqual(len(ports.select_calls), 1)
+        self.assertFalse(r_exp_fail.data.table.rows)
         self.assertEqual(r_exp_fail.data.outputs[0].status, "insufficient")
         self.assertEqual(r_exp_fail.data.chart_type, "none")
+        self.assertTrue(any("禁止使用 SELECT *" in s.detail for s in r_exp_fail.data.steps))
 
     def test_uncompilable_queryspec_degrades_cleanly_without_500(self) -> None:
         from app.agents.semantic.dsl import QuerySpec
-        from app.agents.semantic.parser import ParseResult
 
         ports = GraphFakePorts()
         orc_off = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
@@ -678,19 +675,11 @@ class GraphFlowEndToEndTests(unittest.TestCase):
             settings=AgentSettings(llm_enabled=True, llm_api_key="sk-test"),
         )
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
-        fake_parse = ParseResult(spec=fake_spec, confidence=0.9, strategy="template")
-
-        async def _empty_stream(*args, **kwargs):
-            if False:
-                yield ""
 
         with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
             patch("app.agents.query.strategies.parse_rule_based", return_value=(fake_spec, 0.9)),
-            patch("app.agents.query.strategies.parse_to_queryspec", new=AsyncMock(return_value=fake_parse)),
             patch("app.agents.query.strategies.compile_queryspec", side_effect=ValueError("unsupported combination")),
             patch(
                 "app.agents.query.strategies.generate_json",
@@ -804,7 +793,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         ports = GraphFakePorts()
         orc = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
 
-        # 2. Semantic ranking query -> live NDJSON steps == final.data.steps == session checkpoint steps
+        # 2. Persist final steps in SQLite, then free the turn's ephemeral checkpoint.
         sem_events = _collect_stream(
             orc,
             ChatTurnRequest(session_id="step-sem", message="充电桩最多的五个区是哪些？"),
@@ -813,12 +802,10 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         sem_steps = sem_final["data"]["steps"]
         self.assertEqual(_collapse_live_steps(sem_events), sem_steps)
 
-        from app.agents.graph.memory import make_session_thread_id
-
-        snap = asyncio.run(
-            orc.graph.aget_state({"configurable": {"thread_id": make_session_thread_id("step-sem")}})
-        )
-        self.assertEqual(snap.values["data"]["steps"], sem_steps)
+        turn_id = sem_final["data"]["turn_id"]
+        saved = orc.memory_manager.store.get_turn("step-sem", turn_id)
+        self.assertEqual(saved["result"]["steps"], sem_steps)
+        self.assertNotIn(make_thread_id("step-sem", turn_id), orc.checkpointer.storage)
 
         sem_by_stage = {s["stage"]: s for s in sem_steps}
         self.assertEqual(sem_by_stage["main_plan"]["title"], "意图理解与任务规划")
@@ -854,7 +841,7 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         self.assertEqual(cl_res_by_stage["clarify_gate"]["title"], "歧义澄清确认")
         self.assertIn("已确认", cl_res_by_stage["clarify_gate"]["tags"])
 
-        # 4. Model SQL 1-retry guard repair & double-fail guard block
+        # 4. Valid and invalid SQL both emit one guard result, without automatic repair.
         orc_explore = AgentOrchestrator(
             ports=ports,
             llm_client=LLMClient(enabled=True, api_key="sk-test"),
@@ -862,21 +849,13 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         )
         cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
 
-        async def _empty_stream(*args, **kwargs):
-            if False:
-                yield ""
-
         with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-            patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
                 "app.agents.query.strategies.generate_json",
                 new=AsyncMock(
                     side_effect=[
-                        {"sql": "SELECT * FROM dim_grid", "explanation": "bad"},
                         {"sql": V2G_SHARE, "explanation": "ok"},
                     ]
                 ),
@@ -889,14 +868,13 @@ class GraphFlowEndToEndTests(unittest.TestCase):
         exp_final = next(e for e in exp_events if e["type"] == "final")
         self.assertEqual(_collapse_live_steps(exp_events), exp_final["data"]["steps"])
         guard_steps = [s for s in exp_final["data"]["steps"] if s["stage"] == "guard"]
-        self.assertTrue(any("自修通过" in s["tags"] for s in guard_steps))
+        self.assertEqual(len(guard_steps), 1)
+        self.assertIn("已通过", guard_steps[0]["tags"])
+        self.assertEqual(guard_steps[0]["attempt"], 1)
 
         with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
             patch("app.agents.graph.nodes.understand.generate_json", new=AsyncMock(return_value=None)),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-            patch("app.agents.semantic.parser.generate_json", new=AsyncMock(return_value=None)),
             patch(
                 "app.agents.query.strategies.generate_json",
                 new=AsyncMock(return_value={"sql": "SELECT * FROM mysql.user", "explanation": "bad"}),

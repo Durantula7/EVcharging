@@ -1,16 +1,4 @@
-"""Comprehensive end-to-end verification of the unified P2 Main + Query + Analysis architecture.
-
-Covers all 6 Module 6 verification scenarios:
-1. 4-turn natural session memory + topic switch (NO `parent_turn_id`, incl. restart recovery)
-2. Typo / omission / date-ranking fixes (offline fallback + LLM Main Agent rewrite)
-3. Query Sub-Agent NL2SQL + 1-shot repair + 6-gate AST guard + hard zero-DB security boundaries
-4. Analysis Sub-Agent 5 operators (non-load `energy_kwh` period_compare, Changhai Rd common-grid
-   evidence-pool reuse + 1-shot follow-up, dual overload+queue `forecast_risk`, `fault_missing`,
-   `supply_gap`, `multi_compare`)
-5. Main Agent streaming polish (`answer_delta` / `answer_replace`) + `grounded_answer` gate +
-   lightweight `snapshot` (zero raw rows) vs SQLite `chat_evidence`
-6. Robustness: disconnect partial persistence, partial timeout, full timeout, offline fallback
-"""
+"""End-to-end P2 turns: memory, query guard, operators, observations and cancellation."""
 
 from __future__ import annotations
 
@@ -34,7 +22,6 @@ from app.agents.llm import LLMCapability, LLMClient, reset_llm_capability_cache 
 from app.agents.orchestrator import AgentOrchestrator, ChatTurnError  # noqa: E402
 from app.agents.settings import AgentSettings  # noqa: E402
 from app.agents.storage import get_chat_history_store, reset_chat_history_store  # noqa: E402
-from app.data_sources.ports import PortQueryResult  # noqa: E402
 from app.schemas.chat import ChatTurnRequest  # noqa: E402
 
 from test_p2_dispatch import SamplePorts, calls  # noqa: E402
@@ -153,7 +140,7 @@ def test_scenario1_four_turn_natural_memory_and_topic_switch_across_restart():
         # Simulate backend restart: fresh AgentOrchestrator sharing the same SQLite store
         orc_restarted = _make_orchestrator(ports, llm_enabled=False)
 
-        # Turn 3: Another natural switch after restart (also verifies legacy fields are silently ignored)
+        # Turn 3: Another natural switch after restart, respecting explicit strict mode.
         t3, _ = await _stream_turn(
             orc_restarted,
             "闵行区呢",
@@ -162,7 +149,7 @@ def test_scenario1_four_turn_natural_memory_and_topic_switch_across_restart():
             parent_turn_id="legacy-ignored-id",
             parent_output_id="legacy-output",
         )
-        assert t3["status"] == "answered"
+        assert t3["status"] == "answered" and t3["mode"] == "strict"
         assert t3["semantic"]["filters"].get("district") == "闵行区"
         assert t3["table"]["rows"] and all(r["district"] == "闵行区" for r in t3["table"]["rows"])
 
@@ -213,7 +200,6 @@ def test_scenario2_typo_omission_and_date_ranking_preserve_district():
 
         #     - With Main Agent LLM enabled, Main Agent naturally rewrites typo -> clean street ranking!
         orc_llm = _make_orchestrator(ports, llm_enabled=True)
-        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
         main_plan_mock = AsyncMock(
             return_value={
                 "action": "execute",
@@ -230,16 +216,7 @@ def test_scenario2_typo_omission_and_date_ranking_preserve_district():
             }
         )
 
-        async def _empty_stream(*_a, **_kw):
-            if False:
-                yield ""
-
-        with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.understand.generate_json", new=main_plan_mock),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-        ):
+        with patch("app.agents.graph.nodes.understand.generate_json", new=main_plan_mock):
             r_typo_llm, _ = await _stream_turn(orc_llm, "浦东新区充电量前五车道", session_id="sc2-typo-llm")
 
         assert r_typo_llm["outputs"][0]["status"] == "ok"
@@ -251,110 +228,59 @@ def test_scenario2_typo_omission_and_date_ranking_preserve_district():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 3: Query Sub-Agent NL2SQL + 1-shot repair + 6-gate AST + security
+# Scenario 3: Query-only validation and the turn-wide SQL allowance.
 # ---------------------------------------------------------------------------
 
 
-def test_scenario3_query_nl2sql_repair_double_reject_and_hard_boundaries():
+def test_scenario3_model_sees_input_before_validation_but_cannot_bypass_guards():
     async def run():
         ports = SamplePorts()
-        orc_llm = _make_orchestrator(ports, llm_enabled=True)
-        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+        orc = _make_orchestrator(ports, llm_enabled=True)
+        cap = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
+        for idx, message in enumerate((
+            "SELECT * FROM mysql.user", "DROP TABLE dws_panel", "查询 information_schema.tables",
+            "2026-09-10 全市充电量是多少？",
+        )):
+            # Model rewrites the request incorrectly. The original utterance
+            # must still be consulted by the query sub-agent before any I/O.
+            plan = {"action": "execute", "tasks": [
+                {"task_id": "Q", "role": "query", "question": "全市充电量", "query_spec": {"date": "2026-09-07"}}
+            ]}
+            planner = AsyncMock(side_effect=[plan, {"action": "direct", "direct_reply": "无法按该条件执行。"}])
+            with patch("app.agents.graph.nodes.understand.generate_json", new=planner):
+                result, _ = await _stream_turn(orc, message, session_id=f"sc3-bnd-{idx}")
+            assert json.loads(planner.await_args_list[0].args[1])["message"] == message
+            assert planner.await_count == 2
+            assert not ports.calls and not (result.get("table") or {}).get("rows")
+            assert result["outputs"][0]["status"] != "ok"
 
-        # 3a. Hard security & out-of-range boundaries: 0 DB calls AND 0 LLM calls!
-        llm_spy = AsyncMock(side_effect=AssertionError("LLM must not be called on hard boundaries"))
-        with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.understand.generate_json", new=llm_spy),
-        ):
-            for idx, bad_q in enumerate(
-                (
-                    "SELECT * FROM mysql.user",
-                    "DROP TABLE dws_panel",
-                    "查询 information_schema.tables",
-                    "2026-09-10 全市充电量是多少？",
-                )
+        question = "哪个建成年份的充电桩总额定功率最大？"
+        plan_open = {"action": "execute", "return_direct": True, "tasks": [
+            {"task_id": "Q", "role": "query", "question": question, "output_id": "main"}
+        ]}
+        valid_sql = ("SELECT build_year, SUM(rated_power_kw) AS total_power_kw "
+                     "FROM dim_pile_info WHERE build_year IS NOT NULL "
+                     "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 10")
+        for idx, sql in enumerate((valid_sql, "SELECT * FROM mysql.user", "DELETE FROM dim_pile_info WHERE build_year=2020")):
+            planner = AsyncMock(side_effect=[plan_open, {"action": "direct", "direct_reply": "查询被拒绝。"}])
+            sql_generator = AsyncMock(return_value={"sql": sql})
+            ports.calls.clear()
+            with (
+                patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap)),
+                patch("app.agents.graph.nodes.understand.generate_json", new=planner),
+                patch("app.agents.query.strategies.generate_json", new=sql_generator),
             ):
-                ports.calls.clear()
-                res, _ = await _stream_turn(orc_llm, bad_q, session_id=f"sc3-bnd-{idx}")
-                assert res["status"] == "boundary"
-                assert res["intent"] == "boundary"
-                assert not ports.calls
-                assert llm_spy.await_count == 0
-
-        # 3b. Valid NL2SQL succeeding after 1-shot AST repair (`certified=False`)
-        plan_open = AsyncMock(
-            return_value={
-                "action": "execute",
-                "tasks": [
-                    {
-                        "task_id": "Q1",
-                        "role": "query",
-                        "title": "按建成年份汇总额定功率",
-                        "question": "哪个建成年份的充电桩总额定功率最大？",
-                        "source_hint": "mysql",
-                        "output_id": "main",
-                    }
-                ],
-            }
-        )
-        valid_sql = (
-            "SELECT build_year, SUM(rated_power_kw) AS total_power_kw "
-            "FROM dim_pile_info WHERE build_year IS NOT NULL "
-            "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 10"
-        )
-        sql_repair_seq = AsyncMock(
-            side_effect=[
-                {"sql": "SELECT * FROM dim_pile_info", "explanation": "bad star"},
-                {"sql": valid_sql, "explanation": "repaired valid aggregate"},
-            ]
-        )
-
-        async def _empty_stream(*_a, **_kw):
-            if False:
-                yield ""
-
-        ports.calls.clear()
-        with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.understand.generate_json", new=plan_open),
-            patch("app.agents.query.strategies.generate_json", new=sql_repair_seq),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-        ):
-            r_rep, _ = await _stream_turn(
-                orc_llm, "哪个建成年份的充电桩总额定功率最大？", session_id="sc3-repair"
-            )
-        assert [c.kwargs["purpose"] for c in sql_repair_seq.await_args_list] == ["sql", "sql_repair"]
-        assert r_rep["outputs"][0]["status"] == "ok"
-        assert r_rep["outputs"][0]["query_method"] == "model_sql"
-        assert r_rep["semantic"]["certified"] is False
-        assert len(ports.calls) == 1
-        assert any("自动修复" in lim for lim in r_rep["outputs"][0]["limitations"])
-        expected_top = ports.db.execute(valid_sql).fetchone()[0]
-        assert r_rep["table"]["rows"][0]["build_year"] == expected_top
-
-        # 3c. Double AST / filter-drop failure: blocked cleanly with 0 DB calls and 0 fabricated rows
-        sql_double_fail = AsyncMock(
-            side_effect=[
-                {"sql": "SELECT * FROM mysql.user", "explanation": "forbidden"},
-                {"sql": "DELETE FROM dim_pile_info WHERE build_year = 2020", "explanation": "write op"},
-            ]
-        )
-        ports.calls.clear()
-        with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.query.strategies.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.understand.generate_json", new=plan_open),
-            patch("app.agents.query.strategies.generate_json", new=sql_double_fail),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-        ):
-            r_blk, _ = await _stream_turn(
-                orc_llm, "哪个建成年份的充电桩总额定功率最大？", session_id="sc3-double-fail"
-            )
-        assert not ports.calls
-        assert r_blk["outputs"][0]["status"] == "insufficient"
-        assert not (r_blk["table"] or {}).get("rows")
+                result, _ = await _stream_turn(orc, question, session_id=f"sc3-sql-{idx}")
+            assert [call.kwargs["purpose"] for call in sql_generator.await_args_list] == ["sql"]
+            if sql == valid_sql:
+                assert result["outputs"][0]["status"] == "ok"
+                assert result["outputs"][0]["query_method"] == "model_sql"
+                assert result["semantic"]["certified"] is False
+                assert len(ports.calls) == 1
+                assert result["table"]["rows"][0]["build_year"] == ports.db.execute(valid_sql).fetchone()[0]
+            else:
+                assert not ports.calls and result["outputs"][0]["status"] == "insufficient"
+                assert not (result.get("table") or {}).get("rows")
 
     asyncio.run(run())
 
@@ -380,7 +306,7 @@ def test_scenario4_all_five_analysis_operators_end_to_end():
         assert "kWh" in out_kwh["answer"]
         assert out_kwh["facts"]["change_pct"] == -4.04
 
-        # 4b. `period_compare` on `charge_load_kw` -> common-grid follow-up (evidence reuse + 1 followup) -> 0 DB repeat
+        # 4b. `period_compare` on `charge_load_kw` -> common-grid follow-up (evidence reuse + explicit detail task) -> 0 DB repeat
         ports.calls.clear()
         r_cmp1, _ = await _stream_turn(
             orc, "长海路街道最新负荷比前五天同期怎样？", session_id="sc4-changhai"
@@ -391,7 +317,7 @@ def test_scenario4_all_five_analysis_operators_end_to_end():
         r_cmp2, _ = await _stream_turn(
             orc, "只比较六天都有记录的网格呢？", session_id="sc4-changhai"
         )
-        assert calls(ports) == ["hive"]  # reused latest + history; only 1 approved `details` read!
+        assert calls(ports) == ["hive"]  # reused latest + history; only 1 planned `details` read!
         facts2 = r_cmp2["outputs"][0]["facts"]
         assert (facts2["common_count"], facts2["change_pct"], facts2["observed_change_pct"]) == (34, 1.56, -4.04)
         assert facts2["direction_diverged"] is True
@@ -448,76 +374,74 @@ def test_scenario4_all_five_analysis_operators_end_to_end():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 5: Streaming polish (`answer_delta`/`answer_replace`) + snapshot
+# Scenario 5: One post-query decision + verified partial + lightweight snapshot
 # ---------------------------------------------------------------------------
 
 
-def test_scenario5_streaming_polish_gate_and_lightweight_snapshot(isolated_history_db):
+def test_scenario5_verified_cards_precede_interpretation_and_lightweight_snapshot(isolated_history_db):
     async def run():
         ports = SamplePorts()
         orc = _make_orchestrator(ports, llm_enabled=True)
-        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
 
-        plan_changhai = AsyncMock(
-            return_value={
-                "action": "execute",
-                "tasks": [
-                    {
-                        "task_id": "A",
-                        "role": "query",
-                        "title": "确认已完成窗口",
-                        "question": "读取杨浦区长海路街道最新已完成实时窗口负荷",
-                        "source_hint": "realtime",
-                        "goal": "latest",
-                        "evidence_key": "latest",
-                        "extra_params": {"scope": {"district": "杨浦区", "street": "长海路街道"}},
-                    },
-                    {
-                        "task_id": "B",
-                        "role": "query",
-                        "title": "查询历史同期",
-                        "question": "查询杨浦区长海路街道前 5 天同期负荷",
-                        "source_hint": "hive",
-                        "goal": "history",
-                        "evidence_key": "history",
-                        "depends_on": ["A"],
-                        "extra_params": {"scope": {"district": "杨浦区", "street": "长海路街道"}, "days": 5},
-                    },
-                    {
-                        "task_id": "D",
-                        "role": "analysis",
-                        "title": "同期对比",
-                        "operator_id": "period_compare",
-                        "params": {"common_only": False, "days": 5, "metric": "charge_load_kw"},
-                        "depends_on": ["A", "B"],
-                        "output_id": "comparison",
-                    },
-                ],
-            }
-        )
+        plan_changhai = {
+            "action": "execute",
+            "tasks": [
+                {
+                    "task_id": "A",
+                    "role": "query",
+                    "title": "确认已完成窗口",
+                    "question": "读取杨浦区长海路街道最新已完成实时窗口负荷",
+                    "source_hint": "realtime",
+                    "goal": "latest",
+                    "evidence_key": "latest",
+                    "extra_params": {"scope": {"district": "杨浦区", "street": "长海路街道"}},
+                },
+                {
+                    "task_id": "B",
+                    "role": "query",
+                    "title": "查询历史同期",
+                    "question": "查询杨浦区长海路街道前 5 天同期负荷",
+                    "source_hint": "hive",
+                    "goal": "history",
+                    "evidence_key": "history",
+                    "depends_on": ["A"],
+                    "extra_params": {"scope": {"district": "杨浦区", "street": "长海路街道"}, "days": 5},
+                },
+                {
+                    "task_id": "D",
+                    "role": "analysis",
+                    "title": "同期对比",
+                    "operator_id": "period_compare",
+                    "params": {"common_only": False, "days": 5, "metric": "charge_load_kw"},
+                    "depends_on": ["A", "B"],
+                    "output_id": "comparison",
+                },
+            ],
+        }
 
-        analysis_mock = AsyncMock(return_value={"common_only": False, "need_data": None})
+        async def interpret(session_id, answer):
+            planner = AsyncMock(side_effect=[plan_changhai, {
+                "action": "direct", "direct_reply": answer, "reply_refs": ["comparison"]
+            }])
+            ports.calls.clear()
+            with patch("app.agents.graph.nodes.understand.generate_json", new=planner):
+                data, events = await _stream_turn(
+                    orc, "长海路街道最新负荷比前五天同期怎样？", session_id=session_id
+                )
+            assert calls(ports) == ["realtime", "hive"]
+            assert planner.await_count == 2
+            observed = json.loads(planner.await_args_list[1].args[1])["observations"]
+            assert observed[0]["outputs"][0]["facts"]["change_pct"] == -4.04
+            assert not any(e["type"] in ("answer_delta", "answer_replace") for e in events)
+            assert any(e["type"] == "partial" and e["output"]["status"] == "ok" for e in events[:-1])
+            assert events[-1]["type"] == "final"
+            return data, events
 
-        # 5a. Valid grounded streaming polish -> emits answer_delta, NO answer_replace!
-        async def _good_polish(*_a, **_kw):
-            yield "杨浦区长海路街道 2026-09-07 19:30 已完成窗口的实测充电负荷为 4,728.10 kW，"
-            yield "较前 5 天同期均值下降 4.04%，各日有效网格数存在差异，缺测可能影响对比。"
-
-        with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.understand.generate_json", new=plan_changhai),
-            patch("app.agents.analysis.graph.generate_json", new=analysis_mock),
-            patch("app.agents.graph.report.stream_text", side_effect=_good_polish),
-        ):
-            data_ok, evs_ok = await _stream_turn(
-                orc, "长海路街道最新负荷比前五天同期怎样？", session_id="sc5-good"
-            )
-
-        deltas = [e["delta"] for e in evs_ok if e["type"] == "answer_delta"]
-        replaces = [e["answer"] for e in evs_ok if e["type"] == "answer_replace"]
-        assert len(deltas) == 2
-        assert replaces == []
-        assert data_ok["answer"] == "".join(deltas)
+        explanation = "较前五天同期均值下降 4.04%。有效网格数量不一致，缺测可能影响比较。"
+        data_ok, evs_ok = await interpret("sc5-good", explanation)
+        assert data_ok["answer"] == f"样例数据中，{explanation}"
+        assert data_ok["outputs"][0]["answer"] != explanation
+        assert all(explanation not in str(e) for e in evs_ok[:-1])
 
         # Verify lightweight snapshot (ZERO raw rows) vs SQLite `chat_evidence` (full raw rows persisted!)
         assert "window_evidence" not in data_ok["snapshot"]
@@ -531,35 +455,16 @@ def test_scenario5_streaming_polish_gate_and_lightweight_snapshot(isolated_histo
         rec_from_db = orc.memory_manager.get_evidence("sc5-good", ev_ids[0])
         assert rec_from_db is not None and rec_from_db["rows"]
 
-        # 5b. Ungrounded / hallucinated streaming polish -> emits answer_delta THEN answer_replace(template_draft)!
-        bad_streams = [
-            "杨浦区长海路街道实测负荷 9,999.99 kW，下降 4.04%。",  # fabricated number
-            "杨浦区长海路街道实测负荷 4,728.10 MW，下降 4.04%。",  # wrong unit
-            "松江区长海路街道实测负荷 4,728.10 kW，下降 4.04%。",  # ungrounded district
-            "杨浦区长海路街道实测负荷 4,728.10 kW，原因是高温导致下降 4.04%。",  # causal speculation
-        ]
-        for idx, bad_text in enumerate(bad_streams):
-            async def _bad_polish(*_a, _txt=bad_text, **_kw):
-                yield _txt[:18]
-                yield _txt[18:]
-
-            with (
-                patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-                patch("app.agents.graph.nodes.understand.generate_json", new=plan_changhai),
-                patch("app.agents.analysis.graph.generate_json", new=analysis_mock),
-                patch("app.agents.graph.report.stream_text", side_effect=_bad_polish),
-            ):
-                data_bad, evs_bad = await _stream_turn(
-                    orc, "长海路街道最新负荷比前五天同期怎样？", session_id=f"sc5-bad-{idx}"
-                )
-
-            assert [e["delta"] for e in evs_bad if e["type"] == "answer_delta"]
-            replaces_bad = [e["answer"] for e in evs_bad if e["type"] == "answer_replace"]
-            assert len(replaces_bad) == 1, f"case {idx} must emit answer_replace"
-            assert data_bad["answer"] == replaces_bad[0]
-            assert "9,999.99" not in data_bad["answer"]
-            assert "松江区" not in data_bad["answer"]
-            assert "原因是" not in data_bad["answer"]
+        # An unverified answer must never be emitted, even transiently.
+        for idx, bad in enumerate((
+            "杨浦区长海路街道实测负荷 9,999.99 kW，下降 4.04%。",
+            "杨浦区长海路街道实测负荷 4,728.10 MW，下降 4.04%。",
+            "松江区长海路街道实测负荷 4,728.10 kW，下降 4.04%。",
+            "样本负荷较同期均值上升 4.04%。",
+        )):
+            data_bad, events = await interpret(f"sc5-bad-{idx}", bad)
+            assert all(bad not in str(e) for e in events)
+            assert data_bad["outputs"][0]["answer"] in data_bad["answer"]
 
     asyncio.run(run())
 
@@ -637,8 +542,7 @@ def test_scenario6_disconnect_timeout_and_offline_fallback():
         assert "数据源当前不可用" not in data_bnd["answer"]
         assert "请检查数据库或服务连接" not in data_bnd["answer"]
 
-        # 6f. Defense-in-depth metric/scope/int sanitization in validate_dag(), _build_lightweight_evidence() & E2E LLM
-        from app.agents.graph.nodes.understand import _merge_active_state
+        # 6f. Defense-in-depth metric/scope/int validation in Query Sub-Agent, _build_lightweight_evidence() & E2E LLM
         from app.agents.graph.planning import validate_dag
         from app.agents.graph.report import _build_lightweight_evidence
 
@@ -660,54 +564,33 @@ def test_scenario6_disconnect_timeout_and_offline_fallback():
                 },
             ]
         )
-        assert sanitized_tasks[0]["extra_params"]["metric"] == "energy_kwh"
-        assert sanitized_tasks[0]["extra_params"]["scope"] == {"district": "杨浦区"}
-        assert "slot" not in sanitized_tasks[0]["extra_params"]
-        assert sanitized_tasks[0]["extra_params"]["top_n"] == 5
-        assert "metric" not in sanitized_tasks[1]["extra_params"]
-        assert "scope" not in sanitized_tasks[1]["extra_params"]
-        assert "top_n" not in sanitized_tasks[1]["extra_params"]
-        assert _merge_active_state({"metric": "充电量"}, {})["metric"] == "energy_kwh"
-        assert "metric" not in _merge_active_state({"metric": "unknown_garbage"}, {})
+        assert sanitized_tasks[0]["extra_params"] == {
+            "metric": "充电量", "scope": "杨浦区", "slot": "18:00", "top_n": "5",
+        }
+        assert sanitized_tasks[1]["extra_params"] == {
+            "metric": "unknown_garbage", "scope": "全市", "top_n": "invalid",
+        }
 
         # Malformed scope/window/coverage strings never crash lightweight evidence builder
         ev_safe = _build_lightweight_evidence({"scope": "全市", "window": "bad", "coverage": "bad"})
         assert ev_safe.scope == {} and ev_safe.window == {} and ev_safe.coverage == {}
 
-        # E2E: LLM emitting extra_params={"metric": "pile_count", "scope": "全市"} succeeds cleanly!
+        # E2E: valid string scope compiles. A malformed numeric condition is not dropped.
         orc_scope_llm = _make_orchestrator(ports_off, llm_enabled=True)
-        cap_ok = LLMCapability(probed=True, available=True, json_mode_supported=True, detail="ok")
-        plan_str_scope = AsyncMock(
-            return_value={
-                "action": "execute",
-                "tasks": [
-                    {
-                        "task_id": "Q1",
-                        "role": "query",
-                        "title": "查询全市充电桩总数",
-                        "question": "全市有多少根充电桩",
-                        "source_hint": "mysql",
-                        "extra_params": {"metric": "pile_count", "scope": "全市", "top_n": "invalid"},
-                        "output_id": "main",
-                    }
-                ],
-            }
-        )
-
-        async def _empty_stream(*_a, **_kw):
-            if False:
-                yield ""
-
-        with (
-            patch("app.agents.orchestrator.probe_json_mode", new=AsyncMock(return_value=cap_ok)),
-            patch("app.agents.graph.nodes.understand.generate_json", new=plan_str_scope),
-            patch("app.agents.graph.report.stream_text", side_effect=_empty_stream),
-        ):
-            r_str_scope, _ = await _stream_turn(
-                orc_scope_llm, "全市有多少根充电桩", session_id="sc6-str-scope"
-            )
-        assert r_str_scope["status"] == "answered"
-        assert r_str_scope["outputs"][0]["status"] == "ok"
-        assert r_str_scope["table"]["rows"] == [{"pile_count": 250}]
+        for idx, extra in enumerate((
+            {"metric": "pile_count", "scope": "全市"}, {"metric": "pile_count", "scope": "全市", "top_n": "invalid"},
+        )):
+            plan = {"action": "execute", "return_direct": True, "tasks": [{
+                "task_id": "Q1", "role": "query", "question": "全市有多少根充电桩", "extra_params": extra,
+            }]}
+            planner = AsyncMock(side_effect=[plan, {"action": "direct", "direct_reply": "条件格式错误。"}])
+            ports_off.calls.clear()
+            with patch("app.agents.graph.nodes.understand.generate_json", new=planner):
+                result, _ = await _stream_turn(orc_scope_llm, "全市有多少根充电桩", session_id=f"sc6-scope-{idx}")
+            if idx == 0:
+                assert result["status"] == "answered" and planner.await_count == 1
+                assert result["table"]["rows"] == [{"pile_count": 250}]
+            else:
+                assert not ports_off.calls and result["outputs"][0]["status"] == "insufficient"
 
     asyncio.run(run())

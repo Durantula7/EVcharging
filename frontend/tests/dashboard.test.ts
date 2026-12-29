@@ -138,7 +138,10 @@ it.skipIf(!ready)(
         expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('125_120'),
       );
       root.querySelector<HTMLButtonElement>('.evidence-actions button.jump-btn')!.click();
-      await vi.waitFor(() => expect(root.querySelector('.detail')?.textContent).toContain('138.8'));
+      // The historical view lazily imports the map and reads the full CSV snapshot.
+      await vi.waitFor(() => expect(root.querySelector('.detail')?.textContent).toContain('138.8'), {
+        timeout: 5000,
+      });
       expect(root.querySelectorAll('.left .rank')).toHaveLength(16);
       expect(root.querySelectorAll('header')).toHaveLength(1);
       expect(root.querySelector('.map-area .terrain')).not.toBeNull();

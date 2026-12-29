@@ -115,12 +115,14 @@ export type SemanticSummary = {
 };
 
 type TaskRef = {
+  batch_id?: number | string | null;
   task_id?: string | null;
   role?: 'main' | 'query' | 'analysis' | null;
   attempt?: number;
 };
 
 export type StageStep = TaskRef & {
+  step_id?: string | null;
   stage: string;
   status: 'running' | 'ok' | 'failed' | 'skipped';
   elapsed_ms?: number;
@@ -164,6 +166,7 @@ export type PersistedTurnRecord = {
 };
 
 export type PersistedSessionDetail = {
+  pause_turn_id?: string | null;
   session_id: string;
   title: string;
   created_at: string;
@@ -222,6 +225,7 @@ export type ChatPlanStep = TaskRef & {
 };
 
 export type ChatTraceStep = TaskRef & {
+  trace_id?: string;
   params?: Record<string, unknown>;
   engine?: string | null;
   step?: number;
@@ -254,6 +258,9 @@ export type Evidence = {
 };
 
 export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_output_id'> & {
+  task_id?: string;
+  batch_id?: number | string;
+  verified?: boolean;
   output_id: string;
   title: string;
   status: 'ok' | 'empty' | 'unavailable' | 'out_of_range' | 'insufficient';
@@ -267,6 +274,7 @@ export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_outp
 
 export type ChatTurnData = {
   snapshot?: {
+    saved?: boolean;
     context?: ChatTurnContext;
     question?: string;
     model_usage?: {calls: number; stages: string[]; tokens: number; tokens_reported: boolean};

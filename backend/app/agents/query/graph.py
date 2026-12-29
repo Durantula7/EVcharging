@@ -25,6 +25,7 @@ def _unified_query_scope(state: QueryState):
     token = task_ref.set(
         {
             "task_id": task.get("task_id", "query"),
+            "batch_id": task.get("batch_id", 1),
             "role": "query",
             "attempt": int(task.get("attempt") or 1),
         }

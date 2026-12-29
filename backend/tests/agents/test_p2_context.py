@@ -9,15 +9,11 @@ from app.agents.local_ports import DAY, SamplePorts
 from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
 from app.agents.query.sql import bind_generated_sql
 from app.agents.settings import AgentSettings
-from app.agents.storage import reset_chat_history_store
 
 
 @pytest.fixture
-def ports(tmp_path, monkeypatch):
-    monkeypatch.setenv("CHAT_HISTORY_DB_PATH", str(tmp_path / "p2.db"))
-    reset_chat_history_store()
-    yield SamplePorts()
-    reset_chat_history_store()
+def ports():
+    return SamplePorts()
 
 
 def build(ports, **kwargs):
@@ -52,6 +48,16 @@ def test_course_basics_against_base_tables(ports):
             assert ports.calls[-1]["port"] == "mysql"
             expected = [tuple(row) for row in ports.db.execute(sql)]
             actual = [tuple(row.values()) for row in out["table"]["rows"]]
+            if question == REWRITES[7]:
+                # The explicit interval is shown chronologically; verify the peak independently.
+                assert out["facts"]["extreme_date"] == expected[0][0]
+                assert out["facts"]["extreme_value"] == pytest.approx(expected[0][1])
+                expected = [tuple(row) for row in ports.db.execute(
+                    "SELECT date, sum(charge_load_kw) * .25 FROM dws_panel GROUP BY date ORDER BY date"
+                )]
+            elif sql == REFERENCE[8]:
+                # GROUP BY does not prescribe a display order. Use the user's requested order.
+                expected.sort(key=lambda row: question.index(row[0]))
             assert len(expected) == len(actual)
             for actual_row, reference in zip(actual, expected):
                 assert actual_row == pytest.approx(reference), (question, actual, expected)
@@ -252,35 +258,46 @@ def test_model_wording_must_preserve_quantities_and_identifiers():
         assert not grounded_answer(unsupported, *args)
 
 
-def test_model_sql_one_shot_repair_and_streaming_polish_gate(ports):
+def test_model_sql_one_call_and_observation_reply_fact_check(ports):
     from app.agents.llm import LLMCapability
-
-    async def _bad_stream(*args, **kwargs):
-        yield "杨浦区的负荷是 9234567 kWh。"
 
     async def run():
         agent = build(ports)
-        agent._probed = True
         cap = LLMCapability(True, True, True, "test")
+        question = "哪个建成年份的充电桩总额定功率最大"
         valid = (
             "SELECT build_year, SUM(rated_power_kw) AS total_power_kw FROM dim_pile_info "
             "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 5"
         )
+        execute = {"action": "execute", "tasks": [
+            {"task_id": "q", "role": "query", "question": question, "output_id": "main"},
+        ]}
         with (
             patch.object(type(agent.llm_client), "is_configured", new_callable=PropertyMock, return_value=True),
             patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)),
-            patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=None)),
+            patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(side_effect=[
+                execute, {"action": "direct", "direct_reply": "查询未通过校验。"},
+                execute, {"action": "direct", "direct_reply": "杨浦区的负荷是 9234567 kWh。", "reply_refs": ["main"]},
+            ])) as plan,
             patch(
                 "app.agents.query.strategies.generate_json",
                 AsyncMock(side_effect=[{"sql": "SELECT unknown FROM dim_pile_info"}, {"sql": valid}]),
             ) as generate,
-            patch("app.agents.graph.report.stream_text", side_effect=_bad_stream),
         ):
-            data = await run_turn(agent, "哪个建成年份的充电桩总额定功率最大", sid="repair-1")
-            assert [call.kwargs["purpose"] for call in generate.await_args_list] == ["sql", "sql_repair"]
+            failed = await run_turn(agent, question, sid="invalid")
+            assert generate.await_count == 1 and not ports.calls
+            assert failed["outputs"][0]["status"] == "insufficient"
+            events = [event async for event in agent.stream_turn(
+                ChatTurnRequest(session_id="valid", message=question),
+            )]
+            assert events[-1]["type"] == "final" and plan.await_count == 4
+            assert "9234567" not in str(events)
+            data = events[-1]["data"]
+            assert [call.kwargs["purpose"] for call in generate.await_args_list] == ["sql", "sql"]
             assert data["outputs"][0]["query_method"] == "model_sql" and not data["semantic"]["certified"]
-            assert "9234567" not in data["answer"] and len(ports.calls) == 1
+            assert len(ports.calls) == 1
             assert data["table"]["rows"][0]["build_year"] == ports.db.execute(valid).fetchone()[0]
+            assert data["outputs"][0]["answer"] in data["answer"]
 
     asyncio.run(run())
 

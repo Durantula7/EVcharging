@@ -190,12 +190,17 @@ def compile_queryspec(
     for flt in spec.filters:
         where_preds.append(_compile_filter(flt, primary, secondary, next_param))
 
+    locked_order = None
     if spec.street_keys:
         # A street name alone is not unique across districts.
-        where_preds.append(exp.or_(*(exp.and_(
+        keys = [exp.and_(
             _col_expr("district", primary, secondary).eq(next_param(district)),
             _col_expr("street", primary, secondary).eq(next_param(street)),
-        ) for district, street in spec.street_keys)))
+        ) for district, street in spec.street_keys]
+        where_preds.append(exp.or_(*keys))
+        locked_order = exp.Case()
+        for index, condition in enumerate(keys):
+            locked_order = locked_order.when(condition.copy(), exp.Literal.number(index), copy=False)
 
     if cmp_col and spec.compare_values and cmp_col not in explicit_filter_fields:
         placeholders = [next_param(val) for val in spec.compare_values]
@@ -241,7 +246,9 @@ def compile_queryspec(
         grouped = select_ast.group_by(grid).subquery("eligible")
         select_ast = exp.select(exp.alias_(exp.Count(this=exp.Star()), "grid_count")).from_(grouped)
 
-    if spec.order is not None:
+    if locked_order is not None:
+        select_ast = select_ast.order_by(locked_order, copy=False)
+    elif spec.order is not None:
         order_field = spec.order.field
         if order_field in eff_metrics:
             order_target: exp.Expression = exp.column(order_field)

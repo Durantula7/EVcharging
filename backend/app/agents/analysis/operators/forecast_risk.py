@@ -88,8 +88,7 @@ def _resolve_thresholds(
             overload_ratio = ov
             overload_enabled = True
         else:
-            overload_ratio = defaults.overload_ratio
-            overload_enabled = True
+            raise ValueError("预测批次缺少实际过载阈值。")
 
     # --- Queue threshold ---
     has_queue_data = any(
@@ -112,13 +111,13 @@ def _resolve_thresholds(
         queue_enabled = bool(queue_enabled_param)
         queue_ratio = defaults.queue_ratio
         if queue_enabled:
-            has_q_key = any("queue_threshold" in r for r in cells)
-            if has_q_key:
-                q_vals = {r.get("queue_threshold") for r in cells if r.get("queue_threshold") is not None}
-                if len(q_vals) == 1:
-                    qv = safe_float(next(iter(q_vals)))
-                    if qv is not None and 0 < qv <= 1:
-                        queue_ratio = qv
+            if not has_queue_data or not all(r.get("queue_threshold") is not None for r in cells):
+                raise ValueError("缺少预测充电车数、桩数或实际排队阈值。")
+            q_vals = {r["queue_threshold"] for r in cells}
+            qv = safe_float(next(iter(q_vals))) if len(q_vals) == 1 else None
+            if qv is None or not 0 < qv <= 1:
+                raise ValueError("排队规则阈值缺失或不一致。")
+            queue_ratio = qv
     else:
         has_q_key = any("queue_threshold" in r for r in cells)
         if has_q_key:
@@ -136,7 +135,7 @@ def _resolve_thresholds(
                 queue_enabled = has_queue_data
         else:
             queue_ratio = defaults.queue_ratio
-            queue_enabled = has_queue_data
+            queue_enabled = False
 
     if not overload_enabled and not queue_enabled:
         raise ValueError("过载与排队预警规则均未启用。")
@@ -199,6 +198,12 @@ class ForecastRiskOperator(BaseAnalysisOperator):
         )
 
         window = dict(forecast.get("window") or {})
+        if latest:
+            anchor = latest.get("window") or {}
+            if (anchor.get("completed") is False or
+                    window.get("origin_slot") is not None and anchor.get("slot") != window["origin_slot"] or
+                    window.get("origin_date") and anchor.get("date") != window["origin_date"]):
+                raise ValueError("预测批次与已完成窗口的时间锚点不一致。")
         raw_target_slots = window.get("target_slots")
         if raw_target_slots:
             target_slots = [int(s) for s in raw_target_slots]

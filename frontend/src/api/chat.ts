@@ -165,6 +165,10 @@ export async function parseNdjsonStream(
       throw new Error('流式响应提前结束，未收到完整结果');
     }
     return finalData;
+  } catch (error) {
+    // An invalid stream must stop the server task as well as the UI reader.
+    void reader.cancel(error).catch(() => {});
+    throw error;
   } finally {
     if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
     if (totalTimer !== undefined) clearTimeout(totalTimer);
@@ -181,7 +185,33 @@ export async function streamChatTurn(
   req: ChatTurnRequest,
   callbacks: StreamChatCallbacks = {},
 ): Promise<ChatTurnData> {
-  const onEvent = callbacks.onEvent ?? (() => {});
+  // The server assigns both IDs. Bind every event to this fetch and its first start.
+  let responseId: string | null = null;
+  let start: Extract<ChatStreamEvent, { type: 'start' }> | undefined;
+  const checkIdentity = (matches: boolean) => {
+    if (!matches) throw new Error('问答响应标识不匹配，已停止接收。');
+  };
+  const onEvent = (ev: ChatStreamEvent, json = false) => {
+    if (callbacks.signal?.aborted) throw toAbortError(callbacks.signal.reason);
+    if (ev.type === 'start') {
+      checkIdentity(!start && !!ev.request_id && !!ev.turn_id && ev.session_id === req.session_id &&
+        (!responseId || responseId === ev.request_id) &&
+        (!req.resume || req.resume.turn_id === ev.turn_id));
+      start = ev;
+    } else if (!json && ev.type !== 'error' && ev.type !== 'heartbeat') {
+      checkIdentity(!!start &&
+        (!('request_id' in ev) || ev.request_id === start.request_id) &&
+        (!('session_id' in ev) || ev.session_id === start.session_id) &&
+        (!('turn_id' in ev) || ev.turn_id === start.turn_id));
+    }
+    if (ev.type === 'final') {
+      checkIdentity(ev.data?.session_id === req.session_id && !!ev.data.turn_id &&
+        (!responseId || responseId === ev.meta?.request_id) &&
+        (!req.resume || ev.data.turn_id === req.resume.turn_id) &&
+        (json || (ev.meta?.request_id === start?.request_id && ev.data.turn_id === start?.turn_id)));
+    }
+    callbacks.onEvent?.(ev);
+  };
 
   if (canMock && useDashboardStore().mockEnabled) {
     const { streamMockChatTurn } = await import('@/mocks/chatStream');
@@ -224,6 +254,7 @@ export async function streamChatTurn(
     });
 
     clearTimeout(headerWatchdog);
+    responseId = resp.headers.get('X-Request-Id');
 
     if (!resp.ok) {
       throw new Error(await parseErrorMessage(resp, fullPath));
@@ -232,7 +263,8 @@ export async function streamChatTurn(
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     if (contentType.includes('application/json')) {
       const envelope = (await resp.json()) as ApiEnvelope<ChatTurnData>;
-      onEvent({ type: 'final', meta: envelope.meta, data: envelope.data });
+      if (controller.signal.aborted) throw toAbortError(controller.signal.reason);
+      onEvent({ type: 'final', meta: envelope.meta, data: envelope.data }, true);
       return envelope.data;
     }
 
@@ -254,6 +286,8 @@ export async function streamChatTurn(
 }
 
 export type PatchChatTurnPayload = {
+  cancel_pause?: boolean;
+  session_id?: string;
   view?: PersistedTurnView;
   favorite?: boolean;
 };

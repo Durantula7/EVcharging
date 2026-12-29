@@ -106,7 +106,16 @@ def report(records, db):
         good = set(ports) == set(wanted) and data.get("status") in expected_statuses
         if text in cases:
             group = "rewrites" if text in REWRITES else "basic"
-            good &= _matches(rows, expected[cases[text]])
+            if text == REWRITES[7]:
+                series = list(db.execute("SELECT date,sum(charge_load_kw)*.25 FROM dws_panel GROUP BY date ORDER BY date"))
+                facts = data["outputs"][0]["facts"] if data.get("outputs") else {}
+                good &= (_matches(rows, series) and facts.get("extreme_date") == expected[7][0][0]
+                         and math.isclose(facts.get("extreme_value", 0), expected[7][0][1]))
+            elif cases[text] == 8:
+                # A comparison has no specified presentation order, unlike rankings.
+                good &= _matches(sorted(rows, key=lambda r: r.get("district", "")), sorted(expected[8]))
+            else:
+                good &= _matches(rows, expected[cases[text]])
         elif text == SCENES[0][0][0]:
             group = "curve"
             good &= len(rows) == 96 and {r.get("slot") for r in rows} == set(range(1, 97))
