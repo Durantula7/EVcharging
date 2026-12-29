@@ -600,6 +600,26 @@ _NON_QUERY_ACTIVE_KINDS = frozenset({
 })
 
 
+def is_fixed_history_comparison(message: str, street_cache: Any = None) -> bool:
+    """True for an already-anchored historical comparison such as
+    '长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？'.
+
+    Fixed date + slot comparisons need only a history query and period_compare
+    analysis; they must never start from the latest realtime window.
+    """
+    compact = re.sub(r"\s+", "", message or "")
+    if not compact or len(compact) > 80:
+        return False
+    if not re.search(r"同期|同一?时段|同一?时间", compact):
+        return False
+    if re.search(r"最新|实时|现在|当前|刚刚|已完成|未来|预测|风险|过载|排队", compact):
+        return False
+    if not re.search(r"前[0-9一二两三四五六七八九十]+天|过去[0-9一二两三四五六七八九十]+天|前几天|昨天|昨日", compact):
+        return False
+    slots = extract_slots(message, street_cache=street_cache)
+    return bool(slots.slot is not None and slots.data_date)
+
+
 def is_pure_scope_followup(message: str, active_state: dict[str, Any] | None) -> bool:
     """True only for short scope-only switches such as '那浦东新区呢' / '那全市呢'.
 
@@ -2424,6 +2444,7 @@ __all__ = [
     "find_reusable_evidence",
     "fallback_plan",
     "is_chitchat",
+    "is_fixed_history_comparison",
     "is_pure_scope_followup",
     "match_concept_topic",
     "normalize_context",

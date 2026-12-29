@@ -14,6 +14,7 @@ from app.agents.graph.events import emit_plan, emit_step, upsert_step
 from app.agents.graph.nodes.clarify import clarification_query_message, fallback_clarification_message
 from app.agents.graph.planning import (
     fallback_plan,
+    is_fixed_history_comparison,
     is_pure_scope_followup,
     query_task_signature,
     validate_dag,
@@ -38,7 +39,7 @@ analysis用operator_id与params，period_compare依赖latest和history，params.
 批内用depends_on指定任务ID数组，跨批用input_refs指定本轮观察中的evidence_id数组。任务ID全轮唯一。禁止输出SQL或指定权限。
 遵守接口层级，以下仅是任务格式示例：
 {{"task_id":"Q","role":"query","goal":"curve","source_hint":"hbase","question":"某街道某天的负荷曲线","query_spec":{{"street":"街道名","date":"YYYY-MM-DD"}}}}
-同期窗口以充电负荷为默认指标，均由latest确定时间，不要编造日期或时段。一次history或details就包含目标日与全部基准日。同期对比必须派analysis。例如：
+实时/最新窗口的同期对比由latest确定时间，不要编造日期或时段。用户已给出明确日期和时段的历史同期对比（如“某街道 2026-09-07 18:00 比前 5 天同期怎样”），只派 goal=history 任务（写清日期、时段与 days）和依赖它的 analysis(period_compare)，不要额外派 latest 或 forecast。例如：
 [{{"task_id":"A","role":"query","goal":"latest","question":"某地最新完整窗口充电负荷"}},
 {{"task_id":"B","role":"query","goal":"history","depends_on":["A"],"extra_params":{{"days":3}}}},
 {{"task_id":"C","role":"analysis","operator_id":"period_compare","depends_on":["A","B"],"params":{{"common_only":false}}}}]
@@ -313,7 +314,10 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
                 "limit_reason": "本轮决策额度已用完。", "direct_intent": "boundary"}
     deterministic_followup = (
         not tasks
-        and is_pure_scope_followup(source_message, memory.get("active_state") or {})
+        and (
+            is_pure_scope_followup(source_message, memory.get("active_state") or {})
+            or is_fixed_history_comparison(source_message, cfg.get("street_cache"))
+        )
     )
     if deterministic_followup:
         offline = True

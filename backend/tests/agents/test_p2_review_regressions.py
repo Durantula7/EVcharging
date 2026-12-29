@@ -14,6 +14,7 @@ from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, _new_requ
 from app.agents.graph.nodes.verify import checked_reply, grounded_answer
 from app.agents.graph.planning import (
     fallback_plan,
+    is_fixed_history_comparison,
     is_pure_scope_followup,
     normalize_metric_key,
     validate_dag,
@@ -193,6 +194,54 @@ def test_map_spec_is_only_emitted_for_matching_spatial_results():
               {"district": "杨浦区", "street": "长海路街道", "charge_load_kw": 2}],
         query_method="semantic", metric_hint="charge_load_kw",
     ) is None
+
+
+def test_fixed_anchor_history_comparison_skips_latest_and_stale_llm_plan():
+    question = "长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？"
+    assert is_fixed_history_comparison(question)
+    assert is_fixed_history_comparison("杨浦区 2026-09-07 18:00 的负荷比前 3 天同期高还是低？")
+    assert not is_fixed_history_comparison("长海路街道最新负荷比前五天同期怎样？")
+    assert not is_fixed_history_comparison("长海路街道 2026-09-07 的充电量是多少？")
+
+    stale_llm_plan = {
+        "action": "execute",
+        "tasks": [
+            {"task_id": "A", "role": "query", "goal": "latest",
+             "question": "长海路街道最新完整窗口充电负荷", "source_hint": "realtime"},
+            {"task_id": "B", "role": "query", "goal": "history",
+             "question": "长海路街道前5天同期充电负荷", "depends_on": ["A"]},
+            {"task_id": "C", "role": "analysis", "operator_id": "period_compare",
+             "question": "比较", "depends_on": ["A", "B"]},
+        ],
+    }
+    state = {"message": question, "memory": {}, "context": {}}
+    model = LLMClient(enabled=True, api_key="local-test", model="test")
+    with patch("app.agents.graph.nodes.understand.generate_json",
+               AsyncMock(return_value=stale_llm_plan)) as llm:
+        result = asyncio.run(main_plan_node(state, {"configurable": {"llm_client": model}}))
+    llm.assert_not_awaited()
+    assert result["action"] == "execute"
+    tasks = result["tasks"]
+    assert [t["task_id"] for t in tasks] == ["B", "D"]
+    history_task = tasks[0]
+    assert history_task["role"] == "query" and history_task["goal"] == "history"
+    assert history_task["window_ref"] == {
+        "date": "2026-09-07", "slot": 73, "timezone": "Asia/Shanghai",
+    }
+    assert history_task["extra_params"]["scope"] == {"district": "杨浦区", "street": "长海路街道"}
+    assert history_task["extra_params"]["days"] == 5
+    assert history_task["extra_params"]["metric"] == "charge_load_kw"
+    assert history_task["source_hint"] == "auto"
+    analysis = tasks[1]
+    assert analysis["role"] == "analysis" and analysis["operator_id"] == "period_compare"
+    assert analysis["depends_on"] == ["B"]
+    assert analysis["params"]["days"] == 5
+    assert "2026-09-07" in history_task["question"] and "第 73 时段" in history_task["question"]
+    assert all(t.get("goal") != "latest" for t in tasks)
+    assert result["active_state"]["historical"] is True
+    assert result["active_state"]["slot"] == 73
+    assert result["active_state"]["days"] == 5
+    assert result["model_error"] == ""
 
 
 def test_pure_scope_followup_inherits_latest_turn_and_never_reuses_stale_topic():
