@@ -304,12 +304,16 @@ def build_dispatch():
                 if not win_ref or (task["goal"] == "forecast" and not deps):
                     raise ValueError("缺少显式引用的时间锚点。")
             if reuse_id:
-                rec = memory_manager.get_evidence(session_id, str(reuse_id))
+                rec = memory_manager.get_evidence(session_id, str(reuse_id)) or {}
                 _check_reference(rec, {**task, "window_ref": win_ref, "extra_params": extra_params}, cfg)
-                rec_trace = {**rec["trace"], "task_id": task["task_id"], "batch_id": task["batch_id"],
+                rec_trace = {**rec.get("trace", {}), "task_id": task["task_id"], "batch_id": task["batch_id"],
                              "step": task["step"], "status": "skipped", "elapsed_ms": 0,
                              "summary": "复用本会话已核验证据"}
-                task["tool"] = rec_trace["tool"]
+                reused_engine = rec.get("engine") or rec_trace.get("engine")
+                if reused_engine:
+                    rec_trace["engine"] = reused_engine
+                    task["engine"] = reused_engine
+                task["tool"] = rec_trace.get("tool") or task.get("tool") or "hive_query"
                 evidence_by_task[task["task_id"]] = rec
                 trace.append(rec_trace)
                 emit_trace(rec_trace)

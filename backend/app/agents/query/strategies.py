@@ -686,9 +686,17 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
         "gap_districts",
         "gap_idle",
     ):
+        baseline_from = str(extra.get("baseline_start") or "2026-09-02")[:10]
+        baseline_to = str(extra.get("baseline_end") or "2026-09-06")[:10]
+        baseline_slots_ok = bool(
+            slots.date_range
+            and [str(x)[:10] for x in slots.date_range] == [baseline_from, baseline_to]
+        )
         if source_hint not in ("auto", "hive", "mysql") or (
             scope and (explicit_goal != "gap_top" or set(scope) != {"district"})
-        ) or slots.slot or slots.date_range:
+        ) or slots.slot or (slots.date_range and not (
+            explicit_goal == "fault_baseline" and baseline_slots_ok
+        )):
             return _finish_error("该诊断模板不支持指定来源或范围，未扩大范围查询。", code="INVALID_TASK")
         diag = _build_diagnostic_query(explicit_goal, scope, extra, slots, tools, question, source_hint)
         if diag is not None:

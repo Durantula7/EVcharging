@@ -951,13 +951,20 @@ def _compile_diagnostic(frame: QueryFrame, context: dict[str, Any] | None) -> di
                 "tasks": [],
                 "intent_tag": "待澄清",
             }
+        try:
+            target_dt = dt_date.fromisoformat(target_date)
+            base_end = min(target_dt - timedelta(days=1), dt_date.fromisoformat(VALID_DATE_MAX)).isoformat()
+            base_start = max(target_dt - timedelta(days=5), dt_date.fromisoformat(VALID_DATE_MIN)).isoformat()
+        except ValueError:
+            base_start, base_end = "2026-09-02", "2026-09-06"
         tasks = [
             {"task_id": "Q1", "role": "query", "title": f"读取 {target_date} 全市 96 时段实际负荷",
              "question": f"查询 {target_date} 全市 96 时段充电负荷曲线", "source_hint": "mysql",
              "goal": "fault_actual", "evidence_key": "actual", "extra_params": {"date": target_date}},
-            {"task_id": "Q2", "role": "query", "title": "读取 09-02~09-06 同时段均值基线",
-             "question": "计算 2026-09-02 至 2026-09-06 同时段负荷均值基线", "source_hint": "mysql",
-             "goal": "fault_baseline", "evidence_key": "baseline", "extra_params": {"date": target_date}},
+            {"task_id": "Q2", "role": "query", "title": f"读取 {base_start[5:]}~{base_end[5:]} 同时段均值基线",
+             "question": f"计算 {base_start} 至 {base_end} 同时段负荷均值基线", "source_hint": "mysql",
+             "goal": "fault_baseline", "evidence_key": "baseline",
+             "extra_params": {"baseline_start": base_start, "baseline_end": base_end}},
             {"task_id": "Q3", "role": "query", "title": "统计 slot 69-80 故障窗口缺测数",
              "question": f"统计 {target_date} slot 69-80 网侧缺测数", "source_hint": "mysql",
              "goal": "fault_slots", "evidence_key": "slots", "extra_params": {"date": target_date}},

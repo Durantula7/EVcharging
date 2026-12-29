@@ -287,13 +287,22 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
             for item in batch:
                 item["batch_id"] = batch_id
                 if item["role"] == "query":
-                    # The model may select a verbatim fragment for independent tasks, never replace user constraints.
-                    fragment = item["original_question"]
-                    source = state["message"]
-                    if state.get("clarification"):
-                        source = item["question"] if offline else clarification_query_message(state)
-                    if not fragment or fragment not in source or len(batch) == 1:
-                        item["original_question"] = source
+                    # Compiled/diagnostic subtasks carry their own exact question (e.g. baseline range);
+                    # only model-rewritten user queries are anchored back to the user's excerpt.
+                    derived_goal = str(item.get("goal") or "") in {
+                        "fault_actual", "fault_baseline", "fault_slots", "fault_districts",
+                        "quality_summary", "slot_missing", "district_missing", "dual_capacity",
+                        "gap_top", "gap_districts", "gap_idle",
+                    }
+                    if offline or derived_goal:
+                        item["original_question"] = item.get("original_question") or item["question"]
+                    else:
+                        fragment = item["original_question"]
+                        source = state["message"]
+                        if state.get("clarification"):
+                            source = clarification_query_message(state)
+                        if not fragment or fragment not in source or len(batch) == 1:
+                            item["original_question"] = source
             if not offline and not tasks:
                 active = {}
         except ValueError as exc:

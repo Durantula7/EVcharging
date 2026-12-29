@@ -229,3 +229,50 @@ def test_structural_fidelity_rejects_added_scope_for_citywide_question():
     assert "杨浦区" not in task["question"]
     tags = [t for s in result["steps"] if s.get("stage") == "main_plan" for t in s.get("tags") or []]
     assert "改写保真降级" in tags
+
+
+def test_reused_evidence_keeps_actual_engine_metadata():
+    async def run():
+        ports = SamplePorts()
+        agent = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+        question = "长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？"
+        first = (await agent.handle_turn(ChatTurnRequest(session_id="reuse-engine", message=question))).data.model_dump()
+        first_step = next(s for s in first["steps"] if s.get("stage") == "query" and s.get("task_id") == "B")
+        engine = first_step.get("engine")
+        assert engine in ("mysql", "hive")
+        assert f"引擎: {engine}" in first_step["tags"]
+
+        second = (await agent.handle_turn(ChatTurnRequest(session_id="reuse-engine", message=question))).data.model_dump()
+        second_plan = {t["task_id"]: t for t in second["plan"]}
+        assert second_plan["B"]["status"] == "skipped"
+        second_step = next(s for s in second["steps"] if s.get("stage") == "query" and s.get("task_id") == "B")
+        assert second_step.get("engine") == engine
+        assert f"引擎: {engine}" in second_step["tags"]
+        second_trace = next(t for t in second["trace"] if t.get("task_id") == "B")
+        assert second_trace.get("engine") == engine
+
+    asyncio.run(run())
+
+
+def test_fault_window_diagnostic_baseline_task_contract_and_execution():
+    plan = fallback_plan("9月7日傍晚负荷为何异常？", {}, {})
+    q2 = next(t for t in plan["tasks"] if t["task_id"] == "Q2")
+    assert q2["goal"] == "fault_baseline"
+    assert q2["extra_params"] == {"baseline_start": "2026-09-02", "baseline_end": "2026-09-06"}
+    assert "date" not in q2["extra_params"]
+
+    async def run():
+        ports = SamplePorts()
+        agent = AgentOrchestrator(ports=ports, settings=AgentSettings(llm_enabled=False))
+        data = (await agent.handle_turn(ChatTurnRequest(
+            session_id="fault-baseline", message="9月7日傍晚负荷为何异常？",
+        ))).data.model_dump()
+        statuses = {t["task_id"]: t["status"] for t in data["plan"]}
+        assert statuses["Q2"] == "ok"
+        trace_by_id = {t.get("task_id"): t for t in data["trace"]}
+        assert trace_by_id["Q2"]["status"] == "ok" and trace_by_id["Q2"]["engine"] == "mysql"
+        out = data["outputs"][0]
+        assert out["status"] == "ok" and out["facts"]["fault_window"] == [69, 80]
+        assert out["facts"]["baseline_window_avg_kw"] is not None
+
+    asyncio.run(run())
