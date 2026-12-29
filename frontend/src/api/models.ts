@@ -129,6 +129,8 @@ export type StageStep = TaskRef & {
   detail?: string;
   title?: string;
   tags?: string[];
+  /** Actual execution engine reported by the backend receipt (mysql/hive/hbase/realtime/forecast). */
+  engine?: string | null;
 };
 
 export type PersistedTurnView = {
@@ -255,6 +257,7 @@ export type Evidence = {
   strategy?: string | null;
   certified?: boolean | null;
   question?: string | null;
+  engine?: string | null;
 };
 
 export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_output_id'> & {

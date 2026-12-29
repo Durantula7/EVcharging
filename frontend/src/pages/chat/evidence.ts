@@ -14,6 +14,7 @@ export function dataNotice(outputs: ChatOutput[] = []) {
 
 export const engineNames: Record<string, string> = {
   mysql: 'MySQL', hive: 'Hive', hbase: 'HBase', realtime: '实时统计', forecast: '预测结果',
+  unknown: 'SQL 查询',
 };
 const labels: Record<string, string> = {
   district: '行政区', street: '街道', grid_id: '网格', date: '日期', data_date: '业务日期',

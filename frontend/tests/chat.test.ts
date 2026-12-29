@@ -16,13 +16,13 @@ import { streamMockChatTurn } from '../src/mocks/chatStream';
 import type { ChatStreamEvent, ChatTurnData, ChartSpec, ResultTable } from '../src/api/models';
 import { useDashboardStore } from '../src/stores/dashboard';
 import { useChatThreadStore } from '../src/stores/chatThread';
-import { getMarkCompatibility } from '../src/pages/chat/charting/compat';
+import { getMarkCompatibility, resolveDefaultMark } from '../src/pages/chat/charting/compat';
 import { applyViewTransform } from '../src/pages/chat/charting/transform';
 import { buildEChartsOption } from '../src/pages/chat/charting/echartsOption';
 import { buildCsvContent } from '../src/pages/chat/charting/export';
 import { WARM_THEME_COLORS } from '../src/pages/chat/charting/theme';
 import AgentPausePanel from '../src/pages/chat/components/AgentPausePanel.vue';
-import StageProgress from '../src/pages/chat/components/StageProgress.vue';
+import StageProgress, { normalizeStageSteps } from '../src/pages/chat/components/StageProgress.vue';
 import ChatPage from '../src/pages/chat/ChatPage.vue';
 import { sampleAnswer } from '../src/mocks/questions';
 import type { Day, Frame } from '../src/mocks/index';
@@ -413,6 +413,79 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
     expect(JSON.stringify(bar.series)).not.toContain('markLine');
   });
 
+  it('labels multi-day slot rankings with date and time instead of an ambiguous time only', () => {
+    const table: ResultTable = {
+      columns: [
+        { key: 'date', label: '日期', role: 'time' },
+        { key: 'slot', label: '时段', role: 'time' },
+        { key: 'veh_count', label: '车流量', unit: '辆', role: 'measure' },
+      ],
+      rows: [
+        { date: '2026-09-01', slot: 72, veh_count: 419000 },
+        { date: '2026-09-02', slot: 72, veh_count: 410000 },
+      ],
+      row_count: 2,
+    };
+    const spec: ChartSpec = {
+      mark: 'bar_horizontal',
+      encoding: { x: 'slot', y: 'veh_count' },
+      unit: '辆',
+    };
+    const transformed = applyViewTransform(table, spec);
+    expect(transformed.categories).toEqual(['2026-09-01 17:45', '2026-09-02 17:45']);
+    const option = buildEChartsOption({ table, spec, date: '2026-09-01' });
+    expect(JSON.stringify(option)).toContain('2026-09-01 17:45');
+    expect(JSON.stringify(option)).toContain('2026-09-02 17:45');
+  });
+
+  it('renders a single top-1 slot ranking as KPI and keeps slot rankings as horizontal bars', () => {
+    const singleTable: ResultTable = {
+      columns: [
+        { key: 'slot', label: '时段', role: 'time' },
+        { key: 'veh_count', label: '车流量', unit: '辆', role: 'measure' },
+      ],
+      rows: [{ slot: 72, veh_count: 412834 }],
+      row_count: 1,
+    };
+    const singleSpec: ChartSpec = {
+      mark: 'kpi',
+      encoding: { x: 'slot', y: 'veh_count' },
+      unit: '辆',
+    };
+    const singleCompat = getMarkCompatibility(singleTable, singleSpec);
+    expect(singleCompat.find((c) => c.mark === 'kpi')?.enabled).toBe(true);
+    expect(singleCompat.find((c) => c.mark === 'area')?.enabled).toBe(false);
+    expect(resolveDefaultMark(singleTable, singleSpec)).toBe('kpi');
+
+    const option = buildEChartsOption({ table: singleTable, spec: singleSpec, date: '2026-09-07' });
+    expect(option.series).toBeUndefined();
+
+    const rankingTable: ResultTable = {
+      columns: [
+        { key: 'slot', label: '时段', role: 'time' },
+        { key: 'energy_kwh', label: '日充电量', unit: 'kWh', role: 'measure' },
+      ],
+      rows: [
+        { slot: 79, energy_kwh: 1546.78 },
+        { slot: 72, energy_kwh: 986.25 },
+        { slot: 71, energy_kwh: 969 },
+      ],
+      row_count: 3,
+    };
+    const rankingSpec: ChartSpec = {
+      mark: 'bar_horizontal',
+      encoding: { x: 'slot', y: 'energy_kwh' },
+      unit: 'kWh',
+    };
+    const rankingCompat = getMarkCompatibility(rankingTable, rankingSpec);
+    expect(rankingCompat.find((c) => c.mark === 'bar_horizontal')?.enabled).toBe(true);
+    expect(rankingCompat.find((c) => c.mark === 'area')?.enabled).toBe(false);
+    expect(resolveDefaultMark(rankingTable, rankingSpec)).toBe('bar_horizontal');
+    const rankOption = buildEChartsOption({ table: rankingTable, spec: rankingSpec, date: '2026-09-07' });
+    const rankSeries = (rankOption.series as Array<{ markArea?: unknown }>)[0];
+    expect(rankSeries.markArea).toBeUndefined();
+  });
+
   it('sets connectNulls: false and renders red markArea on 2026-09-07 slots 69..80', () => {
     const rows = Array.from({ length: 96 }, (_, idx) => {
       const slot = idx + 1;
@@ -546,8 +619,8 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
       expect(body).not.toHaveProperty('parent_output_id');
       expect(body).not.toHaveProperty('mode');
     }
-    expect(bodies[1].context).toEqual({ date: '2026-09-07' });
-    expect(bodies[2].context).toEqual({ date: '2026-09-07' });
+    expect(bodies[1].context).toEqual({});
+    expect(bodies[2].context).toEqual({});
   });
 
   it('handles parallel steps, ignores unverified drafts, retries, and isolated per-output views', async () => {
@@ -2267,6 +2340,20 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
     }
   });
 
+  it('StageProgress renders the real backend engine instead of inferring Hive from hive_query', () => {
+    const steps = normalizeStageSteps([
+      { stage: 'query', status: 'ok', title: '车流量总量', tags: ['hive_query', '引擎: mysql'], engine: 'mysql' },
+      { stage: 'query', status: 'ok', title: '真正 Hive 查询', tags: ['hive_query', '引擎: hive'], engine: 'hive' },
+      { stage: 'query', status: 'ok', title: '未知引擎', tags: ['hive_query'] },
+      { stage: 'route', status: 'ok', title: '点查', tags: ['hbase_lookup'] },
+    ]);
+    expect(steps[0].tags).toContain('MySQL 查询');
+    expect(steps[0].tags.some((t) => t.includes('Hive'))).toBe(false);
+    expect(steps[1].tags).toContain('Hive 查询');
+    expect(steps[2].tags).toContain('数据查询（引擎未知）');
+    expect(steps[3].tags).toContain('HBase 点查');
+  });
+
   it('StageProgress renders live vertical rail with tags, partial hint, timer, and emits cancel', async () => {
     vi.useFakeTimers();
     const onCancel = vi.fn();
@@ -2883,7 +2970,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(postedBodies[2]).toEqual({
         session_id: store.session,
         message: '再看一次总数',
-        context: { date: '2026-09-07' },
+        context: {},
       });
     } finally {
       app.unmount();

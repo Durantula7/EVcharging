@@ -218,17 +218,24 @@ def build_dispatch():
                 else 0.0
             )
             stage = "verify" if verify else ("query" if task["role"] == "query" else "analysis")
+            engine = str(task.get("engine") or "") or None
+            step_tags = tags
+            if step_tags is None:
+                step_tags = [str(task.get("tool") or task["role"])]
+                if engine:
+                    step_tags.append(f"引擎: {engine}")
             step = emit_step(
                 stage,
                 status,
                 elapsed_ms=elapsed_ms,
                 title="分项核验" if verify else str(task.get("title") or task.get("summary") or task["task_id"]),
                 detail=detail,
-                tags=tags or [str(task.get("tool") or task["role"])],
+                tags=step_tags,
                 task_id=str(task["task_id"]),
                 batch_id=task["batch_id"],
                 role="main" if verify else str(task["role"]),
                 attempt=int(task.get("attempt") or 1),
+                engine=engine,
             )
             steps = upsert_step(steps, step)
 
@@ -346,6 +353,8 @@ def build_dispatch():
             rec_trace = _as_dict(rec.get("trace"))
             if rec_trace:
                 task["tool"] = rec_trace["tool"]
+                if rec_trace.get("engine"):
+                    task["engine"] = rec_trace["engine"]
                 rec_trace["batch_id"] = task.get("batch_id", 1)
                 rec["trace"] = rec_trace
             t_status = str(rec_trace.get("status") or ("ok" if rec.get("status") == "ok" else "failed"))

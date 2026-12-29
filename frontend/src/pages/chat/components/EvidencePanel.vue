@@ -163,7 +163,7 @@ onUnmounted(() => {
       </div>
       <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
-        <b>{{ read.task_id || i + 1 }} · {{ engineNames[read.engine ?? ''] ?? read.tool }}</b>
+        <b>{{ read.task_id || i + 1 }} · {{ engineNames[read.engine ?? ''] ?? (read.tool === 'hive_query' ? 'SQL 查询' : read.tool) }}</b>
         <pre class="sql-code">{{ read.sql }}</pre>
         <details v-if="read.params && Object.keys(read.params).length">
           <summary>绑定参数</summary>
@@ -241,7 +241,7 @@ onUnmounted(() => {
     <section v-for="e in result.outputs?.[0]?.evidence" :key="e.evidence_id" class="ev-card scope-evidence">
       <div class="ev-card-head">
         <h4>{{ e.actual_source }} · {{ sourceModes[e.mode] ?? e.mode }}</h4>
-        <span>任务 {{ e.task_id }} · 请求 {{ engineNames[e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
+        <span>任务 {{ e.task_id }} · 请求 {{ engineNames[e.engine ?? e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
       </div>
       <p>{{ windowLabel(e) }}</p>
       <dl>

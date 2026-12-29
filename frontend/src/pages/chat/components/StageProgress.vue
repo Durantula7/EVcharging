@@ -105,11 +105,37 @@ export function getTagTone(tag: string): TagTone {
 const DATE_TAG_RE = /^20\d{2}-(\d{2}-\d{2})$/;
 const ROW_COUNT_RE = /^\d+\s*行$/;
 
-function polishSingleTag(stage: string, rawTag: string): string {
+const ENGINE_LABELS: Record<string, string> = {
+  mysql: 'MySQL 查询',
+  hive: 'Hive 查询',
+  hbase: 'HBase 点查',
+  realtime: '实时统计',
+  forecast: '预测结果',
+};
+
+export function resolveEngineLabel(engine?: string | null): string | null {
+  const key = String(engine || '').trim().toLowerCase();
+  return ENGINE_LABELS[key] ?? null;
+}
+
+function engineFromTags(tags: string[]): string | null {
+  for (const tag of tags) {
+    const match = tag.match(/^引擎[:：]\s*(\w+)/);
+    if (match) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+function polishSingleTag(stage: string, rawTag: string, engine?: string | null): string {
+  if (/^引擎[:：]/.test(rawTag.trim())) return '';
   const tools: Record<string, string> = {
-    realtime_stats: '实时统计', hive_query: 'Hive 查询', forecast_lookup: '预测结果',
+    realtime_stats: '实时统计', forecast_lookup: '预测结果',
     hbase_lookup: 'HBase 点查', analysis: '数据分析',
   };
+  if (rawTag === 'hive_query') {
+    // hive_query is the shared SQL tool name; only the backend receipt decides the engine.
+    return resolveEngineLabel(engine) ?? '数据查询（引擎未知）';
+  }
   if (tools[rawTag]) return tools[rawTag];
   const cleaned = formatHumanClockText(rawTag.trim());
   if (!cleaned) return '';
@@ -177,8 +203,9 @@ export function normalizeStageSteps(steps: StageStep[]): NormalizedStep[] {
     const title = formatHumanClockText(step.title?.trim() || (step.step_id && step.detail?.trim()) || meta.label);
     const detail = step.detail ? formatHumanClockText(step.detail) : undefined;
 
+    const stepEngine = step.engine ?? engineFromTags(step.tags ?? []);
     const rawTags = (step.tags ?? [])
-      .map((t) => polishSingleTag(step.stage, t))
+      .map((t) => polishSingleTag(step.stage, t, stepEngine))
       .filter((t): t is string => Boolean(t));
 
     // Within-step deduplication

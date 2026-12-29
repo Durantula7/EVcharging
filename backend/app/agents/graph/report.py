@@ -161,6 +161,7 @@ def _build_lightweight_evidence(ev_dict: dict[str, Any], *, rows_ref: str = "") 
         strategy=str(ev_dict.get("strategy") or ""),
         certified=bool(ev_dict.get("certified", True)),
         question=str(ev_dict.get("question") or ""),
+        engine=str(ev_dict.get("engine")) if ev_dict.get("engine") else None,
         rows_ref=rows_ref,
         error=str(ev_dict.get("error") or ""),
     )
@@ -399,7 +400,7 @@ def _describe_query_output(
 
     conditions = (ev.get("semantic") or {}).get("query_spec") or task.get("query_spec") or {}
     interval = window.get("date_range") or conditions.get("date_range")
-    if primary_metric and interval and rows[0].get("date"):
+    if primary_metric and interval and rows[0].get("date") and rows[0].get("slot") is None:
         valid = [r for r in rows if isinstance(r.get(primary_metric), (int, float))]
         if not valid:
             return "没有找到相关数据。"
@@ -415,22 +416,70 @@ def _describe_query_output(
         if len(valid) == 1:
             return f"{caveat}{name}{metric_label}{facts['direction']}的是 {best['date']}，为 {_format_value(best[primary_metric], unit)}。"
         return f"{name}{metric_label}分别为 {details}，{caveat}{best['date']} {facts['direction']}。"
-    if len(rows) == 1 and primary_metric and not conditions.get("top_n", 0):
-
-        val_str = _format_value(rows[0].get(primary_metric), unit)
-        dim_parts = [
-            str(rows[0][k])
-            for k in ("district", "street", "grid_id", "date", "build_year", "operator")
-            if rows[0].get(k) is not None and k != primary_metric
-        ]
-        subj = " ".join(dim_parts) if dim_parts else f"{name} {date_txt}{slot_txt}".strip()
-        if dim_parts and not rows[0].get("date") and primary_metric not in ("pile_count", "piled_grid_count", "grid_count"):
-            subj = f"{subj} {date_txt}{slot_txt}".strip()
+    if len(rows) == 1 and primary_metric:
+        first = rows[0]
+        val_str = _format_value(first.get(primary_metric), unit)
+        range_txt = (
+            f"{interval[0]} 至 {interval[1]} "
+            if isinstance(interval, (list, tuple)) and len(interval) == 2 else ""
+        )
+        slot_raw = first.get("slot") if first.get("slot") is not None else first.get("target_slot")
+        if first.get("date") and slot_raw is not None:
+            try:
+                slot_int = int(slot_raw)
+                slot_label = f"{slot_to_time_label(slot_int)}（第 {slot_int} 段）"
+            except (TypeError, ValueError):
+                slot_label = str(slot_raw)
+            date_label = str(first["date"])
+            if conditions.get("intent") == "ranking" or conditions.get("top_n"):
+                direction = conditions.get("direction")
+                extreme = "最低" if direction == "ASC" else "最高"
+                return (
+                    f"{range_txt}{name}{metric_label}{extreme}的时段是 "
+                    f"{date_label} {slot_label}，为 {val_str}。"
+                )
+            return f"{range_txt}{name} {date_label} {slot_label}的{metric_label}为 {val_str}。"
+        dim_key = next(
+            (k for k in ("street", "district", "grid_id", "date", "build_year", "operator", "slot", "target_slot")
+             if first.get(k) is not None and k != primary_metric),
+            None,
+        )
+        dim_label = ""
+        if dim_key in ("slot", "target_slot"):
+            try:
+                slot_int = int(first[dim_key])
+                dim_label = f"{slot_to_time_label(slot_int)}（第 {slot_int} 段）"
+            except (TypeError, ValueError):
+                dim_label = str(first[dim_key])
+        elif dim_key == "street" and first.get("district"):
+            dim_label = f"{first['district']}{first['street']}"
+        elif dim_key:
+            dim_label = str(first[dim_key])
+        if dim_label and (conditions.get("intent") == "ranking" or conditions.get("top_n")):
+            direction = conditions.get("direction")
+            extreme = "最低" if direction == "ASC" else "最高"
+            if (
+                isinstance(interval, (list, tuple)) and len(interval) == 2
+                and dim_key in ("slot", "target_slot")
+            ):
+                return (
+                    f"{interval[0]} 至 {interval[1]} 按每天同一时段汇总，"
+                    f"{name}{metric_label}{extreme}的时段是 {dim_label}，区间累计 {val_str}。"
+                )
+            return f"{range_txt}{date_txt}{slot_txt}{metric_label}{extreme}的是 {dim_label}，为 {val_str}。"
+        if dim_label:
+            subj = dim_label
+            if dim_key not in ("date",) and primary_metric not in ("pile_count", "piled_grid_count", "grid_count"):
+                subj = f"{subj} {date_txt}{slot_txt}".strip()
+        elif isinstance(interval, (list, tuple)) and len(interval) == 2:
+            subj = f"{interval[0]} 至 {interval[1]} {name}".strip()
+        else:
+            subj = f"{name} {date_txt}{slot_txt}".strip()
         return f"{subj}的{metric_label}为 {val_str}。"
 
     if primary_metric:
         spec_x = (chart_spec.get("encoding") or {}).get("x")
-        if len(rows) == 96 and spec_x == "slot" and facts.get("peak_slot") is not None:
+        if facts.get("complete_day") and len(rows) == 96 and spec_x == "slot" and facts.get("peak_slot") is not None:
             return (
                 f"{name} {date_txt}{metric_label}共 96 段，"
                 f"峰值为 {_format_value(facts.get('peak_value'), unit)}，"
@@ -441,19 +490,40 @@ def _describe_query_output(
             None,
         )
         if dim_key:
+            direction = str(conditions.get("direction") or "")
+            ranked = conditions.get("intent") == "ranking" or bool(
+                conditions.get("top_n") and conditions.get("direction")
+            )
+            prefix = ""
+            if ranked:
+                dir_text = "从低到高" if direction == "ASC" else "从高到低"
+                prefix = f"按{metric_label}{dir_text}前 {len(rows)} 项"
             if len(rows) > 20:
-                return f"{name} {date_txt}{metric_label}共 {len(rows)} 条，详见数据表。"
+                lead = f"{name} {date_txt}{metric_label}" if not prefix else f"{name} {date_txt}{prefix}"
+                return f"{lead}共 {len(rows)} 条，详见数据表。"
             items = []
             for r in rows:
                 label = r.get("street") or r.get(dim_key)
                 if r.get("street") and r.get("district"):
                     label = r["district"] + r["street"]
+                elif dim_key in ("slot", "target_slot") and label is not None:
+                    try:
+                        slot_int = int(label)
+                        label = f"{slot_to_time_label(slot_int)}（第 {slot_int} 段）"
+                        if r.get("date"):
+                            label = f"{r['date']} {label}"
+                    except (TypeError, ValueError):
+                        pass
                 items.append(f"{label}（{_format_value(r.get(primary_metric), unit)}）")
             n = conditions.get("top_n")
             short = f"仅返回 {len(rows)} 项，不足 {n} 项。" if n and len(rows) < n else ""
             if short:
                 facts["shortfall"] = n - len(rows)
-            return f"{date_txt}{slot_txt}{metric_label}依次为{'、'.join(items)}。{short}"
+            range_txt = (
+                f"{interval[0]} 至 {interval[1]} "
+                if isinstance(interval, (list, tuple)) and len(interval) == 2 else ""
+            )
+            return f"{range_txt}{date_txt}{slot_txt}{name}{prefix}依次为{'、'.join(items)}。{short}"
 
     return f"查询完成，共返回 {len(rows)} 条记录。"
 
@@ -854,12 +924,50 @@ def verify_and_build_output(
     unit = str(ev.get("unit") or "")
     metric = str(ev.get("metric") or "")
     goal = str(task.get("goal") or "")
+    sem_raw = _as_dict(ev.get("semantic"))
+    conditions = _as_dict(sem_raw.get("query_spec")) or _as_dict(task.get("query_spec"))
+    intent = str(conditions.get("intent") or "")
+    is_ranking = intent == "ranking" or bool(conditions.get("top_n") and conditions.get("direction"))
+
+    slot_values: list[int] = []
+    for row in clean_rows:
+        if row.get("slot") is None:
+            continue
+        try:
+            slot_values.append(int(row["slot"]))
+        except (TypeError, ValueError):
+            continue
+    complete_day = (
+        not is_ranking
+        and len(clean_rows) == 96
+        and len(slot_values) == 96
+        and set(slot_values) == set(range(1, 97))
+    )
+
+    # Time-series charts are only valid for an ordered full-day curve. A slot ranking
+    # is ordered by its metric, so drawing it as a timestamp line reverses the x-axis.
+    if not is_ranking and complete_day and "slot" in clean_rows[0]:
+        clean_rows = sorted(clean_rows, key=lambda r: int(r.get("slot") or 0))
+
     mark_hint = "line" if goal == "curve" else None
+    if goal == "curve":
+        mark_hint = "line"
     x_field: str | None = "slot" if goal == "curve" else None
+    if clean_rows and "date" in clean_rows[0] and "slot" in clean_rows[0]:
+        if len(clean_rows) == 1:
+            # Single (date, slot) winner: KPI card shows date · time as its context label.
+            x_field = "slot"
+            mark_hint = "kpi"
+        elif x_field is None:
+            x_field = "slot"
+            if mark_hint is None and is_ranking:
+                mark_hint = "bar_horizontal"
     if x_field is None and len(clean_rows) > 1:
         first_keys = set(clean_rows[0].keys())
         if "slot" in first_keys:
             x_field = "slot"
+            if mark_hint is None and is_ranking:
+                mark_hint = "bar_horizontal"
         elif "street" in first_keys and len({r.get("street") for r in clean_rows if r.get("street")}) > 1:
             x_field = "street"
         elif "grid_id" in first_keys and len({r.get("grid_id") for r in clean_rows if r.get("grid_id")}) > 1:
@@ -879,16 +987,27 @@ def verify_and_build_output(
     # Extract deterministic facts from verified rows
     cols = list(table.get("columns") or [])
     primary_metric = y_field or next((c["key"] for c in cols if c.get("role") == "measure"), None)
-    facts: dict[str, Any] = {"row_count": len(clean_rows)}
+    facts: dict[str, Any] = {
+        "row_count": len(clean_rows),
+        "slot_count": len(slot_values),
+        "complete_day": complete_day,
+    }
+    if conditions.get("direction"):
+        facts["order_direction"] = conditions["direction"]
+    if conditions.get("top_n"):
+        facts["order_top_n"] = conditions["top_n"]
+    if conditions.get("intent"):
+        facts["intent"] = conditions["intent"]
     if primary_metric:
         facts["primary_metric"] = primary_metric
         if len(clean_rows) == 1:
             facts["single_value"] = clean_rows[0].get(primary_metric)
-        elif (goal == "curve" or len(clean_rows) == 96) and "slot" in clean_rows[0]:
+        elif (goal == "curve" or complete_day) and slot_values:
             valid_pts = [
                 (int(r["slot"]), float(r[primary_metric]))
                 for r in clean_rows
                 if r.get("slot") is not None and isinstance(r.get(primary_metric), (int, float))
+                and not isinstance(r.get(primary_metric), bool)
             ]
             if valid_pts:
                 pk_s, pk_v = max(valid_pts, key=lambda kv: kv[1])
@@ -899,7 +1018,6 @@ def verify_and_build_output(
     answer = _describe_query_output(task, ev, clean_rows, table, spec, facts)
     link = _build_query_link(ev, clean_rows)
 
-    sem_raw = _as_dict(ev.get("semantic"))
     if sem_raw.get("correction"):
         answer = f"{sem_raw['correction']}。{answer}"
     certified = bool(ev.get("certified", False))
@@ -1205,8 +1323,6 @@ def verified_active_state(state: TurnState) -> dict[str, Any]:
         rec = next((e for e in evidence if e.get("evidence_id") in card["evidence_ids"]), {})
         active = {**_as_dict(state.get("active_state")), **_as_dict(rec.get("scope")), **spec}
         task = next((t for t in state.get("tasks", []) if t.get("output_id") == card["output_id"]), {})
-        if task.get("source_hint") not in (None, "auto"):
-            active["source_hint"] = task["source_hint"]
         if task.get("goal") == "curve":
             active["last_kind"] = "curve"
         if rec.get("metric") and not spec.get("metric"):
@@ -1230,6 +1346,9 @@ def verified_active_state(state: TurnState) -> dict[str, Any]:
             active["locked_entities"] = [dict(district=d, street=s) for d, s in spec["street_keys"]]
     elif not any(o["status"] == "empty" for o in outputs):
         active = dict(prior)
+    # Source restrictions apply only to the turn whose wording requested them.
+    active.pop("source", None)
+    active.pop("source_hint", None)
 
     return active
 
@@ -1245,7 +1364,10 @@ async def verify_and_present_node(state: TurnState, config: RunnableConfig) -> d
     # Retain independent interpretation while falling back to the exact verified facts.
     if rejected:
         reply = "".join(sentence for sentence in re.split(r"(?<=[。！？；\n])", reply)
-                        if not re.search(r"\d|最高的是|最低的是|第.+名", sentence)).strip()
+                        if not re.search(
+                            r"\d|最高|最低|最多|最少|最大|最小|第一|首位|榜首|排名第|第[一二三四五六七八九十\d]+名",
+                            sentence,
+                        )).strip()
     parts = []
     for card in outputs:
         if card["status"] == "ok":

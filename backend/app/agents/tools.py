@@ -141,6 +141,9 @@ class BaseAgentTool(ABC):
         """Keep the source label accurate even when the port fails before returning rows."""
         result = await self._read(params)
         engine = self._engine(params)
+        if self.tool_name == "hive_query":
+            # Engine is an execution fact, never inferred from the shared tool name.
+            result["engine"] = str(result.get("engine") or engine)
         if (getattr(self._ports, "mode", "") == "mock" or
                 engine in getattr(self._ports, "sources", ())):
             result["mode"] = "mock"

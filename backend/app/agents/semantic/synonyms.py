@@ -102,6 +102,8 @@ LOAD_DISAMBIGUATING_QUALIFIERS: tuple[str, ...] = (
     "哪一时段",
     "哪个时段",
     "什么时段",
+    "时段",
+    "时刻",
 )
 
 TIME_EXPLICIT_QUALIFIERS: tuple[str, ...] = (

@@ -12,6 +12,7 @@ import StateView from '@/components/ui/StateView.vue';
 import BaseDialog from '@/components/ui/BaseDialog.vue';
 import SegmentedControl, { type SegmentOption } from '@/components/ui/SegmentedControl.vue';
 import { computeKpiHighlights, isUncertifiedResult } from '@/pages/chat/charting/highlights';
+import KpiCard from '@/pages/chat/components/KpiCard.vue';
 import { humanizeClockText } from '@/pages/chat/charting/clockFormat';
 import LoadChart from '@/pages/realtime/LoadChart.vue';
 import { useLive } from '@/pages/realtime/useLive';
@@ -519,10 +520,30 @@ describe('chat charting helpers: highlights & clockFormat', () => {
     };
     const tsSpec: ChartSpec = { mark: 'line', encoding: { x: 'slot', y: 'charge_load_kw', color: 'series' } };
     const tsKpis = computeKpiHighlights({ result: baseTurn, table: tsTable, spec: tsSpec });
-    expect(tsKpis.map((k) => k.label)).toEqual(['全天峰值', '全天均值', '峰均比']);
-    expect(tsKpis[0]).toEqual({ label: '全天峰值', value: '300 kW', sub: '18:00' });
-    expect(tsKpis[1].value).toBe('200 kW');
-    expect(tsKpis[2]).toEqual({ label: '峰均比', value: '1.5×', sub: '波峰较明显' });
+    // A 2-slot subset must never be labelled as full-day peak/average.
+    expect(tsKpis.map((k) => k.label)).toEqual(['当前结果峰值', '当前结果均值', '当前峰均比']);
+    expect(tsKpis[0]).toEqual({ label: '当前结果峰值', value: '300 kW', sub: '18:00' });
+    expect(tsKpis[1]).toEqual({ label: '当前结果均值', value: '200 kW', sub: '仅 2 个时段' });
+    expect(tsKpis[2]).toEqual({ label: '当前峰均比', value: '1.5×', sub: '' });
+
+    // A complete 96-slot day (or explicit facts.complete_day) keeps full-day labels.
+    const fullDayTable: ResultTable = {
+      row_count: 96,
+      columns: [
+        { key: 'slot', label: '时段', role: 'time' },
+        { key: 'charge_load_kw', label: '充电负荷', unit: 'kW', role: 'measure' },
+      ],
+      rows: Array.from({ length: 96 }, (_, i) => ({
+        slot: i + 1,
+        charge_load_kw: i === 72 ? 500 : 100,
+      })),
+    };
+    const fullDaySpec: ChartSpec = { mark: 'line', encoding: { x: 'slot', y: 'charge_load_kw' } };
+    const fullDayKpis = computeKpiHighlights({ result: baseTurn, table: fullDayTable, spec: fullDaySpec });
+    expect(fullDayKpis.map((k) => k.label)).toEqual(['全天峰值', '全天均值', '峰均比']);
+    expect(fullDayKpis[0]).toEqual({ label: '全天峰值', value: '500 kW', sub: '18:00' });
+    expect(fullDayKpis[1].sub).toBe('96 时段');
+    expect(fullDayKpis[2].sub).toBe('晚高峰集中');
 
     // 2. Categorical additive ranking computes top-3 share
     const rankTable: ResultTable = {
@@ -553,6 +574,43 @@ describe('chat charting helpers: highlights & clockFormat', () => {
       spec: rankSpec,
     });
     expect(withBackend).toEqual([{ label: '服务端指标', value: '99.9%', sub: '实测' }]);
+  });
+
+  it('shows the concrete date beside the time in KPI context and ranged slot-ranking highlights', () => {
+    const singleTable: ResultTable = {
+      row_count: 1,
+      columns: [
+        { key: 'date', label: '日期', role: 'time' },
+        { key: 'slot', label: '时段', role: 'time' },
+        { key: 'veh_count', label: '车流量', unit: '辆', role: 'measure' },
+      ],
+      rows: [{ date: '2026-09-01', slot: 72, veh_count: 419000 }],
+    };
+    const singleSpec: ChartSpec = { mark: 'kpi', encoding: { x: 'slot', y: 'veh_count' }, unit: '辆' };
+    const { root, unmount } = mountComp(KpiCard, { table: singleTable, spec: singleSpec });
+    try {
+      expect(root.textContent).toContain('419,000');
+      expect(root.textContent).toContain('2026-09-01');
+      expect(root.textContent).toContain('17:45');
+    } finally {
+      unmount();
+    }
+
+    const baseTurn: ChatTurnData = {
+      turn_id: 't-range', session_id: 's1', status: 'answered', mode: 'strict', answer: 'ok',
+    };
+    const rankTable: ResultTable = {
+      row_count: 2,
+      columns: singleTable.columns,
+      rows: [
+        { date: '2026-09-01', slot: 72, veh_count: 419000 },
+        { date: '2026-09-02', slot: 72, veh_count: 410000 },
+      ],
+    };
+    const rankSpec: ChartSpec = { mark: 'bar_horizontal', encoding: { x: 'slot', y: 'veh_count' }, unit: '辆' };
+    const kpis = computeKpiHighlights({ result: baseTurn, table: rankTable, spec: rankSpec });
+    expect(kpis[0]).toEqual({ label: '榜首对象', value: '419,000 辆', sub: '2026-09-01 17:45' });
+    expect(kpis.some((k) => k.label === '当前结果峰值')).toBe(false);
   });
 });
 

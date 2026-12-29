@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from datetime import date, timedelta
 from typing import Any
@@ -24,7 +25,9 @@ MAIN_PLAN_SYSTEM_PROMPT = f"""你是上海市充电运行监测的主 Agent 沪�
 • 取证用 {{"action":"execute","tasks":[{{"task_id":"Q","role":"query","question":"完整查询目标","query_spec":{{}}}}],"return_direct":true}}。
 仅当完整结果卡足以回答才设 return_direct，需解释或视观察再决定则设 false。只派已确定的任务。查后观察可直接答、指出局限或补充一批，切勿重复已完成工作。
 历史范围 {VALID_DATE_MIN} 至 {VALID_DATE_MAX}，默认 context_date，全天96段，00:00第1段，每15分钟一段，整点slot=小时×4+1，如18:00是73。优先直接在question写钟点交给查询端换算。负荷kW，电量kWh。日区间未指明指标的哪天最高/最低默认电量并注明。
-query 负责规范词典、校验、选源和执行。query_spec 可填 metric(energy_kwh/charge_load_kw/load_ratio/pile_count/piled_grid_count等)、date 或 date_range[起,止]（YYYY-MM-DD）、slot、district、street、grid_id、group_by数组、intent(aggregate/ranking/filter/time/compare)、top_n、direction(ASC/DESC)、threshold(小数)、op、compare_districts、street_keys(按原顺序的[区,街]对)。不确定的字段请省略。非标准问题（如按建成年份汇总额定功率）仅传忠实原问，不设query_spec，不要用充电负荷代替额定功率。保留原问明确条件。换区保留原榜维度与N，清除旧街道；“它们”固定实体，重排释放名单。车道在区内电量排名指街镇。只在指定来源时填source_hint。同一查询只换日期时沿用指定来源。HBase端口只支持街道曲线、日汇总与网格快照，历史同期需Hive/MySQL。
+可用指标包括 veh_count（车流量/车辆数，SUM(veh_count)，单位辆）、charging_veh_count（充电车辆数/在充车辆，单位辆）、avg_veh_count（日均车流量）、avg_charging_veh_count（日均在充车辆）、charge_load_kw（充电负荷，kW）、energy_kwh（充电量，kWh）、load_ratio（负载率）、pile_count（充电桩数，根）、piled_grid_count（有桩网格数）、grid_count（网格数）等。车流量是到达车辆数，不等于充电量；用户问车流量时必须用 metric=veh_count 查询，绝不能回答“没有车流量指标/查不到车流量/只有充电数据没有车流量”。
+改写只补全缺失的日期、地区、指标和错别字，不得替用户新增原问没有的“分时段/各时段/最高/最低/排名/前N/对比/同期/预测/实时”等要求；用户明确同时问“总量 + 最高/最低时段”或同一指标多个极值时，必须拆成多个单意图 query 任务，每个任务只能有一个 direction；复合问题设 return_direct=false，等观察后再合并回答。
+query 负责规范词典、校验、选源和执行。query_spec 可填 metric(energy_kwh/charge_load_kw/load_ratio/pile_count/piled_grid_count/veh_count/charging_veh_count等)、date 或 date_range[起,止]（YYYY-MM-DD）、slot、district、street、grid_id、group_by数组、intent(aggregate/ranking/filter/time/compare)、top_n、direction(ASC/DESC)、threshold(小数)、op、compare_districts、street_keys(按原顺序的[区,街]对)。不确定的字段请省略。非标准问题（如按建成年份汇总额定功率）仅传忠实原问，不设query_spec，不要用充电负荷代替额定功率。保留原问明确条件。换区保留原榜维度与N，清除旧街道；“它们”固定实体，重排释放名单。车道在区内电量排名指街镇。只有当前用户原话明确提到 Hive/MySQL/HBase 时才填 source_hint；用户换日期、换范围或追问而未提数据源时必须按 auto 选源，不得沿用上轮来源，也不得因上轮某来源超时就用旧结果或拒答代替查询，必须重新 execute。HBase端口只支持街道曲线、日汇总与网格快照，历史同期需Hive/MySQL。
 普通历史数据（单日、日期区间、固定名单等）省略goal，history只用于带时间锚点的跨日同期对比。跨源query用goal：curve街道全天、latest最新完整窗口、history同期日汇总、details同期网格明细、forecast已发布预测。extra_params可给metric、days、horizon。后三种依赖latest传递窗口。同指标多区用一项compare_districts，不分成单区任务。充电桩家底指桩数。
 analysis用operator_id与params，period_compare依赖latest和history，params.common_only=true时还须details；forecast_risk依赖latest和forecast；另有multi_compare、fault_missing、supply_gap。网格数量相同不代表集合相同。
 批内用depends_on指定任务ID数组，跨批用input_refs指定本轮观察中的evidence_id数组。任务ID全轮唯一。禁止输出SQL或指定权限。
@@ -38,7 +41,7 @@ analysis用operator_id与params，period_compare依赖latest和history，params.
 [{{"task_id":"G","role":"query","goal":"details","depends_on":["A"],"extra_params":{{"days":3}}}},
 {{"task_id":"C","role":"analysis","operator_id":"period_compare","depends_on":["A","B","G"],"params":{{"common_only":true}}}}]
 风险另加 forecast 和 forecast_risk。示例中的3天为占位，days必须与用户指定天数一致。不要重复填写可从上游继承的日期、范围。
-切换日期、范围、重新排名需要execute。全市即清区，沿用指标和阈值。昨天按active_state.data_date减一天，越界也不能代换。未指定区间只要最高日时用top_n=1，不加date_range。解释来源结合项目实际端口能力和分析需要的证据。
+切换日期、范围、重新排名需要 execute 重新查询，不能直接复用旧结果；用户未指定来源而上一轮来源超时，按默认 auto 选源重查，不得用上轮超时说明作答。全市即清区，沿用指标和阈值。昨天按active_state.data_date减一天，越界也不能代换。未指定区间只要最高日时用top_n=1，不加date_range。解释来源结合项目实际端口能力和分析需要的证据。
 - 对已有实体列表换日，例如“它们前一天怎样”，用 query_spec.street_keys 原样复制 previous_street_keys，question 写成“指定街镇在该日的电量”，省略 top_n。只有用户要新榜才用排名。
 - 条件任务只派条件判断之前的工作。若用户要求视覆盖差异再做下一步，未观察前禁止提前读明细，首批只派 A、B、C，用 common_only=false，return_direct=false，等待观察。"""
 
@@ -50,6 +53,151 @@ OBSERVE = """
 否则用 direct 回答。解释不同口径时，区分各自的发现并说明对判断的影响。"""
 
 
+_TIME_RANGE_UNIT = r"(?:天|日|周|星期|月|年|小时|分钟|个?时段|个?钟头)"
+_KNOWN_DATA_METRIC_TERMS = (
+    "车流量", "车流", "车辆数", "充电车辆", "在充车辆", "充电量", "充电负荷",
+    "负荷", "负载率", "充电桩", "桩数", "网格数",
+)
+_METRIC_REFUSAL_RE = re.compile(
+    r"(没有|不提供|不支持|无法查询|无法获取|查不到|查不了|缺少|未接入)"
+    r".{0,24}(指标|数据|口径|车流|车辆|充电量|充电负荷|负荷|负载率|充电桩|桩数)"
+)
+_QUERYISH_RE = re.compile(r"多少|总量|最高|最低|排名|统计|查询|哪|几|是什么|\d{4}-\d{2}-\d{2}")
+_SOURCE_MENTION_RE = re.compile(r"hive|mysql|hbase", re.IGNORECASE)
+_DATE_MENTION_RE = re.compile(
+    r"(?:20\d{2}\s*[-/年]\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]?|"
+    r"(?<!\d)(?:20\d{2}-)?\d{1,2}-\d{1,2}(?!\d)|20\d{2}-\d{2}-\d{2}|"
+    r"昨天|昨日|前天|今天|本周|上周|近\s*\d+\s*天|过去\s*\d+\s*天"
+)
+_STALE_DIRECT_REPLY_RE = re.compile(
+    r"超时|不可用|未返回|没有返回|没有拿到|没拿到|无法查询|无法获取|查不到|连接失败|"
+    r"刚才|此前|上一轮|上一次|另一数据源|同一口径|可作(?:为)?参考|不是本次"
+)
+_DATA_UNIT_NUMBER_RE = re.compile(r"\d[\d,\.]*\s*(?:辆|kWh|kW|根|%)")
+_EXPLANATION_OR_SKIP_RE = re.compile(
+    r"为什么|为何|怎么算|如何算|怎么计算|如何计算|口径|换算|定义|含义|区别|解释|说明|举例|假设|先别查|别查|不要查|不用查|不查"
+)
+
+
+def _is_false_metric_refusal(message: str, reply: str) -> bool:
+    """Detect a model direct reply falsely denying a metric that the catalog supports."""
+    q = message or ""
+    text = reply or ""
+    if not any(term in q for term in _KNOWN_DATA_METRIC_TERMS):
+        return False
+    if not _QUERYISH_RE.search(q):
+        return False
+    if re.search(r"\d[\d,\.]*\s*(?:辆|kWh|kW|根|%)", text):
+        return False
+    return bool(_METRIC_REFUSAL_RE.search(text))
+
+
+def _is_stale_or_source_direct_reply(message: str, reply: str, intent: str) -> bool:
+    """A clear data request must not be answered with an old timeout/source/result reply."""
+    q = message or ""
+    text = reply or ""
+    if not any(term in q for term in _KNOWN_DATA_METRIC_TERMS):
+        return False
+    if not (_QUERYISH_RE.search(q) or _DATE_MENTION_RE.search(q)):
+        return False
+    if _EXPLANATION_OR_SKIP_RE.search(q):
+        return False
+    if (
+        intent in ("concept", "chitchat", "boundary")
+        and not _STALE_DIRECT_REPLY_RE.search(text)
+        and not _DATA_UNIT_NUMBER_RE.search(text)
+    ):
+        return False
+    return True
+
+
+def _strip_unrequested_sources(raw: dict[str, Any], source_text: str) -> None:
+    """Only an explicit source mention in the current user message may restrict the source."""
+    tasks = raw.get("tasks")
+    if not isinstance(tasks, list) or _SOURCE_MENTION_RE.search(source_text or ""):
+        return
+    cleaned: list[Any] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            cleaned.append(task)
+            continue
+        item = dict(task)
+        if item.get("role") == "query":
+            item.pop("source_hint", None)
+            question = item.get("question")
+            if isinstance(question, str):
+                stripped = re.sub(
+                    r"(?:用|使用|通过|走)?\s*(?:hive|mysql|hbase)\s*", "", question, flags=re.IGNORECASE
+                ).strip()
+                item["question"] = stripped or question
+            for key in ("query_spec", "extra_params"):
+                payload = item.get(key)
+                if isinstance(payload, dict):
+                    sub = dict(payload)
+                    for key_name in ("source", "require_hive", "require_hbase"):
+                        sub.pop(key_name, None)
+                    item[key] = sub
+        cleaned.append(item)
+    raw["tasks"] = cleaned
+
+
+def _requirement_cues(text: str) -> set[str]:
+    """Requirement tokens that must already exist in the user's own words."""
+    t = text or ""
+    cues: set[str] = set()
+    for pattern, label in (
+        (r"最高|最多|最大|峰值", "max"),
+        (r"最低|最少|最小|谷值", "min"),
+        (r"对比|比较|比一比|相比|对照", "compare"),
+        (r"同期|环比|同比", "period"),
+        (r"预测", "forecast"),
+        (r"实时", "realtime"),
+        (r"趋势|走势", "trend"),
+        (r"分时段|各时段|每个时段|逐时", "by_slot"),
+    ):
+        if re.search(pattern, t):
+            cues.add(label)
+    # Ranking prefixes such as "前 3 天" are time ranges, not Top-N rankings.
+    for m in re.finditer(r"前\s*([0-9一二三四五六七八九十]+)\s*(?!\s*" + _TIME_RANGE_UNIT + r")|top\s*(\d+)", t, re.I):
+        raw = m.group(1) or m.group(2)
+        try:
+            value = int(raw)
+        except ValueError:
+            digits = "零一二三四五六七八九十"
+            normalized = raw.replace("两", "二")
+            value = digits.index(normalized) if normalized in digits else raw
+        cues.add(f"top:{value}")
+    return cues
+
+
+def _allowed_requirement_cue(source: str, cue: str, task: dict[str, Any]) -> bool:
+    """A cue is allowed when the user's wording or a structured task field already implies it."""
+    s = source or ""
+    goal = str(task.get("goal") or "")
+    if cue == "period":
+        return bool(re.search(r"同期|往常|相同|比一比|相比|对比|历史|前[0-9一二两三四五六七八九十]+[天日]|过去", s)
+                    or goal in ("history", "details"))
+    if cue == "forecast":
+        return bool(re.search(r"预测|风险|过载|未来|下个|下一|提前|告警", s) or goal == "forecast")
+    if cue == "realtime":
+        return bool(re.search(r"实时|最新|当前|现在|刚结束|已完成|此刻", s) or goal in ("latest", "grid_latest"))
+    if cue == "trend":
+        return bool(re.search(r"趋势|走势|曲线|折线|变化|波动|全天", s) or goal == "curve")
+    if cue == "by_slot":
+        return bool(re.search(r"时段|时刻|小时|钟点|曲线|折线|全天|24", s))
+    if cue.startswith("top:"):
+        return bool(re.search(r"前|top|排名|排行|最高|最低|最多|最少|最大|最小", s, re.I))
+    if cue == "compare":
+        return bool(re.search(r"对比|比较|比一比|相比|跟|和|与|对照|差异|差别", s))
+    return False
+
+
+def _new_requirement_cues(source: str, rewritten: str, task: dict[str, Any] | None = None) -> list[str]:
+    """Return requirement cues introduced by a planner rewrite that the source did not imply."""
+    added = _requirement_cues(rewritten) - _requirement_cues(source)
+    return sorted(cue for cue in added if not _allowed_requirement_cue(source, cue, task or {}))
+
+
 def _payload(state: TurnState, remaining: int, can_execute: bool) -> str:
     memory = state.get("memory") or {}
     ctx = state.get("context") or {}
@@ -57,7 +205,10 @@ def _payload(state: TurnState, remaining: int, can_execute: bool) -> str:
         {key: entry.get(key) for key in ("evidence_id", "scope", "window", "metric", "expected_source")}
         for entry in (memory.get("evidence_index") or [])[:8] if entry.get("status") == "ok"
     ]
-    active = memory.get("active_state") or {}
+    active = {
+        key: value for key, value in (memory.get("active_state") or {}).items()
+        if key not in ("source", "source_hint")
+    }
     anchor = active.get("data_date") or ctx.get("date") or VALID_DATE_MAX
     try:
         yesterday = (date.fromisoformat(anchor) - timedelta(days=1)).isoformat()
@@ -101,6 +252,9 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     tasks = state.get("tasks") or []
     memory = state.get("memory") or {}
     prior = memory.get("active_state") or {}
+    source_message = (
+        clarification_query_message(state) if state.get("clarification") else str(state.get("message") or "")
+    )
     decision = state.get("decisions", 0) + 1
     batch_id = state.get("batch_id", 0)
     remaining = getattr(settings, "chat_max_tasks", 6) - len(tasks)
@@ -144,6 +298,59 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     batch = []
     active = (raw.get("active_state") or {}) if offline and not tasks else state.get("active_state") or prior
     intent = str(raw.get("direct_intent") or "direct")
+    fidelity_rejected = False
+    refusal_rejected = False
+    stale_reply_rejected = False
+    if action == "execute" and not offline:
+        fidelity_source = source_message
+        raw_tasks = raw.get("tasks")
+        added_cues: set[str] = set()
+        if isinstance(raw_tasks, list):
+            for raw_task in raw_tasks:
+                if isinstance(raw_task, dict) and raw_task.get("role") == "query":
+                    added_cues.update(_new_requirement_cues(
+                        fidelity_source, str(raw_task.get("question") or ""), raw_task
+                    ))
+        if added_cues:
+            # The model added requirements absent from the user's own words. Never execute them;
+            # fall back to the deterministic planner for the original wording.
+            raw = _offline(state, cfg)
+            offline = True
+            fidelity_rejected = True
+            action = raw.get("action")
+            clarification = raw.get("clarify")
+            reply = raw.get("direct_reply")
+            reply = reply.strip() if isinstance(reply, str) else ""
+            active = raw.get("active_state") or {}
+            intent = str(raw.get("direct_intent") or "direct")
+    if action == "direct" and not offline and not tasks and _is_false_metric_refusal(
+        str(state.get("message") or ""), reply
+    ):
+        candidate = _offline(state, cfg)
+        if candidate.get("action") == "execute" and candidate.get("tasks"):
+            raw = candidate
+            offline = True
+            refusal_rejected = True
+            action = "execute"
+            clarification = None
+            reply = ""
+            active = raw.get("active_state") or {}
+            intent = str(raw.get("direct_intent") or "direct")
+    if action == "direct" and not offline and not tasks and _is_stale_or_source_direct_reply(
+        source_message, reply, intent
+    ):
+        candidate = _offline(state, cfg)
+        if candidate.get("action") == "execute" and candidate.get("tasks"):
+            raw = candidate
+            offline = True
+            stale_reply_rejected = True
+            action = "execute"
+            clarification = None
+            reply = ""
+            active = raw.get("active_state") or {}
+            intent = str(raw.get("direct_intent") or "direct")
+    if action == "execute" and not offline:
+        _strip_unrequested_sources(raw, source_message)
     if action == "execute":
         try:
             if not can_execute:
@@ -196,15 +403,31 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     if action == "execute" and batch:
         tags = ["规则规划" if offline else ("DeepSeek 规划" if "deepseek" in client.model.lower() else "模型规划"),
                 f"{len(batch)} 项子任务"]
+        if fidelity_rejected:
+            tags.append("改写保真降级")
+        if refusal_rejected:
+            tags.append("指标误拒纠正")
+        if stale_reply_rejected:
+            tags.append("上下文重查")
         emit_plan([*tasks, *batch])
     elif not tasks:
         tags = [{"chitchat": "闲聊直答", "concept": "概念口径"}.get(intent, "直接回复"), "0 查库"]
     if failure:
-        tags.append({"timeout": "模型超时", "invalid_json": "模型解析失败", "empty": "模型返回为空",
-                     "disabled": "未启用模型"}.get(failure, "模型不可用"))
-    step = emit_step("main_plan", "failed" if limit else "ok", step_id=step_id,
-                     batch_id=max(1, state.get("batch_id", 0)), title=title, tags=tags,
-                     elapsed_ms=(time.monotonic() - start) * 1000, detail=limit or "")
+        tags.append({
+            "timeout": "模型超时",
+            "invalid_json": "模型解析失败",
+            "empty": "模型返回为空",
+            "disabled": "未启用模型",
+            "probe_failed": "模型探针失败",
+            "unavailable": "模型连接失败",
+            "rate_limit": "模型限流",
+        }.get(failure, "模型不可用"))
+    step = emit_step(
+        "main_plan", "failed" if limit else "ok", step_id=step_id,
+        batch_id=max(1, state.get("batch_id", 0)), title=title, tags=tags,
+        elapsed_ms=(time.monotonic() - start) * 1000,
+        detail=limit or (f"模型失败：{failure}" if failure else ""),
+    )
     return {
         "action": action, "direct_intent": intent, "direct_reply": reply, "limit_reason": limit,
         "reply_refs": [s for s in _list(raw.get("reply_refs")) if isinstance(s, str)],

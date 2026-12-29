@@ -1,0 +1,601 @@
+"""Regression coverage for engine labels, full-day KPIs, compound questions, fact gate and model failures."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, _new_requirement_cues, main_plan_node
+from app.agents.graph.nodes.verify import checked_reply, grounded_answer
+from app.agents.graph.planning import fallback_plan
+from app.agents.lexicon import extract_slots
+from app.agents.llm import LLMClient, turn_usage
+from app.agents.local_ports import SamplePorts
+from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
+from app.agents.query.conditions import apply_conditions
+from app.agents.semantic.parser import parse_rule_based
+from app.agents.settings import AgentSettings
+
+COMPOUND_Q = "2026-09-07 全市车流量的总量与最高/最低时段"
+
+
+def _offline_agent() -> AgentOrchestrator:
+    return AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=False),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+
+
+def test_offline_compound_question_splits_three_single_intent_tasks_and_answers():
+    response = asyncio.run(_offline_agent().handle_turn(
+        ChatTurnRequest(session_id="compound-off", message=COMPOUND_Q)
+    ))
+    data = response.data.model_dump()
+    assert data["status"] == "answered"
+    assert [t["task_id"] for t in data["plan"]] == ["Q1", "Q2", "Q3"]
+    assert all(t["status"] == "ok" for t in data["plan"])
+    assert len(data["outputs"]) == 3
+    answers = " ".join(o["answer"] for o in data["outputs"])
+    assert "171,360" in answers
+    assert "最高的是" in answers and "最低的是" in answers
+    assert data["answer"].count("最高的是") >= 1 and data["answer"].count("最低的是") >= 1
+
+    aggregate = next(o for o in data["outputs"] if (o.get("facts") or {}).get("intent") == "aggregate")
+    assert aggregate["facts"]["single_value"] == 171360
+    assert aggregate["facts"]["complete_day"] is False
+    rankings = [o for o in data["outputs"] if (o.get("facts") or {}).get("intent") == "ranking"]
+    assert {o["facts"]["order_direction"] for o in rankings} == {"DESC", "ASC"}
+    assert all(o["facts"]["order_top_n"] == 1 for o in rankings)
+    assert all("peak_slot" not in o["facts"] and "avg_value" not in o["facts"] for o in rankings)
+    assert all(o["chart_type"] != "line" for o in rankings)
+
+    # Tool name is hive_query, but execution receipts say mysql and steps must match.
+    assert all(t.get("engine") == "mysql" for t in data["trace"])
+    query_steps = [s for s in data["steps"] if s.get("stage") == "query" and s.get("task_id")]
+    assert query_steps and all(s.get("engine") == "mysql" for s in query_steps)
+    assert all(any("mysql" in tag for tag in s.get("tags") or []) for s in query_steps)
+    assert not any("Hive" in str(s.get("tags")) for s in query_steps)
+
+
+def test_online_compound_plan_executes_three_tasks_and_ignores_rewrite_fidelity_false_positive():
+    plan = {
+        "action": "execute",
+        "return_direct": True,
+        "tasks": [
+            {"task_id": "Q1", "role": "query", "title": "总量", "output_id": "total",
+             "question": "2026-09-07 全市车流量的总量是多少？",
+             "query_spec": {"metric": "veh_count", "date": "2026-09-07", "intent": "aggregate"}},
+            {"task_id": "Q2", "role": "query", "title": "最高时段", "output_id": "highest",
+             "question": "2026-09-07 全市车流量最高的时段是哪个？",
+             "query_spec": {"metric": "veh_count", "date": "2026-09-07", "intent": "ranking",
+                            "group_by": ["slot"], "direction": "DESC", "top_n": 1}},
+            {"task_id": "Q3", "role": "query", "title": "最低时段", "output_id": "lowest",
+             "question": "2026-09-07 全市车流量最低的时段是哪个？",
+             "query_spec": {"metric": "veh_count", "date": "2026-09-07", "intent": "ranking",
+                            "group_by": ["slot"], "direction": "ASC", "top_n": 1}},
+        ],
+    }
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+
+    async def run():
+        with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=plan)):
+            return await agent.handle_turn(ChatTurnRequest(session_id="compound-on", message=COMPOUND_Q))
+
+    data = asyncio.run(run()).data.model_dump()
+    assert data["status"] == "answered"
+    assert [o["output_id"] for o in data["outputs"]] == ["total", "highest", "lowest"]
+    assert all(o["status"] == "ok" for o in data["outputs"])
+    assert {o["facts"]["order_direction"] for o in data["outputs"][1:]} == {"DESC", "ASC"}
+    assert data["outputs"][0]["facts"]["intent"] == "aggregate"
+    assert "171,360" in data["outputs"][0]["answer"]
+    assert "最高的是" in data["outputs"][1]["answer"]
+    assert "最低的是" in data["outputs"][2]["answer"]
+
+
+def test_range_compound_slot_extremes_keep_date_and_slot_in_every_answer():
+    message = "9月1日到9月7日全市车流量的总量与最高或最低时段"
+    data = asyncio.run(_offline_agent().handle_turn(
+        ChatTurnRequest(session_id="range-compound-off", message=message)
+    )).data.model_dump()
+    assert data["status"] == "answered"
+    assert [t["status"] for t in data["plan"]] == ["ok", "ok", "ok"]
+    assert len(data["outputs"]) == 3
+    total, high, low = data["outputs"]
+    assert [o["status"] for o in data["outputs"]] == ["ok", "ok", "ok"]
+    assert "BETWEEN" in total["sql"] and "date_range" in total["semantic"]["query_spec"]
+    for out in (high, low):
+        assert "`date`, `slot`" in out["sql"] and "BETWEEN" in out["sql"]
+        assert "GROUP BY `date`, `slot`" in out["sql"]
+        assert out["semantic"]["query_spec"]["group_by"] == ["date", "slot"]
+        assert out["window"]["date_range"] == ["2026-09-01", "2026-09-07"]
+        # The single winner must identify both the day and the time slot.
+        assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}（第 \d+ 段）", out["answer"])
+        assert "按每天同一时段汇总" not in out["answer"]
+        assert out["table"]["rows"][0]["date"] and "slot" in out["table"]["rows"][0]
+        assert out["chart_spec"]["mark"] == "kpi"
+        assert out["chart_type"] == "single"
+        assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", out["chart"]["rows"][0]["label"])
+        assert out["link"]["date"] == out["table"]["rows"][0]["date"]
+        assert out["link"]["slot"] == out["table"]["rows"][0]["slot"]
+    assert "2026-09-01 至 2026-09-07" in data["answer"]
+    assert "当前查询不支持该区间" not in data["answer"]
+    assert "1,199,520" in total["answer"]
+
+
+def test_range_load_slot_rankings_are_disambiguated_and_keep_date():
+    for message, metric in (
+        ("9月1日到9月7日全市充电负荷最低的时段", "charge_load_kw"),
+        ("9月1日到9月7日全市充电负荷最高的时段", "charge_load_kw"),
+        ("9月1日到9月7日全市充电量最高的时段", "energy_kwh"),
+    ):
+        data = asyncio.run(_offline_agent().handle_turn(
+            ChatTurnRequest(session_id=f"range-load-{metric}", message=message)
+        )).data.model_dump()
+        assert data["status"] == "answered", (message, data["answer"])
+        out = data["outputs"][0]
+        assert out["status"] == "ok"
+        assert out["semantic"]["query_spec"]["group_by"] == ["date", "slot"]
+        assert "GROUP BY `date`, `slot`" in out["sql"] and "BETWEEN" in out["sql"]
+        assert metric in out["sql"]
+        assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}（第 \d+ 段）", out["answer"])
+        assert out["table"]["rows"][0].get("date") and out["table"]["rows"][0].get("slot") is not None
+
+
+def _plan_state(message: str) -> dict:
+    return {
+        "session_id": "source-followup", "turn_id": "t", "request_id": "r", "mode": "auto",
+        "message": message, "memory": {}, "context": {}, "active_state": {}, "tasks": [],
+        "decisions": 0, "batch_id": 0, "observations": [], "evidence_records": [],
+    }
+
+
+def _plan_config() -> dict:
+    return {"configurable": {
+        "settings": AgentSettings(llm_enabled=False, _env_file=None),
+        "llm_client": LLMClient(enabled=True, api_key="local-test", model="test"),
+        "deadline": time.monotonic() + 30,
+    }}
+
+
+def test_followup_without_source_does_not_inherit_previous_hive_hint():
+    # Deterministic fallback must not carry a source restriction from memory.
+    plan = fallback_plan(
+        "9月1日全市车流量的总量",
+        memory={"active_state": {
+            "metric": "veh_count", "intent": "aggregate", "group_by": None,
+            "source_hint": "hive", "data_date": "2026-09-07",
+        }},
+        context={},
+    )
+    assert plan["action"] == "execute" and plan["tasks"]
+    assert all(t.get("source_hint") in (None, "auto") for t in plan["tasks"])
+    assert "hive" not in json.dumps(plan["tasks"], ensure_ascii=False).lower()
+
+    # Even a model task that copied the old Hive restriction is reset when the current
+    # user message does not mention any source.
+    polluted = {"action": "execute", "tasks": [{
+        "task_id": "Q1", "role": "query",
+        "question": "用 hive 查询 2026-09-01 全市车流量总量",
+        "source_hint": "hive",
+        "query_spec": {"metric": "veh_count", "date": "2026-09-01",
+                       "intent": "aggregate", "source": "hive"},
+    }]}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=polluted)):
+        result = asyncio.run(main_plan_node(_plan_state("9月1日全市车流量的总量"), _plan_config()))
+    assert result["action"] == "execute" and len(result["tasks"]) == 1
+    task = result["tasks"][0]
+    assert task.get("source_hint") in (None, "auto")
+    assert "source" not in (task.get("query_spec") or {})
+    assert "hive" not in str(task.get("question") or "").lower()
+
+    # An explicit source in the current user message is still preserved.
+    explicit = {"action": "execute", "tasks": [{
+        "task_id": "Q1", "role": "query", "question": "用 hive 查询 2026-09-01 全市车流量总量",
+        "source_hint": "hive", "query_spec": {"metric": "veh_count", "date": "2026-09-01", "intent": "aggregate"},
+    }]}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=explicit)):
+        kept = asyncio.run(main_plan_node(_plan_state("用hive查询9月1日全市车流量的总量"), _plan_config()))
+    assert kept["tasks"][0].get("source_hint") == "hive"
+
+
+@pytest.mark.parametrize("stale_reply", [
+    "刚才用 Hive 查询 9月1日至9月7日全市车流量总量时超时，没有返回结果，所以这次没有拿到 Hive 的数据。"
+    "此前同一口径已从另一数据源查到 139,209,436 辆，可作为参考，但它不是本次 Hive 查询的结果。",
+    "2026-09-01 至 2026-09-07 全市的车流量为 139,209,436 辆。",
+])
+def test_stale_context_direct_reply_is_replaced_with_fresh_query(stale_reply):
+    direct = {"action": "direct", "direct_intent": "direct", "direct_reply": stale_reply}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=direct)):
+        result = asyncio.run(main_plan_node(_plan_state("9月1日全市车流量的总量"), _plan_config()))
+    assert result["action"] == "execute" and result["tasks"]
+    assert "9月1日" in result["tasks"][0]["question"] or "2026-09-01" in result["tasks"][0]["question"]
+    main_step = [s for s in result["steps"] if s.get("stage") == "main_plan"][-1]
+    assert "上下文重查" in main_step["tags"] and "规则规划" in main_step["tags"]
+
+
+def test_stale_context_guard_still_accepts_concept_and_skip_replies():
+    concept = {"action": "direct", "direct_intent": "concept",
+               "direct_reply": "可以先核对车流量的统计范围。"}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=concept)):
+        result = asyncio.run(main_plan_node(_plan_state("2026-09-07 全市车流量是多少？"), _plan_config()))
+    assert result["action"] == "direct" and not result["tasks"]
+    assert "统计范围" in result["direct_reply"]
+
+
+def test_stale_hive_timeout_reply_end_to_end_runs_mysql_query():
+    stale = {"action": "direct", "direct_intent": "direct",
+             "direct_reply": "刚才用 Hive 查询超时，没有拿到 Hive 数据，此前另一数据源查到 139,209,436 辆可作为参考。"}
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=stale)):
+        data = asyncio.run(agent.handle_turn(ChatTurnRequest(
+            session_id="stale-hive-followup", message="9月1日全市车流量的总量",
+        ))).data.model_dump()
+    assert data["status"] == "answered"
+    assert "171,360" in data["answer"]
+    assert "超时" not in data["answer"] and "Hive" not in data["answer"]
+    assert data["trace"] and data["trace"][0]["engine"] == "mysql"
+    main_step = [s for s in data["steps"] if s.get("stage") == "main_plan"][-1]
+    assert "上下文重查" in main_step["tags"]
+
+
+def test_range_slot_ranking_top_n_keeps_date_in_rows_answer_and_chart():
+    message = "9月1日到9月7日全市车流量最高的10个时段"
+    data = asyncio.run(_offline_agent().handle_turn(
+        ChatTurnRequest(session_id="range-slots-top10", message=message)
+    )).data.model_dump()
+    assert data["status"] == "answered"
+    out = data["outputs"][0]
+    assert out["status"] == "ok"
+    assert "GROUP BY `date`, `slot`" in out["sql"]
+    assert len(out["table"]["rows"]) == 10
+    assert all(r.get("date") and r.get("slot") for r in out["table"]["rows"])
+    assert [c["key"] for c in out["table"]["columns"][:2]] == ["date", "slot"]
+    assert re.search(r"2026-09-01 \d{2}:\d{2}（第 \d+ 段）", out["answer"])
+    assert out["answer"].startswith("2026-09-01 至 2026-09-07")
+    assert out["chart_type"] == "bar_horizontal"
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", out["chart"]["rows"][0]["label"])
+
+
+def test_fact_gate_distinguishes_date_and_slot_for_multi_day_ranking():
+    out = {
+        "output_id": "rank-range",
+        "query_spec": {"intent": "ranking", "direction": "DESC"},
+        "answer": "2026-09-01 至 2026-09-07 全市车流量最高的时段是 2026-09-01 17:45（第 72 段），为 419,000 辆。",
+        "unit": "辆",
+        "table": {"rows": [
+            {"date": "2026-09-01", "slot": 72, "veh_count": 419000},
+            {"date": "2026-09-01", "slot": 73, "veh_count": 300000},
+            {"date": "2026-09-02", "slot": 72, "veh_count": 410000},
+        ]},
+        "facts": {"row_count": 3, "primary_metric": "veh_count", "intent": "ranking", "order_direction": "DESC"},
+    }
+    good = "2026-09-01 17:45（第 72 段）最高，为 419,000 辆。"
+    assert checked_reply(good, [out], ["rank-range"]) == (good, False)
+    for bad in (
+        "2026-09-02 17:45（第 72 段）最高，为 410,000 辆。",
+        "2026-09-01 18:00（第 73 段）最高，为 300,000 辆。",
+    ):
+        assert checked_reply(bad, [out], ["rank-range"]) == ("", True)
+
+
+def test_online_range_slot_ranking_plan_no_longer_fails_validation():
+    plan = {
+        "action": "execute",
+        "return_direct": True,
+        "tasks": [
+            {"task_id": "Q1", "role": "query", "title": "总量", "output_id": "total",
+             "question": "2026年9月1日至9月7日全市车流量总量是多少？",
+             "query_spec": {"metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"],
+                            "intent": "aggregate"}},
+            {"task_id": "Q2", "role": "query", "title": "最高时段", "output_id": "highest",
+             "question": "2026年9月1日至9月7日全市车流量最高的时段是哪个？",
+             "query_spec": {"metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"],
+                            "intent": "ranking", "group_by": ["slot"], "direction": "DESC", "top_n": 1}},
+            {"task_id": "Q3", "role": "query", "title": "最低时段", "output_id": "lowest",
+             "question": "2026年9月1日至9月7日全市车流量最低的时段是哪个？",
+             "query_spec": {"metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"],
+                            "intent": "ranking", "group_by": ["slot"], "direction": "ASC", "top_n": 1}},
+        ],
+    }
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+
+    async def run():
+        with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=plan)):
+            return await agent.handle_turn(ChatTurnRequest(
+                session_id="range-compound-on",
+                message="9月1日到9月7日全市车流量的总量与最高或最低时段",
+            ))
+
+    data = asyncio.run(run()).data.model_dump()
+    assert data["status"] == "answered"
+    assert [o["status"] for o in data["outputs"]] == ["ok", "ok", "ok"]
+    for out in data["outputs"][1:]:
+        assert "GROUP BY `date`, `slot`" in out["sql"] and "BETWEEN" in out["sql"]
+        assert out["semantic"]["query_spec"]["group_by"] == ["date", "slot"]
+        assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}（第 \d+ 段）", out["answer"])
+        assert "按每天同一时段汇总" not in out["answer"]
+
+
+def test_slot_ranking_is_not_labelled_or_drawn_as_full_day_curve():
+    data = asyncio.run(_offline_agent().handle_turn(
+        ChatTurnRequest(session_id="rank10", message="2026-09-07 全市充电量最高的10个时段")
+    )).data.model_dump()
+    out = data["outputs"][0]
+    assert out["status"] == "ok" and out["facts"]["complete_day"] is False
+    assert out["facts"]["slot_count"] == 10 and out["facts"]["row_count"] == 10
+    assert "peak_slot" not in out["facts"] and "avg_value" not in out["facts"]
+    assert out["chart_type"] == "bar_horizontal"
+    assert data["chart_type"] == "bar_horizontal"
+    assert "全天峰值" not in out["answer"] and "全天均值" not in out["answer"]
+
+    curve = asyncio.run(_offline_agent().handle_turn(
+        ChatTurnRequest(session_id="curve96", message="2026-09-07 全市充电负荷曲线")
+    )).data.model_dump()
+    curve_out = curve["outputs"][0]
+    assert curve_out["facts"]["complete_day"] is True
+    assert curve_out["facts"]["slot_count"] == 96
+    assert curve_out["facts"]["peak_slot"] == 79 and curve_out["facts"]["avg_value"] > 0
+    assert curve_out["chart_type"] == "line"
+    assert "峰值" in curve_out["answer"] and "96 段" in curve_out["answer"]
+
+
+def _ranking_result(direction: str = "DESC"):
+    rows = [
+        {"district": "浦东新区", "pile_count": 4939},
+        {"district": "徐汇区", "pile_count": 4257},
+        {"district": "闵行区", "pile_count": 3000},
+    ]
+    if direction == "ASC":
+        rows = list(reversed(rows))
+    return {
+        "output_id": "rank",
+        "query_spec": {"intent": "ranking", "direction": direction},
+        "answer": "依次为浦东新区（4,939 根）、徐汇区（4,257 根）、闵行区（3,000 根）。",
+        "table": {"rows": rows},
+        "facts": {"row_count": 3},
+    }
+
+
+@pytest.mark.parametrize("bad", [
+    "最高的区约有 4,257 根。",
+    "最高的区为徐汇区（4,257 根）。",
+    "排名第一的区是徐汇区，共 4,257 根。",
+    "最多的区有 4,257 根。",
+    "最多的区是浦东新区，共 4,257 根。",
+    "徐汇区最高，为 4,257 根。",
+    "其中浦东新区最低，为 4,939 根。",
+    "徐汇区最多。",
+])
+def test_fact_gate_rejects_wrong_superlative_claims(bad):
+    reply, rejected = checked_reply(bad, [_ranking_result()], ["rank"])
+    assert rejected is True and reply == ""
+
+
+@pytest.mark.parametrize("good", [
+    "最多的区约有 4,939 根。",
+    "最多的区是浦东新区，共 4,939 根。",
+    "排名第一的是浦东新区，4939 根。",
+    "浦东新区最多，为 4,939 根。",
+    "最低的是闵行区，为 3,000 根。",
+    "最多的区是浦东新区。",
+])
+def test_fact_gate_keeps_correct_superlative_claims(good):
+    reply, rejected = checked_reply(good, [_ranking_result()], ["rank"])
+    assert rejected is False and reply == good
+
+
+def test_fact_gate_handles_ascending_rankings_and_facts_driven_extremes():
+    asc = _ranking_result("ASC")
+    reply, rejected = checked_reply("最高的是浦东新区，4,939 根。", [asc], ["rank"])
+    assert reply == "最高的是浦东新区，4,939 根。" and rejected is False
+    reply, rejected = checked_reply("排名第一的是浦东新区，4,939 根。", [asc], ["rank"])
+    assert rejected is True and reply == ""
+
+    compare = {
+        "output_id": "cmp",
+        "query_spec": {"intent": "compare"},
+        "answer": "浦东新区 4,939 根，徐汇区 4,257 根。",
+        "table": {"rows": [
+            {"district": "浦东新区", "pile_count": 4939},
+            {"district": "徐汇区", "pile_count": 4257},
+        ]},
+        "facts": {"primary_metric": "pile_count"},
+    }
+    assert checked_reply("最多的区约有 4,939 根。", [compare], ["cmp"]) == ("最多的区约有 4,939 根。", False)
+    assert checked_reply("最多的区约有 4,257 根。", [compare], ["cmp"]) == ("", True)
+    assert checked_reply("最高的区为徐汇区（4,257 根）。", [compare], ["cmp"]) == ("", True)
+
+
+def test_verify_presents_rejects_llm_wrong_superlative_and_keeps_verified_card():
+    plan = {
+        "action": "execute",
+        "return_direct": False,
+        "tasks": [{
+            "task_id": "Q1", "role": "query", "title": "各行政区充电桩数", "output_id": "rank",
+            "question": "上海市各行政区充电桩数量最多的是哪个区？",
+            "query_spec": {"metric": "pile_count", "date": "2026-09-07", "intent": "ranking",
+                           "group_by": ["district"], "direction": "DESC", "top_n": 1},
+        }],
+    }
+    wrong_reply = "最高的区为徐汇区（4,257 根）。徐汇区最高。结论需要结合统计范围解读。"
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+    calls = [plan, {"action": "direct", "direct_intent": "discuss", "direct_reply": wrong_reply}]
+
+    async def fake_generate(*_args, **_kwargs):
+        return calls.pop(0) if calls else {"action": "direct", "direct_reply": "结论需要结合统计范围解读。"}
+
+    async def run():
+        with patch("app.agents.graph.nodes.understand.generate_json", side_effect=fake_generate):
+            return await agent.handle_turn(ChatTurnRequest(
+                session_id="verify-superlative",
+                message="上海市各行政区充电桩数量最多的是哪个区？",
+            ))
+
+    data = asyncio.run(run()).data.model_dump()
+    assert data["status"] == "answered"
+    assert "杨浦区" in data["answer"] and "199" in data["answer"]
+    assert "徐汇区" not in data["answer"] and "4,257" not in data["answer"]
+    step = next(s for s in data["steps"] if s.get("stage") == "verify_and_present")
+    assert "已保留核验结果" in step["tags"]
+
+
+def test_grounded_answer_blocks_unbacked_max_and_min_vocabulary():
+    rows = [{"district": "浦东新区", "pile_count": 4939}]
+    assert grounded_answer("最高的区约有 4,939 根。", "浦东新区充电桩数为 4,939 根。", rows,
+                           {"single_value": 4939}, {}, "根") is False
+    assert grounded_answer("最低的是闵行区。", "浦东新区充电桩数为 4,939 根。", rows,
+                           {"single_value": 4939}, {}, "根") is False
+
+
+def test_parser_conditions_split_and_explicit_aggregate_wins():
+    slots = extract_slots(COMPOUND_Q)
+    spec, confidence = parse_rule_based(COMPOUND_Q, slots, default_date="2026-09-07")
+    assert spec is None and confidence <= 0.5
+
+    hi_q = "2026-09-07 全市车流量最高的时段是什么"
+    hi_spec, _ = parse_rule_based(hi_q, extract_slots(hi_q), default_date="2026-09-07")
+    assert hi_spec is not None and hi_spec.limit == 1 and hi_spec.order.direction == "DESC"
+    lo_q = "2026-09-07 全市车流量最低的时段是什么"
+    lo_spec, _ = parse_rule_based(lo_q, extract_slots(lo_q), default_date="2026-09-07")
+    assert lo_spec is not None and lo_spec.limit == 1 and lo_spec.order.direction == "ASC"
+
+    rank_q = "2026-09-07 全市车流量最高的10个时段"
+    ranked, _ = parse_rule_based(rank_q, extract_slots(rank_q), default_date="2026-09-07")
+    assert ranked.intent == "ranking"
+    fixed = apply_conditions(
+        ranked,
+        {"metric": "veh_count", "date": "2026-09-07", "intent": "aggregate", "group_by": []},
+        extract_slots(COMPOUND_Q),
+        COMPOUND_Q,
+    )
+    assert fixed.intent == "aggregate" and fixed.group_by == []
+    assert fixed.order is None and fixed.limit is None
+
+    with pytest.raises(ValueError) as exc:
+        apply_conditions(hi_spec, {}, extract_slots(COMPOUND_Q), COMPOUND_Q)
+    assert "拆分" in str(exc.value) and "不一致" not in str(exc.value)
+
+
+def test_rewrite_fidelity_guard_blocks_added_extremes_but_allows_real_goals():
+    assert _new_requirement_cues(
+        "长海路街道把刚结束的用电读数单列，跟往常三日相同刻度比一比，再附日内折线",
+        "查询长海路街道前 3 天历史同期负荷",
+        {"role": "query", "goal": "history"},
+    ) == []
+    assert _new_requirement_cues(
+        "2026-09-07 全市车流量的总量",
+        "2026-09-07 全市车流量的总量与最高/最低时段",
+        {"role": "query"},
+    )
+    assert "改写只补全" in MAIN_PLAN_SYSTEM_PROMPT
+    assert "必须拆成多个单意图 query 任务" in MAIN_PLAN_SYSTEM_PROMPT
+    assert "veh_count" in MAIN_PLAN_SYSTEM_PROMPT and "没有车流量指标" in MAIN_PLAN_SYSTEM_PROMPT
+
+    state = {
+        "session_id": "fidelity", "turn_id": "t", "request_id": "r", "mode": "auto",
+        "message": "2026-09-07 全市车流量的总量",
+        "memory": {}, "context": {}, "active_state": {}, "tasks": [], "decisions": 0,
+        "batch_id": 0, "observations": [], "evidence_records": [],
+    }
+    config = {"configurable": {
+        "settings": AgentSettings(llm_enabled=False, _env_file=None),
+        "llm_client": LLMClient(enabled=True, api_key="local-test", model="test"),
+        "deadline": time.monotonic() + 30,
+    }}
+    polluted = {"action": "execute", "tasks": [{
+        "task_id": "Q1", "role": "query",
+        "question": "2026-09-07 全市车流量的总量与最高/最低时段",
+        "query_spec": {"metric": "veh_count", "date": "2026-09-07", "intent": "aggregate"},
+    }]}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=polluted)):
+        result = asyncio.run(main_plan_node(state, config))
+    assert len(result["tasks"]) == 1
+    assert "最高" not in result["tasks"][0]["question"] and "最低" not in result["tasks"][0]["question"]
+    main_step = [s for s in result["steps"] if s.get("stage") == "main_plan"][-1]
+    assert "规则规划" in main_step["tags"] and "改写保真降级" in main_step["tags"]
+
+
+def test_false_metric_refusal_direct_reply_falls_back_to_veh_count_query():
+    refusal = {
+        "action": "direct",
+        "direct_reply": (
+            "我这边只有充电运行监测数据（充电负荷、电量、桩数等），没有车流量指标，"
+            "所以查不到 2026-09-07 的全市车流量。"
+        ),
+    }
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+
+    async def run():
+        with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=refusal)):
+            return await agent.handle_turn(ChatTurnRequest(
+                session_id="vehicle-refusal", message="2026-09-07 全市车流量是多少？",
+            ))
+
+    data = asyncio.run(run()).data.model_dump()
+    assert data["status"] == "answered"
+    assert "171,360" in data["answer"]
+    assert "没有车流量指标" not in data["answer"]
+    output = data["outputs"][0]
+    assert output["status"] == "ok" and output["chart_type"] == "single"
+    assert (output.get("chart_spec") or {}).get("mark") == "kpi"
+    step = next(s for s in data["steps"] if s.get("stage") == "main_plan")
+    assert "指标误拒纠正" in step["tags"]
+
+
+@pytest.mark.parametrize("kind,tag", [
+    ("timeout", "模型超时"),
+    ("rate_limit", "模型限流"),
+    ("probe_failed", "模型探针失败"),
+    ("unavailable", "模型连接失败"),
+    ("empty", "模型返回为空"),
+    ("invalid_json", "模型解析失败"),
+    ("disabled", "未启用模型"),
+])
+def test_model_failure_reason_is_observable_in_plan_step(kind, tag):
+    state = {
+        "session_id": "fail", "turn_id": "t", "request_id": "r", "mode": "auto",
+        "message": "上海市有多少根充电桩",
+        "memory": {}, "context": {}, "active_state": {}, "tasks": [], "decisions": 0,
+        "batch_id": 0, "observations": [], "evidence_records": [],
+    }
+    config = {"configurable": {
+        "settings": AgentSettings(llm_enabled=False, _env_file=None),
+        "llm_client": LLMClient(enabled=True, api_key="local-test", model="test"),
+        "deadline": time.monotonic() + 30,
+    }}
+    token = turn_usage.set({"failures": [{"stage": "main_plan", "kind": kind}]})
+    try:
+        with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=None)):
+            result = asyncio.run(main_plan_node(state, config))
+    finally:
+        turn_usage.reset(token)
+    main_step = [s for s in result["steps"] if s.get("stage") == "main_plan"][-1]
+    assert tag in main_step["tags"]
+    assert "模型不可用" not in main_step["tags"]
+    assert main_step["detail"] == f"模型失败：{kind}"

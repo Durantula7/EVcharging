@@ -384,6 +384,16 @@ def legacy_chart(
     if mark in ("kpi", "single"):
         first = rows[0]
         label_val = first.get(x_field) if x_field != y_field and first.get(x_field) is not None else title
+        if first.get("date") and first.get("slot") is not None:
+            try:
+                label_val = f"{first['date']} {slot_to_time_label(int(first['slot']))}"
+            except (TypeError, ValueError):
+                pass
+        elif x_field in ("slot", "target_slot") and isinstance(first.get(x_field), (int, float)):
+            try:
+                label_val = slot_to_time_label(int(first[x_field]))
+            except (TypeError, ValueError):
+                pass
         return "single", {
             "title": title,
             "unit": unit,
@@ -412,13 +422,24 @@ def legacy_chart(
 
     # Bar / horizontal bar (and small pie mapped to bar_horizontal for legacy §10.6 compatibility)
     if mark in ("bar_horizontal", "bar") or (mark == "pie" and len(rows) <= 15):
-        legacy_rows = [
-            {
-                "label": str(r.get(x_field) if r.get(x_field) is not None else f"项{idx + 1}"),
-                "value": sanitize_value(r.get(y_field)),
-            }
-            for idx, r in enumerate(rows)
-        ]
+        legacy_rows = []
+        for idx, row in enumerate(rows):
+            raw_x = row.get(x_field)
+            if x_field in ("slot", "target_slot") and raw_x is not None:
+                try:
+                    raw_x = slot_to_time_label(int(raw_x))
+                    if row.get("date"):
+                        raw_x = f"{row['date']} {raw_x}"
+                except (TypeError, ValueError):
+                    pass
+            if raw_x is None:
+                raw_x = f"项{idx + 1}"
+            legacy_rows.append(
+                {
+                    "label": str(raw_x),
+                    "value": sanitize_value(row.get(y_field)),
+                }
+            )
         return "bar_horizontal", {
             "title": title,
             "unit": unit,

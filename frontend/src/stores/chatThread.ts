@@ -284,6 +284,7 @@ function cloneStep(step: StageStep): StageStep {
     ...(step.detail !== undefined ? { detail: step.detail } : {}),
     ...(step.title ? { title: step.title } : {}),
     ...(step.tags?.length ? { tags: [...step.tags] } : {}),
+    ...(step.engine ? { engine: step.engine } : {}),
   };
 }
 
@@ -783,19 +784,13 @@ export const useChatThreadStore = defineStore('chatThread', {
       }
     },
 
-    setDate(date: string) {
-      this.date = date;
-      this.persist();
-    },
-
     buildRequestContext() {
       const dashboard = useDashboardStore();
       const hasTurns = getOrderedSessionTurns(this, this.session).length > 0;
-      // Follow-up turns rely on backend session memory; pass date only so map clicks never hijack queries.
-      if (hasTurns) return { date: this.date };
+      // Follow-up turns rely on backend session memory; never inject a hidden date selector value.
+      if (hasTurns) return {};
       return {
         page: dashboard.lastPage,
-        date: this.date,
         slot: dashboard.slot,
         district: dashboard.focusDistrict || undefined,
         street: dashboard.focusStreet || undefined,
@@ -874,6 +869,7 @@ export const useChatThreadStore = defineStore('chatThread', {
                 : prev?.tags?.length
                   ? [...prev.tags]
                   : undefined;
+              const engine = ev.engine ?? prev?.engine;
               const stepObj: StageStep = {
                 step_id: ev.step_id, batch_id: ev.batch_id,
                 task_id: ev.task_id, role: ev.role, attempt: ev.attempt,
@@ -883,6 +879,7 @@ export const useChatThreadStore = defineStore('chatThread', {
                 detail: ev.detail !== undefined ? ev.detail : prev?.detail,
                 ...(ev.title || prev?.title ? { title: ev.title || prev?.title } : {}),
                 ...(mergedTags ? { tags: mergedTags } : {}),
+                ...(engine ? { engine } : {}),
               };
               if (idx >= 0) {
                 this.pending.steps[idx] = stepObj;

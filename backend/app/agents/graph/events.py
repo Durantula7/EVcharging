@@ -165,6 +165,7 @@ def emit_step(
     attempt: int = 1,
     step_id: str | None = None,
     batch_id: int | None = None,
+    engine: str | None = None,
 ) -> dict[str, Any]:
     clean_tags = _normalize_tags(tags)
     ev = build_step_event(
@@ -181,6 +182,8 @@ def emit_step(
         ev["batch_id"] = batch_id
     if step_id is not None:
         ev["step_id"] = step_id
+    if engine:
+        ev["engine"] = str(engine)
     _safe_stream_write(ev)
     return {k: v for k, v in ev.items() if k != "type"}
 

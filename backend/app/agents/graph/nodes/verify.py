@@ -9,7 +9,7 @@ from typing import Any
 
 from app.agents.analysis.operators import register_builtin_operators
 from app.agents.analysis.registry import get_operator
-from app.agents.chart import sanitize_rows, sanitize_value
+from app.agents.chart import sanitize_rows, sanitize_value, slot_to_time_label
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS, STATIC_STREET_TO_DISTRICT
 
 register_builtin_operators()
@@ -129,6 +129,8 @@ def grounded_answer(
 
     if re.search("最低|最少|最小", text) and not re.search("最低|最少|最小", draft):
         return False
+    if re.search("最高|最多|最大|第一|首位|榜首", text) and not re.search("最高|最多|最大|第一|首位|榜首", draft):
+        return False
 
     # 4. Unit consistency
     clean = re.sub(r"6\s*关\s*AST", "AST", text).replace(",", "").replace("，", " ")
@@ -205,7 +207,15 @@ def grounded_answer(
             if not math.isclose(float(pct), abs(clean_facts["change_pct"]), abs_tol=.0051):
                 return False
     # 9. Prevent swapping group identifiers with another row's numbers
+    has_slot_dimension = any(
+        isinstance(r, dict) and (r.get("slot") is not None or r.get("target_slot") is not None)
+        for r in clean_rows
+    )
     for key in ("build_year", "district", "street", "grid_id", "date"):
+        if key == "date" and has_slot_dimension:
+            # (date, slot) rankings repeat the same date on several rows; composite
+            # date+slot claims are validated against the row order in checked_reply.
+            continue
         if len({r.get(key) for r in clean_rows if isinstance(r, dict)}) < 2:
             continue
         for row in clean_rows:
@@ -240,6 +250,333 @@ _HYPOTHESIS = re.compile(r"假设|假如|如果|举例|例如|比如|示例|仅�
 
 
 
+_SUPERLATIVE_RE = re.compile(
+    r"排名第[一二三四五六七八九十\d]+|第[一二三四五六七八九十\d]+名|最高|最多|最大|最低|最少|最小|第一名|第一|首位|榜首"
+)
+_CLAUSE_BREAKS = "，,。；;！？!?\n"
+
+
+_ENTITY_KEYS = (
+    "street", "district", "grid_id", "date", "slot", "target_slot",
+    "build_year", "operator", "model_name",
+)
+_NON_MEASURE_KEYS = {
+    "slot", "target_slot", "build_year", "rank", "row_num", "step", "days",
+    "horizon", "year", "month", "day", "attempt", "batch_id",
+}
+_MAX_TERMS = {"最高", "最多", "最大", "第一", "第一名", "首位", "榜首"}
+_MIN_TERMS = {"最低", "最少", "最小"}
+
+
+def _row_numbers(row: dict[str, Any]) -> list[float]:
+    values: list[float] = []
+    for value in row.values():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            values.append(float(value))
+    return values
+
+
+def _entity_key(rows: list[dict[str, Any]]) -> str | None:
+    for key in ("street", "district", "grid_id"):
+        if all(isinstance(r, dict) and r.get(key) not in (None, "") for r in rows):
+            return key
+    if rows and all(
+        isinstance(r, dict) and r.get("date") not in (None, "")
+        and (r.get("slot") is not None or r.get("target_slot") is not None)
+        for r in rows
+    ):
+        return "date_slot"
+    for key in _ENTITY_KEYS:
+        if all(isinstance(r, dict) and r.get(key) not in (None, "") for r in rows):
+            return key
+    return None
+
+
+def _row_aliases(row: dict[str, Any], key: str | None) -> list[str]:
+    if key is None:
+        return []
+    if key == "date_slot":
+        date_val = row.get("date")
+        slot_raw = row.get("slot") if row.get("slot") is not None else row.get("target_slot")
+        if date_val in (None, "") or slot_raw is None:
+            return []
+        try:
+            slot = int(slot_raw)
+        except (TypeError, ValueError):
+            return [f"{date_val} {slot_raw}"]
+        time_txt = slot_to_time_label(slot)
+        return [
+            f"{date_val} {time_txt}",
+            f"{date_val} {time_txt}（第{slot}段）",
+            f"{date_val} {time_txt}（第 {slot} 段）",
+            f"{date_val} {time_txt}（第{slot}时段）",
+            f"{date_val} {time_txt}（第 {slot} 时段）",
+            f"{date_val} 第{slot}段", f"{date_val} 第 {slot} 段",
+            f"{date_val} slot {slot}", f"{date_val} slot{slot}",
+        ]
+    if row.get(key) in (None, ""):
+        return []
+    raw = row[key]
+    if key in ("slot", "target_slot"):
+        try:
+            slot = int(raw)
+        except (TypeError, ValueError):
+            return [str(raw)]
+        return [
+            slot_to_time_label(slot), f"第{slot}段", f"第 {slot} 段",
+            f"第{slot}个时段", f"第 {slot} 个时段", f"slot {slot}", f"slot{slot}",
+        ]
+    if key == "street" and row.get("district"):
+        return [str(raw), f"{row['district']}{raw}"]
+    return [str(raw)]
+
+
+def _piece_names(piece: str, rows: list[dict[str, Any]], key: str | None) -> list[int]:
+    found: list[int] = []
+    for idx, row in enumerate(rows):
+        if any(alias and alias in piece for alias in _row_aliases(row, key)):
+            found.append(idx)
+    return found
+
+
+def _claim_clause(
+    piece: str, start: int, end: int, rows: list[dict[str, Any]], key: str | None
+) -> str:
+    left = max((piece.rfind(ch, 0, start) for ch in _CLAUSE_BREAKS), default=-1) + 1
+    rights = [pos for ch in _CLAUSE_BREAKS if (pos := piece.find(ch, end)) != -1]
+    right = min(rights) if rights else len(piece)
+    # A statement like "最多的区是浦东新区，共 4,939 根" carries its value in the
+    # next comma-delimited clause. Pull in contiguous numeric modifiers that do
+    # not introduce another entity or superlative of their own.
+    while right < len(piece) and piece[right] in ",，":
+        seg_start = right + 1
+        seg_end = seg_start
+        while seg_end < len(piece) and piece[seg_end] not in _CLAUSE_BREAKS:
+            seg_end += 1
+        seg = piece[seg_start:seg_end]
+        if (
+            seg.strip()
+            and re.search(r"\d", seg)
+            and not _piece_names(seg, rows, key)
+            and not _SUPERLATIVE_RE.search(seg)
+        ):
+            right = seg_end
+        else:
+            break
+    return piece[left:right]
+
+
+def _claim_numbers(text: str) -> list[float]:
+    t = re.sub(r"\d{4}-\d{1,2}-\d{1,2}", " ", text)
+    t = re.sub(r"\d{1,2}:\d{2}", " ", t)
+    t = re.sub(r"第\s*(?:\d+|[一二三四五六七八九十]+)\s*(?:段|个时段|名|位)", " ", t)
+    t = re.sub(r"\d{4}\s*年", " ", t)
+    t = re.sub(
+        r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?\s*(?:个(?!时段)|项|条|区|家|座|天|日|小时|分钟)",
+        " ", t,
+    )
+    return [
+        float(raw.replace(",", ""))
+        for raw in re.findall(r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?", t)
+    ]
+
+
+def _measure_key(
+    rows: list[dict[str, Any]], out: dict[str, Any], facts: dict[str, Any]
+) -> str | None:
+    present = set(rows[0].keys())
+    fact_metric = facts.get("primary_metric")
+    if isinstance(fact_metric, str) and fact_metric in present:
+        return fact_metric
+    y_key = ((out.get("chart_spec") or {}).get("encoding") or {}).get("y")
+    if isinstance(y_key, str) and y_key in present:
+        return y_key
+    for col in (out.get("table") or {}).get("columns") or []:
+        key = col.get("key")
+        if col.get("role") == "measure" and key in present:
+            return key
+    for key, value in rows[0].items():
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and key not in _NON_MEASURE_KEYS):
+            return key
+    return None
+
+
+def _fact_item_aliases(item: Any) -> list[str]:
+    if isinstance(item, dict):
+        return [
+            str(item.get(k)) for k in ("name", "label", "item", "district", "street", "grid_id", "slot")
+            if item.get(k) not in (None, "")
+        ]
+    if item in (None, ""):
+        return []
+    return [str(item)]
+
+
+def _fact_value(item: Any) -> float | None:
+    if isinstance(item, dict):
+        for key in ("value", "metric_value", "count", "amount"):
+            val = item.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                return float(val)
+    if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(float(item)):
+        return float(item)
+    return None
+
+
+def _parse_rank(term: str) -> int | None:
+    if term.startswith("排名第"):
+        raw = term.removeprefix("排名第")
+    elif term.startswith("第") and term.endswith("名"):
+        raw = term.removeprefix("第").removesuffix("名")
+    else:
+        return None
+    if raw.isdigit():
+        return int(raw)
+    digits = "零一二三四五六七八九十"
+    return digits.index(raw) if raw in digits else None
+
+
+def _expected_extreme(
+    term: str,
+    rows: list[dict[str, Any]],
+    facts: dict[str, Any],
+    spec: dict[str, Any],
+    measure_key: str | None,
+    entity_key: str | None,
+) -> tuple[list[int], set[str], set[float], bool]:
+    """Return expected row indices, extra expected names, values, and whether term is max-like."""
+    rank = _parse_rank(term)
+    if rank is not None:
+        if not 1 <= rank <= len(rows):
+            return [], set(), set(), True
+        row = rows[rank - 1]
+        return [rank - 1], set(_row_aliases(row, entity_key)), set(_row_numbers(row)), True
+    is_max = term in _MAX_TERMS
+    if not is_max and term not in _MIN_TERMS:
+        return [], set(), set(), True
+    if spec.get("intent") == "ranking" and rows:
+        descending = spec.get("direction") != "ASC"
+        idx = (0 if descending else len(rows) - 1) if is_max else (len(rows) - 1 if descending else 0)
+        row = rows[idx]
+        return [idx], set(_row_aliases(row, entity_key)), set(_row_numbers(row)), is_max
+
+    # Non-ranking outputs: validate against explicit facts first, then the table's extreme row.
+    item_key = "max_item" if is_max else "min_item"
+    value_key = "max_value" if is_max else "min_value"
+    fact_aliases = set(_fact_item_aliases(facts.get(item_key)))
+    fact_values: set[float] = set()
+    fv = _fact_value(facts.get(value_key)) if facts.get(value_key) is not None else None
+    if fv is None:
+        fv = _fact_value(facts.get(item_key))
+    if fv is not None:
+        fact_values.add(fv)
+    if is_max and facts.get("peak_slot") is not None:
+        try:
+            peak_slot = int(facts["peak_slot"])
+            fact_aliases.update(_row_aliases({"slot": peak_slot}, "slot"))
+            if facts.get("peak_value") is not None:
+                peak_val = _fact_value(facts.get("peak_value"))
+                if peak_val is not None:
+                    fact_values.add(peak_val)
+        except (TypeError, ValueError):
+            pass
+    if facts.get("single_value") is not None:
+        sv = _fact_value(facts.get("single_value"))
+        if sv is not None:
+            fact_values.add(sv)
+
+    indices: list[int] = []
+    if fact_aliases and entity_key:
+        for idx, row in enumerate(rows):
+            if set(_row_aliases(row, entity_key)) & fact_aliases:
+                indices.append(idx)
+    if not indices and measure_key and rows:
+        vals: list[tuple[int, float]] = []
+        for idx, row in enumerate(rows):
+            val = row.get(measure_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                vals.append((idx, float(val)))
+        if vals:
+            extreme = max(v for _, v in vals) if is_max else min(v for _, v in vals)
+            indices = [idx for idx, val in vals if math.isclose(val, extreme, rel_tol=1e-9, abs_tol=0.0051)]
+    if not indices and (fact_values or fact_aliases):
+        # Facts identify the extreme even if rows lack the measure column.
+        return [], fact_aliases, fact_values, is_max
+    if not indices:
+        return [], fact_aliases, fact_values, is_max
+    values = {v for idx in indices for v in _row_numbers(rows[idx])}
+    names: set[str] = set(fact_aliases)
+    for idx in indices:
+        names.update(_row_aliases(rows[idx], entity_key))
+    values.update(fact_values)
+    return indices, names, values, is_max
+
+
+def _superlative_ok(
+    piece: str,
+    rows: list[dict[str, Any]],
+    facts: dict[str, Any],
+    spec: dict[str, Any],
+    out: dict[str, Any],
+    draft: str = "",
+) -> tuple[bool, list[str]]:
+    """Validate every 最高/最低/第一/排名第N claim against the verified table/facts."""
+    if not _SUPERLATIVE_RE.search(piece):
+        return True, []
+    if not rows:
+        # No rows means no entity/value evidence for an empirical superlative.
+        return False, []
+    entity_key = _entity_key(rows)
+    measure_key = _measure_key(rows, out, facts)
+    matched: list[str] = []
+    for match in _SUPERLATIVE_RE.finditer(piece):
+        term = match.group(0)
+        expected_indices, expected_names, expected_values, is_max = _expected_extreme(
+            term, rows, facts, spec, measure_key, entity_key,
+        )
+        rank = _parse_rank(term)
+        if rank is not None and not 1 <= rank <= len(rows):
+            return False, matched
+        if not expected_indices and not expected_values and not expected_names:
+            # A max/min term whose target cannot be derived from rows/facts is unverifiable.
+            if term in _MAX_TERMS or term in _MIN_TERMS:
+                return False, matched
+        clause = _claim_clause(piece, match.start(), match.end(), rows, entity_key)
+        if re.search(r"全市|全城|全国", clause) and not re.search(r"全市|全城|全国", draft):
+            return False, matched
+        name_indices = _piece_names(clause, rows, entity_key)
+        if name_indices:
+            if expected_indices:
+                if any(idx not in expected_indices for idx in name_indices):
+                    return False, matched
+            elif expected_names:
+                if not any(
+                    set(_row_aliases(rows[idx], entity_key)) & expected_names
+                    for idx in name_indices
+                ):
+                    return False, matched
+            else:
+                return False, matched
+        numbers = _claim_numbers(clause)
+        if numbers and expected_values:
+            if not all(
+                any(math.isclose(number, value, rel_tol=1e-6, abs_tol=0.0051)
+                    for value in expected_values)
+                for number in numbers
+            ):
+                return False, matched
+        elif numbers and not expected_values and not name_indices:
+            return False, matched
+        if term in _MAX_TERMS or term in _MIN_TERMS:
+            matched.append(term)
+        elif rank == 1:
+            matched.append("第一")
+    return True, matched
+
+
 def checked_reply(
     text: str, outputs: list[dict[str, Any]], refs: list[str], *, user_messages: list[str] | None = None,
 ) -> tuple[str, bool]:
@@ -255,6 +592,14 @@ def checked_reply(
             rejected = True
             continue
         claim = _CLAIM.search(sentence) or (usable and re.search(r"依次为|排名依次|名列第", sentence))
+        if not claim and usable and _SUPERLATIVE_RE.search(sentence):
+            has_entity = False
+            for out in usable:
+                rows = (out.get("table") or {}).get("rows") or out.get("rows") or []
+                if rows and _entity_key(rows) and _piece_names(sentence, rows, _entity_key(rows)):
+                    has_entity = True
+                    break
+            claim = bool(has_entity or re.search(r"\d", sentence))
         measured = re.search(r"查到|实测|数据显示|本项目实际|实际(?:下降|增长|上升|为)", sentence)
         if not claim or (_HYPOTHESIS.search(sentence) and not measured):
             kept.append(sentence)
@@ -280,24 +625,20 @@ def checked_reply(
                          f"{facts['direction']} {abs(facts['change_pct'])}%。")
             unit = (out.get("chart_spec") or {}).get("unit") or facts.get("unit") or out.get("unit") or ""
             spec = out.get("query_spec") or (out.get("semantic") or {}).get("query_spec") or {}
-            if spec.get("intent") == "ranking" and rows:
-                names = [str(r.get("street") or r.get("district") or r.get("grid_id") or "") for r in rows]
-                if all(names):
-                    positions = [piece.index(n) for n in names if n in piece]
-                    if "依次" in piece and positions != sorted(positions):
-                        return False
-                    # “其中最低” refers only to the returned subset, never the city minimum.
-                    ascending = spec.get("direction") == "ASC"
-                    for term, expected in (("最低", names[0 if ascending else -1]),
-                                           ("最高", names[-1 if ascending else 0])):
-                        if term not in piece:
-                            continue
-                        before = piece.split(term, 1)[0]
-                        named = [n for n in names if n in before]
-                        if named and max(named, key=before.rindex) != expected:
+            if rows:
+                if spec.get("intent") == "ranking":
+                    names = [str(r.get("street") or r.get("district") or r.get("grid_id") or "") for r in rows]
+                    if all(names):
+                        positions = [piece.index(n) for n in names if n in piece]
+                        if "依次" in piece and positions != sorted(positions):
                             return False
-                        if named and re.search(r"其中|榜内|这些|这[一二三四五六七八九十0-9]+个", before):
-                            draft += f" 其中{expected}{term}。"
+                allowed, terms = _superlative_ok(piece, rows, facts, spec, out, draft)
+                if not allowed:
+                    return False
+                if terms:
+                    # Already validated against the rows/facts; mirror the vocabulary into
+                    # the draft so the conservative numeric gate accepts the verified claim.
+                    draft += " " + " ".join(dict.fromkeys(terms))
             rank = re.search(r"第([一二三四五六七八九十]|\d+)名", piece)
             # The ordinal is supported by row order rather than a metric token.
             claim_text = piece.replace(rank[0], "") if rank else piece

@@ -115,14 +115,10 @@ const currentSessionTitle = computed(() => {
   return sessionTurns.value[0]?.question || '新对话';
 });
 
+const DEFAULT_TURN_DATE = '2026-09-07';
 const turnDate = computed(
-  () => visualTurn.value?.date || focusedTurn.value?.date || chatThread.date,
+  () => visualTurn.value?.date || focusedTurn.value?.date || DEFAULT_TURN_DATE,
 );
-
-const selectedDate = computed({
-  get: () => chatThread.date,
-  set: (val: string) => chatThread.setDate(val),
-});
 
 const hasPendingPartialVisual = computed(() => Boolean(chatThread.pending?.outputs.length));
 const followUpSuggestions = computed(() => focusedTurn.value?.result.follow_up_questions?.slice(0, 2) ?? []);
@@ -415,20 +411,14 @@ function handleKey(e: KeyboardEvent) {
 }
 
 watch(
-  () => [route.query.date, route.query.q] as const,
-  ([rawDate, rawQ]) => {
+  () => route.query.q,
+  (rawQ) => {
     if (route.name !== 'chat') return;
-    let shouldReplace = false;
-    if (typeof rawDate === 'string' && /^2026-09-0[1-7]$/.test(rawDate.trim())) {
-      chatThread.setDate(rawDate.trim());
-      shouldReplace = true;
-    }
     if (typeof rawQ === 'string' && rawQ.trim()) {
       void askQuestion(rawQ);
-      shouldReplace = true;
-    }
-    if (shouldReplace) {
-      const {q, date, ...rest} = route.query;
+      const rest = { ...route.query };
+      delete rest.q;
+      delete rest.date;
       void router.replace({ path: '/chat', query: rest });
     }
   },
@@ -592,19 +582,6 @@ watch(
       </div>
 
       <div class="sub-right">
-        <label class="sub-date" title="选择历史查询日期">
-          <Icon name="calendar" :size="13" class="sub-ic" />
-          <select
-            v-model="selectedDate"
-            aria-label="查询日期"
-            :disabled="!!chatThread.pending || !!chatThread.pause"
-          >
-            <option v-for="n in 7" :key="n" :value="'2026-09-0' + (8 - n)">
-              {{ '2026-09-0' + (8 - n) }}
-            </option>
-          </select>
-        </label>
-
         <button
           ref="favDrawerBtnRef"
           type="button"

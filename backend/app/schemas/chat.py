@@ -141,6 +141,7 @@ class StageStep(TaskRef):
     detail: str = ""
     title: str = ""
     tags: list[str] = Field(default_factory=list)
+    engine: str | None = None
 
 
 class VerifyCheck(BaseModel):
@@ -205,6 +206,7 @@ class Evidence(BaseModel):
     strategy: str = ""
     certified: bool = True
     question: str = ""
+    engine: str | None = None
     rows_ref: str = ""
     error: str = ""
 

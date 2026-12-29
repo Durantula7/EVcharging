@@ -465,6 +465,7 @@ def _slots_to_dict(s: ExtractedSlots) -> dict[str, Any]:
         "street_candidates": list(s.street_candidates),
         "count_of": s.count_of,
         "op": s.op,
+        "date_range": list(s.date_range) if s.date_range else None,
     }
 
 
@@ -1692,6 +1693,94 @@ def _detect_window_or_risk_dag(
     return {"action": "execute", "tasks": tasks, "active_state": next_active, "intent_tag": "跨源协同分析"}
 
 
+def _detect_slot_extremes_dag(
+    message: str,
+    cur: dict[str, Any],
+    ctx_norm: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Offline split for compound 'total + highest/lowest slot' questions.
+
+    The rule parser can only express one intent/direction per QuerySpec. Splitting
+    here keeps the deterministic fallback path usable when the model is offline.
+    """
+    q = (message or "").strip()
+    metric = cur.get("metric")
+    if not metric or not any(k in q for k in ("时段", "时刻")):
+        return None
+    has_hi = any(k in q for k in ("最高", "最大", "峰值"))
+    has_lo = any(k in q for k in ("最低", "最小", "谷值"))
+    has_total = any(k in q for k in ("总量", "合计", "总计", "总共", "一共"))
+    if not ((has_hi and has_lo) or (has_total and (has_hi or has_lo))):
+        return None
+    if cur.get("threshold") is not None or cur.get("slot") is not None or cur.get("slot_window"):
+        return None
+
+    date = str(cur.get("data_date") or ctx_norm.get("data_date") or VALID_DATE_MAX)[:10]
+    date_range = cur.get("date_range")
+    if (
+        isinstance(date_range, (list, tuple)) and len(date_range) == 2
+        and all(isinstance(part, str) and len(part) >= 10 for part in date_range)
+    ):
+        start, end = str(date_range[0])[:10], str(date_range[1])[:10]
+        date_spec: dict[str, Any] = {"date_range": [start, end]}
+        date_txt = f"{start} 至 {end} "
+    else:
+        date_spec = {"date": date}
+        date_txt = f"{date} "
+    scope: dict[str, str] = {}
+    for key in ("district", "street", "grid_id"):
+        if cur.get(key):
+            scope[key] = str(cur[key])
+    if cur.get("compare_districts"):
+        return None
+    scope_name = scope.get("grid_id") or (
+        f"{scope.get('district', '')}{scope.get('street', '')}" if scope.get("street") else scope.get("district")
+    ) or "全市"
+    metric_cn = _metric_cn_label(metric)
+    base_spec: dict[str, Any] = {"metric": metric, **date_spec, **scope}
+
+    tasks: list[dict[str, Any]] = []
+    if has_total or not (has_hi and has_lo):
+        tasks.append({
+            "task_id": "Q1",
+            "role": "query",
+            "title": f"{scope_name}{metric_cn}总量",
+            "question": f"{date_txt}{scope_name}{metric_cn}总量是多少？",
+            "query_spec": {**base_spec, "intent": "aggregate"},
+        })
+    idx = len(tasks) + 1
+    if has_hi:
+        tasks.append({
+            "task_id": f"Q{idx}",
+            "role": "query",
+            "title": f"{scope_name}{metric_cn}最高时段",
+            "question": f"{date_txt}{scope_name}{metric_cn}最高的时段是哪个？",
+            "query_spec": {**base_spec, "intent": "ranking", "group_by": ["slot"], "direction": "DESC", "top_n": 1},
+        })
+        idx += 1
+    if has_lo:
+        tasks.append({
+            "task_id": f"Q{idx}",
+            "role": "query",
+            "title": f"{scope_name}{metric_cn}最低时段",
+            "question": f"{date_txt}{scope_name}{metric_cn}最低的时段是哪个？",
+            "query_spec": {**base_spec, "intent": "ranking", "group_by": ["slot"], "direction": "ASC", "top_n": 1},
+        })
+    if not tasks:
+        return None
+    return {
+        "action": "execute",
+        "direct_intent": "",
+        "direct_reply": "",
+        "concept_topic": None,
+        "follow_ups": [],
+        "clarify": None,
+        "tasks": tasks,
+        "active_state": {},
+        "intent_tag": "总量与极值时段的拆分查询",
+    }
+
+
 def fallback_plan(
     message: str,
     memory: dict[str, Any] | None = None,
@@ -1776,6 +1865,11 @@ def fallback_plan(
     explicit_reset = q.lstrip().startswith(_TOPIC_RESET_PREFIXES)
     if explicit_reset:
         active_state = {}
+
+    # 3b. Compound total + highest/lowest slot question: split into single-intent tasks offline.
+    extremes_dag = _detect_slot_extremes_dag(q, cur, ctx_norm)
+    if extremes_dag is not None:
+        return extremes_dag
 
     # 4. Diagnostic multi-task DAGs (fault_window / data_quality / supply_gap)
     diag = _detect_diagnostic_dag(q, cur, ctx_norm)
@@ -2118,8 +2212,8 @@ def fallback_plan(
         source_hint = "hbase" if "hbase" in compact.lower() else "auto"
         goal = "grid_latest"
 
-    if is_followup and source_hint == "auto" and not any(src in compact.lower() for src in ("hive", "mysql", "hbase")):
-        source_hint = active_state.get("source_hint") or "auto"
+    # Never inherit a previous turn's explicit source restriction: without a source in
+    # the current wording, follow-ups use auto routing and its MySQL fallback.
 
     # Compute updated active_state for next turn
     inferred_intent = merged_intent

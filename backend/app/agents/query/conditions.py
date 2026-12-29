@@ -300,6 +300,25 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
     """Complete the existing DSL without replacing any explicit filter."""
     groups = conditions.get("group_by") or spec.group_by
     requested = conditions.get("intent")
+    if requested == "aggregate" and spec.intent == "ranking":
+        # An explicit structured aggregate intent wins over a heuristic ranking parse; this
+        # prevents a planner rewrite from silently turning a total into a top-10 list.
+        if conditions.get("top_n") or conditions.get("direction"):
+            raise ValueError("聚合条件与排名条件冲突。")
+        metric = conditions.get("metric") or (spec.metrics[0] if spec.metrics else None)
+        if not metric:
+            raise ValueError("聚合查询缺少指标。")
+        spec.intent = "aggregate"
+        spec.metrics = [metric]
+        spec.group_by = list(conditions.get("group_by") or [])
+        groups = list(spec.group_by)
+        if conditions.get("date"):
+            spec.date = conditions["date"]
+        if conditions.get("slot") is not None:
+            spec.slot = conditions["slot"]
+        spec.order = None
+        spec.limit = None
+        spec.compare_values = []
     if spec.intent == "ranking" and (
         ("street" not in groups and re.search(r"街镇|车道|个街道|的街道", question))
         or (groups != ["district"] and re.search(r"个区|行政区|哪些区", question))
@@ -307,12 +326,22 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
     ):
         raise ValueError("分组维度与原问不一致。")
     if "date_range" in conditions:
-        if spec.measure_filters or spec.compare_values or groups not in ([], ["date"], ["district"], ["district", "street"]):
+        original_groups = list(groups)
+        if spec.measure_filters or spec.compare_values or original_groups not in (
+            [], ["date"], ["district"], ["district", "street"], ["slot"], ["date", "slot"]
+        ):
             raise ValueError("当前查询不支持该区间的筛选或分组。")
         spec.date = None
         spec.filters = [f for f in spec.filters if f.field != "date"]
         spec.filters.append(FilterSpec(field="date", op="BETWEEN", value=conditions["date_range"]))
-        if groups == ["date"] or re.search("哪天|哪一天|每天|逐日|按日", question):
+        if original_groups == ["slot"]:
+            # A slot ranking over several dates must identify the day too: rank concrete
+            # (date, slot) cells instead of returning a date-less cross-day aggregate.
+            groups = ["date", "slot"]
+        asks_date_series = original_groups == ["date"] or (
+            "slot" not in original_groups and re.search("哪天|哪一天|每天|逐日|按日", question)
+        )
+        if asks_date_series:
             if (conditions.get("direction") == "ASC" and re.search("最高|最多|最大", question)) or (
                 conditions.get("direction") == "DESC" and re.search("最低|最少|最小", question)
             ):
@@ -336,10 +365,13 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
         if not groups or spec.intent in ("filter", "compare"):
             raise ValueError("排名缺少分组或与其他条件冲突。")
         direction = conditions.get("direction", spec.order.direction if spec.order else "DESC")
-        if (direction == "ASC" and re.search("最高|最多|最大", question)) or (
-            direction == "DESC" and re.search("最低|最少|最小", question)
-        ):
-            raise ValueError("排名方向与原问不一致。")
+        if not conditions.get("direction"):
+            if any(k in question for k in ("最高", "最多", "最大")) and any(k in question for k in ("最低", "最少", "最小")):
+                raise ValueError("原问同时询问最高与最低，需要拆分为多个单意图查询。")
+            if (direction == "ASC" and re.search("最高|最多|最大", question)) or (
+                direction == "DESC" and re.search("最低|最少|最小", question)
+            ):
+                raise ValueError("排名方向与原问不一致。")
         spec.intent = "ranking"
         spec.limit = conditions.get("top_n", spec.limit or 10)
         spec.order = OrderSpec(field=spec.metrics[0], direction=direction)

@@ -769,6 +769,7 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             task_id=task_id,
             role="query",
             tags=["受控窗口查询", f"引擎: {engine}", "⊞ dws_panel"],
+            engine=engine,
         )
         return {
             "strategy": "tool_lookup",
@@ -1199,6 +1200,24 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             confidence = 1.0
         else:
             rule_spec, confidence = parse_rule_based(question or "查询", slots, default_date=default_date)
+            dual_cues = bool(
+                re.search(r"最高|最多|最大|峰值|榜首", question or original)
+                and re.search(r"最低|最少|最小|谷值|低谷|波谷", question or original)
+            )
+            if not rule_spec and extra.get("intent") in ("aggregate", "ranking") and extra.get("metric"):
+                # An explicit structured intent may disambiguate a question that still carries
+                # both "最高/最低" cues (e.g. a planner task copied the original wording).
+                neutral = re.sub(r"最高|最低|最多|最少|最大|最小|峰值|谷值", "", question or "查询")
+                retry_spec, retry_conf = parse_rule_based(neutral or "查询", slots, default_date=default_date)
+                if retry_spec:
+                    rule_spec, confidence = retry_spec, max(retry_conf, 0.8)
+            if not rule_spec and dual_cues:
+                return _finish_error(
+                    "原问同时包含最高与最低等双向极值要求，需要拆分为多个单意图查询。",
+                    code="INVALID_TASK",
+                    expected_source=expected_source,
+                    tool_name="hive_query",
+                )
             if rule_spec:
                 try:
                     rule_spec = apply_conditions(rule_spec, extra, slots, original)
@@ -1241,7 +1260,8 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                     "select_strategy", "ok", elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     title="查询策略选择", detail=f"按业务条件编译：{', '.join(compiled.tables)}",
                     task_id=task_id, role="query",
-                    tags=["受控语义层", *(f"⊞ {t}" for t in compiled.tables)],
+                    tags=["受控语义层", f"引擎: {engine}", *(f"⊞ {t}" for t in compiled.tables)],
+                    engine=engine,
                 )
                 return {
                     "strategy": "semantic" if certified else "fallback",
@@ -1276,7 +1296,8 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
             detail=f"转入受控 NL2SQL，检索相关表：{', '.join(candidate_tables)}",
             task_id=task_id,
             role="query",
-            tags=["受控 NL2SQL", *(f"⊞ {t}" for t in candidate_tables[:3])],
+            tags=["受控 NL2SQL", f"引擎: {engine}", *(f"⊞ {t}" for t in candidate_tables[:3])],
+            engine=engine,
         )
         return {
             "strategy": "model_sql",
@@ -1575,7 +1596,8 @@ async def _generate_and_execute_model_sql(
         task_id=task_id,
         role="query",
         attempt=2 if is_repair else 1,
-        tags=["NL2SQL", *(f"⊞ {t}" for t in tables[:2]), f"{len(rows)} 行" if res_status in ("ok", "empty") else res_status],
+        tags=["NL2SQL", f"引擎: {engine}", *(f"⊞ {t}" for t in tables[:2]), f"{len(rows)} 行" if res_status in ("ok", "empty") else res_status],
+        engine=engine,
     )
     steps = upsert_step(steps, step_query)
 
@@ -1667,7 +1689,12 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
     )
     res_status = str(res.get("status") or "unavailable")
     rows = list(res.get("rows") or [])
-    engine = params.get("engine") or ENGINES.get(tool_name, "mysql")
+    tool_engine = ENGINES.get(tool_name, "mysql")
+    if tool_name == "hive_query":
+        # Never infer the SQL engine from the shared tool name: use the executor's receipt.
+        engine = str(res.get("engine") or params.get("engine") or "mysql")
+    else:
+        engine = tool_engine
     trace_strategy = "template" if (tool_name == "hive_query" and strategy != "fallback") else (
         "fallback" if strategy == "fallback" else "lookup"
     )
@@ -1689,6 +1716,7 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
     }
     trace_list.append(trace_item)
 
+    query_tags = [tool_name, f"引擎: {engine}", f"{len(rows)} 行" if res_status in ("ok", "empty") else res_status]
     step_query = emit_step(
         "query",
         "ok" if res_status in ("ok", "empty") else "failed",
@@ -1697,7 +1725,8 @@ async def execute_or_generate_node(state: QueryState, config: RunnableConfig) ->
         detail=res.get("error") or f"返回 {len(rows)} 行",
         task_id=task_id,
         role="query",
-        tags=[tool_name, f"{len(rows)} 行" if res_status in ("ok", "empty") else res_status],
+        tags=query_tags,
+        engine=engine,
     )
     steps = upsert_step(steps, step_query)
 
@@ -2189,6 +2218,8 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
         rows = []
 
     actual_source = str(res.get("source") or state.get("actual_source") or "未执行")
+    raw_engine = res.get("engine") or params.get("engine") or expected_source
+    actual_engine = str(raw_engine) if raw_engine in ("mysql", "hive", "hbase", "realtime", "forecast") else None
     mode = str(res.get("mode") or ("placeholder" if res.get("placeholder") else "real"))
     data_time = res.get("data_time") or window.get("date") or slots.get("data_date")
 
@@ -2205,7 +2236,7 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
             "role": "query",
             "attempt": int(task.get("attempt") or 1),
             "tool": tool_name,
-            "engine": expected_source if actual_source != "未执行" else None,
+            "engine": actual_engine if actual_source != "未执行" else None,
             "strategy": "llm" if strategy == "model_sql" else ("fallback" if strategy == "fallback" else ("template" if tool_name == "hive_query" else "lookup")),
             "status": "skipped" if status == "out_of_range" else (status if status in ("ok", "empty") else "failed"),
             "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
@@ -2226,6 +2257,7 @@ def inspect_coverage_node(state: QueryState, config: RunnableConfig) -> dict[str
         "question": question,
         "expected_source": expected_source,
         "actual_source": actual_source,
+        "engine": actual_engine,
         "mode": mode,
         "strategy": strategy,
         "certified": certified,
