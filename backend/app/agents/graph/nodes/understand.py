@@ -15,8 +15,10 @@ from app.agents.graph.nodes.clarify import clarification_query_message, fallback
 from app.agents.graph.planning import (
     fallback_plan,
     is_fixed_history_comparison,
+    is_latest_window_comparison,
     is_pure_scope_followup,
     query_task_signature,
+    short_affirmation_plan,
     validate_dag,
 )
 from app.agents.graph.state import TurnState
@@ -47,7 +49,7 @@ analysis用operator_id与params，period_compare依赖latest和history，params.
 [{{"task_id":"G","role":"query","goal":"details","depends_on":["A"],"extra_params":{{"days":3}}}},
 {{"task_id":"C","role":"analysis","operator_id":"period_compare","depends_on":["A","B","G"],"params":{{"common_only":true}}}}]
 风险另加 forecast 和 forecast_risk。示例中的3天为占位，days必须与用户指定天数一致。不要重复填写可从上游继承的日期、范围。
-切换日期、范围、重新排名需要 execute 重新查询，不能直接复用旧结果；用户未指定来源而上一轮来源超时，按默认 auto 选源重查，不得用上轮超时说明作答。全市即清区，沿用指标和阈值。昨天按active_state.data_date减一天，越界也不能代换。未指定区间只要最高日时用top_n=1，不加date_range。解释来源结合项目实际端口能力和分析需要的证据。“那浦东新区呢/那全市呢”等只切换范围的追问，必须严格继承最近一轮 active_state 的指标、意图、分组、TopN、阈值和方向，禁止回退到更早轮次的话题。
+“最新负荷/最新完整窗口比前五天同期怎样”必须重新执行 latest → history → period_compare，不得把上一轮固定日期历史对比的结果当成最新结果直接回答，也不得反过来要求用户确认后再查；用户已完整说明的问题应主动查询。用户仅回复“需要/好的/继续”确认且上一轮提出固定样本重算时，应按上一轮固定窗口执行共同网格重算，不得改查无关指标。切换日期、范围、重新排名需要 execute 重新查询，不能直接复用旧结果；用户未指定来源而上一轮来源超时，按默认 auto 选源重查，不得用上轮超时说明作答。全市即清区，沿用指标和阈值。昨天按active_state.data_date减一天，越界也不能代换。未指定区间只要最高日时用top_n=1，不加date_range。解释来源结合项目实际端口能力和分析需要的证据。“那浦东新区呢/那全市呢”等只切换范围的追问，必须严格继承最近一轮 active_state 的指标、意图、分组、TopN、阈值和方向，禁止回退到更早轮次的话题。
 - 对已有实体列表换日，例如“它们前一天怎样”，用 query_spec.street_keys 原样复制 previous_street_keys，question 写成“指定街镇在该日的电量”，省略 top_n。只有用户要新榜才用排名。
 - 条件任务只派条件判断之前的工作。若用户要求视覆盖差异再做下一步，未观察前禁止提前读明细，首批只派 A、B、C，用 common_only=false，return_direct=false，等待观察。"""
 
@@ -312,11 +314,26 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     if decision > getattr(settings, "chat_max_decisions", 3):
         return {"action": "direct", "direct_reply": "本轮决策额度已用完，请重新提问。", "tasks": tasks,
                 "limit_reason": "本轮决策额度已用完。", "direct_intent": "boundary"}
+    affirmation = (
+        short_affirmation_plan(source_message, memory)
+        if not tasks and not state.get("clarification")
+        else None
+    )
+    active_memory = memory.get("active_state") or {}
+    latest_after_comparison = (
+        is_latest_window_comparison(source_message)
+        and (
+            bool(active_memory.get("historical"))
+            or str(active_memory.get("last_kind") or "") == "period_compare"
+        )
+    )
     deterministic_followup = (
         not tasks
         and (
-            is_pure_scope_followup(source_message, memory.get("active_state") or {})
+            affirmation is not None
+            or is_pure_scope_followup(source_message, active_memory)
             or is_fixed_history_comparison(source_message, cfg.get("street_cache"))
+            or latest_after_comparison
         )
     )
     if deterministic_followup:
@@ -345,7 +362,10 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
         offline = True
 
     if offline:
-        raw = _offline(state, cfg) if not tasks else {"action": "direct", "direct_reply": ""}
+        if not tasks:
+            raw = affirmation if affirmation is not None else _offline(state, cfg)
+        else:
+            raw = {"action": "direct", "direct_reply": ""}
     raw = raw or {}
     action = raw.get("action")
     clarification = raw.get("clarify")

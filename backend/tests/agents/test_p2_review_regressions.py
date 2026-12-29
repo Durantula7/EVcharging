@@ -15,8 +15,10 @@ from app.agents.graph.nodes.verify import checked_reply, grounded_answer
 from app.agents.graph.planning import (
     fallback_plan,
     is_fixed_history_comparison,
+    is_latest_window_comparison,
     is_pure_scope_followup,
     normalize_metric_key,
+    short_affirmation_plan,
     validate_dag,
 )
 from app.agents.lexicon import extract_slots
@@ -242,6 +244,99 @@ def test_fixed_anchor_history_comparison_skips_latest_and_stale_llm_plan():
     assert result["active_state"]["slot"] == 73
     assert result["active_state"]["days"] == 5
     assert result["model_error"] == ""
+
+
+def test_latest_window_comparison_executes_fresh_latest_history_and_analysis():
+    question = "长海路街道最新负荷比前五天同期怎样？"
+    assert is_latest_window_comparison(question)
+    assert not is_latest_window_comparison("长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？")
+    assert not is_latest_window_comparison("长海路街道最新负荷是多少？")
+    active = {
+        "district": "杨浦区", "street": "长海路街道", "data_date": "2026-09-07",
+        "slot": 73, "metric": "charge_load_kw", "days": 5, "historical": True,
+        "last_kind": "period_compare",
+    }
+    memory = {
+        "active_state": active,
+        "messages": [{"user": "长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？",
+                      "assistant": "上一轮结果里，长海路街道 18:00 为 4,777 kW，下降 13.56%。"}],
+        "evidence_index": [],
+    }
+    stale_reply = {"action": "direct", "direct_reply": "上一轮结果里已给出，无需再查：下降 13.56%。"}
+    model = LLMClient(enabled=True, api_key="local-test", model="test")
+    with patch("app.agents.graph.nodes.understand.generate_json",
+               AsyncMock(return_value=stale_reply)) as llm:
+        result = asyncio.run(main_plan_node(
+            {"message": question, "memory": memory, "context": {}},
+            {"configurable": {"llm_client": model}},
+        ))
+    llm.assert_not_awaited()
+    assert result["action"] == "execute" and result["direct_reply"] == ""
+    tasks = {t["task_id"]: t for t in result["tasks"]}
+    assert set(tasks) == {"A", "B", "D"}
+    latest = tasks["A"]
+    history = tasks["B"]
+    analysis = tasks["D"]
+    assert latest["goal"] == "latest" and latest["source_hint"] == "realtime"
+    assert latest["extra_params"]["scope"] == {"district": "杨浦区", "street": "长海路街道"}
+    assert latest["extra_params"]["metric"] == "charge_load_kw"
+    assert history["goal"] == "history" and history["depends_on"] == ["A"]
+    assert history["extra_params"]["days"] == 5
+    assert analysis["operator_id"] == "period_compare"
+    assert analysis["depends_on"] == ["A", "B"]
+    assert analysis["params"] == {"common_only": False, "days": 5, "metric": "charge_load_kw"}
+    assert result["active_state"]["historical"] is False
+    assert result["active_state"]["last_kind"] == "period_compare"
+
+
+def test_short_affirmation_after_fixed_sample_offer_recomputes_common_grids():
+    question = "需要"
+    active = {
+        "district": "杨浦区", "street": "长海路街道", "data_date": "2026-09-07",
+        "slot": 73, "metric": "charge_load_kw", "days": 5, "historical": True,
+        "last_kind": "period_compare",
+    }
+    memory = {
+        "active_state": active,
+        "messages": [
+            {"user": "长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？",
+             "assistant": "上一轮结果里，长海路街道 18:00 为 4,777 kW，比前 5 天同期均值下降 13.56%。"},
+            {"user": "长海路街道最新负荷比前五天同期怎样？",
+             "assistant": "上一轮对比中各日有效网格数不同；要确认是否真的下降，可以只取 6 天都有记录的同一批网格重新合计，"
+                          "需要我按这个固定样本口径重算吗？"},
+        ],
+        "evidence_index": [],
+    }
+    assert short_affirmation_plan(question, memory) is not None
+    wrong_llm_plan = {
+        "action": "execute",
+        "tasks": [{
+            "task_id": "Q1", "role": "query", "question": "上海市总共有多少根充电桩",
+            "query_spec": {"metric": "pile_count", "intent": "aggregate"},
+        }],
+    }
+    model = LLMClient(enabled=True, api_key="local-test", model="test")
+    with patch("app.agents.graph.nodes.understand.generate_json",
+               AsyncMock(return_value=wrong_llm_plan)) as llm:
+        result = asyncio.run(main_plan_node(
+            {"message": question, "memory": memory, "context": {}},
+            {"configurable": {"llm_client": model}},
+        ))
+    llm.assert_not_awaited()
+    assert result["action"] == "execute"
+    tasks = {t["task_id"]: t for t in result["tasks"]}
+    assert set(tasks) == {"B", "G", "D"}
+    assert tasks["B"]["goal"] == "history"
+    assert tasks["B"]["window_ref"] == {
+        "date": "2026-09-07", "slot": 73, "timezone": "Asia/Shanghai",
+    }
+    assert tasks["B"]["extra_params"]["scope"] == {"district": "杨浦区", "street": "长海路街道"}
+    assert tasks["B"]["extra_params"]["days"] == 5
+    assert tasks["G"]["goal"] == "details" and tasks["G"]["depends_on"] == ["B"]
+    assert tasks["D"]["operator_id"] == "period_compare"
+    assert tasks["D"]["params"]["common_only"] is True
+    assert tasks["D"]["depends_on"] == ["B", "G"]
+    assert all("充电桩" not in str(t.get("question", "")) for t in tasks.values())
 
 
 def test_pure_scope_followup_inherits_latest_turn_and_never_reuses_stale_topic():

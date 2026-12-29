@@ -620,6 +620,131 @@ def is_fixed_history_comparison(message: str, street_cache: Any = None) -> bool:
     return bool(slots.slot is not None and slots.data_date)
 
 
+def is_latest_window_comparison(message: str) -> bool:
+    """True for 'latest window vs prior N days' comparisons that must run a fresh query."""
+    compact = re.sub(r"\s+", "", message or "")
+    if not compact or len(compact) > 80:
+        return False
+    if not re.search(r"最新|实时|当前|现在|刚结束|已完成窗口", compact):
+        return False
+    if not re.search(
+        r"同期|同一?时段|同一?时间|前[0-9一二两三四五六七八九十]+天|"
+        r"过去[0-9一二两三四五六七八九十]+天|前几天",
+        compact,
+    ):
+        return False
+    if re.search(
+        r"预测|未来|下个时段|下一时段|过载|排队|如果|先按|只看|只按|只取|"
+        r"别补查|别查|共同网格|复算|再按|再比较|覆盖|下降了吗",
+        compact,
+    ):
+        return False
+    return True
+
+
+_AFFIRMATION_PHRASES = frozenset({
+    "需要", "要", "要的", "好的", "好吧", "好", "可以", "行", "继续", "是的", "是",
+    "对", "嗯", "嗯嗯", "确认", "同意", "开始", "执行", "需要继续", "需要请继续",
+    "好的继续", "好的请继续", "麻烦继续", "请继续", "继续查询", "继续查", "就这样",
+    "按这个", "按你说的", "按这个口径重算", "按这个重算",
+})
+
+
+def _is_short_affirmation(message: str) -> bool:
+    compact = re.sub(r"[\s，,。.!！?？]+", "", message or "")
+    return bool(compact) and len(compact) <= 16 and compact in _AFFIRMATION_PHRASES
+
+
+def _common_grid_affirmation_plan(active_state: dict[str, Any]) -> dict[str, Any] | None:
+    scope = {
+        key: str(active_state[key])
+        for key in ("district", "street", "grid_id")
+        if active_state.get(key)
+    }
+    anchor_date = str(active_state.get("data_date") or "")[:10]
+    try:
+        slot = int(active_state.get("slot"))
+        days = int(active_state.get("days") or 5)
+    except (TypeError, ValueError):
+        return None
+    metric = str(active_state.get("metric") or "charge_load_kw")
+    if (
+        not scope
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", anchor_date)
+        or not 1 <= slot <= 96
+        or not 1 <= days <= 6
+    ):
+        return None
+    loc = (
+        f"网格 {scope['grid_id']}" if scope.get("grid_id")
+        else (f"{scope.get('district', '')}{scope.get('street', '')}" if scope.get("street")
+              else scope.get("district") or "全市")
+    )
+    mlabel = _metric_cn_label(metric)
+    win_ref = {"date": anchor_date, "slot": slot, "timezone": "Asia/Shanghai"}
+    tasks = [
+        {
+            "task_id": "B", "role": "query", "title": "查询目标日与历史同期",
+            "question": f"查询 {loc} {anchor_date} 第 {slot} 时段及前 {days} 天同期 {mlabel}",
+            "source_hint": "auto", "goal": "history", "evidence_key": "history",
+            "window_ref": win_ref,
+            "extra_params": {"scope": scope, "days": days, "metric": metric},
+        },
+        {
+            "task_id": "G", "role": "query", "title": "读取同期明细",
+            "question": f"读取{loc}前{days}天和目标日同期的网格{mlabel}明细",
+            "source_hint": "auto", "goal": "details", "depends_on": ["B"],
+            "extra_params": {"scope": scope, "days": days, "metric": metric, "details_only": True},
+        },
+        {
+            "task_id": "D", "role": "analysis", "title": "共同网格对比",
+            "operator_id": "period_compare",
+            "params": {"common_only": True, "days": days, "metric": metric},
+            "depends_on": ["B", "G"], "output_id": "comparison",
+        },
+    ]
+    return {
+        "action": "execute", "direct_intent": "", "direct_reply": "", "concept_topic": None,
+        "follow_ups": [], "clarify": None, "tasks": tasks,
+        "active_state": {
+            **scope, "data_date": anchor_date, "slot": slot, "metric": metric,
+            "days": days, "historical": True, "last_kind": "period_compare",
+        },
+        "intent_tag": "共同网格重算",
+    }
+
+
+def short_affirmation_plan(message: str, memory: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Resolve a short '需要/好的/继续' answer against the last assistant offer.
+
+    Without a structured clarify pause, a bare affirmation must never be routed as a
+    brand-new unrelated query. If the previous assistant offered a fixed-sample
+    recompute, bind it to the active fixed history window; otherwise ask for the target.
+    """
+    if not _is_short_affirmation(message):
+        return None
+    mem = memory if isinstance(memory, dict) else {}
+    messages = mem.get("messages") if isinstance(mem.get("messages"), list) else []
+    last_assistant = ""
+    for entry in reversed(messages):
+        if isinstance(entry, dict) and entry.get("assistant"):
+            last_assistant = str(entry.get("assistant") or "")
+            break
+    if not last_assistant or not re.search(r"[?？]|吗|要不要|是否需要|需要我|是否按|要我|确认", last_assistant):
+        return None
+    active = dict(mem.get("active_state") or {})
+    if re.search(r"固定样本|同一批网格|共同网格|都有记录|6\s*天都有|六天都有|样本一致|固定口径|同一批样本", last_assistant):
+        plan = _common_grid_affirmation_plan(active)
+        if plan is not None:
+            return plan
+    return {
+        "action": "direct", "direct_intent": "clarify",
+        "direct_reply": "请直接说明要继续查询的对象、指标和范围，我再按该条件查询。",
+        "concept_topic": None, "follow_ups": [], "clarify": None, "tasks": [],
+        "active_state": active, "intent_tag": "待补充条件",
+    }
+
+
 def is_pure_scope_followup(message: str, active_state: dict[str, Any] | None) -> bool:
     """True only for short scope-only switches such as '那浦东新区呢' / '那全市呢'.
 
@@ -2445,11 +2570,13 @@ __all__ = [
     "fallback_plan",
     "is_chitchat",
     "is_fixed_history_comparison",
+    "is_latest_window_comparison",
     "is_pure_scope_followup",
     "match_concept_topic",
     "normalize_context",
     "normalize_metric_key",
     "normalize_scope_value",
     "scope_of",
+    "short_affirmation_plan",
     "validate_dag",
 ]
