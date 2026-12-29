@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import socket
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal, TypeVar, get_args
+from weakref import WeakKeyDictionary
 
 import sqlglot
 from sqlglot import exp
@@ -34,6 +36,53 @@ from app.services.forecast import WarningThreshold, compute_metrics, evaluate_gr
 
 ToolSourceStatus = Literal["ready", "unavailable", "placeholder", "mock"]
 _T = TypeVar("_T")
+_TCP_NEG_CACHE: WeakKeyDictionary[Any, dict[tuple[str, int], float]] = WeakKeyDictionary()
+_TCP_NEG_TTL_SEC = 10.0
+
+
+def _unwrap_ports(ports: DataSourcePorts | None) -> DataSourcePorts | None:
+    """Peel AuthorizedPorts / DevelopmentPorts wrappers to reach the concrete backing port."""
+    seen: set[int] = set()
+    cur = ports
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        nxt = getattr(cur, "_ports", None)
+        if nxt is not None:
+            cur = nxt
+            continue
+        nxt = getattr(cur, "real", None)
+        if nxt is not None:
+            cur = nxt
+            continue
+        break
+    return cur
+
+
+def _probe_tcp_cached(ports: Any, host: str, port: int, timeout: float = 0.25) -> bool:
+    endpoint = (host, int(port))
+    now = time.monotonic()
+    neg = None
+    if ports is not None:
+        try:
+            neg = _TCP_NEG_CACHE.get(ports)
+        except TypeError:
+            neg = None
+    if neg is not None:
+        expires = neg.get(endpoint, 0.0)
+        if expires > now:
+            return False
+    try:
+        with socket.create_connection(endpoint, timeout=timeout):
+            if neg is not None:
+                neg.pop(endpoint, None)
+            return True
+    except OSError:
+        if ports is not None:
+            try:
+                _TCP_NEG_CACHE.setdefault(ports, {})[endpoint] = now + _TCP_NEG_TTL_SEC
+            except TypeError:
+                pass
+        return False
 
 
 def _run_sync(coro: Coroutine[Any, Any, _T]) -> _T:
@@ -121,26 +170,29 @@ class BaseAgentTool(ABC):
         ports = self._ports
         if getattr(ports, "mode", "") == "mock" or key in getattr(ports, "sources", ()):
             return "mock"
-        ports = getattr(ports, "real", ports)
-        if ports is not None and not isinstance(ports, AgentPorts):
+        backing = _unwrap_ports(ports)
+        if getattr(backing, "mode", "") == "mock" or key in getattr(backing, "sources", ()):
+            return "mock"
+        if backing is not None and not isinstance(backing, AgentPorts):
             return "ready"  # An injected provider may be in process, with no TCP service.
-        settings = ports.settings if ports else get_agent_settings()
+        settings = backing.settings if backing else get_agent_settings()
         if key not in ("hive", "hbase"):
-            return "ready" if _probe_mysql_tcp(ports) else "unavailable"
+            return "ready" if _probe_mysql_tcp(backing) else "unavailable"
         if not (settings.hive_enabled if key == "hive" else settings.hbase_enabled):
             return "unavailable"
         endpoint = ((settings.hive_host, settings.hive_port) if key == "hive" else
                     (settings.hbase_thrift_host, settings.hbase_thrift_port))
-        try:
-            with socket.create_connection(endpoint, timeout=.25):
-                return "ready"
-        except OSError:
-            return "unavailable"
+        return "ready" if _probe_tcp_cached(backing, endpoint[0], endpoint[1], timeout=0.25) else "unavailable"
 
     async def aexecute(self, params: dict[str, Any]) -> dict[str, Any]:
         """Keep the source label accurate even when the port fails before returning rows."""
         result = await self._read(params)
         engine = self._engine(params)
+        if self.tool_name == "hive_query":
+            # Engine is an execution fact, never inferred from the shared tool name.
+            result["engine"] = str(result.get("engine") or engine)
+        elif self.tool_name == "hbase_lookup":
+            result["engine"] = str(result.get("engine") or ("mysql" if result.get("fallback_used") else "hbase"))
         if (getattr(self._ports, "mode", "") == "mock" or
                 engine in getattr(self._ports, "sources", ())):
             result["mode"] = "mock"
@@ -165,17 +217,34 @@ class HiveQueryTool(BaseAgentTool):
             "sql": {"type": "string"},
             "params": {"type": ["array", "object"]},
             "engine": {"type": "string", "enum": ["mysql", "hive"]},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 10},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 60},
             "method": {"type": "string", "enum": ["template", "semantic", "model_sql"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
         "required": ["sql"],
     }
 
+    def _settings(self) -> Any:
+        ports = self._ports
+        budget_settings = getattr(getattr(ports, "_budget", None), "settings", None)
+        if budget_settings is not None:
+            return budget_settings
+        direct = getattr(ports, "settings", None)
+        if direct is not None:
+            return direct
+        backing = _unwrap_ports(ports)
+        if backing is not None and getattr(backing, "settings", None) is not None:
+            return backing.settings
+        return get_agent_settings()
+
     async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
-        timeout_s = max(1, min(10, int(params.get("timeout_s") or 10)))
+        settings = self._settings()
+        hive_cap = max(1, min(60, int(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
+        max_timeout = hive_cap if engine == "hive" else 10
+        default_timeout = hive_cap if engine == "hive" else 10
+        timeout_s = max(1, min(max_timeout, int(params.get("timeout_s") or default_timeout)))
         limit = max(1, min(500, int(params.get("limit") or 500)))
         raw_params = params.get("params")
 
@@ -445,7 +514,12 @@ class HBaseLookupTool(BaseAgentTool):
             }
 
         ports = self._get_ports()
-        from app.agents.hive.mysql_ro import DataSourceTimeoutError, DataSourceUnavailableError, HBaseDisabled
+        from app.agents.hive.mysql_ro import (
+            DataSourceTimeoutError,
+            DataSourceUnavailableError,
+            HBaseDisabled,
+            HBaseUnreachableError,
+        )
 
         try:
             try:
@@ -455,7 +529,7 @@ class HBaseLookupTool(BaseAgentTool):
                     res = await ports.street_scan(
                         district or "", street or "", date or "", daily=lookup_type == "street_daily",
                     )
-            except HBaseDisabled:
+            except (HBaseDisabled, HBaseUnreachableError):
                 if params.get("require_hbase"):
                     raise
                 res = await _point_lookup_mysql(ports, lookup_type, params)

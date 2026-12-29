@@ -44,7 +44,7 @@ MAIN = """你是上海充电设施运营助手，负责理解对话和观察工�
 查历史、统计排名、筛选、点查和开放数据问题委派 query_data，传完整业务目标和范围。
 单一问题（如阈值计数、单日最值、两区同指标对比、单指标趋势）直接用 objective 即可，省略 requirements，严禁自行添加用户未要求的明细清单、对照总数或中间步骤。
 仅当用户明确提出多项并列子问题时，才用 requirements 逐项列明。对比两个或多个行政区同一指标时，在一次 query_data 中直接对比，不必拆成多次单区查询。不可用相似指标、其他粒度或时间替代缺少的数据。
-若实测窗口与原问不符，不能采纳。只有原始目标有缺漏时才补查，来源超时、明细不可用或权限拒绝时必须停止该项。不能通过改写或引用再次读取相同内容。
+若实测窗口与原问不符，不能采纳。只有原始目标有缺漏时才补查，来源超时、明细不可用或权限拒绝时必须停止该项。不能通过改写 objective 或引用再次读取相同内容（已超时或失败的 query_data 不得改写后重试）。
 不要写 SQL、表名、依赖、权限或执行指令。多目标可并行发出独立调用，条件成立后才发起下一次。
 历史样本日期范围为 2026-09-01 至 2026-09-07。用户只给日号时，以样本月份补全，日期格式 YYYY-MM-DD。
 scope_hints 给出本轮时间、空间的识别提示。委派时把日号写成完整日期，网格编号只能是原问或已确认的 数字_数字。
@@ -165,5 +165,7 @@ class Decisions:
             if self.adapter:
                 raise
             llm._mark_unreported()
-            llm._record_failure(purpose, type(exc).__name__)
+            kind = llm.classify_llm_error(exc)
+            llm.logger.warning("LLM decision failed: purpose=%s kind=%s error=%s", purpose, kind, type(exc).__name__)
+            llm._record_failure(purpose, kind)
             return None

@@ -42,6 +42,40 @@ def _concise_query_title(objective: str, ev: dict) -> str:
     return text[:28].rstrip("，。；,;、 ") + "…"
 
 
+def _query_call_signature(spec, source, context: dict, street_cache=None) -> str:
+    """Canonical signature for detecting rephrased retries of a timed-out/unavailable query_data call."""
+    slots = extract_slots(spec.objective, street_cache=street_cache)
+    scope = {k: v for k, v in spec.scope.model_dump(exclude_defaults=True).items() if v not in (None, "", [])}
+    merged: dict[str, object] = {
+        k: v for k, v in (context or {}).items()
+        if k in ("district", "street", "grid_id", "date", "date_range", "slot", "slot_window",
+                 "metric", "intent", "group_by", "top_n", "direction", "op", "threshold", "count_of", "compare_districts")
+        and v not in (None, "", [])
+    }
+    for key, val in (
+        ("district", slots.district), ("street", slots.street), ("grid_id", slots.grid_id),
+        ("date", slots.data_date), ("date_range", list(slots.date_range) if slots.date_range else None),
+        ("slot", slots.slot), ("slot_window", list(slots.slot_window) if slots.slot_window else None),
+        ("metric", slots.metric), ("top_n", slots.top_n), ("op", slots.op), ("threshold", slots.threshold),
+        ("count_of", slots.count_of), ("compare_districts", list(slots.compare_districts) if slots.compare_districts else None),
+    ):
+        if val not in (None, "", []):
+            merged[key] = val
+    merged.update(scope)
+    if merged.get("date_range"):
+        merged.pop("date", None)
+    sig: dict[str, object] = {
+        "allowed": sorted(source.allowed()),
+        "refs": [(r.result_id, r.use) for r in spec.references],
+        "cond": merged,
+    }
+    # For open NL2SQL (no standard metric extracted), keep normalized objective/requirements to prevent collisions.
+    if not merged.get("metric"):
+        sig["objective"] = re.sub(r"\s+", "", spec.objective).lower()
+        sig["requirements"] = [re.sub(r"\s+", "", r.text).lower() for r in spec.requirements]
+    return json.dumps(sig, sort_keys=True, ensure_ascii=False, default=str)
+
+
 class Turn:
     def __init__(self, owner, budget, request, emit):
         self.owner, self.b, self.emit = owner, budget, emit
@@ -57,6 +91,7 @@ class Turn:
         self.order = {}
         self.receipts = set()
         self.unavailable = []
+        self.failed_query_sigs: set[str] = set()
         self.unmet = []
         self.transient_cards = {}
         self.query_succeeded = False
@@ -89,8 +124,13 @@ class Turn:
         if card["status"] not in {"ok", "empty", "partial"}:
             self.unmet.append(card["answer"])
 
-    def prior_failure(self, name, spec, refs):
-        """A failed physical window cannot be retried as a differently worded business goal."""
+    def prior_failure(self, name, spec, refs, source=None):
+        """A failed physical window or timed-out query cannot be retried as a differently worded goal."""
+        if name == "query_data":
+            if source is None or not self.failed_query_sigs:
+                return False
+            qsig = _query_call_signature(spec, source, self.context, self.owner.street_cache)
+            return qsig in self.failed_query_sigs
         if name not in {"compare_realtime_load","analyze_forecast_risk"}:
             return False
         from app.agents.business.reader import location
@@ -134,7 +174,7 @@ class Turn:
                 return
             self.seen.add(key)
             refs = self.history.resolve(spec.references, source.allowed())
-            if self.prior_failure(name, spec, refs):
+            if self.prior_failure(name, spec, refs, source):
                 self.stage(call_id, actor, title, "skipped", "该范围的数据源本轮已失败，未重复访问")
                 return
             args = spec.model_dump(exclude_unset=True)
@@ -207,6 +247,8 @@ class Turn:
                 self.receipts.add(receipt)
                 if card["status"] in ("timeout","unavailable") and first:
                     self.unavailable.append((name, first.get("scope") or {}, first.get("window") or {}, spec))
+                    if name == "query_data":
+                        self.failed_query_sigs.add(_query_call_signature(spec, source, self.context, self.owner.street_cache))
                 self.order[card["result_id"]] = position
                 self.add_result(card, evs, name, dict(conditions), ports, spec.references)
                 if name == "query_data":

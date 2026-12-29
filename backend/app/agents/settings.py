@@ -72,6 +72,8 @@ class AgentSettings(BaseSettings):
     hive_ro_user: str = "cpw_ro"
     hive_auth: Literal["NOSASL", "NONE", "LDAP", "CUSTOM"] = "NOSASL"
     hive_ro_password: str = ""
+    hive_connect_timeout_sec: int = Field(5, ge=1, le=30)
+    hive_query_timeout_sec: int = Field(30, ge=1, le=60)
 
     # Agent execution limits
     app_env: str = "development"

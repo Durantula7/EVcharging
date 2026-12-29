@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from copy import deepcopy
 from typing import Any
 
@@ -143,12 +145,22 @@ class Reader:
             "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE "
             + " AND ".join(filters) + " LIMIT 1"
         )
+        settings = self.cfg.get("settings")
+        cap = (
+            max(1, min(60, int(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
+            if engine == "hive"
+            else 10
+        )
+        deadline = self.cfg.get("deadline")
+        remaining = max(1, int(math.ceil(deadline - time.monotonic()))) if isinstance(deadline, (int, float)) else cap
         result = await self.cfg["tools"]["hive_query"].aexecute({
-            "engine": engine, "sql": sql, "params": base["params"], "limit": 1, "method": "template",
+            "engine": engine, "sql": sql, "params": base["params"], "limit": 1,
+            "method": "template", "timeout_s": min(cap, remaining),
         })
         task_id = self.next_id()
+        actual_engine = str(result.get("engine") or engine)
         trace = {
-            "step": 1, "task_id": task_id, "tool": "hive_query", "strategy": "template", "engine": engine,
+            "step": 1, "task_id": task_id, "tool": "hive_query", "strategy": "template", "engine": actual_engine,
             "sql": result.get("sql", sql), "params": base["params"], "source": result.get("source"),
             "status": "ok" if result["status"] == "ok" else "failed",
             "elapsed_ms": result.get("elapsed_ms") or 0.0, "row_count": len(result.get("rows") or []),
@@ -158,7 +170,8 @@ class Reader:
             "kind": "coverage", "task_id": task_id, "evidence_id": f"{self.cfg['turn_id']}.{task_id}",
             "status": result["status"], "error": result.get("error", ""), "metric": metric,
             "rows": result.get("rows", []), "scope": self.scope, "window": window, "unit": "",
-            "mode": result.get("mode"), "expected_source": engine, "actual_source": result.get("source"),
+            "mode": result.get("mode"), "expected_source": actual_engine, "engine": actual_engine,
+            "actual_source": result.get("source"),
             "sql": result.get("sql", sql), "params": base["params"], "method": "template",
             "coverage": {"days": days}, "certified": result["status"] == "ok",
             "trace": trace, "strategy": "template", "data_time": result.get("data_time"),

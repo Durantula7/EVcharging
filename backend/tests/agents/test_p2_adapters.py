@@ -66,7 +66,7 @@ def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
         assert "长海路街道" not in sql and "%(street)s" in sql and "`date`" in sql
         assert values["street"] == "长海路街道" and values["slot"] == 79
         assert out["sql"].count(":slot") == 1
-        connect.assert_called_once_with(ports.settings, 10)
+        connect.assert_called_once_with(ports.settings, 20)
         cursor.poll.return_value = SimpleNamespace(operationState=code.TIMEDOUT_STATE)
         with pytest.raises(DataSourceTimeoutError):
             asyncio.run(ports.select("hive", params["sql"], params["params"]))
@@ -121,6 +121,94 @@ def test_published_forecast_batch_and_horizon_no_baseline():
         assert "issued_at" in service.db.fetch_one.call_args.args[0]
         assert service.cells.call_count == 8
         fallback.assert_not_awaited()
+
+
+def test_hive_timeout_is_configurable_and_bounded_while_mysql_stays_ten_seconds():
+    from pyhive.hive import ttypes
+    settings = AgentSettings(hive_enabled=True, hive_query_timeout_sec=30)
+    ports = AgentPorts(settings)
+    params, _ = build_multi_day_history_sql(SCOPE, {"date": DAY, "slot": 79}, 5, False)
+    params["engine"] = "hive"
+    with patch("app.agents.hive.warehouse._connect") as connect:
+        cursor = connect.return_value.cursor.return_value
+        cursor.poll.return_value = SimpleNamespace(operationState=ttypes.TOperationState.FINISHED_STATE)
+        cursor.description = [("p.date",), ("p.slot",), ("charge_load_kw",)]
+        cursor.fetchmany.return_value = [(DAY, 79, 100.0)]
+        out = asyncio.run(HiveQueryTool(ports).aexecute(dict(params, timeout_s=45)))
+        assert out["status"] == "ok" and out["engine"] == "hive"
+        connect.assert_called_once_with(settings, 30)
+    # MySQL stays capped at 10s even when a larger timeout is requested.
+    with patch.object(ports, "_execute_ro_sync", return_value=([{"pile_count": 250}], 5.0)) as exec_mysql:
+        out_m = asyncio.run(HiveQueryTool(ports).aexecute({
+            "sql": "SELECT COUNT(*) AS pile_count FROM dim_pile_info",
+            "engine": "mysql",
+            "timeout_s": 30,
+        }))
+        assert out_m["status"] == "ok" and out_m["engine"] == "mysql"
+        assert exec_mysql.call_args.kwargs["timeout_s"] == 10
+
+
+def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachable_hive():
+    import time
+    from app.agents.query.executor import QueryExecutor
+    from app.agents.runtime.execution import Access, AuthorizedPorts, Budget, SourceConstraint
+    from app.schemas.chat import ModelUsage
+
+    settings = AgentSettings(hive_enabled=True, hive_host="127.0.0.1", hive_port=1)
+    real_ports = AgentPorts(settings)
+    b = Budget(Access("s1", "t1"), settings, ModelUsage().model_dump(), time.monotonic() + 30)
+    auth = AuthorizedPorts(real_ports, b, SourceConstraint(), "c1")
+    with patch("app.agents.tools.socket.create_connection", side_effect=OSError("refused")) as conn:
+        tool = HiveQueryTool(auth)
+        assert tool.source_status("hive") == "unavailable"
+        # Negative cache hits within 10s TTL without extra TCP probe
+        assert tool.source_status("hive") == "unavailable"
+        assert conn.call_count == 1
+
+    # When Hive is selected (e.g. via ready probe) but fails as unavailable at execution time,
+    # non-explicit auto source falls back to MySQL through AuthorizedPorts; explicit require_hive never does.
+    class FakeUnreachableHivePorts:
+        mode = "real"
+        sources = ()
+        def __init__(self):
+            self.calls = []
+        async def select(self, engine, sql, params=(), *, timeout_s=10, limit=500):
+            self.calls.append(engine)
+            if engine == "hive":
+                raise DataSourceUnavailableError("HiveServer2 不可达")
+            return {"rows": [
+                        {"date": "2026-09-06", "slot": 79, "charge_load_kw": 120.0, "grid_count": 10, "record_count": 10, "observed_count": 10},
+                        {"date": DAY, "slot": 79, "charge_load_kw": 123.4, "grid_count": 10, "record_count": 10, "observed_count": 10},
+                    ],
+                    "engine": "mysql", "source": "cpw_app.dws_panel", "mode": "real", "elapsed_ms": 5.0}
+
+    fake = FakeUnreachableHivePorts()
+    b2 = Budget(Access("s2", "t2"), settings, ModelUsage().model_dump(), time.monotonic() + 30)
+    auth2 = AuthorizedPorts(fake, b2, SourceConstraint(), "c2")
+    task = {
+        "business": True, "task_id": "h1", "goal": "history", "question": "history",
+        "query_spec": SCOPE, "extra_params": {"days": 1, "metric": "charge_load_kw"},
+        "source_hint": "auto", "exclude_sources": [], "window_ref": {"date": DAY, "slot": 79},
+    }
+    res = asyncio.run(QueryExecutor().ainvoke(
+        {"task": task, "turn_id": "t2"},
+        {"configurable": {"ports": auth2, "settings": settings, "deadline": b2.deadline}},
+    ))
+    ev = res["evidence"]
+    assert ev["status"] == "ok" and ev["expected_source"] == "mysql" and ev["engine"] == "mysql"
+    assert fake.calls == ["hive", "mysql"]
+    assert any("回退至 MySQL" in note for note in ev["limitations"])
+
+    # Explicit required_source="hive" must NEVER fallback to MySQL
+    fake2 = FakeUnreachableHivePorts()
+    b3 = Budget(Access("s3", "t3"), settings, ModelUsage().model_dump(), time.monotonic() + 30)
+    auth3 = AuthorizedPorts(fake2, b3, SourceConstraint(required="hive"), "c3")
+    task_req = {**task, "source_hint": "hive", "required_source": "hive"}
+    res3 = asyncio.run(QueryExecutor().ainvoke(
+        {"task": task_req, "turn_id": "t3"},
+        {"configurable": {"ports": auth3, "settings": settings, "deadline": b3.deadline}},
+    ))
+    assert res3["evidence"]["status"] == "unavailable" and fake2.calls == ["hive"]
 
 
 def test_course_archive_through_p4_cells_and_p2_risk(monkeypatch, tmp_path):

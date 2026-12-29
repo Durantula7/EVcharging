@@ -305,3 +305,26 @@ async def test_page_defaults_strips_dashboard_slot_and_clears_followup_context()
     await a.handle_turn(req("再问一句", context={"date": "2026-09-06"}))
     assert "slot" not in seen[0] and seen[0]["date"] == "2026-09-07"
     assert seen[1] == {}
+
+
+async def test_rephrased_query_data_retry_after_hive_timeout_is_skipped_not_retried():
+    from app.agents.local_ports import SamplePorts
+    ports = SamplePorts("hive_timeout")
+    calls_seen = []
+
+    async def decide(system, payload, purpose):
+        calls_seen.append(purpose)
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
+        obs = payload["observations"]
+        if not obs:
+            return call("query_data", "查全市充电桩数量", source={"required": "hive"})
+        if len(calls_seen) == 3:
+            # Rephrased objective targeting the exact same timed-out hive query -> must be skipped
+            return call("query_data", "统计上海市充电桩总数", source={"required": "hive"})
+        return dict(action="answer", answer="Hive 查询超时，暂无法获取充电桩数量。", refs=[], unmet=["全市充电桩数量查询超时"])
+
+    res = (await agent(ports, decide).handle_turn(req("用 Hive 查全市充电桩数"))).data
+    assert res.status == "failed"
+    assert len(ports.calls) == 1
+    assert calls_seen.count("data_plan") == 1

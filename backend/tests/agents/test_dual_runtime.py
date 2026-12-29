@@ -70,3 +70,24 @@ async def test_concurrent_repeated_reads_are_charged_once_per_turn(fail):
     again = AuthorizedPorts(raw,budget(),SourceConstraint(),"next")
     await asyncio.gather(read(again),return_exceptions=True)
     assert len(raw.calls)==2
+
+
+@pytest.mark.anyio
+async def test_authorized_ports_hive_timeout_cap_and_timeout_independent_dedup():
+    raw = SamplePorts()
+    b = budget(hive_query_timeout_sec=30)
+    ports = AuthorizedPorts(raw, b, SourceConstraint(), "c-hive")
+    sql = "SELECT COUNT(*) AS pile_count FROM dim_pile_info"
+    r1 = await ports.select("hive", sql, timeout_s=30)
+    r2 = await ports.select("hive", sql, timeout_s=22)
+    assert r1["rows"] == r2["rows"] == [{"pile_count": 250}]
+    assert len(raw.calls) == 1 and raw.calls[0]["timeout_s"] == 30
+    # Failure memoization also hits across shrinking timeout_s values
+    raw_to = SamplePorts("hive_timeout")
+    b_to = budget(hive_query_timeout_sec=30)
+    ports_to = AuthorizedPorts(raw_to, b_to, SourceConstraint(), "c-to")
+    with pytest.raises(Exception):
+        await ports_to.select("hive", sql, timeout_s=30)
+    with pytest.raises(Exception):
+        await ports_to.select("hive", sql, timeout_s=18)
+    assert len(raw_to.calls) == 1

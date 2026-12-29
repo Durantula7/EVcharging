@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import re
 import threading
 import time
@@ -19,6 +20,16 @@ from app.agents.settings import AgentSettings, get_agent_settings
 
 FALLBACK_NOTICE = "未使用模型，按规则生成"
 PROBE_FAILURE_TTL_SEC = 30.0
+logger = logging.getLogger(__name__)
+
+
+def classify_llm_error(exc: BaseException) -> str:
+    detail = f"{type(exc).__name__}: {exc}".lower()
+    if "timeout" in detail:
+        return "timeout"
+    if "rate limit" in detail or "ratelimit" in detail or "429" in detail:
+        return "rate_limit"
+    return "unavailable"
 
 # Child tasks inherit this per-turn counter through contextvars.
 turn_usage: ContextVar[dict[str, Any] | None] = ContextVar("p2_llm_usage", default=None)
@@ -421,8 +432,13 @@ async def probe_json_mode(
         )
 
     if cap.json_mode_supported:
+        logger.info("LLM JSON mode probe ok: model=%s base_url=%s", eff_client.model, eff_client.base_url)
         _set_cached_capability(cache_key, cap, ttl_sec=None)
     else:
+        logger.warning(
+            "LLM JSON mode probe failed: model=%s base_url=%s detail=%s",
+            eff_client.model, eff_client.base_url, cap.detail,
+        )
         eff_ttl = PROBE_FAILURE_TTL_SEC if failure_ttl_sec is None else max(0.0, float(failure_ttl_sec))
         if eff_ttl > 0:
             _set_cached_capability(cache_key, cap, ttl_sec=eff_ttl)
@@ -484,7 +500,9 @@ async def generate_json(
         _record_failure(purpose, "invalid_json")
         return None
     except Exception as exc:
-        _record_failure(purpose, "timeout" if "Timeout" in type(exc).__name__ else "unavailable")
+        kind = classify_llm_error(exc)
+        logger.warning("LLM call failed: purpose=%s kind=%s error=%s", purpose, kind, type(exc).__name__)
+        _record_failure(purpose, kind)
         _mark_unreported()
         return None
 

@@ -51,6 +51,10 @@ class HBaseDisabled(DataSourceUnavailableError):
     """No HBase service configured. Only the authorized caller may choose a different source."""
 
 
+class HBaseUnreachableError(DataSourceUnavailableError):
+    """HBase Thrift transport/endpoint is unreachable (distinct from timeout or rowkey corruption)."""
+
+
 class MissingTableError(DataSourceUnavailableError):
     """Raised when MySQL reports Error 1146 (Table '...' doesn't exist)."""
 
@@ -305,8 +309,9 @@ class AgentPorts:
         limit: int = 500,
     ) -> PortQueryResult:
         limit = min(500, max(1, int(limit)))
-        timeout_s = min(10, max(1, int(timeout_s)))
         if engine == "hive":
+            hive_cap = max(1, min(60, int(getattr(self.settings, "hive_query_timeout_sec", 30) or 30)))
+            timeout_s = min(hive_cap, max(1, int(timeout_s)))
             if not self.settings.hive_enabled:
                 raise DataSourceUnavailableError("Hive 集群未配置或不可用（要求 hive 时不静默回退 MySQL）")
             try:
@@ -328,6 +333,7 @@ class AgentPorts:
             return PortQueryResult(rows=_normalize_rows(rows[:limit]), engine="hive", sql=rendered,
                                    source="HiveServer2 " + _extract_tables_label(sql), data_time=None,
                                    mode="real", elapsed_ms=elapsed, truncated=len(rows) > limit)
+        timeout_s = min(10, max(1, int(timeout_s)))
         if engine not in ("hive", "mysql"):
             raise ValueError(f"Unsupported SQL engine: {engine}")
 
@@ -339,6 +345,7 @@ class AgentPorts:
         )
         return PortQueryResult(
             rows=rows,
+            engine="mysql",
             source=_extract_tables_label(rewritten_sql),
             data_time=None,
             mode="real",
@@ -390,7 +397,10 @@ class AgentPorts:
         except DataSourceUnavailableError:
             raise
         except Exception as exc:
-            raise DataSourceUnavailableError(f"HBase 点查失败（{type(exc).__name__}）") from exc
+            ename = type(exc).__name__
+            if isinstance(exc, OSError) or "TTransport" in ename or "Connection" in ename:
+                raise HBaseUnreachableError(f"HBase 不可达（{ename}）") from exc
+            raise DataSourceUnavailableError(f"HBase 点查失败（{ename}）") from exc
         return PortQueryResult(rows=_normalize_rows(rows), source=f"HBase {settings.hbase_namespace}:{kind}",
                                data_time=rows[0]["date"] if rows else None, mode="real",
                                elapsed_ms=round((time.perf_counter() - started) * 1000, 2))

@@ -38,8 +38,12 @@ def _connect(settings, timeout_s):
 
     if not settings.hive_ro_user or settings.hive_ro_user.casefold() in ("root", "admin", "hive", "anonymous"):
         raise PermissionError("P2 需配置独立只读 Hive 用户")
+    connect_timeout = min(
+        float(timeout_s),
+        float(getattr(settings, "hive_connect_timeout_sec", 5) or 5),
+    )
     sock = TSocket.TSocket(settings.hive_host, settings.hive_port)
-    sock.setTimeout(int(timeout_s * 1000))
+    sock.setTimeout(int(max(1.0, connect_timeout) * 1000))
     transport = TTransport.TBufferedTransport(sock)
     if settings.hive_auth != "NOSASL":
         import thrift_sasl
@@ -50,9 +54,13 @@ def _connect(settings, timeout_s):
                                             username=settings.hive_ro_user,
                                             password=settings.hive_ro_password or "x"), "PLAIN", sock)
     try:
-        return hive.Connection(thrift_transport=transport, username=settings.hive_ro_user, database="cpw_app",
+        conn = hive.Connection(thrift_transport=transport, username=settings.hive_ro_user, database="cpw_app",
                                configuration={"hive.query.timeout.seconds": str(int(timeout_s)),
                                               "hive.resultset.use.unique.column.names": "false"})
+        # After handshake succeeds, widen socket timeout to the query budget so HiveServer2 SQL compilation/poll
+        # does not trip the shorter connect timeout.
+        sock.setTimeout(int(max(1.0, float(timeout_s)) * 1000))
+        return conn
     except Exception:
         transport.close()
         raise

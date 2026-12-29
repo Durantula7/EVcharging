@@ -194,7 +194,7 @@ def _resolve_settings(configurable: dict[str, Any]) -> AgentSettings:
 def _remaining_seconds(configurable: dict[str, Any], default_budget: float = 10.0) -> float:
     deadline = configurable.get("deadline")
     if isinstance(deadline, (int, float)):
-        return min(10.0, float(deadline) - time.monotonic())
+        return max(0.0, float(deadline) - time.monotonic())
     return default_budget
 
 
@@ -1115,23 +1115,29 @@ async def _execute_tool_with_budget(
     configurable: dict[str, Any],
     summary: str,
 ) -> dict[str, Any]:
-    remaining = _remaining_seconds(configurable, default_budget=10.0)
-    if remaining <= 0:
-        return {"rows": [], "status": "timeout", "error": f"{summary}超时。", "elapsed_ms": 0.0}
-
+    settings = _resolve_settings(configurable)
     eff_params = dict(params)
-    if tool_name == "hive_query":
+    engine = str(eff_params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
+    if tool_name == "hive_query" and engine == "hive":
+        budget_cap = max(1.0, min(60.0, float(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
+    else:
+        budget_cap = 10.0
+    remaining = _remaining_seconds(configurable, default_budget=budget_cap)
+    if remaining <= 0:
+        return {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。", "elapsed_ms": 0.0}
 
-        eff_params["timeout_s"] = max(1, min(10, int(math.ceil(remaining))))
+    budget = min(budget_cap, remaining)
+    if tool_name == "hive_query":
+        eff_params["timeout_s"] = max(1, min(int(budget_cap), int(math.ceil(budget))))
 
     started = time.perf_counter()
     try:
-        async with asyncio.timeout(min(10.0, remaining)):
+        async with asyncio.timeout(budget):
             result = await tools[tool_name].aexecute(eff_params)
     except TimeoutError:
-        result = {"rows": [], "status": "timeout", "error": f"{summary}超时。"}
+        result = {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。"}
     except (ValueError, OSError, RuntimeError):
-        result = {"rows": [], "status": "unavailable", "error": "数据源当前不可用，请稍后重试。"}
+        result = {"rows": [], "status": "unavailable", "engine": engine, "error": "数据源当前不可用，请稍后重试。"}
 
     if result.get("error"):
         code = {"query_error": "SQL_EXECUTION_ERROR", "timeout": "TIMEOUT"}.get(result.get("status"), "")
@@ -1141,7 +1147,6 @@ async def _execute_tool_with_budget(
     result.setdefault("elapsed_ms", elapsed_ms)
 
     ports = configurable.get("ports")
-    engine = eff_params.get("engine") or ENGINES.get(tool_name, "mysql")
     if getattr(ports, "mode", "") == "mock" or engine in getattr(ports, "sources", ()):
         result["mode"] = "mock"
         if result.get("status") not in ("ok", "empty"):
@@ -1378,7 +1383,8 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     )
     res_status = str(res.get("status") or "unavailable")
     rows = list(res.get("rows") or [])
-    engine = params.get("engine") or ENGINES.get(tool_name, "mysql")
+    engine = str(res.get("engine") or params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
+    expected_source = str(state.get("expected_source") or engine)
     trace_strategy = "template" if (tool_name == "hive_query" and strategy != "fallback") else (
         "fallback" if strategy == "fallback" else "lookup"
     )
@@ -1404,6 +1410,53 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     }
     trace_list.append(trace_item)
 
+    # Auto-fallback Hive -> MySQL strictly on transport/connection unavailability when Hive was not
+    # explicitly requested and MySQL is not excluded. Never downgrade timeout, rejected, or query_error.
+    extra_params = task.get("extra_params") if isinstance(task.get("extra_params"), dict) else {}
+    excluded_sources = set(task.get("exclude_sources") or [])
+    src_hint = str(task.get("source_hint") or "auto").lower()
+    can_fallback_mysql = (
+        tool_name == "hive_query"
+        and engine == "hive"
+        and res_status == "unavailable"
+        and res.get("mode") != "mock"
+        and not bool(extra_params.get("require_hive"))
+        and not required_source(task)
+        and src_hint == "auto"
+        and "mysql" not in excluded_sources
+    )
+    if can_fallback_mysql:
+        fb_params = {**params, "engine": "mysql"}
+        fb_res = await _execute_tool_with_budget(
+            tool_name,
+            fb_params,
+            tools=tools,
+            configurable=configurable,
+            summary=summary,
+        )
+        fb_status = str(fb_res.get("status") or "unavailable")
+        if fb_status in ("ok", "empty"):
+            fb_res = {**fb_res, "engine": "mysql", "hive_fallback_used": True}
+            res, res_status = fb_res, fb_status
+            rows = list(res.get("rows") or [])
+            engine = "mysql"
+            expected_source = "mysql"
+            trace_list.append({
+                "step": int(task.get("step") or 1),
+                "task_id": task_id,
+                "role": "query",
+                "attempt": int(task.get("attempt") or 1) + 1,
+                "tool": tool_name,
+                "engine": "mysql",
+                "strategy": "fallback",
+                "status": "ok" if res_status == "ok" else "empty",
+                "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
+                "row_count": len(rows),
+                "source": str(res.get("source") or tool_name),
+                "summary": f"Hive 不可达，已回退 MySQL 取得 {len(rows)} 行",
+                "sql": display_sql,
+                "params": fb_params.get("params", fb_params),
+            })
 
     err_code = ""
     if res_status == "query_error":
@@ -1417,6 +1470,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
         "tool_result": res,
         "error": str(res.get("error") or ""),
         "error_code": err_code,
+        "expected_source": expected_source,
         "actual_source": str(res.get("source") or tool_name),
         "trace": trace_list,
     }
@@ -1948,10 +2002,20 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
     actual_source = str(res.get("source") or state.get("actual_source") or "未执行")
     mode = str(res.get("mode") or ("placeholder" if res.get("placeholder") else "real"))
     data_time = res.get("data_time") or window.get("date") or slots.get("data_date")
+    if res.get("hive_fallback_used"):
+        limitations.append("Hive 当前不可达，已自动回退至 MySQL 读取。")
+    raw_engine = res.get("engine") or (trace_list[-1].get("engine") if trace_list else None) or (
+        expected_source if actual_source != "未执行" else None
+    )
+    actual_engine = str(raw_engine).lower() if str(raw_engine or "").lower() in {
+        "mysql", "hive", "hbase", "realtime", "forecast",
+    } else None
 
     if trace_list:
         final_trace = dict(trace_list[-1])
         final_trace["status"] = "skipped" if status == "out_of_range" else (status if status in ("ok", "empty") else "failed")
+        if actual_engine and not final_trace.get("engine"):
+            final_trace["engine"] = actual_engine
         if error:
             final_trace["summary"] = error
         trace_list[-1] = final_trace
@@ -1962,7 +2026,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
             "role": "query",
             "attempt": int(task.get("attempt") or 1),
             "tool": tool_name,
-            "engine": expected_source if actual_source != "未执行" else None,
+            "engine": actual_engine,
             "strategy": "llm" if strategy == "model_sql" else ("fallback" if strategy == "fallback" else ("template" if tool_name == "hive_query" else "lookup")),
             "status": "skipped" if status == "out_of_range" else (status if status in ("ok", "empty") else "failed"),
             "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
@@ -1984,6 +2048,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         "expected_source": expected_source,
         "required_source": required_source(task),
         "actual_source": actual_source,
+        "engine": actual_engine,
         "mode": mode,
         "strategy": strategy,
         "certified": certified,

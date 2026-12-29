@@ -48,6 +48,7 @@ class EvidenceRecord(TypedDict, total=False):
     expected_source: str
     required_source: str | None
     actual_source: str
+    engine: str | None
     mode: str
     strategy: str
     certified: bool

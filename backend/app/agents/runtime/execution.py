@@ -156,7 +156,10 @@ class AuthorizedPorts:
             logger.info("p2 denied call=%s source=%s", self.call_id, source)
             raise PermissionError("当前任务不允许读取该来源。")
         self.sources_read.add(source)
-        key = json.dumps([method, args, kwargs], sort_keys=True, default=str, ensure_ascii=False)
+        # Strip dynamic timeout_s from dedup key so shrinking turn budget does not bypass
+        # in-turn caching or failure memoization (limit and engine remain part of the key).
+        key_kwargs = {k: v for k, v in kwargs.items() if k != "timeout_s"}
+        key = json.dumps([method, args, key_kwargs], sort_keys=True, default=str, ensure_ascii=False)
         async with b.read_locks.setdefault(key, asyncio.Lock()):
             b.check()
             if key in b.cache:
@@ -173,6 +176,12 @@ class AuthorizedPorts:
     async def _perform(self, key, source, method, *args, **kwargs):
         b = self._budget
         start = time.monotonic()
+        if source == "hive":
+            hive_cap = max(1.0, min(60.0, float(getattr(b.settings, "hive_query_timeout_sec", 30) or 30)))
+            req_timeout = kwargs.get("timeout_s")
+            read_cap = min(hive_cap, float(req_timeout)) if isinstance(req_timeout, (int, float)) and req_timeout > 0 else hive_cap
+        else:
+            read_cap = 10.0
         async with b.semaphore:
             b.check()
             if b.usage["reads"] >= b.settings.chat_max_reads:
@@ -180,7 +189,7 @@ class AuthorizedPorts:
             b.usage["reads"] += 1
             self.attempts += 1
             try:
-                async with asyncio.timeout_at(min(start + 10, b.deadline)):
+                async with asyncio.timeout_at(min(start + read_cap, b.deadline)):
                     response = await getattr(self._ports, method)(*args, **kwargs)
                 b.check()
                 if len(response.get("rows", ())) > 500:
@@ -198,8 +207,13 @@ class AuthorizedPorts:
         if not guard.allowed or not set(guard.tables) <= self._budget.policy.tables:
             raise PermissionError("查询未通过只读访问校验。")
         self.tables_read.update(guard.tables)
+        cap = (
+            max(1, min(60, int(getattr(self._budget.settings, "hive_query_timeout_sec", 30) or 30)))
+            if engine == "hive"
+            else 10
+        )
         return await self._read(engine, "select", engine, guard.rewritten_sql, params,
-                                timeout_s=min(timeout_s, 10), limit=limit)
+                                timeout_s=min(max(1, int(timeout_s)), cap), limit=limit)
 
     async def grid_get(self, grid_id):
         return await self._read("hbase", "grid_get", grid_id)
