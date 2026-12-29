@@ -102,6 +102,66 @@ def test_online_compound_plan_executes_three_tasks_and_ignores_rewrite_fidelity_
     assert "最低的是" in data["outputs"][2]["answer"]
 
 
+def test_map_spec_is_only_emitted_for_matching_spatial_results():
+    from app.agents.graph.report import _build_map_spec
+
+    # Screenshot 1: range average load ratio -> no single-day map fallback.
+    assert _build_map_spec(
+        ev={"expected_source": "mysql", "scope": {"district": "杨浦区"}},
+        conditions={"date_range": ["2026-09-01", "2026-09-07"], "metric": "load_ratio",
+                    "intent": "aggregate", "group_by": ["district"]},
+        window={"date_range": ["2026-09-01", "2026-09-07"]},
+        rows=[{"district": "杨浦区", "load_ratio": 0.0308}],
+        query_method="semantic", metric_hint="load_ratio",
+    ) is None
+    # Screenshot 2: range threshold grid count -> no unrelated energy map.
+    assert _build_map_spec(
+        ev={"expected_source": "mysql", "scope": {}},
+        conditions={"date_range": ["2026-09-01", "2026-09-07"], "metric": "load_ratio",
+                    "intent": "filter", "threshold": 0.01, "op": ">", "count_of": "grid_id"},
+        window={"date_range": ["2026-09-01", "2026-09-07"]},
+        rows=[{"grid_count": 2560}],
+        query_method="semantic", metric_hint="grid_count",
+    ) is None
+    # Non-spatial scalar aggregate and time-only slot ranking -> no map.
+    for conditions, rows, window, metric in (
+        ({"date": "2026-09-07", "metric": "veh_count", "intent": "aggregate"},
+         [{"veh_count": 20761632}], {"date": "2026-09-07"}, "veh_count"),
+        ({"date": "2026-09-07", "metric": "veh_count", "intent": "ranking",
+          "group_by": ["slot"], "direction": "DESC", "top_n": 1},
+         [{"slot": 72, "veh_count": 412834}], {"date": "2026-09-07"}, "veh_count"),
+    ):
+        assert _build_map_spec(
+            ev={"expected_source": "mysql", "scope": {}}, conditions=conditions,
+            window=window, rows=rows, query_method="semantic", metric_hint=metric,
+        ) is None
+
+    # Single-day spatial street ranking -> exact map.
+    street_map = _build_map_spec(
+        ev={"expected_source": "mysql", "scope": {"district": "浦东新区"}},
+        conditions={"date": "2026-09-07", "metric": "energy_kwh", "intent": "ranking",
+                    "group_by": ["district", "street"], "direction": "DESC", "top_n": 5},
+        window={"date": "2026-09-07"},
+        rows=[{"district": "浦东新区", "street": "张江镇", "energy_kwh": 1},
+              {"district": "浦东新区", "street": "康桥镇", "energy_kwh": 2}],
+        query_method="semantic", metric_hint="energy_kwh",
+    )
+    assert street_map == {
+        "page": "history", "date": "2026-09-07", "slot": 0, "metric": "energy_kwh",
+        "mode": "grid", "focus": "浦东新区", "street": None, "grid_id": None,
+    }
+    # Single grid lookup -> exact grid and metric/date.
+    grid_map = _build_map_spec(
+        ev={"expected_source": "hbase", "scope": {"grid_id": "125_120"}},
+        conditions={"date": "2026-09-07"},
+        window={"date": "2026-09-07"},
+        rows=[{"grid_id": "125_120", "district": "杨浦区", "avg_charge_load_kw": 100.0}],
+        query_method="tool_lookup", metric_hint="avg_charge_load_kw",
+    )
+    assert grid_map and grid_map["grid_id"] == "125_120" and grid_map["focus"] == "杨浦区"
+    assert grid_map["metric"] == "avg_charge_load_kw" and grid_map["date"] == "2026-09-07"
+
+
 def test_range_compound_slot_extremes_keep_date_and_slot_in_every_answer():
     message = "9月1日到9月7日全市车流量的总量与最高或最低时段"
     data = asyncio.run(_offline_agent().handle_turn(

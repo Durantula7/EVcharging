@@ -1829,6 +1829,10 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
         certified: true,
       },
       link: { page: 'history', date: '2026-09-07', slot: 0, focus: '浦东新区', street: '康桥镇', metric: 'energy_kwh' },
+      map_spec: {
+        page: 'history', date: '2026-09-07', slot: 0, metric: 'energy_kwh',
+        mode: 'grid', focus: '浦东新区', street: null, grid_id: null,
+      },
       steps: [
         {
           stage: 'understand',
@@ -2225,29 +2229,32 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(kpiItems[1].textContent).toContain('前 3 占比');
       expect(kpiItems[2].textContent).toContain('样本均值');
 
-      // Bottom evidence card: Apple segmented 3 tabs in order (地理分布 FIRST & active by default -> 数据明细 -> SQL 与口径)
+      // Bottom evidence card: spatial results include the map tab, but data table is default.
       expect(root.querySelector('.evidence-tabs-panel .evidence-actions .fav-btn')).not.toBeNull();
       expect(root.querySelector('.evidence-tabs-panel .evidence-actions .jump-btn')?.textContent).toContain('定位到大屏');
 
+      const findEvidenceTab = (label: string) =>
+        Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn')).find((b) =>
+          b.textContent?.includes(label),
+        )!;
       const evidenceTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn'));
       expect(evidenceTabs.map((b) => b.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
         '地理分布',
         '数据明细5',
         'SQL 与口径',
       ]);
-      expect(evidenceTabs[0].getAttribute('aria-selected')).toBe('true');
+      expect(findEvidenceTab('数据明细').getAttribute('aria-selected')).toBe('true');
+      expect(findEvidenceTab('地理分布').getAttribute('aria-selected')).toBe('false');
 
-      // Default "地理分布" tab immediately mounts QuestionMap inside .map-frame and fires map requests
+      // The map loads only when the user opens the 地理分布 tab.
+      findEvidenceTab('地理分布').click();
+      await nextTick();
       expect(root.querySelector('.lazy-map-shell .map-frame')).not.toBeNull();
       await vi.waitFor(() =>
         expect(requestedUrls.some((u) => u.includes('/history/heatmap') || u.includes('shanghai.json'))).toBe(true),
       );
 
       // Switch to "数据明细" tab -> shows 5-row data table
-      const findEvidenceTab = (label: string) =>
-        Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn')).find((b) =>
-          b.textContent?.includes(label),
-        )!;
       findEvidenceTab('数据明细').click();
       await nextTick();
       expect(root.querySelectorAll('.evidence-tabs-panel .data-table tbody tr')).toHaveLength(5);
@@ -2260,11 +2267,12 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(root.querySelector('.evidence-embedded .sql-code')?.textContent).toContain('ads_street_supply');
       expect(root.querySelector('.evidence-embedded .banner-pill')?.textContent?.trim()).toBe('认证语义口径');
 
-      // 3. Ask Turn 2 (uncertified AI SQL) -> active evidence tab automatically resets to default "地理分布"
+      // 3. Ask Turn 2 (uncertified AI SQL) -> non-spatial result has no 地理分布 tab
       await store.ask('哪个建成年份总功率最大？');
       await nextTick();
-      expect(findEvidenceTab('地理分布').getAttribute('aria-selected')).toBe('true');
-      expect(root.querySelector('.lazy-map-shell .map-frame')).not.toBeNull();
+      expect(findEvidenceTab('地理分布')).toBeUndefined();
+      expect(root.querySelector('.lazy-map-shell')).toBeNull();
+      expect(findEvidenceTab('数据明细').getAttribute('aria-selected')).toBe('true');
       const collapsedPill = turn1El.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!;
       expect(collapsedPill).not.toBeNull();
       expect(collapsedPill.getAttribute('aria-expanded')).toBe('false');

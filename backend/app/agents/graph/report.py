@@ -34,6 +34,7 @@ DISPLAY_FIELDS: tuple[str, ...] = (
     "table",
     "chart_spec",
     "link",
+    "map_spec",
     "sql",
     "semantic",
     "sources",
@@ -555,6 +556,106 @@ def _build_query_link(ev: dict[str, Any], rows: list[dict[str, Any]]) -> dict[st
     }
 
 
+_MAP_DAILY_METRICS = frozenset({
+    "energy_kwh", "avg_charge_load_kw", "load_ratio",
+    "avg_veh_count", "avg_charging_veh_count", "pile_count",
+})
+_MAP_SLOT_METRICS = frozenset({
+    "charge_load_kw", "load_ratio", "veh_count", "charging_veh_count",
+    "station_load_kw", "pv_gen_kw",
+})
+
+
+def _build_map_spec(
+    *,
+    ev: dict[str, Any],
+    conditions: dict[str, Any],
+    window: dict[str, Any],
+    rows: list[dict[str, Any]],
+    query_method: str,
+    metric_hint: str = "",
+) -> dict[str, Any] | None:
+    """Return an explicit map payload only when this result has a matching geography layer."""
+    row_dicts = [r for r in rows if isinstance(r, dict)]
+    if not row_dicts or query_method not in ("semantic", "template", "tool_lookup"):
+        return None
+    expected_source = str(ev.get("expected_source") or "")
+    if expected_source in ("realtime", "forecast"):
+        return None
+    if window.get("date_range") or conditions.get("date_range"):
+        return None
+    if any(conditions.get(k) is not None for k in (
+        "threshold", "op", "compare_districts", "count_of", "street_keys",
+    )):
+        return None
+    intent = str(conditions.get("intent") or "")
+    if intent in ("filter", "compare"):
+        return None
+    date_val = window.get("date") or conditions.get("date")
+    if not date_val:
+        dates = {
+            str(r.get("date"))[:10] for r in row_dicts
+            if isinstance(r.get("date"), str) and r.get("date")
+        }
+        if len(dates) == 1:
+            date_val = next(iter(dates))
+    if not isinstance(date_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val.strip()):
+        return None
+    date_val = date_val.strip()[:10]
+    slot_raw = window.get("slot") if window.get("slot") is not None else conditions.get("slot")
+    try:
+        slot = int(slot_raw) if slot_raw is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if slot != 0 and not 1 <= slot <= 96:
+        return None
+    metric = str(conditions.get("metric") or metric_hint or ev.get("metric") or "")
+    allowed = _MAP_SLOT_METRICS if slot else _MAP_DAILY_METRICS
+    if metric not in allowed:
+        return None
+    scope = _as_dict(ev.get("scope"))
+    grouped = conditions.get("group_by") or []
+    if isinstance(grouped, str):
+        grouped = [grouped]
+    has_spatial_group = any(k in ("district", "street", "grid_id") for k in grouped)
+    scope_grid = str(scope.get("grid_id") or "")
+    scope_district = str(scope.get("district") or "")
+    row_grid = any(r.get("grid_id") for r in row_dicts)
+    districts = {str(r.get("district")) for r in row_dicts if r.get("district")}
+    streets = {
+        (str(r.get("district") or ""), str(r.get("street")))
+        for r in row_dicts if r.get("street")
+    }
+    if len(row_dicts) == 1 and intent != "ranking" and not row_grid and not scope_grid:
+        return None
+    spatial_relevant = (
+        has_spatial_group or row_grid or bool(scope_grid)
+        or len(districts) >= 2 or len(streets) >= 2
+    )
+    if not spatial_relevant:
+        return None
+    focus = scope_district or None
+    if not focus and len(districts) == 1:
+        focus = next(iter(districts))
+    if not focus and len(row_dicts) == 1 and row_dicts[0].get("district") and has_spatial_group:
+        focus = str(row_dicts[0]["district"])
+    street = str(scope.get("street") or "") or None
+    grid_id = scope_grid or (
+        str(row_dicts[0].get("grid_id"))
+        if len(row_dicts) == 1 and row_dicts[0].get("grid_id") else None
+    )
+    return {
+        "page": "history",
+        "date": date_val,
+        "slot": slot,
+        "metric": metric,
+        "mode": "grid",
+        "focus": focus,
+        "street": street,
+        "grid_id": grid_id,
+    }
+
+
 def verify_and_build_output(
     task: dict[str, Any],
     *,
@@ -1032,6 +1133,10 @@ def verify_and_build_output(
         "certified": certified,
     }
 
+    map_spec = _build_map_spec(
+        ev=ev, conditions=conditions, window=window, rows=clean_rows,
+        query_method=query_method, metric_hint=metric,
+    )
     return ChatOutput(
         output_id=output_id,
         title=spec.get("title") or title,
@@ -1044,6 +1149,7 @@ def verify_and_build_output(
         chart_type=chart_type,
         chart=legacy_c,
         link=link,
+        map_spec=map_spec,
         sql=sql,
         semantic=semantic,
         checks=checks,

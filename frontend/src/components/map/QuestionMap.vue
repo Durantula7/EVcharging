@@ -4,22 +4,21 @@ import { request } from '@/api/request';
 import {
   format,
   timeLabel,
-  normalizeMetric,
-  type Answer,
   type Heat,
+  type MapSpec,
   type Point,
-  type Series,
 } from '@/api/models';
 import StateView from '@/components/ui/StateView.vue';
 import ShanghaiMap from './ShanghaiMap.vue';
 
-const props = defineProps<{ date: string; link?: Answer['link'] }>();
+const props = defineProps<{ mapSpec: MapSpec }>();
 const map = shallowRef<Heat | null>(null);
 const busy = ref(false),
   error = ref(''),
   place = ref(''),
   choice = ref(''),
   source = ref('');
+const reload = ref(0);
 
 const names: Record<string, string> = {
   energy_kwh: '日充电量',
@@ -29,7 +28,7 @@ const names: Record<string, string> = {
   predicted_load_ratio: '预测负载率',
   predicted_charging_veh_count: '预测充电车',
   load_ratio: '负载率',
-  pile_count: '充电桩',
+  pile_count: '充电桩数',
   avg_veh_count: '日均车流',
   avg_charging_veh_count: '日均充电车辆',
   veh_count: '车流量',
@@ -42,97 +41,14 @@ const names: Record<string, string> = {
 const selected = computed(() =>
   choice.value ? map.value?.points.find((p) => p.grid_id === choice.value) : undefined,
 );
-const date = computed(() => props.link?.date || props.date);
-const title = computed(() => names[map.value?.metric || 'energy_kwh'] || '充电分布');
-const reload = ref(0);
-const manual = ref<number | null>(null);
-const curve = shallowRef<Series['points']>([]);
-const inspecting = ref(0);
-const chosenSlot = computed(() => manual.value ?? props.link?.slot ?? 0);
-const reading = computed(() => curve.value.find((p) => p.slot === (inspecting.value || chosenSlot.value)));
-const plot = computed(() => {
-  const max = Math.max(1, ...curve.value.map((p) => p.value ?? 0));
-  let chain = '';
-  return curve.value
-    .map((p) => {
-      if (p.value === null) {
-        chain = '';
-        return '';
-      }
-      const action = chain ? 'L' : 'M';
-      chain = action;
-      return action + (p.slot - 1) * 5 + ' ' + (45 - (p.value / max) * 41);
-    })
-    .join(' ');
-});
-
-const clampSlot = (slot: number) => Math.min(96, Math.max(1, slot));
-
-function pointerSlot(e: MouseEvent) {
-  const box = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
-  return clampSlot(1 + Math.round((95 * (e.clientX - box.left)) / Math.max(1, box.width)));
-}
-
-function scrubberKey(e: KeyboardEvent) {
-  const current = inspecting.value || chosenSlot.value || 1;
-  switch (e.key) {
-    case 'ArrowLeft':
-      inspecting.value = clampSlot(current - 1);
-      break;
-    case 'ArrowRight':
-      inspecting.value = clampSlot(current + 1);
-      break;
-    case 'Home':
-      inspecting.value = 1;
-      break;
-    case 'End':
-      inspecting.value = 96;
-      break;
-    case 'Enter':
-    case ' ':
-      manual.value = clampSlot(current);
-      break;
-    default:
-      return;
-  }
-  e.preventDefault();
-}
+const date = computed(() => props.mapSpec.date);
+const title = computed(() => names[map.value?.metric || props.mapSpec.metric] || '地理分布');
 
 function isAbort(cause: unknown): boolean {
   if (!cause || typeof cause !== 'object') return false;
   const err = cause as { name?: string; code?: string };
   return err.name === 'AbortError' || err.code === 'ABORT_ERR';
 }
-
-watch([date, () => props.link], () => {
-  manual.value = null;
-});
-
-watch(
-  date,
-  async (day, _, cleanup) => {
-    let old = false;
-    const controller = new AbortController();
-    cleanup(() => {
-      old = true;
-      controller.abort();
-    });
-    curve.value = [];
-    try {
-      const result = await request<Series>(
-        '/history/timeseries',
-        { date: day, scope: 'city', metric: 'charge_load_kw' },
-        'GET',
-        undefined,
-        { signal: controller.signal },
-      );
-      if (!old) curve.value = result.data.points;
-    } catch {
-      /* The link and point map remain usable when only the curve is unavailable. */
-    }
-  },
-  { immediate: true },
-);
 
 function select(p: Point) {
   choice.value = p.grid_id;
@@ -145,43 +61,36 @@ function filter(d: string) {
 }
 
 watch(
-  [date, () => props.link, reload, manual],
-  async (_, __, cleanup) => {
+  [() => props.mapSpec, reload],
+  async ([rawSpec], _, cleanup) => {
     let old = false;
     const controller = new AbortController();
     cleanup(() => {
       old = true;
       controller.abort();
     });
-    const link = props.link;
-    const page = manual.value == null ? link?.page || 'history' : 'history',
-      slot = chosenSlot.value;
+    const spec = rawSpec as MapSpec;
+    const page = spec.page || 'history';
+    const slot = Number(spec.slot ?? 0);
     busy.value = true;
     error.value = '';
-    if (manual.value == null) map.value = null;
-    place.value = link?.focus || '';
-    choice.value = link?.grid_id || '';
+    map.value = null;
+    place.value = spec.focus || '';
+    choice.value = spec.grid_id || '';
     try {
       const params =
         page === 'forecast'
-          ? { date: date.value, target_slot: slot || 73, metric: link?.metric || 'predicted_charge_load_kw' }
+          ? { date: spec.date, target_slot: slot || 73, metric: spec.metric }
           : page === 'realtime'
-            ? {
-                date: slot ? date.value : undefined,
-                slot: slot || undefined,
-                metric: link?.metric || 'charge_load_kw',
-              }
-            : {
-                date: date.value,
-                slot,
-                metric:
-                  manual.value != null
-                    ? 'charge_load_kw'
-                    : normalizeMetric(slot, link?.metric || (slot ? 'charge_load_kw' : 'energy_kwh')),
-              };
-      const result = await request<Heat>('/' + page + '/heatmap', { ...params, mode: 'grid' }, 'GET', undefined, {
-        signal: controller.signal,
-      });
+            ? { date: slot ? spec.date : undefined, slot: slot || undefined, metric: spec.metric }
+            : { date: spec.date, slot, metric: spec.metric };
+      const result = await request<Heat>(
+        '/' + page + '/heatmap',
+        { ...params, mode: spec.mode || 'grid' },
+        'GET',
+        undefined,
+        { signal: controller.signal },
+      );
       if (old || controller.signal.aborted) return;
       map.value = result.data;
       source.value = result.meta.placeholder
@@ -189,7 +98,7 @@ watch(
         : result.meta.mode === 'mock'
           ? '本地演示'
           : result.meta.source;
-      if (selected.value) place.value = selected.value.district;
+      if (selected.value && !place.value) place.value = selected.value.district;
     } catch (e) {
       if (!old && !controller.signal.aborted && !isAbort(e)) {
         map.value = null;
@@ -199,14 +108,14 @@ watch(
       if (!old) busy.value = false;
     }
   },
-  { immediate: true },
+  { immediate: true, deep: true },
 );
 </script>
 <template>
   <section class="question-map">
     <div class="map-caption">
       <strong>{{ place || '上海市' }} · {{ title }}</strong>
-      <span>{{ date }}　{{ timeLabel(map?.slot || 0) }}</span>
+      <span>{{ date }}　{{ timeLabel(map?.slot ?? props.mapSpec.slot ?? 0) }}</span>
     </div>
     <ShanghaiMap
       :heat="map"
@@ -238,46 +147,6 @@ watch(
       <span v-else>{{ format(map?.points.length) }} 个网格 · {{ source }}</span>
       <button v-if="place" type="button" @click="filter('')">显示全市</button>
       <span v-else title="按相邻课程网格的街道归属估算，内部细线仅作参考">点选网格 · 街道线示意</span>
-    </div>
-    <div class="mini-load" v-if="curve.length">
-      <div>
-        <strong>全市日内负荷</strong>
-        <span>{{
-          reading ? timeLabel(reading.slot) + ' · ' + format(reading.value) + ' kW' : '点击曲线切换时段'
-        }}</span>
-        <button v-if="manual != null" type="button" @click="manual = null">回到查询时段</button>
-      </div>
-      <svg
-        tabindex="0"
-        role="slider"
-        viewBox="0 0 475 48"
-        preserveAspectRatio="none"
-        aria-label="全市日内负荷时间轴，左右方向键调整时段，Enter 或空格确认"
-        :aria-valuemin="1"
-        :aria-valuemax="96"
-        :aria-valuenow="inspecting || chosenSlot || 1"
-        :aria-valuetext="reading ? timeLabel(reading.slot) + '，' + format(reading.value) + ' kW' : '未选择时段'"
-        @mousemove="inspecting = pointerSlot($event)"
-        @mouseleave="inspecting = 0"
-        @blur="inspecting = 0"
-        @click="manual = pointerSlot($event)"
-        @keydown="scrubberKey"
-      >
-        <path d="M0 46H475" stroke="#cbd6d1" stroke-width="1" />
-        <path :d="plot" fill="none" stroke="#087c78" stroke-width="1.65" vector-effect="non-scaling-stroke" />
-        <line
-          v-if="reading"
-          :x1="(reading.slot - 1) * 5"
-          :x2="(reading.slot - 1) * 5"
-          y1="1"
-          y2="47"
-          stroke="#ce6744"
-          vector-effect="non-scaling-stroke"
-        />
-      </svg>
-      <div class="times">
-        <span v-for="t in ['00:00', '06:00', '12:00', '18:00', '23:45']" :key="t">{{ t }}</span>
-      </div>
     </div>
   </section>
 </template>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import type { ChartSpec, ChatLink, ChatTurnData, ResultTable } from '@/api/models';
+import { computed, ref } from 'vue';
+import type { ChartSpec, ChatTurnData, MapSpec, ResultTable } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartViewConfig } from '../charting/transform';
@@ -18,7 +18,7 @@ const props = withDefaults(
     rawDetailSpec: ChartSpec;
     rawDetailView?: ChartViewConfig;
     effectiveDate: string;
-    effectiveMapLink?: ChatLink;
+    mapSpec?: MapSpec | null;
     mapFocusSummary: string;
     hasMapOverride: boolean;
     evidenceFooterText: string;
@@ -36,27 +36,35 @@ const emit = defineEmits<{
   (e: 'jumpDashboard'): void;
 }>();
 
-const TAB_ORDER: EvidenceTab[] = ['map', 'table', 'evidence'];
+const TAB_ORDER = computed<EvidenceTab[]>(() =>
+  props.mapSpec ? ['map', 'table', 'evidence'] : ['table', 'evidence'],
+);
 const tabRefs = ref<Array<HTMLButtonElement | null>>([]);
+const shownTab = computed<EvidenceTab>(() =>
+  props.activeTab === 'map' && !props.mapSpec ? 'table' : props.activeTab,
+);
 
-function setTabRef(index: number, el: unknown) {
-  tabRefs.value[index] = el instanceof HTMLButtonElement ? el : null;
+function setTabRef(tab: EvidenceTab, el: unknown) {
+  tabRefs.value[TAB_ORDER.value.indexOf(tab)] = el instanceof HTMLButtonElement ? el : null;
 }
 
 function selectTab(tab: EvidenceTab) {
   emit('update:activeTab', tab);
 }
 
-function onTabKeydown(index: number, e: KeyboardEvent) {
+function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
+  const order = TAB_ORDER.value;
+  const current = order.indexOf(tab);
   let nextIndex = -1;
-  if (e.key === 'ArrowRight') nextIndex = (index + 1) % TAB_ORDER.length;
-  else if (e.key === 'ArrowLeft') nextIndex = (index - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+  if (e.key === 'ArrowRight') nextIndex = (current + 1) % order.length;
+  else if (e.key === 'ArrowLeft') nextIndex = (current - 1 + order.length) % order.length;
   else if (e.key === 'Home') nextIndex = 0;
-  else if (e.key === 'End') nextIndex = TAB_ORDER.length - 1;
-  if (nextIndex < 0) return;
+  else if (e.key === 'End') nextIndex = order.length - 1;
+  if (nextIndex < 0 || current < 0) return;
 
   e.preventDefault();
-  selectTab(TAB_ORDER[nextIndex]);
+  const nextTab = order[nextIndex];
+  selectTab(nextTab);
   tabRefs.value[nextIndex]?.focus();
 }
 </script>
@@ -66,30 +74,31 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
     <div class="evidence-head">
       <div class="apple-segmented evidence-segmented" role="tablist" aria-label="分析证据切换">
         <button
-          :ref="(el) => setTabRef(0, el)"
+          v-if="mapSpec"
+          :ref="(el) => setTabRef('map', el)"
           type="button"
           role="tab"
           class="seg-btn tab-btn"
-          :class="{ active: activeTab === 'map' }"
-          :aria-selected="activeTab === 'map'"
-          :tabindex="activeTab === 'map' ? 0 : -1"
+          :class="{ active: shownTab === 'map' }"
+          :aria-selected="shownTab === 'map'"
+          :tabindex="shownTab === 'map' ? 0 : -1"
           @click="selectTab('map')"
-          @keydown="onTabKeydown(0, $event)"
+          @keydown="onTabKeydown('map', $event)"
         >
           <span>地理分布</span>
           <span v-if="hasMapOverride" class="tab-dot" title="已联动图表选点" aria-hidden="true" />
         </button>
 
         <button
-          :ref="(el) => setTabRef(1, el)"
+          :ref="(el) => setTabRef('table', el)"
           type="button"
           role="tab"
           class="seg-btn tab-btn"
-          :class="{ active: activeTab === 'table' }"
-          :aria-selected="activeTab === 'table'"
-          :tabindex="activeTab === 'table' ? 0 : -1"
+          :class="{ active: shownTab === 'table' }"
+          :aria-selected="shownTab === 'table'"
+          :tabindex="shownTab === 'table' ? 0 : -1"
           @click="selectTab('table')"
-          @keydown="onTabKeydown(1, $event)"
+          @keydown="onTabKeydown('table', $event)"
         >
           <span>数据明细</span>
           <small v-if="table.rows.length" class="tab-count">
@@ -98,15 +107,15 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
         </button>
 
         <button
-          :ref="(el) => setTabRef(2, el)"
+          :ref="(el) => setTabRef('evidence', el)"
           type="button"
           role="tab"
           class="seg-btn tab-btn"
-          :class="{ active: activeTab === 'evidence' }"
-          :aria-selected="activeTab === 'evidence'"
-          :tabindex="activeTab === 'evidence' ? 0 : -1"
+          :class="{ active: shownTab === 'evidence' }"
+          :aria-selected="shownTab === 'evidence'"
+          :tabindex="shownTab === 'evidence' ? 0 : -1"
           @click="selectTab('evidence')"
-          @keydown="onTabKeydown(2, $event)"
+          @keydown="onTabKeydown('evidence', $event)"
         >
           <span>SQL 与口径</span>
         </button>
@@ -138,17 +147,17 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
     </div>
 
     <div class="tab-body" role="tabpanel">
-      <div v-if="activeTab === 'map'" class="lazy-map-shell tab-panel-enter">
+      <div v-if="shownTab === 'map' && mapSpec" class="lazy-map-shell tab-panel-enter">
         <div v-if="mapFocusSummary" class="map-override-bar">
           <Icon name="pin" :size="13" />
           <span>已按图表选点联动：{{ mapFocusSummary }}</span>
         </div>
         <div class="map-frame">
-          <QuestionMap :date="effectiveDate" :link="effectiveMapLink" />
+          <QuestionMap :map-spec="mapSpec" />
         </div>
       </div>
 
-      <div v-else-if="activeTab === 'table'" class="tab-panel-enter">
+      <div v-else-if="shownTab === 'table'" class="tab-panel-enter">
         <DataTable :table="table" :spec="rawDetailSpec" :view="rawDetailView" :max-height="290" />
         <div v-if="evidenceFooterText || table.truncated" class="evidence-foot">
           <span v-if="evidenceFooterText" class="source-meta">{{ evidenceFooterText }}</span>

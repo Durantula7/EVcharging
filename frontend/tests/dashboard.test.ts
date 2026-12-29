@@ -117,22 +117,30 @@ it.skipIf(!ready)(
       expect(root.querySelector('article.timeline-turn .steps-collapsed-pill')?.getAttribute('aria-expanded')).toBe('false');
       expect(root.querySelector('[data-testid="chart-config-popover"]')).toBeNull();
       expect(root.querySelector('.map-slot')).toBeNull();
-      // Bottom evidence tab order: 地理分布 FIRST & active by default when visual turn loads
+      // Bottom evidence tabs are ordered 地理分布 -> 数据明细 -> SQL 与口径; data table is default.
       const evidenceBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn'));
+      const findEvidence = (label: string) =>
+        Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn')).find((b) =>
+          b.textContent?.includes(label),
+        )!;
       expect(evidenceBtns[0]?.textContent).toContain('地理分布');
-      expect(evidenceBtns[0]?.getAttribute('aria-selected')).toBe('true');
+      expect(evidenceBtns[0]?.getAttribute('aria-selected')).toBe('false');
       expect(evidenceBtns[1]?.textContent).toContain('数据明细');
+      expect(evidenceBtns[1]?.getAttribute('aria-selected')).toBe('true');
       expect(evidenceBtns[2]?.textContent).toContain('SQL 与口径');
+      findEvidence('地理分布').click();
+      await nextTick();
       await vi.waitFor(() =>
         expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('125_120'),
       );
       expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:00');
       expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('138.8');
+      expect(root.querySelector('.lazy-map-shell .mini-load')).toBeNull();
       // Switching to 数据明细 and back to 地理分布 works cleanly
-      evidenceBtns[1].click();
+      findEvidence('数据明细').click();
       await nextTick();
       expect(root.querySelector('.evidence-tabs-panel .data-table')).not.toBeNull();
-      evidenceBtns[0].click();
+      findEvidence('地理分布').click();
       await nextTick();
       await vi.waitFor(() =>
         expect(root.querySelector('.lazy-map-shell .map-note')?.textContent).toContain('125_120'),
@@ -274,16 +282,15 @@ it.skipIf(!ready)(
         expect(root.querySelectorAll('article.timeline-turn')).toHaveLength(2);
         expect(root.querySelector('.stage-progress.live')).toBeNull();
       });
-      // Follow-up turn resets default bottom tab to 地理分布 automatically
+      // Follow-up turn defaults to 数据明细; the map uses the follow-up's own 18:15 slot when opened.
+      const followTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn'));
+      expect(followTabs.find((b) => b.textContent?.includes('数据明细'))?.getAttribute('aria-selected')).toBe('true');
+      followTabs.find((b) => b.textContent?.includes('地理分布'))!.click();
+      await nextTick();
       await vi.waitFor(() =>
         expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'),
       );
-      const dailyPlot = root.querySelector<SVGSVGElement>('.lazy-map-shell .mini-load svg')!;
-      vi.spyOn(dailyPlot, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 950 } as DOMRect);
-      dailyPlot.dispatchEvent(new MouseEvent('click', { clientX: 720, bubbles: true }));
-      await vi.waitFor(() => expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:00'));
-      await click('.lazy-map-shell .mini-load button');
-      await vi.waitFor(() => expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'));
+      expect(root.querySelector('.lazy-map-shell .mini-load')).toBeNull();
       root.querySelector<HTMLElement>('article.timeline-turn:first-child .result-card')!.click();
       await nextTick();
       expect(root.querySelector('.single')?.textContent).toContain('138.8');

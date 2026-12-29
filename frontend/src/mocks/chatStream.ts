@@ -8,6 +8,7 @@ import {
   type ChatTurnRequest,
   type Heat,
   type KpiHighlight,
+  type MapSpec,
   type StageStep,
 } from '@/api/models';
 import { fixture } from './index';
@@ -1935,6 +1936,41 @@ function buildRefinedSteps(
   });
 }
 
+const MOCK_DAILY_MAP_METRICS = new Set([
+  'energy_kwh', 'avg_charge_load_kw', 'load_ratio',
+  'avg_veh_count', 'avg_charging_veh_count', 'pile_count',
+]);
+const MOCK_SLOT_MAP_METRICS = new Set([
+  'charge_load_kw', 'load_ratio', 'veh_count', 'charging_veh_count',
+  'station_load_kw', 'pv_gen_kw',
+]);
+
+function deriveMockMapSpec(data: ChatTurnData): MapSpec | null {
+  if (data.map_spec !== undefined) return data.map_spec;
+  const link = data.link;
+  if (!link || link.page !== 'history' || !link.date || !link.metric) return null;
+  const slot = Number(link.slot ?? 0);
+  const allowed = slot ? MOCK_SLOT_MAP_METRICS : MOCK_DAILY_MAP_METRICS;
+  if (!allowed.has(link.metric)) return null;
+  const filters = (data.semantic?.filters ?? {}) as Record<string, unknown>;
+  const grid = link.grid_id || (typeof filters.grid_id === 'string' ? filters.grid_id : '');
+  if (grid) {
+    return {
+      page: 'history', date: link.date, slot, metric: link.metric, mode: 'grid',
+      focus: link.focus || null, street: link.street || null, grid_id: grid,
+    };
+  }
+  const rows = data.table?.rows ?? [];
+  const districts = new Set(rows.map((r) => r.district).filter(Boolean).map(String));
+  const streets = new Set(rows.map((r) => r.street).filter(Boolean).map(String));
+  if (districts.size < 2 && streets.size < 2) return null;
+  return {
+    page: 'history', date: link.date, slot, metric: link.metric, mode: 'grid',
+    focus: districts.size === 1 ? [...districts][0] : null,
+    street: null, grid_id: null,
+  };
+}
+
 function upgradeMockTurnData(
   data: ChatTurnData,
   req: ChatTurnRequest,
@@ -1982,6 +2018,7 @@ function upgradeMockTurnData(
     clarify,
     checks,
     steps,
+    map_spec: deriveMockMapSpec(data),
     ...(highlights?.length ? { highlights } : {}),
     ...(followUps?.length ? { follow_up_questions: followUps } : {}),
   };

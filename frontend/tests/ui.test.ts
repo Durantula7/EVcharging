@@ -655,7 +655,7 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
-  it('QuestionMap mini-load slider handles ArrowRight, End, Home, and Enter keyboard controls', async () => {
+  it('QuestionMap uses only the explicit mapSpec and has no generic city curve', async () => {
     stubCanvasForMap();
     const shanghaiGeo = readFileSync('public/assets/shanghai.json', 'utf8');
     vi.stubGlobal('fetch', async (url: string) => {
@@ -663,53 +663,59 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
       return new Response('[]', { status: 200 });
     });
 
-    mockRequest.mockImplementation(async (path: string) => {
-      if (path === '/history/timeseries') {
+    mockRequest.mockReset();
+    mockRequest.mockImplementation(async (path: string, params: Record<string, unknown>) => {
+      if (path === '/history/heatmap') {
+        expect(params).toMatchObject({
+          date: '2026-09-07',
+          slot: 74,
+          metric: 'load_ratio',
+          mode: 'grid',
+        });
         return makeEnvelope({
-          points: Array.from({ length: 96 }, (_, idx) => ({
-            slot: idx + 1,
-            value: 10000 + idx * 100,
-          })),
+          points: [
+            {
+              grid_id: '125_120',
+              district: '杨浦区',
+              street: '长海路街道',
+              lng: 121.5,
+              lat: 31.3,
+              value: 0.03,
+              unit: 'ratio',
+              quality: 'ok',
+            },
+          ],
+          color_domain: { max: 0.2 },
+          unit: 'ratio',
+          metric: 'load_ratio',
+          mode: 'grid',
+          slot: 74,
         });
       }
-      return makeEnvelope({
-        points: [],
-        color_domain: { max: 200 },
-        unit: 'kW',
-        metric: 'charge_load_kw',
-        mode: 'grid',
-        slot: 73,
-      });
+      throw new Error(`unexpected request ${path}`);
     });
 
     const mounted = mountComp(QuestionMap, {
-      date: '2026-09-07',
-      link: { page: 'history', date: '2026-09-07', slot: 73, metric: 'charge_load_kw' },
+      mapSpec: {
+        page: 'history',
+        date: '2026-09-07',
+        slot: 74,
+        metric: 'load_ratio',
+        mode: 'grid',
+        focus: '杨浦区',
+        street: null,
+        grid_id: '125_120',
+      },
     });
 
-    await vi.waitFor(() => expect(mounted.root.querySelector('.mini-load svg[role="slider"]')).not.toBeNull());
-    const slider = mounted.root.querySelector<SVGSVGElement>('.mini-load svg[role="slider"]')!;
-    expect(slider.getAttribute('aria-valuenow')).toBe('73');
-
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    await nextTick();
-    expect(slider.getAttribute('aria-valuenow')).toBe('74');
-
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
-    await nextTick();
-    expect(slider.getAttribute('aria-valuenow')).toBe('96');
-
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
-    await nextTick();
-    expect(slider.getAttribute('aria-valuenow')).toBe('1');
-
-    const callsBeforeEnter = mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap').length;
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    await vi.waitFor(() => {
-      const heatmapCalls = mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap');
-      expect(heatmapCalls.length).toBe(callsBeforeEnter + 1);
-      expect(heatmapCalls.at(-1)?.[1]).toMatchObject({ slot: 1 });
-    });
+    await vi.waitFor(() =>
+      expect(mounted.root.querySelector('.map-caption')?.textContent).toContain('18:15'),
+    );
+    expect(mounted.root.querySelector('.map-caption')?.textContent).toContain('杨浦区');
+    expect(mounted.root.querySelector('.map-caption')?.textContent).toContain('负载率');
+    expect(mounted.root.querySelector('.map-note')?.textContent).toContain('125_120');
+    expect(mounted.root.querySelector('.mini-load')).toBeNull();
+    expect(mockRequest.mock.calls.filter((c) => c[0] === '/history/timeseries')).toHaveLength(0);
 
     mounted.unmount();
   });

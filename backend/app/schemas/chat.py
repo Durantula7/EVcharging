@@ -192,6 +192,19 @@ class ChatLink(BaseModel):
     metric: str | None = None
 
 
+class MapSpec(BaseModel):
+    """Explicit map payload for outputs whose result really has a matching geography layer."""
+
+    page: Literal["history", "realtime", "forecast"] = "history"
+    date: str
+    slot: int = Field(default=0, ge=0, le=96)
+    metric: str
+    mode: Literal["grid", "district"] = "grid"
+    focus: str | None = None
+    street: str | None = None
+    grid_id: str | None = None
+
+
 class Evidence(BaseModel):
     evidence_id: str
     task_id: str
@@ -223,6 +236,7 @@ class ChatOutput(BaseModel):
     chart_type: ChatChartType = "none"
     chart: dict[str, Any] | None = None
     link: ChatLink | None = None
+    map_spec: MapSpec | None = None
     sql: str | None = None
     semantic: SemanticSummary | None = None
     checks: list[VerifyCheck] = Field(default_factory=list)
@@ -248,6 +262,7 @@ class ChatTurnData(BaseModel):
     plan: list[PlanStep] = Field(default_factory=list)
     trace: list[TraceStep] = Field(default_factory=list)
     link: ChatLink | None = None
+    map_spec: MapSpec | None = None
     sql: str | None = None
     follow_up_questions: list[str] = Field(default_factory=list)
     parent_turn_id: str | None = None

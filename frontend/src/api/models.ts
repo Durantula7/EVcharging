@@ -275,6 +275,17 @@ export type ChatOutput = Omit<ChatTurnData, 'outputs' | 'status' | 'primary_outp
   limitations?: string[];
 };
 
+export type MapSpec = {
+  page: 'history' | 'realtime' | 'forecast';
+  date: string;
+  slot?: number;
+  metric: string;
+  mode?: 'grid' | 'district';
+  focus?: string | null;
+  street?: string | null;
+  grid_id?: string | null;
+};
+
 export type ChatTurnData = {
   snapshot?: {
     saved?: boolean;
@@ -295,6 +306,7 @@ export type ChatTurnData = {
   status?: ChatTurnStatus;
   answer: string;
   link: ChatLink | null;
+  map_spec?: MapSpec | null;
   sources: { name: string; source_type?: string; data_time?: string | null; mode: string }[];
   chart_type?: 'single' | 'line' | 'bar_horizontal' | 'table' | 'none';
   plan?: ChatPlanStep[];

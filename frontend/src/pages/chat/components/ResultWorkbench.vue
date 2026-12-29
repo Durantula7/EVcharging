@@ -6,10 +6,10 @@ import {
   type Card,
   type ChartMark,
   type ChartSpec,
-  type ChatLink,
   type ChatMode,
   type ChatTurnData,
   type KpiHighlight,
+  type MapSpec,
   type Overview,
   type ResultTable,
   type Screen,
@@ -110,7 +110,7 @@ const exportBtnRef = ref<HTMLButtonElement>();
 
 const initialTab = (): EvidenceTab => {
   const output = props.visualTurn?.result.outputs?.[0];
-  if (!output) return 'map';
+  if (!output) return 'table';
   return output.status === 'ok' ? 'table' : 'evidence';
 };
 const activeTab = ref<EvidenceTab>(initialTab());
@@ -154,6 +154,40 @@ const showWelcome = computed(() => !props.visualTurn);
 const activeResult = computed(() => props.visualTurn?.result ?? null);
 
 const effectiveDate = computed(() => props.visualTurn?.date || props.date || '2026-09-07');
+
+const activeMapSpec = computed<MapSpec | null>(() => {
+  const base = hasPendingVisual.value ? null : activeResult.value?.map_spec ?? null;
+  if (!base || !base.metric || !base.date) return null;
+  const normalized: MapSpec = {
+    ...base,
+    page: base.page ?? 'history',
+    slot: base.slot ?? 0,
+    mode: base.mode ?? 'grid',
+  };
+  const ov = props.mapOverride;
+  if (!ov) return normalized;
+  const hasSpatialOverride = Boolean(ov.district || ov.focus || ov.street || ov.grid_id);
+  return {
+    page: ov.page ?? normalized.page,
+    date: ov.date ?? normalized.date,
+    slot: ov.slot !== undefined ? ov.slot : normalized.slot,
+    metric: ov.metric ?? normalized.metric,
+    mode: normalized.mode,
+    focus: ov.focus ?? ov.district ?? normalized.focus ?? null,
+    street:
+      ov.street !== undefined
+        ? ov.street
+        : ov.district || ov.focus
+          ? null
+          : normalized.street ?? null,
+    grid_id:
+      ov.grid_id !== undefined
+        ? ov.grid_id
+        : hasSpatialOverride
+          ? null
+          : normalized.grid_id ?? null,
+  };
+});
 
 const effectiveView = computed<ChartViewConfig | undefined>(() =>
   hasPendingVisual.value ? partialLocalView.value : props.visualTurn?.view,
@@ -316,37 +350,6 @@ const kpiHighlights = computed<KpiHighlight[]>(() =>
 const resolvedFavorite = computed(() =>
   props.isFavorite !== undefined ? props.isFavorite : Boolean(props.visualTurn?.favorite),
 );
-
-const effectiveMapLink = computed<ChatLink | undefined>(() => {
-  const base = hasPendingVisual.value ? null : (props.visualTurn?.result.link ?? null);
-  const ov = props.mapOverride ?? null;
-  if (!base && !ov) return undefined;
-
-  const hasSpatialOverride = Boolean(ov?.district || ov?.focus || ov?.street || ov?.grid_id);
-  const focus = ov?.focus ?? ov?.district ?? base?.focus;
-  const street =
-    ov?.street !== undefined
-      ? ov.street
-      : ov?.district || ov?.focus
-        ? undefined
-        : base?.street;
-  const gridId =
-    ov?.grid_id !== undefined
-      ? ov.grid_id
-      : hasSpatialOverride
-        ? undefined
-        : base?.grid_id;
-
-  return {
-    page: ov?.page ?? base?.page ?? 'history',
-    date: ov?.date ?? base?.date ?? effectiveDate.value,
-    slot: ov?.slot !== undefined ? ov.slot : base?.slot,
-    focus,
-    street,
-    grid_id: gridId,
-    metric: ov?.metric ?? base?.metric,
-  };
-});
 
 const mapFocusSummary = computed(() => {
   const ov = props.mapOverride;
@@ -744,7 +747,7 @@ function onJumpDashboard() {
           :raw-detail-spec="rawDetailSpec"
           :raw-detail-view="rawDetailView"
           :effective-date="effectiveDate"
-          :effective-map-link="effectiveMapLink"
+          :map-spec="activeMapSpec"
           :map-focus-summary="mapFocusSummary"
           :has-map-override="Boolean(mapOverride)"
           :evidence-footer-text="evidenceFooterText"
