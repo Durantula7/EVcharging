@@ -239,7 +239,25 @@ export function computeKpiHighlights(input: {
   }
 
   const isTimeSeries =
-    xCol?.role === 'time' || xCol?.key === 'slot' || xCol?.key === 'time_label';
+    spec.mark !== 'bar_horizontal' &&
+    (xCol?.role === 'time' || xCol?.key === 'slot' || xCol?.key === 'time_label');
+
+  const distinctDates = new Set(
+    workingRows
+      .map((row) => (typeof row.date === 'string' ? row.date.trim() : ''))
+      .filter(Boolean),
+  );
+  const multipleDates = distinctDates.size > 1;
+
+  function pointLabel(row: Record<string, unknown>, includeDate = true): string {
+    if (!xCol) return '';
+    if (xCol.key === 'slot' && typeof row.slot === 'number' && Number.isFinite(row.slot)) {
+      const time = timeLabel(row.slot);
+      const dateStr = includeDate && typeof row.date === 'string' ? row.date.trim() : '';
+      return dateStr ? `${dateStr} ${time}` : time;
+    }
+    return row[xCol.key] != null ? String(row[xCol.key]) : '';
+  }
 
   if (isTimeSeries) {
     let peakPoint = validPoints[0];
@@ -251,6 +269,16 @@ export function computeKpiHighlights(input: {
     const avg = sum / validPoints.length;
     const peakToAvg = avg > 0 ? peakPoint.val / avg : null;
 
+    const distinctSlots = new Set(
+      validPoints
+        .map((pt) => Number(pt.row.slot))
+        .filter((n) => Number.isFinite(n)),
+    );
+    const completeDay =
+      xCol?.key === 'slot' && validPoints.length === 96 && distinctSlots.size === 96;
+    const isPeriodSeries = xCol?.key === 'date';
+    const partialSlots = xCol?.key === 'slot' && !completeDay;
+
     let peakSub = '';
     let peakSlot: number | null = null;
     if (
@@ -259,7 +287,7 @@ export function computeKpiHighlights(input: {
       Number.isFinite(peakPoint.row.slot)
     ) {
       peakSlot = peakPoint.row.slot;
-      peakSub = timeLabel(peakSlot);
+      peakSub = pointLabel(peakPoint.row, multipleDates);
     } else if (typeof peakPoint.row.time_label === 'string' && peakPoint.row.time_label) {
       peakSub = peakPoint.row.time_label;
     } else if (xCol && peakPoint.row[xCol.key] != null) {
@@ -267,9 +295,10 @@ export function computeKpiHighlights(input: {
     }
 
     const bounds = item?.window?.slot_window;
-    const partialDay = Array.isArray(bounds) && (bounds[0] !== 1 || bounds[1] !== 96);
-    const period = xCol?.key === 'date' ? '期间' : partialDay ? '时段' : '全天';
-    let ratioSub = partialDay ? '时段内较平稳' : '日内较平稳';
+    const partialWindow = Array.isArray(bounds) && (bounds[0] !== 1 || bounds[1] !== 96);
+    const peakLabel = isPeriodSeries ? '期间峰值' : partialWindow ? '时段峰值' : partialSlots ? '当前峰值' : '全天峰值';
+    const avgLabel = isPeriodSeries ? '期间均值' : partialWindow ? '时段均值' : partialSlots ? '当前均值' : '全天均值';
+    let ratioSub = partialSlots || partialWindow ? '时段内较平稳' : '日内较平稳';
     if (peakToAvg !== null) {
       if (peakSlot !== null && peakSlot >= 69 && peakSlot <= 80 && peakToAvg >= 1.8) {
         ratioSub = '晚高峰集中';
@@ -282,20 +311,20 @@ export function computeKpiHighlights(input: {
 
     return [
       {
-        label: period + '峰值',
+        label: peakLabel,
         value: formatKpiMetric(peakPoint.val, yUnit),
         sub: peakSub,
       },
       {
-        label: period + '均值',
+        label: avgLabel,
         value: formatKpiMetric(avg, yUnit),
-        sub: '',
+        sub: completeDay ? '96 时段' : partialSlots ? `仅 ${validPoints.length} 个时段` : '',
       },
       peakToAvg !== null
         ? {
-            label: '峰均比',
+            label: partialSlots ? '当前峰均比' : '峰均比',
             value: `${peakToAvg.toFixed(1)}×`,
-            sub: xCol?.key === 'date' ? '' : ratioSub,
+            sub: isPeriodSeries ? '' : ratioSub,
           }
         : {
             label: '覆盖时段',
@@ -312,8 +341,8 @@ export function computeKpiHighlights(input: {
   const sum = sorted.reduce((acc, item) => acc + item.val, 0);
   const avg = sum / sorted.length;
 
-  const top1Name = xCol && top1.row[xCol.key] != null ? String(top1.row[xCol.key]) : '榜首';
-  const top2Name = xCol && top2?.row[xCol.key] != null ? String(top2.row[xCol.key]) : '次席';
+  const top1Name = pointLabel(top1.row) || '榜首';
+  const top2Name = top2 ? pointLabel(top2.row) || '次席' : '次席';
   const additive = isAdditiveUnit(yUnit, yCol.key);
 
   const secondKpi: KpiHighlight =

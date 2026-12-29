@@ -90,6 +90,77 @@ export function cameraProjection({
   }
   return { project, scale, elevation, middle };
 }
+
+/** Fit a camera to the geographic bounds of a point set (used for street-level focus). */
+export function fitCameraToPoints(
+  points: Pick<Point, 'lng' | 'lat'>[],
+  {
+    width,
+    height,
+    camera,
+    flat = false,
+    maxZoom = 9,
+    padding = 0.14,
+  }: {
+    width: number;
+    height: number;
+    camera: Camera;
+    flat?: boolean;
+    maxZoom?: number;
+    padding?: number;
+  },
+): Camera | null {
+  if (!points.length || width <= 0 || height <= 0) return null;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (const point of points) {
+    if (!Number.isFinite(point.lng) || !Number.isFinite(point.lat)) continue;
+    if (point.lng < minLng) minLng = point.lng;
+    if (point.lng > maxLng) maxLng = point.lng;
+    if (point.lat < minLat) minLat = point.lat;
+    if (point.lat > maxLat) maxLat = point.lat;
+  }
+  if (!Number.isFinite(minLng) || !Number.isFinite(minLat)) return null;
+
+  const probe = cameraProjection({
+    width,
+    height,
+    camera: { ...camera, zoom: 1, x: 0, y: 0 },
+    flat,
+  });
+  const corners = [
+    probe.project(minLng, minLat),
+    probe.project(minLng, maxLat),
+    probe.project(maxLng, minLat),
+    probe.project(maxLng, maxLat),
+  ];
+  const xs = corners.map(([x]) => x);
+  const ys = corners.map(([, y]) => y);
+  const minX = Math.min(...xs),
+    maxX = Math.max(...xs);
+  const minY = Math.min(...ys),
+    maxY = Math.max(...ys);
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const fill = Math.max(0.1, 1 - 2 * padding);
+  const rawZoom = Math.min(
+    spanX > 1e-6 ? (width * fill) / spanX : maxZoom,
+    spanY > 1e-6 ? (height * fill) / spanY : maxZoom,
+  );
+  const zoom = Math.max(0.68, Math.min(maxZoom, rawZoom));
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const targetX = width * 0.5;
+  const targetY = height * 0.5;
+  return {
+    ...camera,
+    zoom,
+    x: targetX - (width * 0.5 + zoom * (cx - width * 0.5)),
+    y: targetY - (probe.middle + zoom * (cy - probe.middle)),
+  };
+}
 function polygons(c: C, regions: Region[], offset = 0) {
   c.beginPath();
   for (const area of regions)
@@ -165,8 +236,8 @@ function ink(c: C, o: Options, regions: Region[], project: (lng: number, lat: nu
   const chosen = regions.find((r) => r.name === o.district);
   if (chosen) {
     polygons(c, [chosen]);
-    c.strokeStyle = '#116c65';
-    c.lineWidth = 1.6;
+    c.strokeStyle = o.street ? '#116c6566' : '#116c65';
+    c.lineWidth = o.street ? 1.1 : 1.6;
     c.stroke();
   }
   c.restore();
@@ -237,7 +308,12 @@ function wash(c: C, o: Options, hits: Hit[], step: number) {
   for (const hit of hits) {
     const { value, district, street } = hit.point;
     if (value == null || value <= 0) continue;
-    if (o.street ? o.street !== street : o.district && o.district !== district) continue;
+    if (
+      o.street
+        ? o.street !== street || (o.district && o.district !== district)
+        : o.district && o.district !== district
+    )
+      continue;
     const px = Math.round(hit.x / ratio),
       py = Math.round(hit.y / ratio);
     const v = Math.min(value / o.max, 1);
@@ -308,6 +384,23 @@ function labels(c: C, o: Options, project: (lng: number, lat: number) => Pair) {
     c.fillStyle = active ? '#005751' : '#445854';
     c.strokeText(area.name, x, y);
     c.fillText(area.name, x, y);
+  }
+  if (o.street) {
+    const points = (o.heat?.points ?? []).filter(
+      (point) => point.street === o.street && (!o.district || point.district === o.district),
+    );
+    if (points.length) {
+      const lng = points.reduce((sum, point) => sum + point.lng, 0) / points.length;
+      const lat = points.reduce((sum, point) => sum + point.lat, 0) / points.length;
+      const [x, y] = project(lng, lat);
+      if (x >= 30 && x <= o.width - 30 && y >= 16 && y <= o.height - 16) {
+        c.font =
+          o.width < 700 ? '600 13px Microsoft YaHei, sans-serif' : '600 15px Microsoft YaHei, sans-serif';
+        c.fillStyle = '#005751';
+        c.strokeText(o.street, x, y);
+        c.fillText(o.street, x, y);
+      }
+    }
   }
 }
 // A world-aligned square projected through the same axes as the point layer.

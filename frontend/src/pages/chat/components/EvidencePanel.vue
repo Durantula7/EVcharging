@@ -125,7 +125,7 @@ onUnmounted(() => {
       </div>
       <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
-        <b>{{ i + 1 }} · {{ engineNames[read.engine ?? ''] ?? read.tool }}</b>
+        <b>{{ i + 1 }} · {{ engineNames[read.engine ?? ''] ?? (read.tool === 'hive_query' ? 'SQL 查询' : read.tool) }}</b>
         <pre class="sql-code">{{ read.sql }}</pre>
         <details v-if="read.params && Object.keys(read.params).length">
           <summary>绑定参数</summary>
@@ -133,7 +133,7 @@ onUnmounted(() => {
         </details>
       </div>
       <p v-for="(read, i) in lookups" :key="'read' + i" class="ev-read">
-        <b>{{ engineNames[read.engine ?? ''] ?? read.tool }} · {{ read.source }}</b>
+        <b>{{ engineNames[read.engine ?? ''] ?? (read.tool === 'hive_query' ? 'SQL 查询' : read.tool) }} · {{ read.source }}</b>
         {{ readDescription(read) }}
       </p>
       <p v-if="!sqlText && !lookups.length" class="muted-note">
@@ -192,7 +192,7 @@ onUnmounted(() => {
     <section v-for="e in result.evidence" :key="e.evidence_id" class="ev-card scope-evidence">
       <div class="ev-card-head">
         <h4>{{ e.actual_source }} · {{ sourceModes[e.mode] ?? e.mode }}</h4>
-        <span>请求 {{ engineNames[e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
+        <span>请求 {{ engineNames[e.engine ?? e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
       </div>
       <p>{{ windowLabel(e) }}</p>
       <dl>
@@ -206,7 +206,7 @@ onUnmounted(() => {
       <summary>执行日志 · {{ summaryCountText }}</summary>
       <div v-if="traceList.length" class="trace-list">
         <div v-for="(t, i) in traceList" :key="i" class="trace-line">
-          <b class="trace-tool">{{ t.tool }}</b>
+          <b class="trace-tool">{{ engineNames[t.engine ?? ''] ?? (t.tool === 'hive_query' ? 'SQL 查询' : t.tool) }}</b>
           <span class="trace-summary">{{ t.summary }}</span>
           <code v-if="t.params && Object.keys(t.params).length">{{ t.params }}</code>
           <span class="trace-meta">

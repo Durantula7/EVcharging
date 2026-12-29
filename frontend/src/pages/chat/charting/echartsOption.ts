@@ -149,11 +149,17 @@ function resolveHighlightBounds(
   date: string,
 ): { start: string; end: string; label: string }[] {
   const activeHighlights = [...highlights];
+  const slotValues = xRawValues.map((v) => (typeof v === 'number' ? v : Number(v)));
+  const orderedSlotCurve =
+    slotValues.length > 1 &&
+    slotValues.every((value) => Number.isFinite(value)) &&
+    slotValues.every((value, idx) => idx === 0 || value >= slotValues[idx - 1]);
 
   if (
     activeHighlights.length === 0 &&
     date === FAULT_WINDOW_RANGE.date &&
-    xField === 'slot'
+    xField === 'slot' &&
+    orderedSlotCurve
   ) {
     activeHighlights.push({
       field: 'slot',

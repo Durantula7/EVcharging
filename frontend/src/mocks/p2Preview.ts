@@ -57,7 +57,18 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
       const risk = item('risk', '预测风险', 80, '下一时段的三条预测均未超过额定容量的 90%。');
       const rows = [68, 74, 82].map((load_pct, i) => ({grid_id: (110 + i) + '_122', load_pct}));
       outputs.push(failure ? {...risk, status: 'unavailable', answer: '未获得可核验的预测，无法判断过载。', link: null} : {
-        ...risk, facts: {overload_count: 0, threshold: .9, grid_count: rows.length},
+        ...risk,
+        map_spec: {
+          page: 'forecast',
+          date,
+          slot: 80,
+          metric: 'predicted_charge_load_kw',
+          mode: 'grid',
+          focus: scope.focus ?? null,
+          street: scope.street ?? null,
+          grid_id: null,
+        },
+        facts: {overload_count: 0, threshold: .9, grid_count: rows.length},
         table: {columns: [{key: 'grid_id', label: '网格', role: 'dimension'},
           {key: 'load_pct', label: '预测负载率', role: 'measure', unit: '%'}], rows, row_count: rows.length},
         chart_spec: {mark: 'table', title: risk.title, unit: '%', encoding: {x: 'grid_id', y: 'load_pct'}},

@@ -37,10 +37,17 @@ function toFiniteNumber(val: unknown): number | null {
   return null;
 }
 
-function formatCategory(val: unknown, xCol?: TableColumn): string {
+function formatCategory(
+  val: unknown,
+  xCol?: TableColumn,
+  row?: Record<string, unknown>,
+  includeDate = false,
+): string {
   if (val === null || val === undefined) return '—';
   if (xCol?.key === 'slot' && typeof val === 'number' && Number.isFinite(val)) {
-    return timeLabel(val);
+    const time = timeLabel(val);
+    const date = includeDate && typeof row?.date === 'string' ? row.date.trim() : '';
+    return date ? `${date} ${time}` : time;
   }
   return String(val);
 }
@@ -225,9 +232,15 @@ export function applyViewTransform(
     workingRows = head;
   }
 
+  const distinctDates = new Set(
+    workingRows
+      .map((r) => (typeof r.date === 'string' ? r.date.trim() : ''))
+      .filter(Boolean),
+  );
+  const includeDateInSlotLabel = spec.mark === 'bar_horizontal' || distinctDates.size > 1;
   const xRawValues = xCol ? workingRows.map((r) => r[xCol.key]) : workingRows.map((_, i) => i + 1);
   const categories = xCol
-    ? workingRows.map((r) => formatCategory(r[xCol.key], xCol))
+    ? workingRows.map((r) => formatCategory(r[xCol.key], xCol, r, includeDateInSlotLabel))
     : workingRows.map((_, i) => String(i + 1));
 
   const series: TransformedSeries[] = activeMeasureCols.map((mCol) => ({

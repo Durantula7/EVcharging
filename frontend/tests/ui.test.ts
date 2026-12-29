@@ -509,10 +509,10 @@ describe('chat charting helpers: highlights & clockFormat', () => {
     };
     const tsSpec: ChartSpec = { mark: 'line', encoding: { x: 'slot', y: 'charge_load_kw', color: 'series' } };
     const tsKpis = computeKpiHighlights({ result: baseTurn, table: tsTable, spec: tsSpec });
-    expect(tsKpis.map((k) => k.label)).toEqual(['全天峰值', '全天均值', '峰均比']);
-    expect(tsKpis[0]).toEqual({ label: '全天峰值', value: '300 kW', sub: '18:00' });
-    expect(tsKpis[1].value).toBe('200 kW');
-    expect(tsKpis[2]).toEqual({ label: '峰均比', value: '1.5×', sub: '波峰较明显' });
+    expect(tsKpis.map((k) => k.label)).toEqual(['当前峰值', '当前均值', '当前峰均比']);
+    expect(tsKpis[0]).toEqual({ label: '当前峰值', value: '300 kW', sub: '18:00' });
+    expect(tsKpis[1]).toEqual({ label: '当前均值', value: '200 kW', sub: '仅 2 个时段' });
+    expect(tsKpis[2]).toEqual({ label: '当前峰均比', value: '1.5×', sub: '波峰较明显' });
 
     const selected = { result_id: 'main', status: 'ok' as const, window: {slot_window: [69, 80]},
       title: '全市负荷', query_method: 'analysis' as const, answer: 'ok', link: null };
@@ -611,7 +611,7 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
-  it('QuestionMap mini-load slider handles ArrowRight, End, Home, and Enter keyboard controls', async () => {
+  it('QuestionMap uses explicit mapSpec with date_range, avoids timeseries fetch, skips refetch on focus-only changes, and emits clearMapOverride', async () => {
     stubCanvasForMap();
     const shanghaiGeo = readFileSync('public/assets/shanghai.json', 'utf8');
     vi.stubGlobal('fetch', async (url: string) => {
@@ -619,53 +619,67 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
       return new Response('[]', { status: 200 });
     });
 
-    mockRequest.mockImplementation(async (path: string) => {
-      if (path === '/history/timeseries') {
-        return makeEnvelope({
-          points: Array.from({ length: 96 }, (_, idx) => ({
-            slot: idx + 1,
-            value: 10000 + idx * 100,
-          })),
-        });
-      }
-      return makeEnvelope({
-        points: [],
-        color_domain: { max: 200 },
-        unit: 'kW',
-        metric: 'charge_load_kw',
+    mockRequest.mockImplementation(async () =>
+      makeEnvelope({
+        date: '2026-09-07',
+        date_range: ['2026-09-01', '2026-09-07'],
+        points: [
+          {
+            grid_id: '125_120',
+            lng: 121.52,
+            lat: 31.31,
+            district: '杨浦区',
+            street: '长海路街道',
+            value: 320.5,
+            unit: 'kWh',
+            quality: 'ok',
+          },
+        ],
+        color_domain: { max: 500 },
+        unit: 'kWh',
+        metric: 'energy_kwh',
         mode: 'grid',
-        slot: 73,
-      });
-    });
+        slot: 0,
+      }),
+    );
 
+    const cleared = vi.fn();
     const mounted = mountComp(QuestionMap, {
-      date: '2026-09-07',
-      link: { page: 'history', date: '2026-09-07', slot: 73, metric: 'charge_load_kw' },
+      mapSpec: {
+        page: 'history',
+        date: '2026-09-07',
+        date_range: ['2026-09-01', '2026-09-07'],
+        slot: 0,
+        metric: 'energy_kwh',
+        mode: 'grid',
+        focus: '杨浦区',
+        street: '长海路街道',
+      },
+      onClearMapOverride: cleared,
     });
 
-    await vi.waitFor(() => expect(mounted.root.querySelector('.mini-load svg[role="slider"]')).not.toBeNull());
-    const slider = mounted.root.querySelector<SVGSVGElement>('.mini-load svg[role="slider"]')!;
-    expect(slider.getAttribute('aria-valuenow')).toBe('73');
-
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    await nextTick();
-    expect(slider.getAttribute('aria-valuenow')).toBe('74');
-
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
-    await nextTick();
-    expect(slider.getAttribute('aria-valuenow')).toBe('96');
-
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
-    await nextTick();
-    expect(slider.getAttribute('aria-valuenow')).toBe('1');
-
-    const callsBeforeEnter = mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap').length;
-    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await vi.waitFor(() => {
       const heatmapCalls = mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap');
-      expect(heatmapCalls.length).toBe(callsBeforeEnter + 1);
-      expect(heatmapCalls.at(-1)?.[1]).toMatchObject({ slot: 1 });
+      expect(heatmapCalls.length).toBe(1);
+      expect(heatmapCalls[0][1]).toMatchObject({
+        date: '2026-09-07',
+        from_date: '2026-09-01',
+        to_date: '2026-09-07',
+        slot: 0,
+        metric: 'energy_kwh',
+      });
     });
+    expect(mockRequest.mock.calls.filter((c) => c[0] === '/history/timeseries')).toHaveLength(0);
+    expect(mounted.root.querySelector('.mini-load')).toBeNull();
+    expect(mounted.root.querySelector('.map-caption')?.textContent).toContain('2026-09-01 至 2026-09-07');
+    expect(mounted.root.querySelector('.map-caption')?.textContent).toContain('长海路街道');
+
+    const resetBtn = mounted.root.querySelector<HTMLButtonElement>('.map-note button')!;
+    expect(resetBtn.textContent).toContain('显示全市');
+    resetBtn.click();
+    await nextTick();
+    expect(cleared).toHaveBeenCalledOnce();
+    expect(mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap')).toHaveLength(1);
 
     mounted.unmount();
   });

@@ -292,7 +292,7 @@
   margin-left: 1px;
 }
 
-.sub-date {
+.sub-date-display {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -301,39 +301,11 @@
   padding: 0 9px;
   border-radius: var(--radius-control);
   border: 1px solid var(--rule);
-  background: rgba(255, 254, 250, 0.86);
-  box-shadow: 0 1px 1px rgba(25, 47, 50, 0.03);
+  background: rgba(255, 254, 250, 0.72);
   color: var(--ink-sub);
   font-size: 12.5px;
   font-weight: 500;
-  transition: border-color 150ms ease, background-color 150ms ease;
-}
-
-.sub-date:hover {
-  background: var(--card-bg);
-  border-color: var(--rule-strong);
-}
-
-.sub-date select {
-  padding: 0 2px 0 0;
-  min-height: 24px;
-  border-radius: 4px;
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: var(--ink);
-  background: transparent;
-}
-
-.sub-date select:hover {
-  background: transparent;
-  color: var(--teal);
-}
-
-.sub-date option {
-  background: var(--card-bg);
-  color: var(--ink);
 }
 
 .fav-drawer-btn .sub-ic {

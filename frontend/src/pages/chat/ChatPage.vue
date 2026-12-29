@@ -4,7 +4,13 @@ import { useRoute, useRouter } from 'vue-router';
 import { format, type Card, type ChatLink, type Overview } from '@/api/models';
 import { useAsyncResource } from '@/composables/useAsyncResource';
 import { useDismissible } from '@/composables/useDismissible';
-import { projectOutput, selectedOutput, useChatThreadStore, type TurnNode } from '@/stores/chatThread';
+import {
+  displayOutputs,
+  projectOutput,
+  selectedOutput,
+  useChatThreadStore,
+  type TurnNode,
+} from '@/stores/chatThread';
 import { destination, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
 import StateView from '@/components/ui/StateView.vue';
@@ -80,7 +86,7 @@ const focusedTurn = computed(() => chatThread.activeTurn);
 const evidenceTurn = computed(() => focusedTurn.value?.result.outputs?.length
   ? focusedTurn.value : chatThread.activeVisualTurn);
 const results = computed(() => chatThread.pending?.outputs.length
-  ? chatThread.pending.outputs : evidenceTurn.value?.result.outputs ?? []);
+  ? chatThread.pending.outputs : displayOutputs(evidenceTurn.value));
 const shownOutput = computed(() => {
   if (!chatThread.pending?.outputs.length) return selectedOutput(evidenceTurn.value);
   return results.value.find((o) => o.result_id === chatThread.pending?.selectedOutputId) ?? results.value[0];
@@ -118,11 +124,6 @@ const currentSessionTitle = computed(() => {
 const turnDate = computed(
   () => visualTurn.value?.date || focusedTurn.value?.date || chatThread.date,
 );
-
-const selectedDate = computed({
-  get: () => chatThread.date,
-  set: (val: string) => chatThread.setDate(val),
-});
 
 const hasPendingPartialVisual = computed(() => Boolean(chatThread.pending?.outputs.length));
 const followUpSuggestions = computed(() => focusedTurn.value?.result.follow_up_questions?.slice(0, 2) ?? []);
@@ -435,7 +436,7 @@ watch(
     if (route.name !== 'chat') return;
     let shouldReplace = false;
     if (typeof rawDate === 'string' && /^2026-09-0[1-7]$/.test(rawDate.trim())) {
-      chatThread.setDate(rawDate.trim());
+      chatThread.date = rawDate.trim();
       shouldReplace = true;
     }
     if (typeof rawQ === 'string' && rawQ.trim()) {
@@ -608,18 +609,10 @@ watch(
       </div>
 
       <div class="sub-right">
-        <label class="sub-date" title="选择历史查询日期">
+        <span class="sub-date-display" title="当前展示数据日期">
           <Icon name="calendar" :size="13" class="sub-ic" />
-          <select
-            v-model="selectedDate"
-            aria-label="查询日期"
-            :disabled="!!chatThread.pending || !!chatThread.pause"
-          >
-            <option v-for="n in 7" :key="n" :value="'2026-09-0' + (8 - n)">
-              {{ '2026-09-0' + (8 - n) }}
-            </option>
-          </select>
-        </label>
+          <span>{{ turnDate }}</span>
+        </span>
 
         <button
           ref="favDrawerBtnRef"
@@ -907,6 +900,7 @@ watch(
           @toggle-favorite="onToggleFavorite"
           @jump-dashboard="onJumpDashboard"
           @chart-point-select="onChartPointSelect"
+          @clear-map-override="mapOverride = null"
           @retry-overview="retryOverview"
         />
       </section>

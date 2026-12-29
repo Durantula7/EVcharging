@@ -5,6 +5,7 @@ import {
   areasFrom,
   cameraProjection,
   drawTerrain,
+  fitCameraToPoints,
   footprint,
   grade,
   pickHit,
@@ -178,3 +179,36 @@ it.skipIf(!existsSync('tmp/demo/2026-09-07/69.data'))(
     expect(all.highlight?.point.value).toBe(normal.highlight?.point.value);
   },
 );
+
+describe('street focus camera & district+street isolation', () => {
+  it('fits camera tightly to a street point cluster and respects maxZoom', () => {
+    const cam = fitCameraToPoints(
+      [
+        { lng: 121.515, lat: 31.305 },
+        { lng: 121.525, lat: 31.315 },
+      ],
+      { width: 800, height: 600, camera: startView(), flat: true, maxZoom: 16 },
+    );
+    expect(cam).not.toBeNull();
+    expect(cam!.zoom).toBeGreaterThan(1.5);
+    expect(cam!.zoom).toBeLessThanOrEqual(16);
+    expect(fitCameraToPoints([], { width: 800, height: 600, camera: startView() })).toBeNull();
+  });
+
+  it('isolates same-name streets across different districts during wash & render', () => {
+    const o = options();
+    o.district = '杨浦区';
+    o.street = '同名街道';
+    o.heat!.points = [
+      { lng: 121.52, lat: 31.31, grid_id: 'yp_1', district: '杨浦区', street: '同名街道', value: 80, quality: 'ok', unit: 'kW' },
+      { lng: 121.40, lat: 31.15, grid_id: 'mh_1', district: '闵行区', street: '同名街道', value: 90, quality: 'ok', unit: 'kW' },
+    ];
+    const scene = render({
+      ...o,
+      makeCanvas: (w, h) => createCanvas(w, h) as unknown as HTMLCanvasElement,
+    });
+    expect(scene.hits).toHaveLength(2);
+    // Highlight / focused street matches 杨浦区 without crashing or mis-merging
+    expect(scene.hits.find((h) => h.point.grid_id === 'yp_1')).toBeTruthy();
+  });
+});

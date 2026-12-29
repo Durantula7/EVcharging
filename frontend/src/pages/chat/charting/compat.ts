@@ -77,8 +77,19 @@ function resolvePrimaryMeasure(table: ResultTable, spec: ChartSpec): TableColumn
 function hasTimeAxis(table: ResultTable, spec: ChartSpec): boolean {
   const timeCols = table.columns.filter((c) => c.role === 'time');
   if (timeCols.length === 0) return false;
-  if (spec.encoding?.x) {
-    return timeCols.some((c) => c.key === spec.encoding.x);
+  const xKey = spec.encoding?.x;
+  const xCol = xKey ? timeCols.find((c) => c.key === xKey) : timeCols[0];
+  if (!xCol) return false;
+  // Slot rankings are ordered by the metric, not by time: keep the requested
+  // horizontal bar instead of letting the time-axis branch force a line/area chart.
+  if (spec.mark === 'bar_horizontal') return false;
+  if (xCol.key === 'slot') {
+    const slots = table.rows
+      .map((row) => Number(row.slot))
+      .filter((value) => Number.isFinite(value));
+    if (slots.length > 1 && slots.some((value, idx) => idx > 0 && value < slots[idx - 1])) {
+      return false;
+    }
   }
   return true;
 }
@@ -100,7 +111,7 @@ function resolveShapeDefault(
   hasDimension: boolean,
 ): ChartMark {
   if (rowCount === 0 || measureCount === 0) return 'table';
-  if (rowCount === 1 && measureCount === 1 && !timeAxis) return 'kpi';
+  if (rowCount === 1 && measureCount === 1) return 'kpi';
   if (timeAxis) return 'area';
   if (hasDimension) return rowCount <= 15 ? 'bar_horizontal' : 'bar';
   return 'table';
@@ -132,8 +143,8 @@ export function getMarkCompatibility(table: ResultTable, spec: ChartSpec): MarkC
     }));
   }
 
-  // Case 1: Single row + 1 measure (non-time)
-  if (rowCount === 1 && measureCount === 1 && !timeAxis) {
+  // Case 1: Single row + 1 measure (including a single top-1 slot result)
+  if (rowCount === 1 && measureCount === 1) {
     return ALL_MARKS.map((mark) => {
       const enabled = mark === 'kpi' || mark === 'table';
       let reason: string | undefined;

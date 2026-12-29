@@ -274,16 +274,11 @@ it.skipIf(!ready)(
         expect(root.querySelectorAll('article.timeline-turn')).toHaveLength(2);
         expect(root.querySelector('.progress.live')).toBeNull();
       });
-      // Follow-up turn resets default bottom tab to 地理分布 automatically
+      // Follow-up turn resets default bottom tab to 地理分布 automatically (no legacy .mini-load)
       await vi.waitFor(() =>
         expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'),
       );
-      const dailyPlot = root.querySelector<SVGSVGElement>('.lazy-map-shell .mini-load svg')!;
-      vi.spyOn(dailyPlot, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 950 } as DOMRect);
-      dailyPlot.dispatchEvent(new MouseEvent('click', { clientX: 720, bubbles: true }));
-      await vi.waitFor(() => expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:00'));
-      await click('.lazy-map-shell .mini-load button');
-      await vi.waitFor(() => expect(root.querySelector('.lazy-map-shell .map-caption')?.textContent).toContain('18:15'));
+      expect(root.querySelector('.lazy-map-shell .mini-load')).toBeNull();
       root.querySelector<HTMLElement>('article.timeline-turn:first-child .result-card')!.click();
       await nextTick();
       expect(root.querySelector('.single')?.textContent).toContain('138.8');

@@ -245,24 +245,107 @@ async function history(path: string, p: Query) {
     return { grid, metrics, slot_metrics };
   }
   if (path === '/history/heatmap') {
-    const rows = slot ? day.grids.filter((g) => g.pile_count) : day.grids;
+    const fromDate = typeof p.from_date === 'string' && p.from_date ? p.from_date : '';
+    const toDate = typeof p.to_date === 'string' && p.to_date ? p.to_date : '';
+    const dateRange: [string, string] | null =
+      !slot && fromDate && toDate && fromDate <= toDate ? [fromDate, toDate] : null;
     const unit = labels[metric][1];
-    let points = rows.map((g) => {
-      const { grid_id, lng, lat, street, district } = g;
-      const value = reading(g, metric, frame);
-      const quality: QualityFlag =
-        value == null
-          ? g.capacity_kw
-            ? 'missing'
-            : 'undefined'
-          : !slot &&
-              g.capacity_kw &&
-              g.valid_slots < 96 &&
-              ['energy_kwh', 'avg_charge_load_kw', 'load_ratio'].includes(metric)
-            ? 'partial'
-            : 'ok';
-      return { grid_id, lng, lat, street, district, value, unit, quality };
-    });
+    let rows: DailyGrid[];
+    let points: Array<{
+      grid_id: string;
+      lng: number;
+      lat: number;
+      street: string;
+      district: string;
+      value: Value;
+      unit: string;
+      quality: QualityFlag;
+    }>;
+    if (dateRange) {
+      const startDay = Number(dateRange[0].slice(-2));
+      const endDay = Number(dateRange[1].slice(-2));
+      const rangeDates: string[] = [];
+      for (let d = startDay; d <= endDay; d++) {
+        rangeDates.push(`2026-09-0${d}`);
+      }
+      const loadedDays = await Promise.all(rangeDates.map((d) => load<Day>(d, 'day')));
+      const agg = new Map<
+        string,
+        { grid: DailyGrid; sum: number; loadSum: number; capSum: number; maxVal: number; count: number; validSlots: number }
+      >();
+      for (const d of loadedDays) {
+        for (const g of d.grids) {
+          const val = reading(g, metric);
+          const cur = agg.get(g.grid_id) ?? {
+            grid: g,
+            sum: 0,
+            loadSum: 0,
+            capSum: 0,
+            maxVal: -Infinity,
+            count: 0,
+            validSlots: 0,
+          };
+          if (val != null) {
+            cur.sum += val;
+            cur.count += 1;
+            if (val > cur.maxVal) cur.maxVal = val;
+          }
+          if (g.capacity_kw > 0 && g.valid_slots > 0) {
+            const avgLoad = reading(g, 'avg_charge_load_kw');
+            if (avgLoad != null) {
+              cur.loadSum += avgLoad;
+              cur.capSum += g.capacity_kw;
+            }
+          }
+          cur.validSlots += g.valid_slots || 0;
+          agg.set(g.grid_id, cur);
+        }
+      }
+      rows = [...agg.values()].map((item) => item.grid);
+      points = [...agg.values()].map((item) => {
+        const g = item.grid;
+        let value: Value = null;
+        if (metric === 'load_ratio') {
+          value = item.capSum > 0 ? item.loadSum / item.capSum : null;
+        } else if (metric === 'pile_count') {
+          value = item.count > 0 ? item.maxVal : null;
+        } else if (metric.startsWith('avg_')) {
+          value = item.count > 0 ? item.sum / item.count : null;
+        } else {
+          value = item.count > 0 ? item.sum : null;
+        }
+        const quality: QualityFlag =
+          value == null ? (g.capacity_kw ? 'missing' : 'undefined') : 'ok';
+        return {
+          grid_id: g.grid_id,
+          lng: g.lng,
+          lat: g.lat,
+          street: g.street,
+          district: g.district,
+          value,
+          unit,
+          quality,
+        };
+      });
+    } else {
+      rows = slot ? day.grids.filter((g) => g.pile_count) : day.grids;
+      points = rows.map((g) => {
+        const { grid_id, lng, lat, street, district } = g;
+        const value = reading(g, metric, frame);
+        const quality: QualityFlag =
+          value == null
+            ? g.capacity_kw
+              ? 'missing'
+              : 'undefined'
+            : !slot &&
+                g.capacity_kw &&
+                g.valid_slots < 96 &&
+                ['energy_kwh', 'avg_charge_load_kw', 'load_ratio'].includes(metric)
+              ? 'partial'
+              : 'ok';
+        return { grid_id, lng, lat, street, district, value, unit, quality };
+      });
+    }
     if (p.mode === 'district') {
       const sums = new Map<string, { sum: number; cap: number; count: number }>();
       for (const [i, pt] of points.entries()) {
@@ -288,7 +371,8 @@ async function history(path: string, p: Query) {
     const vs = points.flatMap((v) => (v.value == null ? [] : [v.value])).sort((a, b) => a - b);
     const max = vs[Math.floor(vs.length * 0.99)] || vs[vs.length - 1] || 0;
     return {
-      date,
+      date: dateRange ? dateRange[1] : date,
+      date_range: dateRange,
       slot,
       metric,
       unit,

@@ -1488,8 +1488,33 @@ export async function streamMockChatTurn(
   if (stepDelayMs > 0) await delayWithSignal(stepDelayMs, signal);
   const {session_id, turn_id, intent, status, clarify, follow_up_questions, ...content} =
     upgradeMockTurnData(data, req, date, turnId);
+  const mockSpatialMetrics = new Set([
+    'energy_kwh', 'avg_charge_load_kw', 'load_ratio', 'avg_veh_count', 'avg_charging_veh_count', 'pile_count',
+    'charge_load_kw', 'veh_count', 'charging_veh_count',
+  ]);
+  const link = content.link;
+  const rows = content.table?.rows ?? [];
+  const hasSpatialDim =
+    rows.length > 1 && rows.some((r) => Boolean(r.district || r.street || r.grid_id));
+  const derivedMapSpec =
+    content.map_spec !== undefined
+      ? content.map_spec
+      : link && link.page === 'history' && link.date && link.metric && mockSpatialMetrics.has(link.metric) &&
+          (hasSpatialDim || Boolean(link.grid_id))
+        ? {
+            page: 'history' as const,
+            date: link.date,
+            slot: link.slot ?? 0,
+            metric: link.metric,
+            mode: 'grid' as const,
+            focus: link.focus ?? null,
+            street: link.street ?? null,
+            grid_id: link.grid_id ?? null,
+          }
+        : null;
   const outputs: ChatOutput[] = preview?.outputs ?? (status === 'answered' && content.chart_type !== 'none'
-    ? [{...content, result_id: 'main', title: content.chart_spec?.title || content.chart?.title || question,
+    ? [{...content, map_spec: derivedMapSpec, result_id: 'main',
+        title: content.chart_spec?.title || content.chart?.title || question,
         status: 'ok', query_method: intent === 'open_sql' ? 'model_sql' : 'unknown'}] : []);
   const result: ChatTurnData = preview ?? {
     contract_version: 2, session_id, turn_id: turn_id ?? turnId, status, clarify, answer: content.answer,

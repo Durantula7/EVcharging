@@ -531,7 +531,7 @@ describe('聊天状态与历史', () => {
     await store.ask('昨天的呢');
     store.open('turn-1');
     await store.ask('那前天呢');
-    expect(sent[2]).toEqual({contract_version:2, session_id:store.session, message:'那前天呢', context:{date:store.date}});
+    expect(sent[2]).toEqual({contract_version:2, session_id:store.session, message:'那前天呢', context:{}});
     store.referenceResult('turn-1','risk');
     store.selectOutput('turn-1','daily');
     expect(store.focusTitle).toBe('预测风险');
@@ -786,10 +786,144 @@ describe('问数交互', () => {
       await nextTick();
       expect(store.focus).toBeNull();
       expect(sent).toHaveLength(1);
+      expect(root.querySelector('select[aria-label="查询日期"]')).toBeNull();
       expect(errors).toEqual([]);
     } finally {
       app.unmount();
       root.remove();
     }
+  });
+
+  it('hides map tab without map_spec, avoids double table on table-mark main views, displays real engine badge, and hides healed pre-exec failed outputs', async () => {
+    const { displayOutputs } = await import('@/stores/chatThread');
+    const ResultWorkbench = (await import('@/pages/chat/components/ResultWorkbench.vue')).default;
+    const EvidencePanel = (await import('@/pages/chat/components/EvidencePanel.vue')).default;
+
+    // 1. displayOutputs hides healed pre-execution insufficient card on clean answered turns
+    const healedTurn = node('healed', 'sess-1', makeAnsweredTurn('healed', {
+      status: 'answered',
+      unmet: [],
+      outputs: [
+        {
+          result_id: 'pre-fail', title: '初次规划失败', status: 'insufficient', query_method: 'unknown',
+          answer: '参数不完整', link: null, sources: [], trace: [], table: null,
+        },
+        {
+          result_id: 'ok-1', title: '全市桩数', status: 'ok', query_method: 'semantic',
+          answer: '250 根', link: null, sources: [{ name: 'dim_pile_info', mode: 'real' }], trace: [],
+          table: { columns: [{ key: 'pile_count', label: '充电桩数', role: 'measure', unit: '根' }], rows: [{ pile_count: 250 }], row_count: 1 },
+        },
+      ],
+    }));
+    expect(displayOutputs(healedTurn).map((o) => o.result_id)).toEqual(['ok-1']);
+
+    // 2. AgentTimelineTurn suppresses duplicate .direct-bubble when answer 100% equals unmet (A1)
+    const rootA1 = document.createElement('div');
+    const a1Turn = node('a1', 'sess-1', makeAnsweredTurn('a1', {
+      status: 'failed',
+      answer: 'Hive 服务暂不可达。',
+      unmet: ['Hive 服务暂不可达。'],
+      outputs: [],
+    }));
+    const appA1 = createApp(AgentTimelineTurn, { turn: a1Turn });
+    appA1.mount(rootA1);
+    try {
+      expect(rootA1.querySelector('.turn-status')?.textContent).toContain('Hive 服务暂不可达。');
+      expect(rootA1.querySelector('.direct-bubble')).toBeNull();
+    } finally {
+      appA1.unmount();
+    }
+
+    // 3. ResultWorkbench hides map tab when map_spec is null and defaults bottom tab to evidence when main mark is table (T09)
+    const rootWb = document.createElement('div');
+    const appWb = createApp(ResultWorkbench, {
+      visualTurn: {
+        id: 't09',
+        question: '对比浦东新区和杨浦区充电桩数',
+        date: '2026-09-07',
+        result: {
+          result_id: 'cmp',
+          status: 'ok',
+          query_method: 'semantic',
+          answer: '浦东新区 17,754 根，杨浦区 4,939 根。',
+          link: { page: 'history', date: '2026-09-07', focus: '浦东新区', metric: 'pile_count' },
+          map_spec: null,
+          sources: [{ name: 'ads_district_supply', mode: 'real' }],
+          trace: [{ tool: 'hive_query', engine: 'mysql', sql: 'SELECT 1', summary: 'MySQL' }],
+          table: {
+            columns: [
+              { key: 'district', label: '行政区', role: 'dimension' },
+              { key: 'pile_count', label: '充电桩数', role: 'measure', unit: '根' },
+            ],
+            rows: [
+              { district: '浦东新区', pile_count: 17754 },
+              { district: '杨浦区', pile_count: 4939 },
+            ],
+            row_count: 2,
+          },
+          chart_spec: { mark: 'table', encoding: { x: 'district', y: 'pile_count' }, alternatives: ['bar_horizontal', 'bar'] },
+        },
+      },
+    });
+    appWb.mount(rootWb);
+    try {
+      const tabs = Array.from(rootWb.querySelectorAll<HTMLButtonElement>('.evidence-tabs-panel .tab-btn'));
+      expect(tabs.map((b) => b.textContent?.trim())).toEqual(['数据明细2', 'SQL 与口径']);
+      expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    } finally {
+      appWb.unmount();
+    }
+
+    // 4. EvidencePanel renders real engine badge (MySQL) and never exposes raw hive_query tool name
+    const rootEv = document.createElement('div');
+    const appEv = createApp(EvidencePanel, {
+      result: {
+        status: 'ok',
+        answer: 'ok',
+        link: null,
+        sources: [{ name: 'cpw_app.ads_kpi', mode: 'real' }],
+        trace: [{ tool: 'hive_query', engine: 'mysql', sql: 'SELECT 1', summary: 'ok' }],
+        evidence: [{
+          evidence_id: 'e1', expected_source: 'hive', actual_source: 'cpw_app.ads_kpi', engine: 'mysql',
+          mode: 'real', scope: {}, window: {}, coverage: {},
+        }],
+      },
+    });
+    appEv.mount(rootEv);
+    try {
+      expect(rootEv.textContent).toContain('MySQL');
+      expect(rootEv.textContent).not.toContain('hive_query');
+    } finally {
+      appEv.unmount();
+    }
+  });
+
+  it('skips archived sessions on initial hydration and after deleting active session', async () => {
+    const store = useChatThreadStore();
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        data: {
+          sessions: [
+            { session_id: 'arch-1', title: '旧归档', archived: true, turn_count: 1, created_at: '2026-09-01T00:00:00Z', updated_at: '2026-09-07T12:00:00Z' },
+            { session_id: 'live-1', title: '新会话', archived: false, turn_count: 1, created_at: '2026-09-07T00:00:00Z', updated_at: '2026-09-07T11:00:00Z' },
+          ],
+        },
+      }))
+      .mockResolvedValueOnce(Response.json({
+        data: {
+          session: {
+            session_id: 'live-1', title: '新会话', archived: false,
+            created_at: '2026-09-07T00:00:00Z', updated_at: '2026-09-07T11:00:00Z',
+            turns: [{
+              turn_id: 't-live', session_id: 'live-1', turn_index: 1, question: '桩数', date: '2026-09-07',
+              status: 'answered', result: makeAnsweredTurn('t-live', { session_id: 'live-1' }), favorite: false,
+              created_at: '2026-09-07T11:00:00Z', updated_at: '2026-09-07T11:00:00Z',
+            }],
+          },
+        },
+      }));
+    vi.stubGlobal('fetch', fetcher);
+    await store.hydrateFromBackend({ force: true });
+    expect(store.session).toBe('live-1');
   });
 });

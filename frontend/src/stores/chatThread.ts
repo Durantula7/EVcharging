@@ -214,12 +214,27 @@ function resolveActiveVisualTurn(state: ChatThreadState): TurnNode | null {
   return null;
 }
 
+export function displayOutputs(node?: TurnNode | null): ChatOutput[] {
+  const outputs = node?.result.outputs ?? [];
+  if (!node || !outputs.length) return outputs;
+  if (node.result.status === 'answered' && !(node.result.unmet?.length)) {
+    const hasValid = outputs.some((o) => o.status === 'ok' || o.status === 'partial');
+    if (hasValid) {
+      const filtered = outputs.filter(
+        (o) => !(o.status === 'insufficient' && !(o.sources?.length) && !(o.table?.rows?.length)),
+      );
+      if (filtered.length) return filtered;
+    }
+  }
+  return outputs;
+}
+
 export function selectedOutput(node?: TurnNode | null): ChatOutput | undefined {
-  const outputs = node?.result.outputs;
+  const outputs = displayOutputs(node);
   return (
-    outputs?.find((o) => o.result_id === node?.view?.selectedOutputId) ??
-    outputs?.find((o) => o.result_id === node?.result.primary_result_id) ??
-    outputs?.[0]
+    outputs.find((o) => o.result_id === node?.view?.selectedOutputId) ??
+    outputs.find((o) => o.result_id === node?.result.primary_result_id) ??
+    outputs[0]
   );
 }
 
@@ -316,7 +331,7 @@ function archiveLocalTurn(node: TurnNode): TurnNode {
   const outputs: ChatOutput[] = items.map((o, i) => ({
     result_id: o.output_id || String(i + 1), title: o.title || o.chart_spec?.title || node.question,
     status: record.outputs?.length && o.status ? o.status : 'ok', query_method: o.query_method || 'unknown',
-    answer: o.answer || '', link: o.link ?? null, sources: o.sources ?? [],
+    answer: o.answer || '', link: o.link ?? null, map_spec: o.map_spec ?? null, sources: o.sources ?? [],
     table: o.table, chart: o.chart, chart_type: o.chart_type, chart_spec: o.chart_spec,
     sql: o.sql, semantic: o.semantic, highlights: o.highlights, checks: o.checks, evidence: o.evidence,
     trace: (o.trace ?? []).map(({tool, summary, source, sql, row_count}) => ({tool, summary, source, sql, row_count})),
@@ -682,7 +697,7 @@ export const useChatThreadStore = defineStore('chatThread', {
               contract_version: 2,
               session_id: sessionId,
               message: lastNode.question,
-              context: { date: lastNode.date },
+              context: {},
             },
           };
         }
@@ -714,10 +729,11 @@ export const useChatThreadStore = defineStore('chatThread', {
         if (this.pending || this.session !== sessionBefore) return;
 
         const currentInBackend = list.find((s) => s.session_id === this.session);
+        const latestActive = list.find((s) => !s.archived);
         const targetSessionId = currentInBackend
           ? currentInBackend.session_id
           : !hadLocalTurns
-            ? list[0].session_id
+            ? latestActive?.session_id ?? null
             : null;
         if (!targetSessionId) return;
 
@@ -742,20 +758,13 @@ export const useChatThreadStore = defineStore('chatThread', {
       }
     },
 
-    setDate(date: string) {
-      this.date = date;
-      this.persist();
-    },
-
     buildRequestContext() {
       const dashboard = useDashboardStore();
       const hasTurns = getOrderedSessionTurns(this, this.session).length > 0;
-      // Follow-up turns rely on backend session memory; pass date only so map clicks never hijack queries.
-      if (hasTurns) return { date: this.date };
+      // Follow-up turns resolve date & scope strictly from backend session memory / user wording.
+      if (hasTurns) return {};
       return {
         page: dashboard.lastPage,
-        date: this.date,
-        slot: dashboard.slot || undefined,
         district: dashboard.focusDistrict || undefined,
         street: dashboard.focusStreet || undefined,
         grid_id: dashboard.selectedGridId || undefined,
@@ -1070,11 +1079,18 @@ export const useChatThreadStore = defineStore('chatThread', {
         this.focus = null;
         this.pause = null;
         pauseContext = null;
-        const lastId = this.order[this.order.length - 1];
-        if (lastId && this.nodes[lastId]) {
-          this.session = this.nodes[lastId].session;
-          this.activeId = lastId;
-          this.date = this.nodes[lastId].date;
+        let fallbackId = '';
+        for (let i = this.order.length - 1; i >= 0; i--) {
+          const cand = this.nodes[this.order[i]];
+          if (cand && !cand.result.archived) {
+            fallbackId = cand.id;
+            break;
+          }
+        }
+        if (fallbackId && this.nodes[fallbackId]) {
+          this.session = this.nodes[fallbackId].session;
+          this.activeId = fallbackId;
+          this.date = this.nodes[fallbackId].date;
         } else {
           this.session = newId();
           this.activeId = '';

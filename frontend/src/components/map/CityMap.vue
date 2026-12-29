@@ -8,6 +8,7 @@ import {
   cameraProjection,
   colors,
   drawTerrain,
+  fitCameraToPoints,
   pickHit,
   pickRegion,
   startView,
@@ -104,8 +105,40 @@ let frame = 0,
   settle = 0;
 let drag: { x: number; y: number; pan: boolean; from: ReturnType<typeof startView>; id: number } | undefined;
 let lastSelection = '';
+let streetCameraKey = '';
+let streetCameraActive = false;
 let rendered = startView();
 let sizeObserver: ResizeObserver | undefined;
+function focusStreetCamera(width: number, height: number) {
+  if (props.street) {
+    const key = `${props.district}|${props.street}`;
+    if (key === streetCameraKey) return;
+    const points = (props.heat?.points ?? []).filter(
+      (point) => point.street === props.street && (!props.district || point.district === props.district),
+    );
+    if (!points.length) return;
+    const fitted = fitCameraToPoints(points, {
+      width,
+      height,
+      camera: cam.value,
+      flat: props.flat,
+      maxZoom: 16,
+    });
+    if (!fitted) return;
+    cam.value = fitted;
+    streetCameraKey = key;
+    streetCameraActive = true;
+    rotateTool.value = false;
+    return;
+  }
+  if (!streetCameraActive) return;
+  const next = startView();
+  if (props.flat) next.angle = 0;
+  cam.value = next;
+  streetCameraKey = '';
+  streetCameraActive = false;
+  rotateTool.value = false;
+}
 function draw() {
   const el = canvas.value;
   if (!el || !areas.length) return;
@@ -139,6 +172,7 @@ function draw() {
     el.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0) scale(' + ratio + ')';
     return;
   }
+  focusStreetCamera(w, h);
   el.style.transform = '';
   const dpr = Math.min(1.8, Math.max(1.35, window.devicePixelRatio || 1));
   const pw = Math.round(w * dpr),
@@ -210,7 +244,7 @@ function zoom(f: number, anchor?: number[]) {
   const { width, height } = viewport.value;
   const target = anchor || [width * 0.5, height * 0.5];
   const centerY = cameraProjection({ width, height, camera: v, flat: props.flat }).middle;
-  v.zoom = clamp(v.zoom * f, 0.68, 9);
+  v.zoom = clamp(v.zoom * f, 0.68, 16);
   v.x += (target[0] - width * 0.5 - v.x) * (1 - v.zoom / old);
   v.y += (target[1] - centerY - v.y) * (1 - v.zoom / old);
   schedule();

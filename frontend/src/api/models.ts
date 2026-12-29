@@ -18,6 +18,8 @@ export type Point = Grid &
     risk?: 'overload' | 'queue' | 'normal' | 'missing';
   };
 export type Heat = {
+  date?: string;
+  date_range?: [string, string] | null;
   points: Point[];
   color_domain: { max: number };
   unit: string;
@@ -105,6 +107,8 @@ export type SemanticMetric = {
 };
 
 export type SemanticSummary = {
+  query_spec?: Record<string, unknown>;
+  correction?: string | null;
   metrics: SemanticMetric[];
   filters?: Record<string, unknown>;
   grain?: string;
@@ -218,6 +222,18 @@ export type ChatLink = {
   metric?: string;
 };
 
+export type MapSpec = {
+  page?: Screen;
+  date: string;
+  date_range?: [string, string] | null;
+  slot?: number;
+  metric: string;
+  mode?: 'grid' | 'district';
+  focus?: string | null;
+  street?: string | null;
+  grid_id?: string | null;
+};
+
 export type ChatTraceStep = {
   task_id?: string | null;
   trace_id?: string;
@@ -250,6 +266,7 @@ export type Evidence = {
   strategy?: string | null;
   certified?: boolean | null;
   question?: string | null;
+  engine?: string | null;
 };
 
 export type ResultViewData = {
@@ -262,6 +279,7 @@ export type ResultViewData = {
   window?: Record<string, unknown>;
   answer: string;
   link: ChatLink | null;
+  map_spec?: MapSpec | null;
   sources: { name: string; source_type?: string; data_time?: string | null; mode: string }[];
   chart_type?: 'single' | 'line' | 'bar_horizontal' | 'table' | 'none';
   trace: ChatTraceStep[];

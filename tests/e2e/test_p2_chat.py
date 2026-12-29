@@ -357,7 +357,7 @@ def test_p2_backend_browser(services, width, height):
             expect(page.locator(".timeline-turn")).to_have_count(3, timeout=30000)
             switch(0)
             req, count = _ask(page, "上海市总共有多少根充电桩")
-            assert "focus_ref" not in req and set(req["context"]) == {"date"}
+            assert "focus_ref" not in req and not req.get("context")
             assert count["outputs"][0]["table"]["rows"] == [{"pile_count":250}]
             if scenario == "normal":
                 for _ in range(7):

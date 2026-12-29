@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import {
+  displayOutputs,
   isVisualResult,
   isVisualTurn,
   projectOutput,
@@ -39,6 +40,7 @@ const emit = defineEmits<{
 
 const manualExpanded = ref(false);
 const progress = computed(() => props.turn.result.progress);
+const visibleOutputs = computed(() => displayOutputs(props.turn));
 const selected = computed(() => projectOutput(props.turn));
 const selectedVisual = computed(() => isVisualResult(selected.value.result));
 const visual = computed(() => isVisualTurn(props.turn));
@@ -80,11 +82,17 @@ const fullAnswer = computed(() => {
   const unmet = props.turn.result.unmet ?? [];
   if (!raw || !unmet.length) return raw;
   const unmetSet = new Set(unmet.map((item) => humanizeClockText(item).trim()).filter(Boolean));
-  const kept = raw
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line && !unmetSet.has(line));
-  return kept.join('\n') || raw;
+  const kept: string[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (kept.length && kept[kept.length - 1] !== '') kept.push('');
+      continue;
+    }
+    if (!unmetSet.has(trimmed)) kept.push(trimmed);
+  }
+  while (kept.length && kept[kept.length - 1] === '') kept.pop();
+  return kept.join('\n');
 });
 
 function toggleSteps() {
@@ -217,7 +225,7 @@ function onToggleFavorite() {
         </p>
 
         <InlineCompactTable
-          :outputs="turn.result.outputs"
+          :outputs="visibleOutputs"
           :selected-output-id="activeOutputId"
           :table="normalized.table"
           :spec="normalized.spec"
@@ -246,7 +254,7 @@ function onToggleFavorite() {
 
       <!-- Non-Visual: Direct Reply / Concept / Boundary / Clarify Card -->
       <div
-        v-else
+        v-else-if="fullAnswer || !turn.result.unmet.length"
         role="button"
         tabindex="0"
         class="direct-bubble"
