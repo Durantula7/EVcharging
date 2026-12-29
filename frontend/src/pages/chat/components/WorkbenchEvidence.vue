@@ -167,7 +167,7 @@ function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
         </div>
       </div>
 
-      <div v-else-if="activeTab === 'evidence'" class="tab-panel-enter">
+      <div v-else-if="shownTab === 'evidence'" class="tab-panel-enter">
         <EvidencePanel
           v-if="visualTurn"
           :result="visualTurn.result"
