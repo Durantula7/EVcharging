@@ -134,14 +134,6 @@
   background: var(--teal-soft);
 }
 
-.streaming-pulse {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--teal);
-  animation: stream-blink 1.2s ease-in-out infinite;
-}
-
 .streaming-answer-body {
   margin: 0;
   font-size: 13.5px;
@@ -151,20 +143,6 @@
   overflow-wrap: anywhere;
 }
 
-.streaming-cursor {
-  display: inline-block;
-  width: 2px;
-  height: 1em;
-  margin-left: 2px;
-  vertical-align: -0.15em;
-  background: var(--teal);
-  animation: stream-blink 0.9s steps(2, start) infinite;
-}
-
-@keyframes stream-blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.25; }
-}
 .chat-workspace:focus {
   outline: none;
 }

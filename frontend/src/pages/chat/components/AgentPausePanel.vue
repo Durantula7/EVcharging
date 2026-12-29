@@ -16,7 +16,7 @@ const emit = defineEmits<{
 const freeText = ref('');
 
 watch(
-  () => props.pause.turnId,
+  () => props.pause,
   () => {
     freeText.value = '';
   },
@@ -26,7 +26,6 @@ function submitFreeText() {
   const text = freeText.value.trim();
   if (!text || props.busy) return;
   emit('resume', { text });
-  freeText.value = '';
 }
 </script>
 

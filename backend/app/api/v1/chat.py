@@ -6,14 +6,18 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.agents.graph.events import build_error_event
-from app.agents.orchestrator import ChatTurnError, get_default_orchestrator
+from app.agents.orchestrator import (
+    EXPIRED_MESSAGE, ChatTurnError, exclusive_session, get_default_orchestrator, valid_pause,
+)
 from app.agents.storage import get_chat_history_store
 from app.schemas.chat import ChatTurnRequest
 from app.schemas.common import ErrorDetail, ErrorEnvelope, new_request_id, shanghai_now_iso
@@ -27,6 +31,34 @@ DEFAULT_HEARTBEAT_SEC = 5.0
 class ChatTurnPatchRequest(BaseModel):
     view: dict[str, Any] | None = None
     favorite: bool | None = None
+    cancel_pause: bool = False
+    session_id: str | None = None
+
+
+class _TurnResponse(StreamingResponse):
+    """Own the session until upstream cleanup, including failure before the first chunk."""
+
+    def __init__(self, content: AsyncIterator[str], reservation: ExitStack) -> None:
+        super().__init__(
+            content, media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self.reservation = reservation
+
+    async def __call__(self, scope, receive, send) -> None:
+        with self.reservation:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                with CancelScope(shield=True):
+                    await self.body_iterator.aclose()
+
+
+def _error_response(exc: ChatTurnError) -> JSONResponse:
+    body = ErrorEnvelope(error=ErrorDetail(
+        code=exc.code, message=exc.message, request_id=exc.request_id, retryable=exc.retryable,
+    ))
+    return JSONResponse(status_code=exc.status_code, content=body.model_dump())
 
 
 def _dump_ndjson_line(payload: dict[str, Any]) -> str:
@@ -45,6 +77,8 @@ async def _single_task_stream(events: AsyncIterator[dict[str, Any]]) -> AsyncIte
                 await queue.put(("item", ev))
         except StopAsyncIteration:
             await queue.put(("done", None))
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:
             await queue.put(("exc", exc))
         finally:
@@ -210,29 +244,25 @@ async def post_chat_turn(payload: ChatTurnRequest, request: Request):
     rid = getattr(request.state, "request_id", None) or new_request_id()
     accept = request.headers.get("accept", "").lower()
 
-    if "application/x-ndjson" in accept:
-        return StreamingResponse(
-            with_heartbeat(orc.stream_turn(payload, rid), every=DEFAULT_HEARTBEAT_SEC, request_id=rid),
-            media_type="application/x-ndjson",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
     try:
-        response = await orc.handle_turn(payload, rid)
-        return response.model_dump()
+        with ExitStack() as reservation:
+            reservation.enter_context(exclusive_session(payload.session_id, rid))
+            if payload.resume:
+                saved = get_chat_history_store().get_session_memory(payload.session_id) or {}
+                if not valid_pause(saved.get("pause") or {}, payload.resume.turn_id):
+                    raise ChatTurnError(
+                        code="PAUSE_EXPIRED", message=EXPIRED_MESSAGE, request_id=rid, status_code=409,
+                    )
+            if "application/x-ndjson" in accept:
+                events = orc.stream_turn(payload, rid, _reserved=True)
+                return _TurnResponse(
+                    with_heartbeat(events, every=DEFAULT_HEARTBEAT_SEC, request_id=rid),
+                    reservation.pop_all(),
+                )
+            response = await orc.handle_turn(payload, rid, _reserved=True)
+            return response.model_dump()
     except ChatTurnError as exc:
-        body = ErrorEnvelope(
-            error=ErrorDetail(
-                code=exc.code,
-                message=exc.message,
-                request_id=exc.request_id or rid,
-                retryable=exc.retryable,
-            )
-        )
-        return JSONResponse(status_code=exc.status_code, content=body.model_dump())
+        return _error_response(exc)
 
 
 @router.get("/sessions", include_in_schema=False)
@@ -251,19 +281,36 @@ async def get_chat_session(session_id: str) -> dict[str, Any]:
     return {"data": {"session": session}}
 
 
-@router.delete("/sessions/{session_id}", include_in_schema=False)
-async def delete_chat_session(session_id: str) -> dict[str, Any]:
+@router.delete("/sessions/{session_id}", include_in_schema=False, response_model=None)
+async def delete_chat_session(session_id: str, request: Request):
     """Delete a persisted chat session and cascade-remove its turns, memory, and evidence."""
-    deleted = get_chat_history_store().delete_session(session_id)
+    rid = getattr(request.state, "request_id", None) or new_request_id()
+    try:
+        with exclusive_session(session_id, rid):
+            deleted = get_chat_history_store().delete_session(session_id)
+    except ChatTurnError as exc:
+        return _error_response(exc)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}")
-    get_default_orchestrator().delete_session(session_id)
     return {"data": {"deleted": True, "session_id": session_id}}
 
 
-@router.patch("/turns/{turn_id}", include_in_schema=False)
-async def patch_chat_turn(turn_id: str, payload: ChatTurnPatchRequest) -> dict[str, Any]:
+@router.patch("/turns/{turn_id}", include_in_schema=False, response_model=None)
+async def patch_chat_turn(turn_id: str, payload: ChatTurnPatchRequest, request: Request):
     """Update persisted chart view config and/or favorite flag for a turn."""
+    if payload.cancel_pause:
+        rid = getattr(request.state, "request_id", None) or new_request_id()
+        sid = (payload.session_id or "").strip()
+        try:
+            with exclusive_session(sid, rid):
+                updated = get_chat_history_store().cancel_pause(sid, turn_id)
+                if not updated:
+                    raise ChatTurnError(
+                        code="PAUSE_EXPIRED", message=EXPIRED_MESSAGE, request_id=rid, status_code=409,
+                    )
+                return {"data": {"turn": updated}}
+        except ChatTurnError as exc:
+            return _error_response(exc)
     updated = get_chat_history_store().patch_turn(
         turn_id,
         view=payload.view,

@@ -33,7 +33,7 @@ export function extractBaselineFallbackNote(res: ChatTurnData | null | undefined
     (s.tags ?? []).some((t) => t.includes('均值基线')),
   );
   const hasBaselineSource = (res.sources ?? []).some(
-    (s) => s.mode === 'placeholder' || /均值基线|grid_slot_mean/.test(s.name || ''),
+    (s) => /均值基线|grid_slot_mean/.test(s.name || ''),
   );
   const hasBaselineTrace = (res.trace ?? []).some((t) =>
     /均值基线|grid_slot_mean/.test(`${t.source || ''} ${t.summary || ''}`),
@@ -49,10 +49,9 @@ export function formatKpiMetric(val: number, unit?: string): string {
   const trimmed = (unit || '').trim();
   if (isRatioUnit(trimmed)) {
     const pct = trimmed.toLowerCase() === 'ratio' ? val * 100 : val;
-    return `${pct.toFixed(1)}%`;
+    return `${pct.toFixed(2)}%`;
   }
-  const digits = Math.abs(val) >= 10000 ? 0 : 1;
-  const formatted = val.toLocaleString('zh-CN', { maximumFractionDigits: digits });
+  const formatted = val.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
   return trimmed ? `${formatted} ${trimmed}` : formatted;
 }
 
@@ -75,17 +74,17 @@ export function computeKpiHighlights(input: {
   const item = res.outputs?.find(o => o.output_id === res.primary_output_id);
   const facts = item?.facts;
   if (item && item.status !== 'ok') return [];
-  if (item?.output_id === 'comparison' && facts && typeof facts.current_kw === 'number' &&
+  if (item && facts && typeof facts.days === 'number' && typeof facts.current_kw === 'number' &&
       typeof facts.baseline_kw === 'number') {
     const kw = (n: number) => n.toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' kW';
     const pct = facts.change_pct;
     return [
       {label: facts.common_count ? `共同网格 · ${facts.common_count} 个` : '目标时段负荷', value: kw(facts.current_kw)},
       {label: `前 ${facts.days} 天同期均值`, value: kw(facts.baseline_kw)},
-      {label: '相对变化', value: typeof pct === 'number' ? `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%` : '基线为零'},
+      {label: '相对变化', value: typeof pct === 'number' ? `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%` : facts.baseline_kw === 0 ? '基线为零' : '无法计算'},
     ];
   }
-  if (item?.output_id === 'risk' && facts && typeof facts.overload_count === 'number' &&
+  if (item && facts && typeof facts.grid_count === 'number' && typeof facts.overload_count === 'number' &&
       typeof facts.threshold === 'number') {
     return [
       {label: '预测覆盖', value: `${facts.grid_count} 个网格`},

@@ -10,6 +10,7 @@ import {
 } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
+import { dataNotice } from '../evidence';
 import { MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
@@ -197,7 +198,7 @@ function onToggleFavorite() {
     </div>
 
     <!-- Stage 2: Reasoning & Tool Steps (Default 1-line Apple capsule -> Expanded compact step cards) -->
-    <div v-if="normalizedSteps.length" class="steps-row">
+    <div v-if="normalizedSteps.length && (visual || turn.result.trace?.length || turn.result.plan?.length)" class="steps-row">
       <button
         v-if="!isStepsExpanded"
         type="button"
@@ -292,8 +293,8 @@ function onToggleFavorite() {
                   {{ tag }}
                 </span>
               </div>
-              <p v-else-if="step.detail" class="step-detail">{{ step.detail }}</p>
-              <p v-if="step.status === 'failed' && step.tags.length && step.detail" class="step-detail failed">
+              <p v-if="step.detail && step.detail !== step.title && (!step.tags.length || step.status === 'failed' || step.stage === 'observe')"
+                 class="step-detail" :class="{failed: step.status === 'failed'}">
                 {{ step.detail }}
               </p>
             </div>
@@ -304,6 +305,9 @@ function onToggleFavorite() {
 
     <!-- Stage 3: Complete Polished Answer + Inline Compact Preview -->
     <div class="output-row">
+      <p v-if="turn.interrupted" role="status" class="interrupted-note">
+        仅保留已核验的分项，服务器保存状态未确认。
+      </p>
       <!-- Visual / Data Result Card -->
       <div
         v-if="visual"
@@ -320,7 +324,8 @@ function onToggleFavorite() {
           <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
           <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
             <span class="trust-dot" aria-hidden="true" />
-            <span>{{ isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录' }}</span>
+            <span>{{ dataNotice(turn.result.outputs) ||
+              (isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录') }}</span>
           </span>
           <button
             type="button"
@@ -363,7 +368,7 @@ function onToggleFavorite() {
             <span v-if="rowCount > 0" class="visual-rows">{{ rowCount }} 行数据</span>
           </div>
           <span class="visual-cta" :class="{ active: isActive }">
-            {{ isActive ? '已在右侧展开' : '右侧查看图表 →' }}
+            {{ isActive ? '查看图表与证据' : '展开图表' }}
           </span>
         </div>
       </div>
@@ -402,6 +407,12 @@ function onToggleFavorite() {
   padding: 2px 0 14px;
   font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif);
   font-variant-numeric: tabular-nums;
+}
+
+.interrupted-note {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--ink-sub);
 }
 
 .prompt-row,

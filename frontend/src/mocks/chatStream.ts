@@ -2070,7 +2070,7 @@ export async function streamMockChatTurn(
     }
   }
 
-  const turnId = data.turn_id || generatedTurnId;
+  const turnId = req.resume?.turn_id || data.turn_id || generatedTurnId;
   const enriched = preview ?? upgradeMockTurnData(data, req, date, turnId);
   enriched.mode = 'auto';
   const steps = enriched.steps ?? [];

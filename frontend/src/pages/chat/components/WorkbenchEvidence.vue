@@ -160,13 +160,13 @@ function onTabKeydown(index: number, e: KeyboardEvent) {
 
       <div v-else-if="activeTab === 'evidence'" class="tab-panel-enter">
         <EvidencePanel
-          v-if="visualTurn && !hasPendingVisual"
+          v-if="visualTurn"
           :result="visualTurn.result"
           :embedded="true"
           :mock-enabled="mockEnabled"
         />
         <p v-else class="tab-waiting-note">
-          正在完成取数核验与 SQL 审计，终态到达后将展示完整 SQL、指标口径与 6 关 AST 护栏记录…
+          当前没有可展示的查询依据。
         </p>
       </div>
     </div>

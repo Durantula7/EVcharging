@@ -46,6 +46,7 @@ METRIC_SYNONYMS: tuple[tuple[str, str], ...] = (
     ("总装机容量", "capacity_kw"),
     ("装机容量", "capacity_kw"),
     ("额定功率", "capacity_kw"),
+    ("额定总功率", "capacity_kw"),
     ("额定容量", "capacity_kw"),
     ("总容量", "capacity_kw"),
     ("容量", "capacity_kw"),

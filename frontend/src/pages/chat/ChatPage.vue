@@ -9,13 +9,13 @@ import { destination, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
 import StateView from '@/components/ui/StateView.vue';
 import { humanizeClockText } from './charting/clockFormat';
+import { dataNotice } from './evidence';
 import type { ChartViewConfig } from './charting/transform';
 import AgentPausePanel from './components/AgentPausePanel.vue';
 import AgentTimelineTurn from './components/AgentTimelineTurn.vue';
 import type { DatumClickPayload } from './components/ChartCanvas.vue';
 import ResultWorkbench, {
   type MapOverridePayload,
-  type PendingPartialVisual,
   type WorkbenchTurn,
 } from './components/ResultWorkbench.vue';
 import StageProgress from './components/StageProgress.vue';
@@ -73,39 +73,37 @@ watch(
   },
 );
 
-const sessionTurns = computed(() => chatThread.sessionTurns);
+const sessionTurns = computed(() =>
+  chatThread.sessionTurns.filter(turn => turn.id !== chatThread.pause?.turnId || turn.interrupted),
+);
 const focusedTurn = computed(() => chatThread.activeTurn);
-const currentOutput = computed(() => selectedOutput(focusedTurn.value));
-const results = computed(() => chatThread.pending?.outputs ?? focusedTurn.value?.result.outputs ?? []);
+const evidenceTurn = computed(() => focusedTurn.value?.result.outputs?.length
+  ? focusedTurn.value : chatThread.activeVisualTurn);
+const results = computed(() => chatThread.pending?.outputs.length
+  ? chatThread.pending.outputs : evidenceTurn.value?.result.outputs ?? []);
 const shownOutput = computed(() => {
-  if (!chatThread.pending) return currentOutput.value;
+  if (!chatThread.pending?.outputs.length) return selectedOutput(evidenceTurn.value);
   return results.value.find((o) => o.output_id === chatThread.pending?.selectedOutputId) ?? results.value[0];
 });
 const visualTurn = computed(() => {
   const output = shownOutput.value;
   const p = chatThread.pending;
-  if (p && output) {
-    const { status: _status, ...data } = output;
-    return {
-      id: 'stream',
-      favorite: false,
-      question: p.question,
-      date: output.link?.date ?? chatThread.date,
-      result: { ...data, outputs: [output], primary_output_id: output.output_id },
-    };
+  if (p?.outputs.length && output) {
+    return projectOutput({
+      id: 'stream', session: chatThread.session, time: '', favorite: false,
+      question: p.question, date: chatThread.date,
+      result: {answer: '', sources: [], link: null, trace: p.trace, steps: p.steps, plan: p.plan},
+    }, output);
   }
-  if (focusedTurn.value && output) return projectOutput(focusedTurn.value, output);
-  const previous = chatThread.activeVisualTurn;
-  return previous ? projectOutput(previous) : null;
+  return evidenceTurn.value ? projectOutput(evidenceTurn.value, output) : null;
 });
 function chooseOutput(id: string) {
-  chatThread.selectOutput(chatThread.activeId, id);
+  chatThread.selectOutput(visualTurn.value?.id ?? chatThread.activeId, id);
   mapOverride.value = null;
 }
-const streamingAnswerText = computed(() =>
-  humanizeClockText(chatThread.pending?.answerDraft ?? ''),
+const isFallbackVisual = computed(() =>
+  !chatThread.pending?.outputs.length && evidenceTurn.value?.id !== focusedTurn.value?.id,
 );
-const isFallbackVisual = computed(() => chatThread.isFallbackVisual);
 const sessions = computed(() => chatThread.sessions);
 
 const currentSessionSummary = computed(
@@ -126,26 +124,8 @@ const selectedDate = computed({
   set: (val: string) => chatThread.setDate(val),
 });
 
-const pendingPartial = computed<PendingPartialVisual | null>(() => {
-  const p = chatThread.pending;
-  if (!p?.partial || p.outputs.length) return null;
-  if (!p.partial.table && !p.partial.chart_spec) return null;
-  return {
-    table: p.partial.table ?? null,
-    chart_spec: p.partial.chart_spec ?? null,
-    answer: p.answerDraft || p.partial.answer,
-    question: p.question,
-  };
-});
-
-const hasPendingPartialVisual = computed(() => Boolean(pendingPartial.value || chatThread.pending?.outputs.length));
-
-// Display at most 2 concise follow-up suggestions above the composer without ellipsis truncation.
-const followUpSuggestions = computed<string[]>(() => {
-  const questions = currentOutput.value
-    ? currentOutput.value.follow_up_questions : focusedTurn.value?.result.follow_up_questions;
-  return questions?.slice(0, 2) ?? [];
-});
+const hasPendingPartialVisual = computed(() => Boolean(chatThread.pending?.outputs.length));
+const followUpSuggestions = computed(() => focusedTurn.value?.result.follow_up_questions?.slice(0, 2) ?? []);
 
 const favoriteItems = computed<TurnNode[]>(() => {
   return chatThread.order
@@ -224,6 +204,15 @@ function scrollTimelineToBottom() {
     const el = timelineScroll.value;
     if (el) {
       el.scrollTop = el.scrollHeight;
+      // Tall tables should not push the beginning of the latest reply off screen.
+      if (!chatThread.error && !chatThread.pause) {
+        const answer = el.querySelector(chatThread.pending
+          ? '.streaming-answer-card' : '.timeline-turn.latest .output-row');
+        if (answer) {
+          const offset = answer.getBoundingClientRect().top - el.getBoundingClientRect().top;
+          if (offset < 0) el.scrollTop += offset - 12;
+        }
+      }
     }
   });
 }
@@ -232,9 +221,10 @@ watch(
   [
     () => sessionTurns.value.length,
     () => chatThread.pending?.steps.length ?? 0,
-    () => chatThread.pending?.answerDraft.length ?? 0,
+    () => chatThread.pending?.outputs.length ?? 0,
     () => Boolean(chatThread.pending),
     () => Boolean(chatThread.pause),
+    () => chatThread.error,
   ],
   () => {
     scrollTimelineToBottom();
@@ -342,11 +332,14 @@ async function askQuestion(text: string) {
   if (!q || chatThread.pending || chatThread.pause) return;
   mapOverride.value = null;
   closeOverlays();
+  const originalDraft = draft.value;
+  const session = chatThread.session;
   draft.value = '';
+  mobileTab.value = 'timeline';
   scrollTimelineToBottom();
   const res = await chatThread.ask(q);
-  if (!disposed && !res && chatThread.error) {
-    draft.value = q;
+  if (!disposed && !res && chatThread.error && session === chatThread.session && !draft.value) {
+    draft.value = originalDraft || q;
   }
   if (!disposed) {
     scrollTimelineToBottom();
@@ -355,7 +348,9 @@ async function askQuestion(text: string) {
 
 async function onResume(choice: { choiceId?: string; text?: string }) {
   mapOverride.value = null;
-  await chatThread.resume(choice);
+  const session = chatThread.session;
+  const result = await chatThread.resume(choice);
+  if (!result && choice.text && !chatThread.pause && chatThread.session === session) draft.value = choice.text;
   if (!disposed) scrollTimelineToBottom();
 }
 
@@ -703,31 +698,28 @@ watch(
           />
 
           <section
-            v-if="chatThread.pending && chatThread.pending.answerDraft"
+            v-if="hasPendingPartialVisual"
             class="streaming-answer-card"
             role="status"
             aria-live="polite"
-            data-testid="streaming-answer-draft"
+            data-testid="verified-answer"
           >
             <div class="streaming-answer-head">
               <span class="streaming-speaker">
                 <Icon name="chat" :size="13" />
                 <span>沪电助手</span>
               </span>
-              <span class="streaming-badge">
-                <span class="streaming-pulse" aria-hidden="true" />
-                正在生成回答…
-              </span>
+              <span class="streaming-badge">{{ dataNotice(results) || '已核验' }} · {{ results.length }} 项</span>
             </div>
-            <p class="streaming-answer-body">
-              {{ streamingAnswerText }}<span class="streaming-cursor" aria-hidden="true" />
+            <p v-for="item in results" :key="item.output_id" class="streaming-answer-body">
+              {{ humanizeClockText(item.answer) }}
             </p>
           </section>
 
           <AgentPausePanel
             v-if="chatThread.pause"
             :pause="chatThread.pause"
-            :busy="!!chatThread.pending"
+            :busy="!!chatThread.pending || chatThread.pause.cancelling"
             @resume="onResume"
             @cancel="chatThread.cancelPause()"
           />
@@ -869,8 +861,7 @@ watch(
           v-if="shownOutput"
           :outputs="results"
           :selected="shownOutput"
-          :busy="!!chatThread.pending"
-          :overview="chatThread.pending ? '' : focusedTurn?.result.answer"
+          :busy="hasPendingPartialVisual"
           @select="chooseOutput"
         />
         <ResultWorkbench
@@ -878,7 +869,6 @@ watch(
           :visual-turn="visualTurn"
           :focused-turn="focusedTurn"
           :is-fallback-visual="isFallbackVisual"
-          :pending-partial="pendingPartial"
           :is-streaming="!!chatThread.pending"
           :overview="summary"
           :overview-pending="overviewPending"

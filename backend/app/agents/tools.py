@@ -314,6 +314,7 @@ class HiveQueryTool(BaseAgentTool):
             "truncated": bool(res.get("truncated") or len(rows) >= limit),
             "engine": engine,
             "source": str(res.get("source") or default_source),
+            "verified_same_keys": res.get("mode") == "mock" and res.get("verified_same_keys") is True,
             "mode": str(res.get("mode") or "real"),
             "data_time": res.get("data_time"),
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),

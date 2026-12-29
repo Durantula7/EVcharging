@@ -62,7 +62,7 @@ const emit = defineEmits<{
 
     <div class="welcome-intro">
       <h4>上海充电运行问数</h4>
-      <p>选一个问题开始，也可以同时查询历史负荷和预测风险，再选中一项继续追问。</p>
+      <p>可以直接问指标含义，也可以查询历史负荷和预测风险，再接着追问。</p>
     </div>
 
     <div class="starter-columns">

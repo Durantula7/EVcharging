@@ -262,7 +262,7 @@ function buildPeakMarkPoint(
   if (peakIdx < 0 || !Number.isFinite(peakVal)) return undefined;
 
   const peakCategory = categories[peakIdx] || '';
-  const peakText = formatDisplayNumber(peakVal, unit, 1);
+  const peakText = formatDisplayNumber(peakVal, unit);
   const fullLabel = peakCategory ? `${peakText} (${peakCategory})` : peakText;
   const placeLeft = peakIdx >= categories.length * 0.55;
 
@@ -481,6 +481,15 @@ export function buildEChartsOption({
       name: s.name,
       type: 'bar',
       barMaxWidth: 22,
+      label: {
+        show: !showLegend && s.values.length <= 20,
+        position: 'right',
+        color: WARM_THEME_COLORS.ink,
+        fontSize: 11,
+        formatter: ({value}) => formatDisplayNumber(
+          typeof value === 'number' ? value : null, isPercentUnit(s.unit) ? s.unit : '',
+        ),
+      },
       itemStyle: {
         color: CHART_PALETTE[sIdx % CHART_PALETTE.length],
         borderRadius: [0, 6, 6, 0],
@@ -493,7 +502,7 @@ export function buildEChartsOption({
 
     return {
       ...baseOption,
-      grid: { ...WARM_GRID_OPTION, top: showLegend ? 30 : 12, bottom: 10, right: 34 },
+      grid: { ...WARM_GRID_OPTION, top: showLegend ? 30 : 12, bottom: 10, right: showLegend ? 34 : 84 },
       legend: showLegend ? WARM_LEGEND_OPTION : undefined,
       tooltip: {
         ...WARM_TOOLTIP_OPTION,

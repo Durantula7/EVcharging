@@ -242,25 +242,6 @@ _LEGACY_OPERATOR_ALIASES: dict[str, tuple[str, dict[str, Any]]] = {
     "data_quality": ("fault_missing", {}),
 }
 
-_SOURCE_HINT_TO_TOOL: dict[str, str] = {
-    "realtime": "realtime_stats",
-    "forecast": "forecast_lookup",
-    "hbase": "hbase_lookup",
-    "hive": "hive_query",
-    "mysql": "hive_query",
-    "auto": "hive_query",
-}
-
-_GOAL_TO_TOOL: dict[str, str] = {
-    "latest": "realtime_stats",
-    "forecast": "forecast_lookup",
-    "curve": "hbase_lookup",
-    "grid_latest": "hbase_lookup",
-    "street_daily": "hbase_lookup",
-    "history": "hive_query",
-    "details": "hive_query",
-}
-
 _GOAL_TO_EVIDENCE_KEY: dict[str, str] = {
     "latest": "latest",
     "history": "history",
@@ -290,7 +271,10 @@ class TaskPlanItem(BaseModel):
     role: Literal["query", "analysis"]
     title: str = Field(default="", max_length=120)
     summary: str = Field(default="", max_length=160)
-    question: str = Field(default="", max_length=400)
+    question: str = Field(default="", max_length=600)
+    original_question: str = Field(default="", max_length=500)
+    query_spec: dict[str, Any] | None = None
+    input_refs: list[str] = Field(default_factory=list, max_length=6)
     source_hint: Literal["auto", "mysql", "hive", "hbase", "realtime", "forecast"] = "auto"
     goal: str = Field(default="", max_length=64)
     evidence_key: str | None = Field(default=None, max_length=64)
@@ -658,12 +642,13 @@ def _evidence_id_set(evidence_index: Any) -> set[str]:
     return set()
 
 
-def _infer_tool_for_task(item: TaskPlanItem) -> str:
-    if item.role == "analysis":
-        return "analysis"
-    if item.goal in _GOAL_TO_TOOL:
-        return _GOAL_TO_TOOL[item.goal]
-    return _SOURCE_HINT_TO_TOOL.get(item.source_hint, "hive_query")
+# Conditions must reach the owner intact. Reject privilege overrides in any nesting.
+def _unauthorized(v: Any) -> bool:
+    if isinstance(v, dict):
+        return any(k.lower() in {"sql", "raw_sql", "bindings", "strict", "allow_model_sql",
+                                 "llm_client", "ports", "session_id", "turn_id", "allow_placeholder"}
+                   or _unauthorized(x) for k, x in v.items())
+    return isinstance(v, list) and any(_unauthorized(x) for x in v)
 
 
 def validate_dag(
@@ -672,6 +657,8 @@ def validate_dag(
     remaining: float = 60.0,
     *,
     max_tasks: int = 6,
+    previous_tasks: list[dict[str, Any]] | None = None,
+    current_evidence: Any = None,
 ) -> list[dict[str, Any]]:
     """Safety-baseline DAG validator (NO rigid 9-template lock-in).
 
@@ -686,10 +673,14 @@ def validate_dag(
     """
     if remaining <= 0:
         raise ValueError("本轮剩余执行预算不足，已停止调度。")
-    if not isinstance(tasks, list) or not (1 <= len(tasks) <= max(1, int(max_tasks))):
+    if not isinstance(tasks, list) or not (1 <= len(tasks) <= min(6, int(max_tasks))):
         raise ValueError(f"任务数量必须在 1 至 {max_tasks} 之间。")
 
     allowed_evidence_ids = _evidence_id_set(evidence_index)
+    current_ids = _evidence_id_set(current_evidence)
+    prior_ids = {t["task_id"] for t in previous_tasks or []}
+    if len(tasks) + len(prior_ids) > 6:
+        raise ValueError("本轮任务总数超出上限。")
 
     parsed_items: list[TaskPlanItem] = []
     seen_ids: set[str] = set()
@@ -698,87 +689,57 @@ def validate_dag(
             raise ValueError("任务项必须为对象。")
         if "sql" in raw and raw["sql"] is not None:
             raise ValueError("主 Agent 任务计划不允许直接包含 SQL 语句。")
+        spec = raw.get("query_spec")
+        if raw.get("role") == "query" and isinstance(spec, dict):
+            # Accept equivalent nesting from JSON clients. Never discard contradictory parameters.
+            raw = dict(raw)
+            spec = raw["query_spec"] = dict(spec)
+            for key in ("goal", "source_hint", "depends_on", "input_refs"):
+                if key in spec:
+                    if key in raw and raw[key] != spec[key]:
+                        raise ValueError(f"查询任务的 {key} 不一致。")
+                    raw[key] = spec.pop(key)
+            if isinstance(raw.get("source_hint"), str):
+                raw["source_hint"] = raw["source_hint"].lower()
+            if spec.get("intent") in ("curve", "latest", "history", "details", "forecast"):
+                if raw.get("goal") and raw["goal"] != spec["intent"]:
+                    raise ValueError("查询任务目标冲突。")
+                raw["goal"] = spec.pop("intent")
         try:
             item = TaskPlanItem.model_validate(raw)
         except ValidationError as exc:
             raise ValueError(f"任务结构校验失败：{exc.errors()[0]['msg']}") from exc
 
-        if item.task_id in seen_ids:
+        # “history” is also used by JSON clients for ordinary, explicitly dated aggregates.
+        if (item.role == "query" and item.goal == "history" and not item.window_ref
+                and not item.depends_on and not item.input_refs and not item.reuse_evidence_id
+                and not item.extra_params.get("days") and not (item.query_spec or {}).get("slot")
+                and (item.query_spec or {}).get("date") and not (item.query_spec or {}).get("days")):
+            item = item.model_copy(update={"goal": ""})
+
+        if item.task_id in seen_ids or item.task_id in prior_ids:
             raise ValueError(f"存在重复的 task_id：{item.task_id}")
         seen_ids.add(item.task_id)
 
         if _contains_forbidden(item.question) or _contains_forbidden(item.extra_params) or _contains_forbidden(item.params):
             raise ValueError("任务内容包含禁止访问的系统表或写操作关键字。")
 
-        # Sanitize/normalize metric, scope, and integer fields in extra_params & params (defense-in-depth)
-        clean_extra = dict(item.extra_params)
-        if "metric" in clean_extra:
-            norm_m = normalize_metric_key(clean_extra.get("metric"))
-            if norm_m:
-                clean_extra["metric"] = norm_m
-            else:
-                clean_extra.pop("metric", None)
-        if "scope" in clean_extra:
-            norm_sc = normalize_scope_value(clean_extra.get("scope"))
-            if norm_sc:
-                clean_extra["scope"] = norm_sc
-            else:
-                clean_extra.pop("scope", None)
-        for int_key, lo, hi in (("slot", 1, 96), ("top_n", 1, 500)):
-            if int_key in clean_extra:
-                coerced = _coerce_optional_int(clean_extra.get(int_key))
-                if coerced is not None and lo <= coerced <= hi:
-                    clean_extra[int_key] = coerced
-                else:
-                    clean_extra.pop(int_key, None)
-        for range_key in ("days", "horizon"):
-            if range_key in clean_extra:
-                raw_val = clean_extra.get(range_key)
-                if raw_val is None:
-                    clean_extra.pop(range_key, None)
-                else:
-                    coerced = _coerce_optional_int(raw_val)
-                    if coerced is not None:
-                        clean_extra[range_key] = coerced
-                    else:
-                        clean_extra.pop(range_key, None)
-
-        clean_params = dict(item.params)
-        if "metric" in clean_params:
-            norm_pm = normalize_metric_key(clean_params.get("metric"))
-            if norm_pm:
-                clean_params["metric"] = norm_pm
-            else:
-                clean_params.pop("metric", None)
-        if "scope" in clean_params:
-            norm_psc = normalize_scope_value(clean_params.get("scope"))
-            if norm_psc:
-                clean_params["scope"] = norm_psc
-            else:
-                clean_params.pop("scope", None)
-        for int_key, lo, hi in (("slot", 1, 96), ("top_n", 1, 500), ("days", 1, 6), ("horizon", 1, 4)):
-            if int_key in clean_params:
-                coerced = _coerce_optional_int(clean_params.get(int_key))
-                if coerced is not None and lo <= coerced <= hi:
-                    clean_params[int_key] = coerced
-                else:
-                    clean_params.pop(int_key, None)
-
-        if clean_extra != item.extra_params or clean_params != item.params:
-            item = item.model_copy(update={"extra_params": clean_extra, "params": clean_params})
+        if (_unauthorized([item.query_spec, item.extra_params, item.params, item.window_ref])
+                or item.params.get("mode") in ("auto", "strict")):
+            raise ValueError("任务不能包含 SQL 或修改权限。")
+        if not set(item.input_refs) <= current_ids:
+            raise ValueError("跨批引用必须属于本轮已核验的证据。")
 
         if item.role == "query":
             if not item.question.strip() and not item.goal and not item.reuse_evidence_id:
                 raise ValueError(f"查询任务 {item.task_id} 缺少问题描述或目标。")
             if item.reuse_evidence_id and item.reuse_evidence_id not in allowed_evidence_ids:
                 raise ValueError(f"任务 {item.task_id} 引用了不存在或不属于本会话的证据 {item.reuse_evidence_id}。")
-            days = item.extra_params.get("days")
-            if days is not None and (not isinstance(days, int) or not 1 <= days <= 6):
-                raise ValueError("历史同期天数仅支持 1 至 6 天。")
-            horizon = item.extra_params.get("horizon")
-            if horizon is not None and (not isinstance(horizon, int) or not 1 <= horizon <= 4):
-                raise ValueError("预测步长仅支持 1 至 4 个时段。")
+            if item.params or item.reuse_evidence_ids:
+                raise ValueError("查询条件请使用 query_spec 或 extra_params。")
         else:
+            if item.query_spec or item.extra_params or item.reuse_evidence_id:
+                raise ValueError("分析任务只能使用 params 和显式授权的证据。")
             raw_op = str(item.operator_id or item.goal or "auto").strip()
             if raw_op in _LEGACY_OPERATOR_ALIASES:
                 canon_op, defaults = _LEGACY_OPERATOR_ALIASES[raw_op]
@@ -792,7 +753,7 @@ def validate_dag(
             for eid in item.reuse_evidence_ids:
                 if eid not in allowed_evidence_ids:
                     raise ValueError(f"分析任务 {item.task_id} 引用了不存在或不属于本会话的证据 {eid}。")
-            if not item.depends_on and not item.optional_depends_on and not item.reuse_evidence_ids:
+            if not item.depends_on and not item.optional_depends_on and not item.reuse_evidence_ids and not item.input_refs:
                 raise ValueError(f"分析任务 {item.task_id} 必须依赖至少一个上游查询任务或会话证据。")
 
         parsed_items.append(item)
@@ -820,7 +781,7 @@ def validate_dag(
         referenced_as_dep.update(item.optional_depends_on)
 
     # Determine output_ids cleanly
-    used_output_ids: set[str] = set()
+    used_output_ids = {t["output_id"] for t in previous_tasks or [] if t.get("output_id")}
     normalized: list[dict[str, Any]] = []
     for idx, item in enumerate(parsed_items, start=1):
         out_id = item.output_id
@@ -842,7 +803,11 @@ def validate_dag(
                 out_id = "curve" if item.goal == "curve" else ("main" if "main" not in used_output_ids else item.task_id.lower())
         if out_id:
             if out_id in used_output_ids:
-                out_id = f"{out_id}_{idx}"
+                if item.output_id:
+                    raise ValueError("同一轮的 output_id 必须唯一。")
+                out_id = item.task_id
+                while out_id in used_output_ids:
+                    out_id += "_1"
             used_output_ids.add(out_id)
 
         title = item.title or item.summary or (
@@ -850,6 +815,8 @@ def validate_dag(
             if item.role == "analysis" and item.operator_id in OPERATOR_REGISTRY
             else (item.question[:36] if item.question else item.task_id)
         )
+        if item.operator_id == "period_compare" and title == OPERATOR_REGISTRY[item.operator_id].title:
+            title = "共同网格复算" if item.params.get("common_only") else "每日有效网格"
         summary = item.summary or title
         evidence_key = item.evidence_key or _GOAL_TO_EVIDENCE_KEY.get(item.goal) or item.task_id
 
@@ -857,8 +824,11 @@ def validate_dag(
             {
                 "task_id": item.task_id,
                 "role": item.role,
-                "step": idx,
-                "tool": _infer_tool_for_task(item),
+                "step": idx + len(prior_ids),
+                "tool": item.role,
+                "query_spec": item.query_spec,
+                "input_refs": item.input_refs,
+                "original_question": item.original_question,
                 "goal": item.goal or (item.operator_id or ""),
                 "title": title,
                 "summary": summary,
@@ -1079,7 +1049,7 @@ def _build_rewritten_question(
             return f"{date_part}{slot_part}{loc}{cond}的网格有多少个？".strip()
         return f"{date_part}{slot_part}{loc}{cond}的记录有哪些？".strip()
 
-    if intent == "ranking" and metric:
+    if intent in ("rank", "ranking") and metric:
         mlabel = _metric_cn_label(metric)
         n = top_n or 5
         adj = "最低" if direction == "ASC" else "最高"
@@ -1540,7 +1510,7 @@ def _detect_window_or_risk_dag(
             "role": "query",
             "title": "查询目标日与历史同期",
             "question": f"查询 {loc_name} {anchor_date} 第 {anchor_slot} 时段及前 {days} 天同期 {mlabel}",
-            "source_hint": "hive",
+            "source_hint": "hive" if "hive" in compact.lower() else "auto",
             "goal": "history",
             "evidence_key": "history",
             "window_ref": win_ref,
@@ -1554,6 +1524,13 @@ def _detect_window_or_risk_dag(
         if reused_history and reused_history.get("window", {}).get("date") == anchor_date and reused_history.get("window", {}).get("slot") == int(anchor_slot):
             hist_task["reuse_evidence_id"] = reused_history["evidence_id"]
         tasks.append(hist_task)
+        if common:
+            cached = find_reusable_evidence(evidence_index, kind="details", scope=scope, window=win_ref,
+                                            metric=metric, days=days) if reused_history else None
+            tasks.append({"task_id": "details", "role": "query", "goal": "details", "depends_on": ["B"],
+                          "reuse_evidence_id": cached["evidence_id"] if cached else None,
+                          "title": "读取同期明细", "source_hint": "hive" if "hive" in compact.lower() else "auto", "question": f"{loc_name}历史同期网格明细",
+                          "extra_params": {"scope": scope, "metric": metric, "days": days, "details_only": True}})
         tasks.append(
             {
                 "task_id": "D",
@@ -1561,7 +1538,7 @@ def _detect_window_or_risk_dag(
                 "title": "共同网格对比" if common else "同期对比",
                 "operator_id": "period_compare",
                 "params": {"common_only": common, "days": days, "metric": metric},
-                "depends_on": ["B"],
+                "depends_on": ["B", "details"] if common else ["B"],
                 "output_id": "comparison",
             }
         )
@@ -1604,7 +1581,7 @@ def _detect_window_or_risk_dag(
             "role": "query",
             "title": "查询目标日与历史同期",
             "question": f"查询 {loc_name} 目标窗口及前 {days} 天同期 {mlabel}",
-            "source_hint": "hive",
+            "source_hint": "hive" if "hive" in compact.lower() else "auto",
             "goal": "history",
             "evidence_key": "history",
             "depends_on": ["A"],
@@ -1629,6 +1606,16 @@ def _detect_window_or_risk_dag(
             }
         )
 
+    if want_compare and common:
+        details = find_reusable_evidence(evidence_index, kind="details", scope=scope,
+                                         window=reused_history["window"], metric=metric, days=days) if reused_history else None
+        tasks.append({
+            "task_id": "details", "role": "query", "goal": "details", "depends_on": ["A"],
+            "title": "读取同期明细", "source_hint": "hive" if "hive" in compact.lower() else "auto",
+            "question": f"读取{loc_name}前{days}天和目标日同期的网格{mlabel}明细",
+            "reuse_evidence_id": details["evidence_id"] if details else None,
+            "extra_params": {"scope": scope, "metric": metric, "days": days, "details_only": True},
+        })
     if want_compare:
         tasks.append(
             {
@@ -1637,7 +1624,7 @@ def _detect_window_or_risk_dag(
                 "title": "共同网格对比" if common else "同期对比",
                 "operator_id": "period_compare",
                 "params": {"common_only": common, "days": days, "metric": metric},
-                "depends_on": ["A", "B"],
+                "depends_on": ["A", "B", "details"] if common else ["A", "B"],
                 "output_id": "comparison",
             }
         )
@@ -1653,7 +1640,7 @@ def _detect_window_or_risk_dag(
                 "title": "预测风险",
                 "operator_id": "forecast_risk",
                 "params": risk_params,
-                "depends_on": ["C"],
+                "depends_on": ["A", "C"],
                 "output_id": "risk",
                 "playbook": "realtime_risk",
             }
@@ -1680,7 +1667,7 @@ def _detect_window_or_risk_dag(
                 "role": "query",
                 "title": "街道全天负荷",
                 "question": f"查询 {loc_name} {c_date} 全天 96 时段充电负荷曲线",
-                "source_hint": "hbase",
+                "source_hint": "hbase" if "hbase" in compact.lower() else "auto",
                 "goal": "curve",
                 "evidence_key": "curve",
                 "extra_params": {"scope": scope, "date": c_date, "lookup_type": "street_15min"},
@@ -1716,6 +1703,13 @@ def fallback_plan(
     q = (message or "").strip()
     mem = memory if isinstance(memory, dict) else {}
     active_state = dict(mem.get("active_state") or {})
+    if active_state.get("intent") == "rank":
+        active_state["intent"] = "ranking"
+    if re.search(r"(?:别|不要|不用|无需|禁止|不再|不必)(?:再|去|调)?(?:查询?|取数|调数据|查库)|假设|改写|润色|答辩|举例|概括|讲讲|怎么回答|如何回答|建议怎么|为什么不用|怎么理解|说说区别|严谨吗|意味着|等于需求|如果.*(?:复算|再查)", q):
+        return {"action": "direct", "tasks": [], "active_state": active_state,
+                "direct_reply": "当前模型不可用，无法可靠完成这段讨论或条件判断。本轮没有查询数据。"}
+    if re.search(r"别看.+[，,].*只", q):
+        q = re.split("[，,]", q, 1)[1]
     evidence_index = list(mem.get("evidence_index") or [])
     ctx_norm = normalize_context(context)
 
@@ -1813,7 +1807,8 @@ def fallback_plan(
     has_active = bool(active_state)
     is_clear_scope = bool(re.search(r"清空范围|不限定范围|看全部", compact))
     is_locked_pronoun = bool(re.search(r"它们|这些街道|这几个街道", compact))
-    has_deictic = any(cue in q for cue in _DEICTIC_FOLLOWUP_CUES) or _ends_with_ne(q)
+    rerank = bool(re.search(r"重新排|重排|重新取榜", compact))
+    has_deictic = rerank or bool(re.search(r"换成|改成|回到刚才", compact)) or any(cue in q for cue in _DEICTIC_FOLLOWUP_CUES) or _ends_with_ne(q)
     is_open_sql = any(cue.lower() in q.lower() for cue in _OPEN_SQL_CUES)
 
     # Determine whether this turn is a follow-up to active_state or a clean topic switch
@@ -1882,8 +1877,11 @@ def fallback_plan(
             base_d = str(active_state.get("data_date") or default_date)
             try:
                 prev_d = (dt_date.fromisoformat(base_d) - timedelta(days=1)).isoformat()
-                if VALID_DATE_MIN <= prev_d <= VALID_DATE_MAX:
-                    merged_date = prev_d
+                if prev_d < VALID_DATE_MIN:
+                    return {"action": "direct", "direct_intent": "boundary", "tasks": [],
+                            "direct_reply": f"{prev_d} 超出覆盖范围（{VALID_DATE_MIN} 至 {VALID_DATE_MAX}）。",
+                            "active_state": active_state}
+                merged_date = prev_d
             except ValueError:
                 pass
         if not merged_date:
@@ -1907,7 +1905,7 @@ def fallback_plan(
             merged_scope = scope_of(active_state)
 
         # Locked entities follow-up ("它们昨天呢", "再看 9 月 5 日呢")
-        prior_entities = active_state.get("locked_entities") or (active_state.get("entities") if is_locked_pronoun else None)
+        prior_entities = None if rerank else active_state.get("locked_entities") or (active_state.get("entities") if is_locked_pronoun else None)
         if not is_clear_scope and not cur.get("district") and not cur.get("street") and prior_entities:
             valid_streets = [
                 [str(e["district"]), str(e["street"])]
@@ -1946,8 +1944,11 @@ def fallback_plan(
         if not merged_date and re.search(r"昨天|昨日", compact):
             try:
                 prev_d = (dt_date.fromisoformat(default_date) - timedelta(days=1)).isoformat()
-                if VALID_DATE_MIN <= prev_d <= VALID_DATE_MAX:
-                    merged_date = prev_d
+                if prev_d < VALID_DATE_MIN:
+                    return {"action": "direct", "direct_intent": "boundary", "tasks": [],
+                            "direct_reply": f"{prev_d} 超出覆盖范围（{VALID_DATE_MIN} 至 {VALID_DATE_MAX}）。",
+                            "active_state": active_state}
+                merged_date = prev_d
             except ValueError:
                 pass
         if not merged_date:
@@ -2013,7 +2014,7 @@ def fallback_plan(
         and len(cur.get("compare_districts") or []) < 2
         and not any(k in q.casefold() for k in ("差多少", "实时", "最新", "预测", "回测", "wape", "mae", "rmse", "同期", "前"))
     )
-    if compare_too_few:
+    if compare_too_few and not re.search(r"哪[天日]|哪一天", compact):
         return {
             "action": "clarify",
             "direct_intent": "",
@@ -2081,6 +2082,21 @@ def fallback_plan(
     if merged_slot is not None and is_followup:
         extra_params["slot"] = merged_slot
 
+    previous_districts = active_state.get("compare_districts")
+    if is_followup and is_locked_pronoun and previous_districts and not street_keys_param:
+        query_question = f"{merged_date} {'和'.join(previous_districts)}的{_metric_cn_label(merged_metric)}对比"
+        extra_params.pop("scope", None)
+    if is_followup and merged_group_by in ("street", "district") and not street_keys_param:
+        changed = re.search(r"改成前([一二三四五六七八九十0-9]+)", compact)
+        if changed:
+            n = _extract_number(compact, r"改成前([一二三四五六七八九十0-9]+)", merged_top_n or 5)
+            query_question = query_question.replace(f"前 {merged_top_n}", f"前 {n}")
+            merged_top_n = n
+
+    if (is_followup and active_state.get("last_kind") == "curve" and merged_scope.get("street")
+            and not cur.get("metric") and merged_slot is None):
+        query_question = f"{merged_date} {merged_scope['street']} 全天充电负荷曲线"
+        extra_params["metric"] = "charge_load_kw"
     # Infer source_hint for cleaner plan steps
     source_hint = "auto"
     goal = ""
@@ -2096,11 +2112,14 @@ def fallback_plan(
         and "hive" not in q_low
         and any(k in q_low for k in ("全天", "曲线", "点查", "hbase", "96"))
     ):
-        source_hint = "hbase"
+        source_hint = "hbase" if "hbase" in compact.lower() else "auto"
         goal = "curve"
     elif merged_scope.get("grid_id") and merged_slot is None and any(k in q_low for k in ("快照", "最新", "点查", "hbase")):
-        source_hint = "hbase"
+        source_hint = "hbase" if "hbase" in compact.lower() else "auto"
         goal = "grid_latest"
+
+    if is_followup and source_hint == "auto" and not any(src in compact.lower() for src in ("hive", "mysql", "hbase")):
+        source_hint = active_state.get("source_hint") or "auto"
 
     # Compute updated active_state for next turn
     inferred_intent = merged_intent
@@ -2136,6 +2155,7 @@ def fallback_plan(
         "count_of": merged_count_of,
         "direction": merged_direction,
         "last_kind": "curve" if goal == "curve" else "single",
+        "compare_districts": cur.get("compare_districts") or (previous_districts if is_locked_pronoun else None),
     }
     if locked_entities:
         next_active_state["locked_entities"] = locked_entities

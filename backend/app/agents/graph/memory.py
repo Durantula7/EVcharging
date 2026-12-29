@@ -7,7 +7,7 @@ from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.agents.llm import LLMClient, generate_json
+from app.agents.llm import LLMClient
 from app.agents.storage import ChatHistoryStore, get_chat_history_store
 
 MAX_SESSIONS = 200
@@ -28,8 +28,65 @@ def make_session_thread_id(session_id: str) -> str:
 
 
 def make_thread_id(session_id: str, turn_id: str) -> str:
-    """Legacy helper retained temporarily until Wave 2 migrates orchestrator checkpoints."""
+    """Checkpoints are private to a single business turn."""
     return f"{session_id}:{turn_id}"
+
+
+def data_reference(
+    turn: dict[str, Any], state: dict[str, Any] | None, previous: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Anchor follow-ups to verified outputs in their returned order, never to a draft plan."""
+    outputs = [o for o in turn.get("outputs", []) if o.get("status") in {"ok", "empty"}]
+    if not outputs:
+        return None
+    active = dict(state or {})
+    for key in ("entities", "outputs", "turn_id", "primary_output_id", "original_message"):
+        active.pop(key, None)
+    primary = next((o for o in outputs if o["output_id"] == turn.get("primary_output_id")), outputs[0])
+    active["turn_id"] = turn["turn_id"]
+    active["primary_output_id"] = primary["output_id"]
+    prior = previous or {}
+    previous_keys = [
+        [row["district"], row["street"]] for row in prior.get("entities") or []
+        if row.get("district") and row.get("street")
+    ]
+    if (
+        previous_keys and previous_keys == active.get("street_keys")
+        and prior.get("intent") in {"ranking", "rank"} and prior.get("metric") == active.get("metric")
+    ):
+        # Locked rows are fetched by key, not ranked again. Preserve the originating
+        # ranking for a later request to remove the key restriction or rerank.
+        active.update(intent="ranking", top_n=prior.get("top_n"), direction=prior.get("direction"))
+    refs = []
+    for output in outputs:
+        ref = {k: output[k] for k in (
+            "output_id", "title", "status", "answer", "window", "evidence_ids", "sources",
+        ) if k in output}
+        if spec := (output.get("semantic") or {}).get("query_spec"):
+            ref["query_spec"] = spec
+        ref["facts"] = {
+            k: value for k, value in (output.get("facts") or {}).items()
+            if not isinstance(value, (list, dict)) or len(value) <= 8
+        }
+        source = (output.get("evidence") or [{}])[0]
+        ref["scope"] = source.get("scope") or {}
+        ref["unit"] = (output.get("chart_spec") or {}).get("unit") or source.get("unit") or ""
+        keys = []
+        rows = ((output.get("table") or {}).get("rows") or [])[:20]
+        for row in rows:
+            key = {k: row[k] for k in ("district", "street", "grid_id") if row.get(k)}
+            if key and key not in keys:
+                keys.append(key)
+        if keys:
+            ref["table"] = {"rows": rows}
+            if output is primary:
+                active["entities"] = keys
+        refs.append(ref)
+    if not active.get("entities"):
+        active.pop("locked_entities", None)
+        active.pop("street_keys", None)
+    active["outputs"] = refs
+    return active
 
 
 def _compact_text(text: Any, *, max_chars: int) -> str:
@@ -64,41 +121,6 @@ def _merge_rule_summary(existing_summary: str, overflow_turns: list[dict[str, An
     if len(joined) > MAX_SUMMARY_CHARS:
         joined = joined[-MAX_SUMMARY_CHARS:]
     return joined
-
-
-async def _compress_summary_with_llm(
-    existing_summary: str,
-    overflow_turns: list[dict[str, Any]],
-    llm_client: LLMClient,
-) -> str | None:
-    system_prompt = (
-        "你是会话记忆压缩助手。请把已有摘要和溢出的较早对话轮次合并为一段简短中文事实摘要（不超过300字），"
-        "保留关键行政区、街道、网格、日期、时段、指标与核心数字结论，不要编造数据。"
-        '仅返回 JSON 对象：{"summary": "..."}。'
-    )
-    overflow_lines = [_format_rule_digest_line(t) for t in overflow_turns]
-    user_prompt = (
-        f"已有摘要：\n{existing_summary or '（无）'}\n\n"
-        f"需要并入摘要的较早对话：\n" + "\n".join(f"- {line}" for line in overflow_lines if line)
-    )
-    timeout = min(8.0, float(llm_client.timeout_sec or 15))
-    try:
-        parsed = await generate_json(
-            system_prompt,
-            user_prompt,
-            client=llm_client,
-            timeout_sec=timeout,
-            max_tokens=256,
-            purpose="memory_summary",
-        )
-    except Exception:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    raw_summary = parsed.get("summary")
-    if not isinstance(raw_summary, str) or not raw_summary.strip():
-        return None
-    return _compact_text(raw_summary, max_chars=MAX_SUMMARY_CHARS)
 
 
 class SessionMemoryManager:
@@ -169,7 +191,27 @@ class SessionMemoryManager:
         evidence_records: list[dict[str, Any]] | None = None,
         llm_client: LLMClient | None = None,
     ) -> dict[str, Any]:
-        """Persist evidence records into `chat_evidence` and roll session messages/summary in `chat_session_memory`."""
+        """Compatibility entry point. Model configuration never changes local summary generation."""
+        self.append_turn_sync(
+            session_id, turn_id, user_message=user_message, assistant_answer=assistant_answer,
+            memo=memo, active_state=active_state, evidence_records=evidence_records,
+        )
+        return self.load(session_id)
+
+    def append_turn_sync(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        user_message: str,
+        assistant_answer: str,
+        memo: str = "",
+        active_state: dict[str, Any] | None = None,
+        evidence_records: list[dict[str, Any]] | None = None,
+        mode: str | None = None,
+        clear_pause: bool = False,
+    ) -> None:
+        """Local-only rolling memory, safe for the synchronous disconnect cleanup path."""
         sid = str(session_id or "").strip()
         tid = str(turn_id or "").strip()
         if not sid:
@@ -179,6 +221,9 @@ class SessionMemoryManager:
 
         for idx, rec in enumerate(evidence_records or []):
             if not isinstance(rec, dict):
+                continue
+            if rec.get("turn_id") and rec["turn_id"] != tid:
+                # Already owned by a prior turn. Only the output's evidence_ids reference it.
                 continue
             task_id = str(rec.get("task_id") or f"task_{idx + 1}").strip()
             evidence_id = str(rec.get("evidence_id") or "").strip() or f"{tid}:{task_id}"
@@ -196,6 +241,8 @@ class SessionMemoryManager:
             "assistant": _compact_text(assistant_answer, max_chars=MAX_ASSISTANT_MSG_CHARS),
             "memo": _compact_text(memo, max_chars=MAX_MEMO_CHARS),
         }
+        if mode:
+            new_entry["mode"] = mode
 
         replaced = False
         for i, msg in enumerate(existing_messages):
@@ -213,12 +260,7 @@ class SessionMemoryManager:
         else:
             kept_messages = existing_messages
 
-        next_summary = existing_summary
-        if overflow:
-            llm_summary: str | None = None
-            if llm_client is not None and llm_client.is_configured:
-                llm_summary = await _compress_summary_with_llm(existing_summary, overflow, llm_client)
-            next_summary = llm_summary if llm_summary else _merge_rule_summary(existing_summary, overflow)
+        next_summary = _merge_rule_summary(existing_summary, overflow) if overflow else existing_summary
 
         next_state = dict(active_state) if active_state is not None else existing_state
 
@@ -227,9 +269,8 @@ class SessionMemoryManager:
             summary=next_summary,
             active_state=next_state,
             messages=kept_messages,
-            pause=existing_pause,
+            pause={} if clear_pause else existing_pause,
         )
-        return self.load(sid)
 
     def get_evidence(self, session_id: str, evidence_id: str) -> dict[str, Any] | None:
         """Fetch full evidence record including raw `rows` from `chat_evidence`."""
@@ -417,6 +458,7 @@ __all__ = [
     "MAX_LINEAGE_DEPTH",
     "MAX_SESSIONS",
     "MAX_TURNS_PER_SESSION",
+    "data_reference",
     "SessionMemoryIndex",
     "SessionMemoryManager",
     "lineage",

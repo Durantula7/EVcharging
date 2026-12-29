@@ -36,12 +36,20 @@ const CHECK_LABELS: Record<string, string> = {
   boundary_enforced: '边界安全保护',
 };
 
+// Only copy server-rendered SQL. Never substitute user-supplied values in the browser.
+function hasBindings(sql: string) {
+  const unquoted = sql.replace(/'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"/g, '');
+  return /:\w*[A-Za-z_]\w*|\?|%(?:\(\w+\))?s\b/.test(unquoted);
+}
 const sqlReads = computed(() => {
   const reads = (props.result.trace ?? []).filter(t => t.sql);
-  if (reads.length || !props.result.sql) return reads;
-  return [{sql: props.result.sql, tool: 'SQL', summary: '查询记录', params: undefined, engine: null, task_id: null}];
+  const sql = props.result.sql;
+  if (!sql || reads.length > 1) return reads;
+  if (!reads.length) return [{sql, tool: 'SQL', params: undefined, engine: null, task_id: null}];
+  return hasBindings(reads[0].sql!) && !hasBindings(sql) ? [{...reads[0], sql}] : reads;
 });
-const sqlText = computed(() => sqlReads.value.map(t => t.sql).join('\n\n'));
+const sqlText = computed(() => sqlReads.value.map(t => t.sql?.trim().replace(/;$/, '')).join(';\n\n'));
+const copyable = computed(() => !!sqlText.value && !hasBindings(sqlText.value));
 const lookups = computed(() => (props.result.trace ?? []).filter(t => !t.sql));
 
 const steps = computed<StepWithMeta[]>(() => (props.result.steps || []) as StepWithMeta[]);
@@ -88,7 +96,7 @@ function checkLabel(name: string): string {
 }
 
 async function copySql() {
-  if (!sqlText.value) return;
+  if (!copyable.value) return;
   try {
     await navigator.clipboard.writeText(sqlText.value);
     copyLabel.value = '已复制';
@@ -144,7 +152,7 @@ onUnmounted(() => {
       <div class="ev-card-head">
         <h4>{{ sqlText ? '查询 SQL' : '读取范围' }}</h4>
         <button
-          v-if="sqlText"
+          v-if="copyable"
           type="button"
           class="copy"
           :class="{ copied }"
@@ -153,6 +161,7 @@ onUnmounted(() => {
           {{ copied ? '✓ 已复制' : copyLabel }}
         </button>
       </div>
+      <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
         <b>{{ read.task_id || i + 1 }} · {{ engineNames[read.engine ?? ''] ?? read.tool }}</b>
         <pre class="sql-code">{{ read.sql }}</pre>
@@ -328,7 +337,7 @@ onUnmounted(() => {
         <h4>可复跑 SQL</h4>
         <template v-if="sqlText">
           <pre class="sql-code">{{ sqlText }}</pre>
-          <button type="button" class="copy" @click="copySql">{{ copyLabel }}</button>
+          <button v-if="copyable" type="button" class="copy" @click="copySql">{{ copyLabel }}</button>
         </template>
         <p v-else class="muted-note">
           {{ mockEnabled ? '查询使用本地 CSV 数据，未执行 SQL。' : '本次回答未生成 SQL 语句。' }}

@@ -7,7 +7,6 @@ and execute 100% deterministic Python computations via registered operators.
 """
 from __future__ import annotations
 
-import json
 from typing import Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -16,7 +15,6 @@ from langgraph.graph import END, START, StateGraph
 from app.agents.analysis.operators import register_builtin_operators
 from app.agents.analysis.operators._common import sanitize_obj
 from app.agents.analysis.registry import get_operator
-from app.agents.llm import generate_json
 
 register_builtin_operators()
 
@@ -41,19 +39,6 @@ _LEGACY_GOAL_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "fault_window": ("fault_missing", {}),
     "data_quality": ("fault_missing", {}),
 }
-
-_COMMON_SAMPLE_CUES: tuple[str, ...] = (
-    "样本",
-    "缺测",
-    "影响",
-    "缺失",
-    "可比",
-    "同一批",
-    "固定",
-    "剔除",
-    "共同",
-)
-
 
 class AnalysisState(TypedDict, total=False):
     """Strictly isolated state for the Analysis Sub-Agent (NO ports/tools/SQL/credentials)."""
@@ -190,12 +175,11 @@ async def select_operator(
     state: AnalysisState,
     config: RunnableConfig,
 ) -> dict[str, Any]:
-    """Resolve explicit or auto operator_id; optionally let LLM suggest `common_only` for period_compare."""
+    """Resolve only from the task and its authorized evidence."""
     evidence = sanitize_evidence_map(state.get("evidence"))
     question = str(state.get("question") or "")
     params = dict(state.get("params") or {})
     raw_op = str(state.get("operator_id") or state.get("goal") or "auto").strip()
-    attempt = int(state.get("attempt") or 1)
 
     if raw_op in _LEGACY_GOAL_MAP:
         op_id, defaults = _LEGACY_GOAL_MAP[raw_op]
@@ -206,61 +190,11 @@ async def select_operator(
     else:
         op_id = raw_op
 
-    suggested_by = "template"
-    cfg = (config or {}).get("configurable") or {}
-    # Strictly only read llm_client — ignore any other keys in config.
-    client = cfg.get("llm_client")
-
-    if (
-        op_id == "period_compare"
-        and attempt == 1
-        and client
-        and getattr(client, "is_configured", False)
-    ):
-        payload = {
-            "question": question,
-            "operator_id": op_id,
-            "common_only": bool(params.get("common_only")),
-            "evidence_coverage": {k: e.get("coverage") for k, e in evidence.items()},
-        }
-        try:
-            suggestion = await generate_json(
-                '选择同期比较口径，只返回 {"common_only":true或false,"need_data":"details"或null}。'
-                "默认按各日有效观测汇总比较；只有问题明确要求固定样本、共同网格、控制缺测或评估缺测影响时"
-                "才设 common_only=true（缺少网格明细时返回 need_data=\"details\"）。"
-                "禁止查询数据、输出 SQL 或计算任何数值。",
-                json.dumps(payload, ensure_ascii=False),
-                client=client,
-                max_tokens=160,
-                purpose="analysis",
-            )
-        except Exception:
-            suggestion = None
-
-        if isinstance(suggestion, dict):
-            wants_common = (
-                suggestion.get("common_only") is True
-                or suggestion.get("method") == "common"
-                or suggestion.get("need_data") == "details"
-            )
-            wants_observed = (
-                suggestion.get("common_only") is False
-                or suggestion.get("method") == "compare"
-            )
-            if params.get("common_only"):
-                suggested_by = "llm" if wants_common else "template"
-            elif wants_common and any(cue in question for cue in _COMMON_SAMPLE_CUES):
-                params["common_only"] = True
-                suggested_by = "llm"
-            elif wants_observed:
-                params["common_only"] = False
-                suggested_by = "llm"
-
     return {
         "evidence": evidence,
         "resolved_operator_id": op_id,
         "resolved_params": params,
-        "suggested_by": suggested_by,
+        "suggested_by": "template",
     }
 
 
@@ -288,6 +222,20 @@ def check_or_compute(state: AnalysisState) -> dict[str, Any]:
                 error=f"未注册的分析算子：{op_id or 'unknown'}。",
             )
         }
+
+    for key, lo, hi in (("days", 1, 6), ("horizon", 1, 4), ("top_n", 1, 20), ("slot", 1, 96)):
+        if key in params and (type(params[key]) is not int or not lo <= params[key] <= hi):
+            return {"finding": _make_finding(operator_id=op_id, title=op.title, status="insufficient",
+                    error=f"{key} 必须是 {lo} 至 {hi} 之间的整数。")}
+    if "common_only" in params and not isinstance(params["common_only"], bool):
+        return {"finding": _make_finding(operator_id=op_id, title=op.title, status="insufficient",
+                error="共同网格条件必须为布尔值。")}
+    if op_id == "forecast_risk" and (
+        set(params).intersection({"allow_placeholder", "queue_ratio", "queue_threshold", "overload_enabled",
+                                 "overload_ratio", "overload_threshold"}) or params.get("queue_enabled", True) is not True
+    ):
+        return {"finding": _make_finding(operator_id=op_id, title=op.title, status="insufficient",
+                error="风险分析只能使用该预测批次的实际规则。")}
 
     # Check if any provided evidence is itself not ok (unless operator can request missing details)
     need_data = op.check_requirements(evidence, params)

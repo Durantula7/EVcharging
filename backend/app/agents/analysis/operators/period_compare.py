@@ -7,7 +7,6 @@ from typing import Any
 
 from app.agents.analysis.operators._common import (
     check_evidence_basics_for_verify,
-    detect_metric_from_rows,
     metric_is_additive,
     metric_label,
     metric_unit,
@@ -27,13 +26,7 @@ def _resolve_metric(evidence_map: dict[str, Any], params: dict[str, Any]) -> str
         ev = evidence_map.get(key)
         if isinstance(ev, dict) and str(ev.get("metric") or "").strip():
             return str(ev["metric"]).strip()
-    for key in ("history", "latest", "details"):
-        ev = evidence_map.get(key)
-        if isinstance(ev, dict) and ev.get("rows"):
-            detected = detect_metric_from_rows(ev["rows"])
-            if detected:
-                return detected
-    return "charge_load_kw"
+    return ""
 
 
 def _resolve_unit(evidence_map: dict[str, Any], metric: str, params: dict[str, Any]) -> str:
@@ -46,6 +39,8 @@ def _resolve_unit(evidence_map: dict[str, Any], metric: str, params: dict[str, A
     if len(units) > 1:
         raise ValueError("证据的指标单位不一致。")
     if units:
+        if explicit and explicit not in units:
+            raise ValueError("请求单位与证据不一致。")
         return next(iter(units))
     if explicit:
         return explicit
@@ -141,6 +136,7 @@ def _aggregate_grid_values(
             weighted = total_load / total_cap if total_cap > 0 else 0.0
             if daily_target is None or math.isclose(weighted, daily_target, abs_tol=0.01):
                 return weighted
+        raise ValueError("缺少容量或负荷，不能复算容量加权负载率。")
     return math.fsum(grid_entries[gid][0] for gid in grid_ids) / len(grid_ids)
 
 
@@ -214,6 +210,8 @@ class PeriodCompareOperator(BaseAnalysisOperator):
 
         _check_scope_consistency(evidence_map)
         metric = _resolve_metric(evidence_map, params)
+        if not metric or any(e.get("metric") and e["metric"] != metric for e in evidence_map.values()):
+            raise ValueError("证据缺少明确指标，或与所需指标不一致。")
         unit = _resolve_unit(evidence_map, metric, params)
 
         latest = evidence_map.get("latest")
@@ -222,6 +220,8 @@ class PeriodCompareOperator(BaseAnalysisOperator):
             raise ValueError("历史与实时窗口不一致。")
 
         raw_history_rows = list(history.get("rows") or [])
+        if params.get("days") and len(raw_history_rows) != int(params["days"]) + 1:
+            raise ValueError("历史同期覆盖天数与请求不一致。")
         if len(raw_history_rows) < 2:
             raise ValueError("目标时段或历史样本不足。")
 
@@ -274,6 +274,8 @@ class PeriodCompareOperator(BaseAnalysisOperator):
             "common_only": common_only,
             "days": len(daily) - 1,
             "observed_counts": counts,
+            "same_keys": (False if len(set(counts)) > 1 else
+                          True if (history.get("coverage") or {}).get("verified_same_keys") else None),
             "direction_diverged": False,
             **observed,
         }

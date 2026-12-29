@@ -65,6 +65,32 @@ def _validate_intent(tree, terms, slots, question):
                          ("v2g", "v2g_capable")):
         if name in question.lower() and column not in _fields(tree):
             raise ValueError(f"模型查询未包含{name}条件或分组")
+    group = tree.args.get("group")
+    if requested := slots.get("group_by"):
+        if (not group or len(group.expressions) != len(requested)
+                or any(not isinstance(key, exp.Column) for key in group.expressions)
+                or _fields(group) != set(requested) or not set(requested) <= projected):
+            raise ValueError("模型查询遗漏或修改了已确认的分组")
+    if metric == "capacity_kw" and any(k in question for k in ("总额定功率", "额定总功率")):
+        totals = [item for item in tree.expressions if isinstance(item.unalias(), exp.Sum)
+                  and isinstance(item.unalias().this, exp.Column) and item.unalias().this.name.lower() == "rated_power_kw"]
+        if not totals:
+            raise ValueError("总额定功率必须按充电桩额定功率求和")
+        if any(k in question for k in ("建成年份", "建设年份")) and (
+            not group or "build_year" not in _fields(group) or "build_year" not in projected
+        ):
+            raise ValueError("总额定功率未按建成年份汇总")
+        if slots.get("top_n") or any(k in question for k in ("最大", "最小", "最高", "最低")):
+            order = tree.args.get("order")
+            first = order.expressions[0].this if order and order.expressions else None
+            if not any(first == item.unalias() or (isinstance(first, exp.Column) and first.name.lower() == item.alias.lower())
+                       for item in totals):
+                raise ValueError("未按总额定功率排序")
+            descending = bool(order.expressions[0].args.get("desc"))
+            if (descending and any(k in question for k in ("最小", "最低"))) or (
+                not descending and any(k in question for k in ("最大", "最高"))
+            ):
+                raise ValueError("总额定功率的排序方向与原问不符")
     if slots.get("threshold") is not None:
         relevant = _COLUMNS.get(metric, {metric}) if metric else set()
         if not any(_OPERATORS.get(type(term)) == slots.get("op") and
@@ -72,6 +98,15 @@ def _validate_intent(tree, terms, slots, question):
                    math.isclose(float(term.expression.this), slots["threshold"]) and
                    (not relevant or relevant & _fields(term.this)) for term in terms):
             raise ValueError("模型查询遗漏或修改了已确认的阈值条件")
+    if slots.get("top_n") is not None:
+        limit = tree.args.get("limit")
+        order = tree.args.get("order")
+        expected = slots.get("direction") or ("ASC" if any(k in question for k in ("最低", "最少", "最小")) else "DESC")
+        if (not limit or not isinstance(limit.expression, exp.Literal)
+                or limit.expression.to_py() != slots["top_n"] or tree.args.get("offset")
+                or not order or not order.expressions
+                or bool(order.expressions[0].args.get("desc")) != (expected == "DESC")):
+            raise ValueError("模型查询遗漏或修改了已确认的排名方向或数量")
 
 
 def _iter_scope_blocks(tree: exp.Select):
@@ -136,7 +171,7 @@ def bind_generated_sql(sql, slots, question=""):
                     vals = {item.to_py() for item in term.expressions}
                     if col_name == "district":
                         if compare_districts and vals == set(compare_districts) and "district" not in filters:
-                            filters["district"] = slots.get("district")
+                            filters["district"] = vals
                         elif single_district and vals == {single_district} and "district" not in filters:
                             filters["district"] = single_district
                         else:
@@ -161,7 +196,7 @@ def bind_generated_sql(sql, slots, question=""):
                     raise ValueError("模型查询范围必须使用可核对的显式条件")
 
     _validate_intent(tree, terms, slots, question)
-    if compare_districts and not any(isinstance(t, exp.In) for t in terms):
+    if compare_districts and filters.get("district") != set(compare_districts):
         raise ValueError("模型查询遗漏了多区对比范围")
 
     for literal in list(tree.find_all(exp.Literal)):
@@ -175,6 +210,8 @@ def bind_generated_sql(sql, slots, question=""):
         literal.replace(exp.Placeholder(this=key))
 
     for key in ("district", "street", "grid_id", "slot"):
+        if key == "district" and compare_districts:
+            continue
         if slots.get(key) is not None and str(filters.get(key)) != str(slots[key]):
             raise ValueError("模型查询缺少已确认的地区、网格或时段条件")
         if slots.get(key) is None and key in filters:
@@ -188,15 +225,12 @@ def bind_generated_sql(sql, slots, question=""):
         raise ValueError("模型查询日期超出系统覆盖范围")
 
     expected_date = slots.get("data_date")
-    if is_date_grouped:
-        # Multi-day / date-grouped queries (e.g. "浦东新区哪天充电量最高") may omit a single-date
-        # filter or use a validated date BETWEEN/IN range across 2026-09-01..2026-09-07.
-        if dates and (not expected_date or dates != {str(expected_date)}):
+    if expected_date:
+        if dates != {str(expected_date)} or date_ranges or date_in_sets:
             raise ValueError("模型查询日期与已确认的范围不一致")
-    elif expected_date:
-        if (dated or dates) and dates != {str(expected_date)}:
-            raise ValueError("模型查询日期与已确认的范围不一致")
-        if date_ranges or date_in_sets:
+    elif is_date_grouped:
+        # A request for a multi-day series must not be pinned to a single day.
+        if dates:
             raise ValueError("模型查询日期与已确认的范围不一致")
     else:
         # No explicit date in user slots: dated tables may either omit date or pin default VALID_DATE_MAX.

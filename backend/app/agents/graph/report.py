@@ -1,8 +1,9 @@
-"""Unified Main Agent verification, output building, streaming polish, and direct presentation."""
+"""Unified Main Agent verification, output building, fact checking, and direct presentation."""
 
 from __future__ import annotations
 
-import json
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 import re
 import time
 from typing import Any
@@ -11,19 +12,17 @@ from langchain_core.runnables import RunnableConfig
 
 from app.agents.chart import build_table_and_spec, legacy_chart, sanitize_value, slot_to_time_label
 from app.agents.graph.events import (
-    emit_answer_delta,
-    emit_answer_replace,
     emit_step,
     upsert_step,
 )
 from app.agents.graph.nodes.verify import (
-    grounded_answer,
+    checked_reply,
     sanitize_and_check_rows,
     verify_analysis_finding,
 )
 from app.agents.graph.state import TurnState
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
-from app.agents.llm import LLMClient, stream_text, turn_usage
+from app.agents.llm import FALLBACK_NOTICE
 from app.agents.semantic.catalog import TABLE_CATALOG
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.schemas.chat import ChatOutput, ChatTurnData, Evidence
@@ -113,17 +112,6 @@ _CONCEPT_KB: dict[str, str] = {
     ),
 }
 
-_POLISH_SYSTEM_PROMPT = (
-    "你是上海市车桩网充电服务运行监测平台的「主 Agent（沪电助手）」。\n"
-    "请严格基于以下已通过核验的数据结果与模板草稿，撰写一段自然流畅、条理清晰的纯中文最终回复。\n"
-    "铁律（违反任意一条将被事实门禁直接拦截）：\n"
-    "1. 严禁编造、改写或推测草稿与数据中不存在的任何数字、百分比、单位、行政区、街道、网格或日期时段。\n"
-    "2. 严禁臆测因果原因（禁止出现“原因是”“由于”“导致”“造成”“建议扩容”“证明了”等词）；如存在缺测或方向差异，请忠实保留客观提示。\n"
-    "3. 保持 2~5 句精炼纯中文段落，严禁输出 **粗体**、`反引号` 或 # 标题等 Markdown 符号。\n"
-    "4. 直接输出最终回答正文，不要输出 JSON 或额外前言。"
-)
-
-
 def _strip_plain_markdown(text: str) -> str:
     cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text or "")
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
@@ -138,6 +126,8 @@ def _format_value(val: Any, unit: str) -> str:
         num = float(val)
     except (TypeError, ValueError):
         return str(val)
+    if unit == "kWh":
+        return f"{Decimal(str(val)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f} kWh"
     if unit == "ratio":
         return f"{num * 100:.2f}%"
     if unit == "%":
@@ -207,6 +197,8 @@ def _describe_analysis(
         text = f"{prefix}，{sample}，{mlabel}为 {cur_txt}，比前 {facts.get('days')} 天同期均值 {base_txt} {relative}。"
         if common_only and facts.get("direction_diverged"):
             text += "与按各日观测汇总的方向不同，不能据此认定真实需求变化。"
+        elif not common_only and facts.get("same_keys") is True:
+            text += "各日有效网格集合已核实一致，无需另取明细。"
         elif not common_only and len(set(facts.get("observed_counts") or [])) > 1:
             text += "各日有效网格数不同，缺测可能影响对比。"
         return text
@@ -217,13 +209,17 @@ def _describe_analysis(
         horizon = int(facts.get("horizon") or window.get("horizon") or 1)
         ov_cnt = int(facts.get("overload_count") or 0)
         q_cnt = int(facts.get("queue_count") or 0)
-        ov_th = float(facts.get("overload_threshold", facts.get("threshold", 0.9))) * 100
+        ov_th = float(facts.get("overload_threshold", facts.get("threshold"))) * 100
         period = f"第 {window.get('slot')} 段" if horizon == 1 else f"起的 {horizon} 个时段"
         unit_obj = "个网格" if horizon == 1 else "个网格时段"
         text = f"{prefix} {period}覆盖 {facts.get('grid_count')} 个网格，预计有 {ov_cnt} {unit_obj}超过容量阈值（{ov_th:g}%）"
         if facts.get("queue_enabled"):
-            q_th = float(facts.get("queue_threshold") or 0.8) * 100
+            q_th = float(facts["queue_threshold"]) * 100
             text += f"、{q_cnt} {unit_obj}触发排队预警（{q_th:g}%）"
+        if facts.get("batch_id"):
+            text += f"（预测批次 {facts['batch_id']}，起报时段 {window.get('origin_slot', '未提供')}）"
+        if not facts.get("queue_enabled"):
+            text += "。未提供完整的排队字段或规则，无法判断排队风险"
         text += "。"
         if facts.get("dual_risk_cells"):
             text += f"其中 {len(facts['dual_risk_cells'])} 个网格时段同时触发过载与排队阈值。"
@@ -401,7 +397,26 @@ def _describe_query_output(
             unit = unit or str(c.get("unit") or "")
             break
 
-    if len(rows) == 1 and primary_metric:
+    conditions = (ev.get("semantic") or {}).get("query_spec") or task.get("query_spec") or {}
+    interval = window.get("date_range") or conditions.get("date_range")
+    if primary_metric and interval and rows[0].get("date"):
+        valid = [r for r in rows if isinstance(r.get(primary_metric), (int, float))]
+        if not valid:
+            return "没有找到相关数据。"
+        low = conditions.get("direction") == "ASC" or "最低" in task.get("question", "")
+        best = (min if low else max)(valid, key=lambda r: r[primary_metric])
+        days = (date.fromisoformat(interval[1]) - date.fromisoformat(interval[0])).days + 1
+        missing_dates = (ev.get("coverage") or {}).get("missing_dates")
+        missing = len(missing_dates) if missing_dates is not None else days - len(valid)
+        facts.update(extreme_date=best["date"], extreme_value=best[primary_metric],
+                     direction="最低" if low else "最高", missing_days=missing)
+        details = "、".join(f"{r['date']} {_format_value(r[primary_metric], unit)}" for r in valid)
+        caveat = f"区间缺少 {missing} 天，仅按已观测日期统计，" if missing else ""
+        if len(valid) == 1:
+            return f"{caveat}{name}{metric_label}{facts['direction']}的是 {best['date']}，为 {_format_value(best[primary_metric], unit)}。"
+        return f"{name}{metric_label}分别为 {details}，{caveat}{best['date']} {facts['direction']}。"
+    if len(rows) == 1 and primary_metric and not conditions.get("top_n", 0):
+
         val_str = _format_value(rows[0].get(primary_metric), unit)
         dim_parts = [
             str(rows[0][k])
@@ -413,7 +428,7 @@ def _describe_query_output(
             subj = f"{subj} {date_txt}{slot_txt}".strip()
         return f"{subj}的{metric_label}为 {val_str}。"
 
-    if len(rows) > 1 and primary_metric:
+    if primary_metric:
         spec_x = (chart_spec.get("encoding") or {}).get("x")
         if len(rows) == 96 and spec_x == "slot" and facts.get("peak_slot") is not None:
             return (
@@ -426,12 +441,19 @@ def _describe_query_output(
             None,
         )
         if dim_key:
-            top_items = [
-                f"{r.get(dim_key)}({_format_value(r.get(primary_metric), unit)})"
-                for r in rows[:3]
-                if r.get(dim_key) is not None
-            ]
-            return f"{date_txt}{slot_txt}{metric_label}共返回 {len(rows)} 条记录，前 {len(top_items)} 项为：{'、'.join(top_items)}。"
+            if len(rows) > 20:
+                return f"{name} {date_txt}{metric_label}共 {len(rows)} 条，详见数据表。"
+            items = []
+            for r in rows:
+                label = r.get("street") or r.get(dim_key)
+                if r.get("street") and r.get("district"):
+                    label = r["district"] + r["street"]
+                items.append(f"{label}（{_format_value(r.get(primary_metric), unit)}）")
+            n = conditions.get("top_n")
+            short = f"仅返回 {len(rows)} 项，不足 {n} 项。" if n and len(rows) < n else ""
+            if short:
+                facts["shortfall"] = n - len(rows)
+            return f"{date_txt}{slot_txt}{metric_label}依次为{'、'.join(items)}。{short}"
 
     return f"查询完成，共返回 {len(rows)} 条记录。"
 
@@ -495,6 +517,8 @@ def verify_and_build_output(
         for lim in e.get("limitations") or []:
             if lim and lim not in limitations:
                 limitations.append(str(lim))
+    if light_evidence and all(e.mode == "mock" for e in light_evidence):
+        limitations.append("本项使用本地样例数据。")
     if offline:
         note = "模型未参与本项解读，使用已校验的规则/算子模板。"
         if note not in limitations:
@@ -648,7 +672,7 @@ def verify_and_build_output(
                 "focus": scope.get("district"),
                 "street": scope.get("street"),
                 "grid_id": scope.get("grid_id"),
-                "slot": int(window["slot"]) if window.get("slot") is not None else 80,
+                "slot": int(window["slot"]) if window.get("slot") is not None else None,
                 "metric": "predicted_charge_load_kw",
             }
         elif op_id == "supply_gap":
@@ -700,16 +724,6 @@ def verify_and_build_output(
             "certified": certified,
         }
 
-        follow: list[str] = []
-        if op_id == "period_compare" and not facts.get("common_only"):
-            follow.append(f"只比较这 {int(facts.get('days') or 5) + 1} 天都有记录的网格呢？")
-        elif op_id == "forecast_risk" and int(facts.get("horizon") or 1) == 1:
-            follow.append("同一窗口往后四个时段有过载或排队风险吗？")
-        elif op_id == "fault_missing":
-            follow.extend(["数据缺测情况如何？", "哪里最该扩容？"])
-        elif op_id == "supply_gap":
-            follow.extend(["9月7日傍晚负荷为何异常？", "数据缺测情况如何？"])
-
         return ChatOutput(
             output_id=output_id,
             title=title,
@@ -731,7 +745,7 @@ def verify_and_build_output(
             evidence=light_evidence,
             facts=facts,
             limitations=limitations,
-            follow_up_questions=follow,
+            follow_up_questions=[],
         ).model_dump()
 
     # ------------------------------------------------------------------
@@ -805,7 +819,7 @@ def verify_and_build_output(
             evidence=light_evidence,
             facts={"error_code": err_code} if err_code else {},
             limitations=limitations,
-            follow_up_questions=["18点全市充电负荷是多少？", "9月7日傍晚负荷为何异常？"],
+            follow_up_questions=[],
         ).model_dump()
 
     clean_rows, checks, rows_ok = sanitize_and_check_rows(list(ev.get("rows") or []))
@@ -886,8 +900,12 @@ def verify_and_build_output(
     link = _build_query_link(ev, clean_rows)
 
     sem_raw = _as_dict(ev.get("semantic"))
+    if sem_raw.get("correction"):
+        answer = f"{sem_raw['correction']}。{answer}"
     certified = bool(ev.get("certified", False))
     semantic = {
+        "query_spec": _as_dict(sem_raw.get("query_spec")),
+        "correction": sem_raw.get("correction"),
         "metrics": list(sem_raw.get("metrics") or []),
         "filters": _as_dict(sem_raw.get("filters")) or _as_dict(ev.get("scope")),
         "grain": str(sem_raw.get("grain") or strategy),
@@ -895,15 +913,6 @@ def verify_and_build_output(
         "playbook": None,
         "certified": certified,
     }
-
-    scope = _as_dict(ev.get("scope"))
-    follow: list[str] = []
-    if goal == "curve":
-        follow = ["这里最新的负荷比前五天同期怎样？下个时段有过载或排队风险吗？", "9月7日傍晚负荷为何异常？"]
-    elif scope.get("district"):
-        follow = [f"{scope['district']}在18点的负荷是多少？", "杨浦区呢？"]
-    else:
-        follow = ["9月7日傍晚负荷为何异常？", "哪里最该扩容？", "数据缺测情况如何？"]
 
     return ChatOutput(
         output_id=output_id,
@@ -926,35 +935,21 @@ def verify_and_build_output(
         evidence=light_evidence,
         facts=facts,
         limitations=limitations,
-        follow_up_questions=follow,
+        follow_up_questions=[],
     ).model_dump()
 
 
 def _build_chitchat_reply(message: str, llm_reply: str = "") -> tuple[str, list[str]]:
     if llm_reply:
-        return _strip_plain_markdown(llm_reply), [
-            "2026-09-07 浦东新区充电量排名前 5 的街道有哪些？",
-            "9月7日傍晚负荷为何异常？",
-            "负载率怎么算？",
-        ]
+        return _strip_plain_markdown(llm_reply), []
     q = message.strip().lower()
     if any(k in q for k in ("谢谢", "感谢", "多谢", "thanks", "thank", "辛苦")):
         answer = "不客气！随时可以继续向我提问上海充电监测数据、指标口径或专题诊断。"
     elif any(k in q for k in ("再见", "拜拜")):
         answer = "再见！有需要查看上海市车桩网运行数据时随时回来找沪电助手。"
     else:
-        answer = (
-            "你好！我是沪电助手，上海市车桩网充电服务运行监测平台的智能问数助手。\n"
-            "我可以为你提供：\n"
-            "1. 自然多轮查数：全市/行政区/街道/网格的充电量、负荷、负载率、排名与 96 时段曲线，支持自动会话记忆追问；\n"
-            "2. 跨源协同分析：任意指标同期对比与共同网格复算、未来 1~4 时段过载与排队双风控、故障窗口缺测与供需缺口诊断；\n"
-            "3. 指标口径直答与受控开放探索：0 查库解释平台公式，并通过 6 关 AST 护栏支持自由维度分析。"
-        )
-    return answer, [
-        "2026-09-07 浦东新区充电量排名前 5 的街道有哪些？",
-        "9月7日傍晚负荷为何异常？",
-        "负载率怎么算？",
-    ]
+        answer = "你好，我是沪电助手。你想了解上海哪个区域的充电情况？"
+    return answer, []
 
 
 def _build_concept_reply(topic: str | None) -> tuple[str, list[str]]:
@@ -977,11 +972,7 @@ def _build_concept_reply(topic: str | None) -> tuple[str, list[str]]:
             "• 96 时段：每 15 分钟 1 格，slot = 1 + floor((hour*60 + minute)/15)（18:00 = slot 73）。\n"
             f"• 数据范围：{VALID_DATE_MIN} 至 {VALID_DATE_MAX}，共 18 张受控只读表。"
         )
-    return answer, [
-        "杨浦区的日均负载率是多少？",
-        "18点全市充电负荷是多少？",
-        "数据缺测情况如何？",
-    ]
+    return answer, []
 
 
 async def present_direct_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]:
@@ -992,9 +983,23 @@ async def present_direct_node(state: TurnState, config: RunnableConfig) -> dict[
     llm_reply = str(state.get("direct_reply") or "")
     llm_fups = list(state.get("follow_ups") or [])
 
-    if intent == "boundary":
+    if state.get("outputs") or state.get("tasks"):
+        return await verify_and_present_node(state, config)
+    if llm_reply and not state.get("used_fallback_planner") and not state.get("limit_reason"):
+        history = _as_dict(state.get("active_state")).get("outputs") or []
+        messages = (state.get("memory") or {}).get("messages") or []
+        llm_reply, rejected = checked_reply(llm_reply, history, state.get("reply_refs") or [],
+                                            user_messages=[m.get("user", "") for m in messages] + [message])
+        if rejected and not llm_reply:
+            llm_reply = "前面的记录不足以核实这个结果。" if not history else history[0]["answer"]
+        if (history and any(s.get("mode") == "mock" for o in history for s in o.get("sources", []))
+                and re.search(r"\d[\d.,]*\s*(?:kWh?|%|根|辆)|第[一二三四五六七八九十\d]+名|依次为", llm_reply)
+                and not re.search("样例|模拟|比如|举例|假设|如果", llm_reply)):
+            llm_reply = "按上次的样例结果，" + llm_reply
+        answer, follow_ups, status, tags, checks = llm_reply, llm_fups, "answered", ["直答回复", "0 查库"], []
+    elif intent == "boundary":
         answer = llm_reply or "当前请求超出系统安全或数据覆盖范围。"
-        follow_ups = llm_fups or ["18点全市充电负荷是多少？", "9月7日傍晚负荷为何异常？"]
+        follow_ups = []
         status = "boundary"
         tags = ["边界护栏生效", "0 查库"]
         checks = [{"name": "boundary_enforced", "passed": True, "detail": answer}]
@@ -1035,7 +1040,7 @@ async def present_direct_node(state: TurnState, config: RunnableConfig) -> dict[
         sql=None,
         follow_up_questions=follow_ups,
         graph_version="unified",
-        mode="auto",
+        mode=state.get("mode", "auto"),
         status=status,  # type: ignore[arg-type]
         clarify=None,
         table=None,
@@ -1162,7 +1167,7 @@ def build_turn_data_from_outputs(
     # Lightweight snapshot ONLY — ZERO raw evidence rows shipped to frontend!
     lightweight_snapshot = {
         "evidence_ids": [str(e.get("evidence_id")) for e in evidence_records if e.get("evidence_id")],
-        "active_state": {k: v for k, v in next_active.items() if k != "entities"},
+        "active_state": next_active,
     }
 
     primary_sem = (primary.get("semantic") or {}) if isinstance(primary, dict) else {}
@@ -1188,187 +1193,88 @@ def build_turn_data_from_outputs(
     return turn_data, meta_status, meta_mode, (str(data_time) if data_time else None), stale, placeholder
 
 
+def verified_active_state(state: TurnState) -> dict[str, Any]:
+    outputs = state.get("outputs") or []
+    ok = [o for o in outputs if o.get("status") == "ok"]
+    evidence = state.get("evidence_records") or []
+    prior = (state.get("memory") or {}).get("active_state") or {}
+    active = {}
+    if ok:
+        card = ok[0]
+        spec = _as_dict((card.get("semantic") or {}).get("query_spec"))
+        rec = next((e for e in evidence if e.get("evidence_id") in card["evidence_ids"]), {})
+        active = {**_as_dict(state.get("active_state")), **_as_dict(rec.get("scope")), **spec}
+        task = next((t for t in state.get("tasks", []) if t.get("output_id") == card["output_id"]), {})
+        if task.get("source_hint") not in (None, "auto"):
+            active["source_hint"] = task["source_hint"]
+        if task.get("goal") == "curve":
+            active["last_kind"] = "curve"
+        if rec.get("metric") and not spec.get("metric"):
+            active["metric"] = rec["metric"]
+        anchor = spec.get("date") or (rec.get("window") or {}).get("date")
+        if anchor:
+            active["data_date"] = anchor
+        if active.get("intent") == "rank":
+            active["intent"] = "ranking"
+        group = active.get("group_by")
+        if isinstance(group, list):
+            active["group_by"] = group[-1] if group else None
+        if card.get("query_method") == "analysis":
+            active.update({k: v for k, v in card["facts"].items() if k in ("metric", "days", "horizon")})
+            if "common_only" in card["facts"]:
+                active["last_kind"] = "period_compare"
+        active["output_id"] = card["output_id"]
+        active["turn_id"] = state["turn_id"]
+        active.pop("entities", None)
+        if spec.get("street_keys"):
+            active["locked_entities"] = [dict(district=d, street=s) for d, s in spec["street_keys"]]
+    elif not any(o["status"] == "empty" for o in outputs):
+        active = dict(prior)
+
+    return active
+
+
 async def verify_and_present_node(state: TurnState, config: RunnableConfig) -> dict[str, Any]:
-    """Unified Main Agent final verification, streaming LLM polish, grounded_answer gate, and ChatTurnData assembly."""
-    t0 = time.perf_counter()
-    configurable = (config or {}).get("configurable") or {}
-    llm_client: LLMClient | None = configurable.get("llm_client")
-    deadline = float(configurable.get("deadline") or (time.monotonic() + 60.0))
-
-    tasks = list(state.get("tasks") or [])
-    outputs = list(state.get("outputs") or [])
-    evidence_records = list(state.get("evidence_records") or [])
-    steps = list(state.get("steps") or [])
-    trace = list(state.get("trace") or [])
-    active_state = _as_dict(state.get("active_state"))
-
-    # Deterministic template draft combining all outputs
-    draft_parts: list[str] = []
-    for o in outputs:
-        if o.get("status") == "ok":
-            draft_parts.append(str(o.get("answer") or ""))
-        else:
-            prefix = f"{o.get('title')}未完成。" if len(outputs) > 1 else ""
-            draft_parts.append(f"{prefix}{o.get('answer') or '暂无法返回该项数据。'}")
-    template_draft = " ".join(p.strip() for p in draft_parts if p.strip()) or "没有找到相关数据。"
-
-    ok_outputs = [o for o in outputs if o.get("status") == "ok"]
-    usage_info = turn_usage.get() or {}
-    probe_failed = bool(usage_info.get("probe_failed"))
-
-    final_answer = template_draft
-    polished_ok = False
-    polish_attempted = False
-
-    # Unified streaming polish via llm.stream_text() when configured and >= 1 verified ok output
-    remaining = deadline - time.monotonic()
-    if (
-        llm_client is not None
-        and llm_client.is_configured
-        and not probe_failed
-        and ok_outputs
-        and remaining > 1.5
+    """Only publish verified cards and the final decision. Never stream a draft."""
+    tasks = state.get("tasks") or []
+    outputs = state.get("outputs") or []
+    ok = [o for o in outputs if o.get("status") == "ok"]
+    evidence = state.get("evidence_records") or []
+    active = verified_active_state(state)
+    reply, rejected = checked_reply(state.get("direct_reply") or "", outputs, state.get("reply_refs") or [])
+    # Retain independent interpretation while falling back to the exact verified facts.
+    if rejected:
+        reply = "".join(sentence for sentence in re.split(r"(?<=[。！？；\n])", reply)
+                        if not re.search(r"\d|最高的是|最低的是|第.+名", sentence)).strip()
+    parts = []
+    for card in outputs:
+        if card["status"] == "ok":
+            if not reply or rejected:
+                parts.append(card["answer"])
+        elif not (any(word in reply and word in card["answer"] for word in ("超时", "未接入", "不可用", "无法获取"))
+                  or card["status"] == "out_of_range" and re.search(r"范围|超出|不支持", reply)):
+            parts.append(card["answer"])
+    if reply:
+        parts.insert(len(parts) if rejected else 0, reply)
+    if ok and all(e.get("mode") == "mock" for o in ok for e in o.get("evidence", [])) and not any(
+        "样例" in part or "模拟" in part for part in parts
     ):
-        polish_attempted = True
-        combined_rows: list[dict[str, Any]] = []
-        combined_facts: dict[str, Any] = {}
-        combined_units: list[str] = []
-        for o in ok_outputs:
-            t_rows = (o.get("table") or {}).get("rows") or []
-            combined_rows.extend(t_rows[:6])
-            if o.get("facts"):
-                if len(ok_outputs) == 1:
-                    combined_facts.update(o["facts"])
-                else:
-                    combined_facts[o["output_id"]] = o["facts"]
-            u = (o.get("chart_spec") or {}).get("unit") or ""
-            if u and u not in combined_units:
-                combined_units.append(str(u))
-
-        primary_unit = combined_units[0] if len(combined_units) == 1 else " ".join(combined_units)
-        polish_payload = json.dumps(
-            {
-                "question": str(state.get("message") or ""),
-                "outputs": [
-                    {
-                        "title": o.get("title"),
-                        "status": o.get("status"),
-                        "certified": (o.get("semantic") or {}).get("certified", True),
-                        "answer_draft": o.get("answer"),
-                        "facts": o.get("facts"),
-                        "top_rows": ((o.get("table") or {}).get("rows") or [])[:5],
-                        "limitations": o.get("limitations") or [],
-                    }
-                    for o in outputs
-                ],
-                "template_draft": template_draft,
-            },
-            ensure_ascii=False,
-            default=str,
-        )
-
-        chunks: list[str] = []
-        try:
-            async for delta in stream_text(
-                _POLISH_SYSTEM_PROMPT,
-                polish_payload,
-                client=llm_client,
-                timeout_sec=min(float(llm_client.timeout_sec or 15), max(1.0, remaining - 0.5)),
-                max_tokens=512,
-                purpose="present",
-            ):
-                if delta:
-                    chunks.append(delta)
-                    emit_answer_delta(delta)
-        except Exception:
-            chunks = []
-
-        if chunks:
-            candidate = _strip_plain_markdown("".join(chunks))
-            first_ev = (ok_outputs[0].get("evidence") or [{}])[0]
-            primary_scope = _as_dict(first_ev.get("scope") if isinstance(first_ev, dict) else None)
-            if grounded_answer(
-                candidate,
-                template_draft,
-                combined_rows,
-                combined_facts,
-                primary_scope,
-                primary_unit,
-            ):
-                final_answer = candidate
-                polished_ok = True
-            else:
-                # Fact gate rejected hallucinated/drifted wording -> emit replacement to frontend!
-                emit_answer_replace(template_draft)
-                final_answer = template_draft
-
-    model_label = "DeepSeek" if llm_client and "deepseek" in (llm_client.model or "").lower() else "模型"
-    if polished_ok:
-        present_tags = [f"{model_label} 流式润色", "事实门禁通过"]
-        detail = f"已核验 {len(outputs)} 项结果并完成流式润色"
-    elif polish_attempted:
-        present_tags = ["事实门禁回退", "模板草稿"]
-        detail = "润色未通过数字/单位门禁，已自动回退已核验模板"
-    else:
-        present_tags = ["模板汇总", f"{len(ok_outputs)}/{len(outputs)} 项有效"]
-        detail = f"已逐项核验 {len(outputs)} 项结果"
-
-    step = emit_step(
-        "verify_and_present",
-        "ok",
-        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        title="统一核验与回复生成",
-        detail=detail,
-        tags=present_tags,
+        parts[0] = "样例数据中，" + parts[0]
+    if state.get("limit_reason"):
+        parts.append(state["limit_reason"])
+    if state.get("used_fallback_planner"):
+        parts.append(FALLBACK_NOTICE + "。")
+    answer = " ".join(dict.fromkeys(parts)) or "没有找到相关数据。"
+    step = emit_step("verify_and_present", "ok", title="核对结果",
+                     detail=f"已核验 {len(ok)} 项结果", tags=["已保留核验结果"] if rejected else [])
+    steps = upsert_step(state.get("steps"), step)
+    data, status, mode, stamp, stale, placeholder = build_turn_data_from_outputs(
+        session_id=state["session_id"], turn_id=state["turn_id"], tasks=tasks, outputs=outputs,
+        evidence_records=evidence, steps=steps, trace=state.get("trace") or [],
+        active_state=active, answer=answer, status_override="partial" if ok and state.get("limit_reason") else None,
     )
-    steps = upsert_step(steps, step)
-
-    turn_data, meta_status, meta_mode, data_time, stale, placeholder = build_turn_data_from_outputs(
-        session_id=str(state.get("session_id") or ""),
-        turn_id=str(state.get("turn_id") or ""),
-        tasks=tasks,
-        outputs=outputs,
-        evidence_records=evidence_records,
-        steps=steps,
-        trace=trace,
-        active_state=active_state,
-        answer=final_answer,
-    )
-
-    # Update active_state in returned state so orchestrator persists entities too
-    primary = next((o for o in outputs if o.get("status") == "ok"), outputs[0] if outputs else None)
-    if primary and primary.get("status") == "ok":
-        rows = (primary.get("table") or {}).get("rows") or []
-        entities = [
-            {k: r[k] for k in ("district", "street", "grid_id") if r.get(k)}
-            for r in rows[:20]
-            if isinstance(r, dict)
-        ]
-        entities = [e for e in entities if e]
-        if entities:
-            active_state["entities"] = entities
-        win = primary.get("window") or {}
-        if win.get("date"):
-            active_state["data_date"] = str(win["date"])
-        if win.get("slot") is not None:
-            active_state["slot"] = int(win["slot"])
-
-    return {
-        "steps": steps,
-        "active_state": active_state,
-        "data": turn_data,
-        "meta_status": meta_status,
-        "meta_mode": meta_mode,
-        "data_time": data_time,
-        "stale": stale,
-        "placeholder": placeholder,
-    }
-
-
-__all__ = [
-    "DISPLAY_FIELDS",
-    "build_turn_data_from_outputs",
-    "present_direct_node",
-    "verify_and_build_output",
-    "verify_and_present_node",
-]
+    data["mode"] = state.get("mode", "auto")
+    data["follow_up_questions"] = state.get("follow_ups") or []
+    return {"steps": steps, "data": data, "meta_status": "partial" if data["status"] == "partial" else status,
+            "meta_mode": mode, "data_time": stamp, "stale": stale, "placeholder": placeholder,
+            "active_state": data["snapshot"]["active_state"]}

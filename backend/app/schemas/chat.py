@@ -116,6 +116,8 @@ class SemanticMetric(BaseModel):
 
 
 class SemanticSummary(BaseModel):
+    query_spec: dict[str, Any] = Field(default_factory=dict)
+    correction: str | None = None
     metrics: list[SemanticMetric] = Field(default_factory=list)
     filters: dict[str, Any] = Field(default_factory=dict)
     grain: str = ""
@@ -125,12 +127,14 @@ class SemanticSummary(BaseModel):
 
 
 class TaskRef(BaseModel):
+    batch_id: int | None = None
     task_id: str | None = None
     role: Literal["main", "query", "analysis"] | None = None
     attempt: int = Field(default=1, ge=1)
 
 
 class StageStep(TaskRef):
+    step_id: str | None = None
     stage: str
     status: StageStatus
     elapsed_ms: float = 0.0

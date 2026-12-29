@@ -37,6 +37,7 @@ export type TurnViewPatch = {
 };
 
 export type TurnNode = {
+  interrupted?: boolean;
   id: string;
   session: string;
   /** @deprecated Retained optionally for reading legacy persisted turns only. */
@@ -66,8 +67,7 @@ export type SessionSummary = {
 export type PendingTurn = {
   question: string;
   steps: StageStep[];
-  partial?: Partial<ChatTurnData>;
-  answerDraft: string;
+  turnId?: string;
   plan: ChatPlanStep[];
   trace: ChatTraceStep[];
   outputs: ChatOutput[];
@@ -77,6 +77,7 @@ export type PendingTurn = {
 
 export type PauseState = {
   turnId: string;
+  cancelling?: boolean;
   question?: string;
   clarify: ClarifyPayload;
 };
@@ -204,6 +205,10 @@ function getOrderedSessionTurns(
   return out;
 }
 
+function viewSnapshot(nodes: TurnNode[]) {
+  return new Map(nodes.map(n => [n.id, {view: n.view, favorite: n.favorite}]));
+}
+
 function resolveActiveVisualTurn(state: ChatThreadState): TurnNode | null {
   const active = state.activeId ? (state.nodes[state.activeId] ?? null) : null;
   if (active && isVisualTurn(active)) {
@@ -232,6 +237,8 @@ function resolveActiveVisualTurn(state: ChatThreadState): TurnNode | null {
 }
 
 function sameStep(a: StageStep, b: StageStep) {
+  if (a.batch_id !== b.batch_id) return false;
+  if (a.step_id || b.step_id) return a.step_id === b.step_id;
   return a.stage === b.stage && a.task_id === b.task_id && (a.attempt ?? 1) === (b.attempt ?? 1);
 }
 
@@ -248,18 +255,28 @@ export function projectOutput(node: TurnNode, output = selectedOutput(node)): Tu
   if (!output) return node;
   const {status: _status, ...display} = output;
   const taskIds = new Set(output.evidence?.map(e => e.task_id));
+  if (output.task_id) taskIds.add(output.task_id);
   for (const task of node.result.plan ?? []) {
     if (task.output_id === output.output_id && task.task_id) taskIds.add(task.task_id);
   }
   const relevant = (item: {task_id?: string | null; output_id?: string | null}) =>
     !item.task_id || taskIds.has(item.task_id) || item.output_id === output.output_id;
-  return {...node, date: output.link?.date ?? node.date, view: node.view?.outputs?.[output.output_id],
-    result: {...node.result, ...display, steps: node.result.steps?.filter(relevant),
-      plan: node.result.plan?.filter(relevant), outputs: [output], primary_output_id: output.output_id}};
+  // Never inherit another output's table, SQL or navigation when optional fields are missing.
+  return {
+    ...node, date: output.link?.date ?? node.date, view: node.view?.outputs?.[output.output_id],
+    result: {
+      ...display, session_id: node.session, turn_id: node.id,
+      sources: output.sources ?? [], link: output.link ?? null,
+      trace: output.trace ?? node.result.trace?.filter(t => !!t.task_id && taskIds.has(t.task_id)) ?? [],
+      steps: node.result.steps?.filter(relevant), plan: node.result.plan?.filter(relevant),
+      outputs: [output], primary_output_id: output.output_id,
+    },
+  };
 }
 
 function cloneStep(step: StageStep): StageStep {
   return {
+    step_id: step.step_id, batch_id: step.batch_id,
     task_id: step.task_id, role: step.role, attempt: step.attempt,
     stage: step.stage,
     status: step.status,
@@ -573,7 +590,7 @@ export const useChatThreadStore = defineStore('chatThread', {
             // Server-owned records can include hundreds of grid observations.
             // Follow-ups rely on backend session memory, so never duplicate raw evidence in localStorage.
             if (key === 'snapshot' && value) return {
-              question: value.question, context: value.context, model_usage: value.model_usage,
+              question: value.question, context: value.context, model_usage: value.model_usage, saved: value.saved,
             };
             return value;
           }),
@@ -596,6 +613,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.date = loaded.date;
       this.pending = null;
       this.pause = null;
+      this.stopped = false;
       this.error = '';
       this.failedQuestion = '';
       this.preview = null;
@@ -607,9 +625,17 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.hydrating = false;
     },
 
-    applyPersistedSession(detail: PersistedSessionDetail, options?: { activate?: boolean }) {
+    applyPersistedSession(detail: PersistedSessionDetail, options?: {
+      activate?: boolean;
+      before?: ReturnType<typeof viewSnapshot>;
+    }) {
       const sortedTurns = [...(detail.turns ?? [])].sort((a, b) => a.turn_index - b.turn_index);
       const sessionId = detail.session_id;
+      const local = getOrderedSessionTurns(this, sessionId);
+      const localOnly = local.filter(node => node.interrupted && !sortedTurns.some(rec => rec.turn_id === node.id));
+      // A user may switch a visible chart while a background refresh is still in flight.
+      // Keep those edits while still applying the authoritative pause and answer.
+      const edits = viewSnapshot(local);
 
       // Remove stale nodes belonging to this session before inserting authoritative SQLite rows
       const keptOrder: string[] = [];
@@ -631,6 +657,8 @@ export const useChatThreadStore = defineStore('chatThread', {
       let lastNode: TurnNode | null = null;
       for (const rec of sortedTurns) {
         if (!rec?.turn_id || !rec.result) continue;
+        const before = options?.before?.get(rec.turn_id);
+        const current = edits.get(rec.turn_id);
         const steps = Array.isArray(rec.result.steps) ? rec.result.steps.map(cloneStep) : [];
         const cleanView =
           rec.view && typeof rec.view === 'object' && Object.keys(rec.view).length > 0
@@ -647,13 +675,17 @@ export const useChatThreadStore = defineStore('chatThread', {
             steps,
           },
           date: rec.date || this.date,
-          favorite: Boolean(rec.favorite),
+          favorite: before && current && before.favorite !== current.favorite ? current.favorite : Boolean(rec.favorite),
           time: formatIsoTime(rec.created_at) || formatIsoTime(rec.updated_at),
-          ...(cleanView ? { view: cleanView } : {}),
+          view: before && current && before.view !== current.view ? current.view : cleanView,
         };
         this.nodes[node.id] = node;
         this.order.push(node.id);
         lastNode = node;
+      }
+      for (const node of localOnly) {
+        this.nodes[node.id] = node;
+        this.order.push(node.id);
       }
 
       // Sync summary entry in backendSessions
@@ -674,7 +706,10 @@ export const useChatThreadStore = defineStore('chatThread', {
 
       if (options?.activate && lastNode) {
         this.session = sessionId;
-        if (lastNode.result.status === 'clarify' && lastNode.result.clarify && !lastNode.view?.dismissed) {
+        this.pause = null;
+        pauseContext = null;
+        const canResume = detail.pause_turn_id === undefined || detail.pause_turn_id === lastNode.id;
+        if (canResume && lastNode.result.status === 'clarify' && lastNode.result.clarify && !lastNode.view?.dismissed) {
           const result = lastNode.result;
           this.pause = {
             turnId: lastNode.id,
@@ -694,7 +729,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         if (!this.activeId || !this.nodes[this.activeId] || this.nodes[this.activeId].session !== sessionId) {
           this.activeId = lastNode.id;
         }
-        this.date = this.nodes[this.activeId]?.date || lastNode.date || this.date;
+        this.date = lastNode.date || this.date;
         useDashboardStore().lastQuestion = this.nodes[this.activeId]?.question || lastNode.question;
       }
       this.persist();
@@ -706,15 +741,14 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (this.hydratedFromBackend && !options?.force) return;
 
       const sessionBefore = this.session;
-      const hadLocalTurns =
-        getOrderedSessionTurns(
-          { nodes: this.nodes, order: this.order, session: sessionBefore },
-          sessionBefore,
-        ).length > 0;
+      const seq = switchSeq;
+      const before = viewSnapshot(getOrderedSessionTurns(this));
+      const hadLocalTurns = before.size > 0;
 
       this.hydrating = true;
       try {
         const list = await listChatSessions(50);
+        if (seq !== switchSeq) return;
         this.backendSessions = list;
         this.hydratedFromBackend = true;
         if (!list.length) return;
@@ -729,10 +763,11 @@ export const useChatThreadStore = defineStore('chatThread', {
         if (!targetSessionId) return;
 
         const detail = await getChatSession(targetSessionId);
-        if (!detail || !detail.turns?.length) return;
+        if (!detail || detail.session_id !== targetSessionId || !detail.turns?.length || seq !== switchSeq) return;
         if (this.pending || this.session !== sessionBefore) return;
 
         this.applyPersistedSession(detail, {
+          before,
           activate: !hadLocalTurns || this.session === detail.session_id,
         });
       } catch {
@@ -783,18 +818,19 @@ export const useChatThreadStore = defineStore('chatThread', {
       displayQuestion: string,
       requestedDate: string,
     ): Promise<ChatTurnData | null> {
+      if (req.session_id !== this.session || this.pending) return null;
+      ++switchSeq;
+      this.hydrating = false;
       const controller = new AbortController();
       activeController = controller;
       this.stopped = false;
       this.failedRequest = undefined;
 
-      let startTurnId = '';
       this.error = '';
       this.failedQuestion = '';
       this.pending = {
         question: displayQuestion,
         steps: [],
-        answerDraft: '',
         plan: [],
         trace: [],
         outputs: [],
@@ -807,19 +843,7 @@ export const useChatThreadStore = defineStore('chatThread', {
           onEvent: (ev) => {
             if (!this.pending || activeController !== controller || controller.signal.aborted) return;
             if (ev.type === 'start') {
-              startTurnId = ev.turn_id;
-              return;
-            }
-            if (ev.type === 'answer_delta') {
-              if (typeof ev.delta === 'string' && ev.delta) {
-                this.pending.answerDraft += ev.delta;
-              }
-              return;
-            }
-            if (ev.type === 'answer_replace') {
-              if (typeof ev.answer === 'string') {
-                this.pending.answerDraft = ev.answer;
-              }
+              this.pending.turnId = ev.turn_id;
               return;
             }
             if (ev.type === 'plan') {
@@ -827,10 +851,16 @@ export const useChatThreadStore = defineStore('chatThread', {
               return;
             }
             if (ev.type === 'trace' && (ev.step || ev.trace)) {
-              this.pending.trace.push((ev.step ?? ev.trace)!);
+              const trace = (ev.step ?? ev.trace)!;
+              if (!trace.trace_id || !this.pending.trace.some(t => t.trace_id === trace.trace_id)) {
+                this.pending.trace.push(trace);
+              }
               return;
             }
+            // Legacy text deltas and bare partial tables are drafts. Only successful
+            // per-output receipts may become visible before the authoritative final.
             if (ev.type === 'partial' && ev.output) {
+              if (ev.output.status !== 'ok' || ev.output.verified === false || !ev.output.output_id) return;
               const index = this.pending.outputs.findIndex((o) => o.output_id === ev.output?.output_id);
               if (index < 0) this.pending.outputs.push(ev.output);
               else this.pending.outputs[index] = ev.output;
@@ -845,6 +875,7 @@ export const useChatThreadStore = defineStore('chatThread', {
                   ? [...prev.tags]
                   : undefined;
               const stepObj: StageStep = {
+                step_id: ev.step_id, batch_id: ev.batch_id,
                 task_id: ev.task_id, role: ev.role, attempt: ev.attempt,
                 stage: ev.stage,
                 status: ev.status,
@@ -860,21 +891,24 @@ export const useChatThreadStore = defineStore('chatThread', {
               }
               return;
             }
-            if (ev.type === 'partial') {
-              this.pending.partial = {
-                ...this.pending.partial,
-                table: ev.table !== undefined ? ev.table : this.pending.partial?.table,
-                chart_spec: ev.chart_spec !== undefined ? ev.chart_spec : this.pending.partial?.chart_spec,
-                answer: ev.answer !== undefined ? ev.answer : this.pending.partial?.answer,
-              };
-            }
           },
         });
 
-        if (activeController !== controller || controller.signal.aborted) return null;
-        const resolvedId = result.turn_id || startTurnId || newId();
+        if (activeController !== controller || controller.signal.aborted || req.session_id !== this.session) return null;
+        if (!result.turn_id || result.session_id !== req.session_id ||
+            (this.pending.turnId && this.pending.turnId !== result.turn_id)) {
+          throw new Error('问答响应标识不匹配，结果未保存。');
+        }
+        const resolvedId = result.turn_id;
+        if (req.resume) {
+          if (result.snapshot?.saved === false) {
+            throw new Error(result.answer || '本次补充尚未保存，请重试。');
+          }
+          this.pause = null;
+          pauseContext = null;
+        }
 
-        if (result.status === 'clarify' && result.clarify) {
+        if (result.status === 'clarify' && result.clarify && !result.outputs?.length) {
           const original = result.snapshot?.question || displayQuestion;
           this.pause = {
             turnId: resolvedId,
@@ -909,7 +943,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         const finalResult: ChatTurnData = {
           ...result,
           turn_id: resolvedId,
-          session_id: result.session_id || this.session,
+          session_id: req.session_id,
           plan: result.plan ?? this.pending?.plan,
           trace: result.trace?.length ? result.trace : this.pending?.trace ?? [],
           steps: mergedSteps,
@@ -958,9 +992,14 @@ export const useChatThreadStore = defineStore('chatThread', {
         return finalResult;
       } catch (err) {
         if (activeController === controller && !controller.signal.aborted) {
+          this.retainVerifiedOutputs();
           this.failedRequest = req;
           this.error = (err as Error).message || '请求失败';
-          this.failedQuestion = req.message;
+          this.failedQuestion = req.resume ? '' : req.message;
+          if (req.resume && this.error.startsWith('[PAUSE_EXPIRED]')) {
+            this.pause = null;
+            pauseContext = null;
+          }
         }
         return null;
       } finally {
@@ -988,7 +1027,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     },
 
     async resume(choice: { choiceId?: string; text?: string }): Promise<ChatTurnData | null> {
-      if (!this.pause || this.pending) return null;
+      if (!this.pause || this.pending || this.pause.cancelling) return null;
 
       const currentPause = this.pause;
       const ctx = pauseContext ?? {
@@ -1005,9 +1044,6 @@ export const useChatThreadStore = defineStore('chatThread', {
         choice_id: choice.choiceId ?? null,
         text: freeText || selectedOption?.label || null,
       };
-
-      this.pause = null;
-      pauseContext = null;
 
       const displayQuestion =
         ctx.question && message !== '按默认继续'
@@ -1053,17 +1089,12 @@ export const useChatThreadStore = defineStore('chatThread', {
     async switchSession(sessionId: string): Promise<void> {
       if (this.pending || !sessionId) return;
       const seq = ++switchSeq;
+      this.stopped = false;
       const localList = getOrderedSessionTurns(
         { nodes: this.nodes, order: this.order, session: this.session },
         sessionId,
       );
-      const remoteMeta = this.backendSessions.find((s) => s.session_id === sessionId);
-      const needsHydrate =
-        !isDemoStorage() &&
-        Boolean(remoteMeta) &&
-        (localList.length === 0 || (remoteMeta?.turn_count ?? 0) > localList.length ||
-          localList[localList.length - 1].result.status === 'clarify');
-
+      const before = viewSnapshot(localList);
       if (localList.length > 0) {
         const latest = localList[localList.length - 1];
         this.pause = null;
@@ -1073,7 +1104,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         this.date = latest.date;
         this.error = '';
         this.persist();
-        if (!needsHydrate) return;
+        if (isDemoStorage()) return;
       }
 
       if (!isDemoStorage()) {
@@ -1081,11 +1112,11 @@ export const useChatThreadStore = defineStore('chatThread', {
         try {
           const detail = await getChatSession(sessionId);
           if (seq !== switchSeq || this.pending) return;
-          if (detail && detail.turns?.length) {
+          if (detail?.session_id === sessionId && detail.turns?.length) {
             this.pause = null;
             pauseContext = null;
             this.error = '';
-            this.applyPersistedSession(detail, { activate: true });
+            this.applyPersistedSession(detail, { activate: true, before });
           }
         } catch {
           // Keep local state if backend fetch fails.
@@ -1099,7 +1130,16 @@ export const useChatThreadStore = defineStore('chatThread', {
 
     async deleteSession(sessionId: string): Promise<void> {
       if (this.pending || !sessionId) return;
-      ++switchSeq;
+      const seq = ++switchSeq;
+      if (!isDemoStorage()) {
+        try {
+          await deleteChatSession(sessionId);
+        } catch (err) {
+          if (seq === switchSeq) this.error = (err as Error).message || '会话删除失败';
+          return;
+        }
+        if (seq !== switchSeq || this.pending) return;
+      }
       const remainingOrder: string[] = [];
       for (const id of this.order) {
         const node = this.nodes[id];
@@ -1132,13 +1172,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       }
       this.persist();
 
-      if (!isDemoStorage()) {
-        try {
-          await deleteChatSession(sessionId);
-        } catch {
-          // Best-effort backend deletion; local state is already cleaned.
-        }
-      }
     },
 
     toggleFavorite(id?: string) {
@@ -1155,6 +1188,7 @@ export const useChatThreadStore = defineStore('chatThread', {
     startOver() {
       if (this.pending) return;
       ++switchSeq;
+      this.stopped = false;
       this.pause = null;
       pauseContext = null;
       this.session = newId();
@@ -1197,8 +1231,32 @@ export const useChatThreadStore = defineStore('chatThread', {
       return this.executeTurn(req, req.message, date);
     },
 
+    retainVerifiedOutputs() {
+      const pending = this.pending;
+      const id = pending?.turnId;
+      if (!pending || !id || !pending.outputs.length) return;
+      const outputs = pending.outputs;
+      this.nodes[id] = {
+        id, session: this.session, question: pending.question, interrupted: true,
+        time: formatNowTime(), date: this.date, favorite: false,
+        view: {selectedOutputId: pending.selectedOutputId},
+        result: {
+          session_id: this.session, turn_id: id, status: 'partial', outputs,
+          primary_output_id: outputs[0].output_id,
+          answer: outputs.map(output => output.answer).join('\n'),
+          steps: pending.steps.filter(step => step.status !== 'running'),
+          trace: pending.trace, plan: pending.plan.filter(task => task.status !== 'pending'),
+          link: null, sources: [],
+        },
+      };
+      if (!this.order.includes(id)) this.order.push(id);
+      this.activeId = id;
+      this.persist();
+    },
+
     abortPending() {
       if (activeController) {
+        this.retainVerifiedOutputs();
         this.stopped = true;
         activeController.abort(new DOMException('已取消当前问答', 'AbortError'));
         activeController = null;
@@ -1206,12 +1264,35 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.pending = null;
     },
 
-    cancelPause() {
-      if (this.pause && !isDemoStorage()) {
-        void patchChatTurn(this.pause.turnId, {view: {dismissed: true}}).catch(() => {});
+    async cancelPause() {
+      const pause = this.pause;
+      if (!pause || pause.cancelling || this.pending) return;
+      pause.cancelling = true;
+      try {
+        if (!isDemoStorage()) {
+          const turn = await patchChatTurn(pause.turnId, { cancel_pause: true, session_id: this.session });
+          if (this.pause !== pause) return;
+          if (!turn || turn.session_id !== this.session || turn.turn_id !== pause.turnId ||
+              turn.status === 'clarify' || turn.result?.clarify) {
+            throw new Error('未收到取消确认，请重试或刷新会话。');
+          }
+          const node = this.nodes[pause.turnId];
+          if (node) node.result = turn.result;
+        }
+        this.pause = null;
+        pauseContext = null;
+        this.error = '';
+        this.persist();
+      } catch (err) {
+        if (this.pause !== pause) return;
+        this.error = (err as Error).message || '取消失败，请重试。';
+        if (this.error.startsWith('[PAUSE_EXPIRED]')) {
+          this.pause = null;
+          pauseContext = null;
+        }
+      } finally {
+        pause.cancelling = false;
       }
-      this.pause = null;
-      pauseContext = null;
     },
 
     async loadPreview(question: string, previewDate?: string) {

@@ -370,7 +370,8 @@ class TestUnifiedQueryGraph:
             assert ev4b["metric"] == "energy_kwh"
             assert all(r["district"] == "杨浦区" for r in ev4b["rows"])
 
-            # Unrecognized garbage metric in extra_params falls back to raw_slots.metric without crashing
+            # Explicit invalid conditions must not be dropped in favor of text or defaults.
+            ports.calls.clear()
             res5 = await graph.ainvoke(
                 {
                     "task": {
@@ -386,9 +387,8 @@ class TestUnifiedQueryGraph:
             )
             ev5 = res5["evidence"]
             _assert_evidence_schema(ev5)
-            assert ev5["status"] == "ok"
-            assert ev5["metric"] == "energy_kwh"
-            assert all(r["district"] == "杨浦区" for r in ev5["rows"])
+            assert ev5["status"] == "insufficient"
+            assert ev5["rows"] == [] and not ports.calls
 
             # Unrecognized garbage metric with no metric in question degrades cleanly without ValidationError
             res5b = await graph.ainvoke(
@@ -406,8 +406,8 @@ class TestUnifiedQueryGraph:
             )
             ev5b = res5b["evidence"]
             _assert_evidence_schema(ev5b)
-            assert ev5b["status"] == "unavailable"
-            assert ev5b["rows"] == []
+            assert ev5b["status"] == "insufficient"
+            assert ev5b["rows"] == [] and not ports.calls
 
             # String scope ("全市") & non-numeric top_n/slot in extra_params never crash
             res6 = await graph.ainvoke(
@@ -425,10 +425,8 @@ class TestUnifiedQueryGraph:
             )
             ev6 = res6["evidence"]
             _assert_evidence_schema(ev6)
-            assert ev6["status"] == "ok"
-            assert ev6["scope"] == {}
-            assert ev6["metric"] == "pile_count"
-            assert ev6["rows"] and ev6["rows"][0]["pile_count"] > 0
+            assert ev6["status"] == "insufficient"
+            assert ev6["rows"] == [] and not ports.calls
 
             # District string scope ("杨浦区") & HH:MM slot string ("18:00") normalize cleanly
             res7 = await graph.ainvoke(
@@ -517,7 +515,7 @@ class TestUnifiedQueryGraph:
                     "task": {
                         "task_id": "q_grid_fb",
                         "question": "点查网格 125_120 最新快照",
-                        "source_hint": "hbase",
+                        "source_hint": "auto",
                         "extra_params": {"require_hbase": False},
                     },
                     "turn_id": "t2",
@@ -851,7 +849,7 @@ class TestUnifiedQueryGraph:
 
         asyncio.run(run())
 
-    def test_model_sql_six_gate_ast_and_one_shot_self_repair(self) -> None:
+    def test_model_sql_six_gate_ast_and_shared_budget(self) -> None:
         async def run() -> None:
             ports = SamplePorts()
             graph = build_unified_query_graph()
@@ -863,7 +861,7 @@ class TestUnifiedQueryGraph:
                 "GROUP BY build_year ORDER BY total_power_kw DESC LIMIT 5"
             )
 
-            # 1. AST rejection on attempt 1 -> 1-shot self-repair succeeds on attempt 2
+            # An AST failure consumes the same shared allowance as repair.
             with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
                  patch(
                      "app.agents.query.strategies.generate_json",
@@ -881,19 +879,17 @@ class TestUnifiedQueryGraph:
                     },
                     config=_cfg(ports, llm_client=llm),
                 )
-                assert [c.kwargs["purpose"] for c in mock_gen.await_args_list] == ["sql", "sql_repair"]
-                # Verify repair prompt received the AST error feedback
-                assert "nonexistent_col" in mock_gen.await_args_list[1].args[1]
+                assert [c.kwargs["purpose"] for c in mock_gen.await_args_list] == ["sql"]
+                assert "nonexistent_col" in res["error"]
                 ev = res["evidence"]
                 _assert_evidence_schema(ev)
-                assert ev["status"] == "ok"
+                assert ev["status"] == "insufficient"
                 assert ev["strategy"] == "model_sql"
                 assert ev["certified"] is False
-                assert res["repair_attempts"] == 1
-                assert len(ev["rows"]) > 0
-                assert "build_year" in ev["rows"][0]
+                assert res["repair_attempts"] == 0
+                assert not ev["rows"] and not ports.calls
 
-            # 2. DB query_error on attempt 1 -> 1-shot self-repair succeeds on attempt 2
+            # A DB error remains visible until a new turn with a fresh allowance.
             class FirstFailDbPorts(SamplePorts):
                 def __init__(self) -> None:
                     super().__init__()
@@ -925,12 +921,18 @@ class TestUnifiedQueryGraph:
                     },
                     config=_cfg(db_ports, llm_client=llm),
                 )
-                assert [c.kwargs["purpose"] for c in mock_gen2.await_args_list] == ["sql", "sql_repair"]
-                assert "1055" in mock_gen2.await_args_list[1].args[1]
-                assert res_db["evidence"]["status"] == "ok"
-                assert res_db["repair_attempts"] == 1
+                assert [c.kwargs["purpose"] for c in mock_gen2.await_args_list] == ["sql"]
+                assert "1055" in res_db["error"]
+                assert res_db["evidence"]["status"] == "insufficient"
+                assert res_db["repair_attempts"] == 0
+                next_turn = await graph.ainvoke(
+                    {"task": {"task_id": "q", "question": "哪个建成年份的充电桩总额定功率最大"}, "turn_id": "t7"},
+                    config=_cfg(db_ports, llm_client=llm),
+                )
+                assert next_turn["evidence"]["status"] == "ok"
+                assert "build_year" in next_turn["evidence"]["rows"][0]
 
-            # 3. Malicious SQL twice -> blocked by 6-gate AST with 0 DB calls
+            # Malicious SQL blocked by the AST guard with no retry or DB calls.
             ports.calls.clear()
             with patch("app.agents.query.strategies.probe_json_mode", AsyncMock(return_value=cap)), \
                  patch(
@@ -949,10 +951,10 @@ class TestUnifiedQueryGraph:
                     },
                     config=_cfg(ports, llm_client=llm),
                 )
-                assert mock_gen3.await_count == 2
+                assert mock_gen3.await_count == 1
                 assert res_bad["evidence"]["status"] == "insufficient"
                 assert res_bad["evidence"]["rows"] == []
-                assert res_bad["repair_attempts"] == 1
+                assert res_bad["repair_attempts"] == 0
                 assert not ports.calls
 
         asyncio.run(run())

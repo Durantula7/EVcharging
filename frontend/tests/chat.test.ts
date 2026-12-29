@@ -274,7 +274,7 @@ describe('api/chat.ts NDJSON streaming parser & client', () => {
     setActivePinia(createPinia());
     useDashboardStore().mockEnabled = false;
 
-    const data = makeAnsweredTurn('json-turn');
+    const data = makeAnsweredTurn('json-turn', { session_id: 's1' });
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -481,7 +481,7 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
     vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
       const q = JSON.parse(init.body).message;
       if (q === '慢请求') await new Promise<void>(resolve => { release = resolve; });
-      return Response.json({data: makeAnsweredTurn(q, {mode:'auto'})});
+      return Response.json({data: makeAnsweredTurn(q, {session_id:store.session, mode:'auto'})});
     }));
     const slow = store.ask('慢请求');
     await vi.waitFor(() => expect(release).toBeTypeOf('function'));
@@ -507,6 +507,7 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
       bodies.push(body);
       const n = bodies.length;
       const answer = makeAnsweredTurn('turn-' + n, {
+        session_id: body.session_id,
         answer: `第 ${n} 轮回答`,
         link: { page: 'history', date: n === 1 ? '2026-09-05' : '2026-09-07', slot: 0, focus: '浦东新区' },
       });
@@ -549,7 +550,7 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
     expect(bodies[2].context).toEqual({ date: '2026-09-07' });
   });
 
-  it('handles parallel steps, streaming answer_delta & answer_replace, retries, and isolated per-output views', async () => {
+  it('handles parallel steps, ignores unverified drafts, retries, and isolated per-output views', async () => {
     setActivePinia(createPinia());
     useDashboardStore().mockEnabled = false;
     const store = useChatThreadStore();
@@ -560,13 +561,15 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
     const line = (ev:unknown) => JSON.stringify(ev) + '\n';
     const chunks = ['B','C','B'].map((task_id,i) => line({type:'step',task_id,stage:'query',attempt:i===2?2:1,status:'running'}));
     const first =
+      line({type:'start',request_id:'r',session_id:store.session,turn_id:'multi'}) +
       chunks.join('') +
       line({type:'partial',output:outputs[1]}) +
       line({type:'partial',output:outputs[0]}) +
       line({type:'answer_delta', delta:'长海路街道实测负荷'}) +
       line({type:'answer_delta', delta:'较前五天同期下降 4.2%'});
     const replaced = line({type:'answer_replace', answer:'长海路街道 19:30 实测负荷较前五天同期下降 4.18%，下一时段未预测到过载。'});
-    const final = line({type:'final',meta:{mode:'mock'},data:{...makeAnsweredTurn('multi', {
+    const final = line({type:'final',meta:{request_id:'r',mode:'mock'},data:{...makeAnsweredTurn('multi', {
+      session_id:store.session,
       answer: '长海路街道 19:30 实测负荷较前五天同期下降 4.18%，下一时段未预测到过载。',
     }), outputs, primary_output_id:'comparison'}});
     let sendReplace!: () => void;
@@ -583,19 +586,17 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
         },
       }),{headers:{'Content-Type':'application/x-ndjson'}});
       if (requests.length === 2) throw new Error('网络中断');
-      return Response.json({data:makeAnsweredTurn('next')});
+      return Response.json({data:makeAnsweredTurn('next', {session_id:store.session})});
     }));
 
     const ask = store.ask('同期与预测');
-    await vi.waitFor(() => expect(store.pending?.answerDraft).toBe('长海路街道实测负荷较前五天同期下降 4.2%'));
-    expect(store.pending?.outputs.length).toBe(2);
+    await vi.waitFor(() => expect(store.pending?.outputs.length).toBe(2));
+    expect(store.pending).not.toHaveProperty('answerDraft');
     expect(store.pending?.steps.map(s=>s.task_id)).toEqual(['B','C','B']);
 
     sendReplace();
-    await vi.waitFor(() =>
-      expect(store.pending?.answerDraft).toBe('长海路街道 19:30 实测负荷较前五天同期下降 4.18%，下一时段未预测到过载。'),
-    );
-
+    await nextTick();
+    expect(store.pending?.outputs.map(o => o.answer)).toEqual(['risk', 'comparison']);
     finish();
     await ask;
     store.updateTurnView('multi',{mark:'line'});
@@ -650,7 +651,7 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
-        const data = responses[callIdx++];
+        const data = {...responses[callIdx++], session_id:store.session};
         return new Response(
           JSON.stringify({
             meta: {
@@ -930,7 +931,14 @@ describe('useChatThreadStore branching, clarify & persistence', () => {
             headers: { 'Content-Type': 'application/json' },
           });
         }
-        return new Response(makeChunkedStream([streamPayloads[callIdx++]]), {
+        if (u.includes('/chat/sessions/')) return Response.json({data:{session:null}});
+        const session_id = JSON.parse(String(init?.body)).session_id;
+        const events = streamPayloads[callIdx++].trim().split('\n').map(s => JSON.parse(s));
+        const final = events.at(-1);
+        final.data.session_id = session_id;
+        if (events[0].type === 'start') events[0].session_id = session_id;
+        else events.unshift({type:'start',session_id,request_id:final.meta.request_id,turn_id:final.data.turn_id});
+        return new Response(makeChunkedStream(events.map(ev => JSON.stringify(ev) + '\n')), {
           status: 200,
           headers: { 'Content-Type': 'application/x-ndjson' },
         });
@@ -1352,7 +1360,8 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
         requests.push({ message: body.message, resume: body.resume ?? null });
 
         const data: ChatTurnData = body.resume
-          ? makeAnsweredTurn('turn-resumed', {
+          ? makeAnsweredTurn(body.resume.turn_id, {
+              session_id: body.session_id,
               answer: `已按「${body.message}」完成杨浦区查询：12,345 kW。`,
               table: {
                 columns: [
@@ -1432,7 +1441,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
 
       await vi.waitFor(() => expect(root.querySelector('.conclusion-text')?.textContent).toContain('12,345'));
       expect(store.pause).toBeNull();
-      expect(store.nodes['turn-resumed']).toBeDefined();
+      expect(store.nodes['turn-pause']).toBeDefined();
       expect(requests[1].message).toBe('某时段负荷');
       expect(requests[1].resume).toEqual({
         turn_id: 'turn-pause',
@@ -1959,7 +1968,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
           );
         }
         chatTurnCalls += 1;
-        const data = turnQueue[chatTurnCalls - 1] ?? pudongTurn;
+        const data = {...(turnQueue[chatTurnCalls - 1] ?? pudongTurn), session_id:useChatThreadStore().session};
         return new Response(
           JSON.stringify({
             meta: { request_id: `r-${chatTurnCalls}`, status: 'ok', mode: 'real', source: 'mysql', data_time: null, generated_at: '', stale: false, placeholder: false },
@@ -2203,6 +2212,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       await nextTick();
       const turn3El = root.querySelector<HTMLElement>('article.timeline-turn[data-turn-id="t-direct"]')!;
       expect(turn3El.querySelector('.direct-bubble')).not.toBeNull();
+      expect(turn3El.querySelector('.steps-row')).toBeNull();
       expect(turn3El.querySelector('.direct-badge.tone-teal')?.textContent?.trim()).toBe('闲聊直答');
       expect(turn3El.querySelector('.result-card')).toBeNull();
       expect(turn3El.querySelector('svg.mini-chart-thumb')).toBeNull();
@@ -2297,7 +2307,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(host.querySelector('.stage-node .node-icon svg')).not.toBeNull();
       expect(host.querySelector('.stage-node.status-running .node-running-label')?.textContent).toContain('执行中');
       expect(host.querySelector('.node-tag.tag-table')?.textContent?.trim()).toBe('⊞ ads_street_supply');
-      expect(host.querySelector('.partial-hint')?.textContent).toContain('图表已生成，正在撰写深度解读');
+      expect(host.querySelector('.partial-hint')?.textContent).toContain('已有分项通过核验');
       expect(host.querySelector('.working-bar')?.textContent).toContain('执行进度');
 
       vi.advanceTimersByTime(1200);
@@ -2504,7 +2514,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
           );
         }
         callCount += 1;
-        const data = callCount === 1 ? explicitTurn : callCount === 2 ? fallbackCurveTurn : multiSeriesTurn;
+        const data = {...(callCount === 1 ? explicitTurn : callCount === 2 ? fallbackCurveTurn : multiSeriesTurn), session_id:useChatThreadStore().session};
         return new Response(
           JSON.stringify({
             meta: { request_id: `r-${callCount}`, status: 'ok', mode: 'real', source: 'mysql', data_time: null, generated_at: '', stale: false, placeholder: false },
@@ -2607,13 +2617,13 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       expect(turn2StepsText).not.toContain('17:45（17:45）');
       expect(turn2StepsText).not.toContain('第72时段');
 
-      // 3. Multi-series 192-row turn -> fallback 3-KPI selects primary "实际负荷" series (204,551 kW @ 17:45), NOT baseline (224,898 kW @ 18:15)
+      // 3. Multi-series 192-row turn -> fallback 3-KPI selects primary "实际负荷" series (204,550.6 kW @ 17:45), NOT baseline (224,898 kW @ 18:15)
       await store.ask('9月7日全市负荷与基线对比');
       await nextTick();
       const multiStrip = root.querySelectorAll('[data-testid="kpi-highlight-strip"] .kpi-highlight-item');
       expect(multiStrip).toHaveLength(3);
       expect(multiStrip[0].textContent).toContain('全天峰值');
-      expect(multiStrip[0].textContent).toContain('204,551');
+      expect(multiStrip[0].textContent).toContain('204,550.6');
       expect(multiStrip[0].textContent).toContain('17:45');
       expect(multiStrip[0].textContent).not.toContain('224,898');
       expect(multiStrip[0].textContent).not.toContain('18:15');
@@ -2624,7 +2634,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
     }
   });
 
-  it('renders unified UX: no mode toggle/quote bar, live streaming answer_delta/answer_replace, inline KPI strip, top-5 overflow footer, multi-output inline tabs, and clean next-turn payloads', async () => {
+  it('renders unified UX: no mode toggle/quote bar, verified partial before final, inline KPI strip, top-5 overflow footer, multi-output inline tabs, and clean next-turn payloads', async () => {
     stubCanvasForChatPage();
     const postedBodies: Record<string, unknown>[] = [];
     let emitDelta2!: () => void;
@@ -2758,6 +2768,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
                   enc.encode(
                     line({ type: 'start', request_id: 'r1', session_id: body.session_id, turn_id: 't-multi' }) +
                       line({ type: 'step', stage: 'main_plan', role: 'main', status: 'ok', title: '主 Agent 理解与规划' }) +
+                      line({ type: 'partial', output: multiTurn.outputs![0] }) +
                       line({ type: 'answer_delta', delta: '长海路街道 19:30 实测负荷' }),
                   ),
                 );
@@ -2772,7 +2783,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
                     ),
                   );
                 finishStream = () => {
-                  controller.enqueue(enc.encode(line({ type: 'final', meta: { mode: 'real' }, data: multiTurn })));
+                  controller.enqueue(enc.encode(line({ type: 'final', meta: { request_id:'r1', mode:'real' }, data: {...multiTurn,session_id:body.session_id} })));
                   controller.close();
                 };
               },
@@ -2781,7 +2792,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
           );
         }
 
-        return Response.json({ data: singleKpiTurn });
+        return Response.json({ data: {...singleKpiTurn,session_id:body.session_id} });
       }),
     );
 
@@ -2809,19 +2820,17 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
     try {
       const store = useChatThreadStore(pinia);
 
-      // Turn 1: live answer_delta + answer_replace streaming right under StageProgress
       const pendingTurn = store.ask('长海路街道最新负荷比前五天同期怎样？下个时段有风险吗？');
       await vi.waitFor(() =>
-        expect(root.querySelector('[data-testid="streaming-answer-draft"]')?.textContent).toContain('长海路街道 19:30 实测负荷'),
+        expect(root.querySelector('[data-testid="verified-answer"]')?.textContent).toContain('较前五天同期下降 4.18%'),
       );
       emitDelta2();
-      await vi.waitFor(() =>
-        expect(root.querySelector('[data-testid="streaming-answer-draft"]')?.textContent).toContain('较前五天下降 99%'),
-      );
+      await nextTick();
+      expect(root.textContent).not.toContain('较前五天下降 99%');
       emitReplace();
-      await vi.waitFor(() =>
-        expect(root.querySelector('[data-testid="streaming-answer-draft"]')?.textContent).toContain('下降 4.18%'),
-      );
+      await nextTick();
+      expect(root.querySelector('[data-testid="streaming-answer-draft"]')).toBeNull();
+      expect(root.querySelector('[data-testid="verified-answer"]')?.textContent).not.toContain('三条预测');
       finishStream();
       await pendingTurn;
       await nextTick();
@@ -2838,7 +2847,7 @@ describe('AgentPausePanel & ChatPage clarify/resume and fault-window demos', () 
       const turn1El = root.querySelector<HTMLElement>('article.timeline-turn[data-turn-id="t-multi"]')!;
       expect(turn1El.querySelector('[data-testid="turn-full-answer"]')?.textContent).toContain('下一时段三条预测均未超 90% 过载阈值');
       expect(turn1El.querySelectorAll('[data-testid="inline-compact-table"] tbody tr')).toHaveLength(5);
-      expect(turn1El.querySelector('[data-testid="inline-table-more"]')?.textContent).toContain('共 6 行 · 点击右侧查看完整图表与明细');
+      expect(turn1El.querySelector('[data-testid="inline-table-more"]')?.textContent).toContain('共 6 行 · 查看完整图表与明细');
 
       // Click inline "预测风险" tab -> previews 3-row risk table inline AND syncs right workbench
       const riskTab = turn1El.querySelector<HTMLButtonElement>('[data-testid="inline-output-tabs"] button[data-output-id="risk"]')!;

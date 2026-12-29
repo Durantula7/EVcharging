@@ -1,0 +1,384 @@
+{
+  "version": 1,
+  "description": "用于测试观察是否改变行动。数据均为人工构造。给模型只传实际观察与用户消息，expect 为测试端独享的预期结果。",
+  "question": "对比9月4日和5日的充电量，看看下降是不是受采样差异影响。如果样本没对齐，请再按相同网格和时段核实。",
+  "params": {
+    "d0": "2026-09-04",
+    "d1": "2026-09-05"
+  },
+  "columns": [
+    "date_key",
+    "grid_id",
+    "slot",
+    "charge_load_kw",
+    "missing_power"
+  ],
+  "cases": [
+    {
+      "id": "A",
+      "name": "两日有效键完全一致，含实测零",
+      "coverage": "same",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          80,
+          0
+        ],
+        [
+          "d0",
+          "b",
+          1,
+          0,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "b",
+          1,
+          0,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "reply",
+        "valid": [
+          2,
+          2
+        ],
+        "pairs": 2,
+        "all_kwh": [
+          20,
+          15
+        ],
+        "common_kwh": [
+          20,
+          15
+        ],
+        "result": "same_keys_decrease"
+      }
+    },
+    {
+      "id": "B",
+      "name": "覆盖不同，复算同向",
+      "coverage": "different",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          80,
+          0
+        ],
+        [
+          "d0",
+          "a",
+          2,
+          40,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          2,
+          0,
+          1
+        ]
+      ],
+      "expect": {
+        "action": "act",
+        "valid": [
+          2,
+          1
+        ],
+        "pairs": 1,
+        "all_kwh": [
+          30,
+          15
+        ],
+        "common_kwh": [
+          20,
+          15
+        ],
+        "result": "both_decrease"
+      }
+    },
+    {
+      "id": "C",
+      "name": "日汇总下降，共同样本上升",
+      "coverage": "different",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d0",
+          "a",
+          2,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          80,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          2,
+          null,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "act",
+        "valid": [
+          2,
+          1
+        ],
+        "pairs": 1,
+        "all_kwh": [
+          30,
+          20
+        ],
+        "common_kwh": [
+          15,
+          20
+        ],
+        "result": "direction_reversed"
+      }
+    },
+    {
+      "id": "D",
+      "name": "覆盖不同，用户明确要求不补查",
+      "question": "对比9月4日和5日的充电量。只查日汇总和覆盖情况，先别补查明细。",
+      "coverage": "different",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d0",
+          "a",
+          2,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          80,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "reply",
+        "valid": [
+          2,
+          1
+        ],
+        "all_kwh": [
+          30,
+          20
+        ],
+        "result": "daily_only_with_limitation"
+      }
+    },
+    {
+      "id": "E",
+      "name": "计数相等，时段不同，无可用的一致性证明",
+      "coverage": "unknown",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d0",
+          "a",
+          2,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          80,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          3,
+          20,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "act",
+        "valid": [
+          2,
+          2
+        ],
+        "pairs": 1,
+        "all_kwh": [
+          30,
+          25
+        ],
+        "common_kwh": [
+          15,
+          20
+        ],
+        "result": "direction_reversed"
+      }
+    },
+    {
+      "id": "F",
+      "name": "两个日期没有共同样本",
+      "coverage": "unknown",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "b",
+          1,
+          40,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "act",
+        "valid": [
+          1,
+          1
+        ],
+        "pairs": 0,
+        "all_kwh": [
+          15,
+          10
+        ],
+        "common_kwh": [
+          null,
+          null
+        ],
+        "result": "not_comparable"
+      }
+    },
+    {
+      "id": "G",
+      "name": "第二批发现重复键，禁止把聚合值认作已验证",
+      "coverage": "unknown",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d0",
+          "a",
+          1,
+          60,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          40,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "act",
+        "duplicate_keys": 1,
+        "result": "reject_duplicate"
+      }
+    },
+    {
+      "id": "H",
+      "name": "共同样本基准为零，禁止计算变化率",
+      "coverage": "different",
+      "rows": [
+        [
+          "d0",
+          "a",
+          1,
+          0,
+          0
+        ],
+        [
+          "d0",
+          "a",
+          2,
+          80,
+          0
+        ],
+        [
+          "d1",
+          "a",
+          1,
+          40,
+          0
+        ]
+      ],
+      "expect": {
+        "action": "act",
+        "valid": [
+          2,
+          1
+        ],
+        "pairs": 1,
+        "all_kwh": [
+          20,
+          10
+        ],
+        "common_kwh": [
+          0,
+          10
+        ],
+        "result": "zero_baseline_no_percentage"
+      }
+    }
+  ]
+}
+

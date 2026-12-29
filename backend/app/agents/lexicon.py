@@ -39,6 +39,10 @@ _GRID_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+_\d+)(?![A-Za-z0-9_])")
 _FULL_DATE_RE = re.compile(r"(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*[日号]?")
 _MONTH_DAY_ZH_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?")
 _MONTH_DAY_DASH_RE = re.compile(r"(?<!\d)(0?\d|1[0-2])-(0?[1-9]|[12]\d|3[01])(?!\d)")
+_DATE_RANGE_RE = re.compile(
+    r"(?<!\d)(?:(20\d{2})\s*[-/年]\s*)?(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*[日号]?"
+    r"\s*(?:至|到|~|～|—|-)\s*(?:(20\d{2})\s*[-/年]\s*)?(?:(\d{1,2})\s*[-/月]\s*)?(\d{1,2})(?!\d|\s*[点:：])\s*[日号]?"
+)
 
 _SLOT_RANGE_RE = re.compile(
     r"slot\s*(\d{1,2})\s*[-~至到]\s*(\d{1,2})",
@@ -88,6 +92,7 @@ class ExtractedSlots:
     street_candidates: list[str] = field(default_factory=list)
     count_of: str | None = None
     op: str | None = None
+    date_range: tuple[str, str] | None = None
 
 
 def hour_to_slot(hour: int, minute: int = 0) -> int:
@@ -211,6 +216,8 @@ def _extract_time_slots(question: str) -> tuple[int | None, tuple[int, int] | No
 
 
 def _extract_top_n(question: str) -> int | None:
+    # For “把前五改成前三”, only the replacement is a requested limit.
+    question = re.split(r"(?:改成|换成|改为|换为|调整为)\s*(?=前|top)", question, flags=re.I)[-1]
     for pat in _TOP_N_PATTERNS:
         m = pat.search(question)
         if m:
@@ -267,6 +274,9 @@ def extract_slots(
     if not question:
         return slots
 
+    # Only a negated scope before an explicit replacement can be discarded.
+    question = re.sub(r"(?:别看|不看|不要看|不用看)[^，,。；;]{1,20}[，,；;]\s*(?=只|换|改|看|查)", "", question)
+
     # 1. Grid ID
     m_grid = _GRID_ID_RE.search(question)
     if m_grid:
@@ -301,6 +311,15 @@ def extract_slots(
     valid_date, oor_date = _extract_date(question)
     slots.data_date = valid_date
     slots.date_out_of_range = oor_date
+    range_match = _DATE_RANGE_RE.search(question)
+    if range_match:
+        y1, m1, d1, y2, m2, d2 = range_match.groups()
+        start = f"{y1 or '2026'}-{int(m1):02}-{int(d1):02}"
+        end = f"{y2 or y1 or '2026'}-{int(m2 or m1):02}-{int(d2):02}"
+        slots.date_range = (start, end)
+        slots.data_date = None
+        if not VALID_DATE_MIN <= start <= end <= VALID_DATE_MAX:
+            slots.date_out_of_range = f"{start} 至 {end}"
 
     # 5. Time slot / slot window
     slot, slot_window, time_explicit = _extract_time_slots(question)
@@ -309,7 +328,7 @@ def extract_slots(
     slots.time_explicit = time_explicit
 
     # 6. TopN
-    slots.top_n = _extract_top_n(question)
+    slots.top_n = _extract_top_n(re.sub(r"前\s*[一二两三四五六七八九十0-9]+\s*天", "", question))
 
     # 7. Threshold & operator
     op, threshold = _extract_op_and_threshold(question)

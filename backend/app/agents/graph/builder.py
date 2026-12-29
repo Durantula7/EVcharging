@@ -17,7 +17,7 @@ from app.agents.graph.state import TurnState
 def build_chat_graph(checkpointer: Any | None = None):
     """Build the unified single-pipeline Main Agent graph:
 
-    `START -> main_plan -> clarify_gate -> (direct: present_direct | execute: dispatch -> verify_and_present) -> END`
+    `START -> main_plan -> clarify_gate -> (direct: present_direct | execute: dispatch -> main_plan | verify_and_present) -> END`
     """
     builder = StateGraph(TurnState)
 
@@ -39,7 +39,11 @@ def build_chat_graph(checkpointer: Any | None = None):
         },
     )
     builder.add_edge("present_direct", END)
-    builder.add_edge("dispatch", "verify_and_present")
+    builder.add_conditional_edges(
+        "dispatch",
+        lambda state: "verify_and_present" if state.get("return_direct") else "main_plan",
+        ["verify_and_present", "main_plan"],
+    )
     builder.add_edge("verify_and_present", END)
 
     eff_checkpointer = checkpointer if checkpointer is not None else InMemorySaver()

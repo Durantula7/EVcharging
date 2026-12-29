@@ -151,6 +151,7 @@ class ChatHistoryStore:
         self._is_memory = str(self.db_path) == ":memory:"
         self._lock = threading.RLock()
         self._mem_conn: sqlite3.Connection | None = None
+        self._transaction: sqlite3.Connection | None = None
 
         if not self._is_memory:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -171,6 +172,9 @@ class ChatHistoryStore:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            if self._transaction is not None:
+                yield self._transaction
+                return
             if self._is_memory:
                 if self._mem_conn is None:
                     self._mem_conn = self._open_connection()
@@ -191,6 +195,18 @@ class ChatHistoryStore:
                     raise
                 finally:
                     conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group synchronous writes for one turn. No awaits inside this block."""
+        with self._connect() as conn:
+            if self._transaction is not None:
+                raise RuntimeError("不能嵌套对话事务")
+            self._transaction = conn
+            try:
+                yield
+            finally:
+                self._transaction = None
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -267,7 +283,9 @@ class ChatHistoryStore:
             return None
         with self._connect() as conn:
             srow = conn.execute(
-                "SELECT session_id, title, created_at, updated_at FROM chat_sessions WHERE session_id = ?",
+                """SELECT s.session_id, s.title, s.created_at, s.updated_at, m.pause_json
+                   FROM chat_sessions s LEFT JOIN chat_session_memory m ON s.session_id = m.session_id
+                   WHERE s.session_id = ?""",
                 (sid,),
             ).fetchone()
             if srow is None:
@@ -287,6 +305,7 @@ class ChatHistoryStore:
             "title": str(srow["title"]),
             "created_at": str(srow["created_at"]),
             "updated_at": str(srow["updated_at"]),
+            "pause_turn_id": _loads_json_dict(srow["pause_json"]).get("turn_id"),
             "turns": [self._row_to_turn(r) for r in turn_rows],
         }
 
@@ -491,6 +510,23 @@ class ChatHistoryStore:
 
         return self._row_to_turn(updated_row) if updated_row is not None else None
 
+    def cancel_pause(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
+        """Only the server's current pending turn can be dismissed by a tab."""
+        with self.transaction():
+            pause = (self.get_session_memory(session_id) or {}).get("pause") or {}
+            if pause.get("turn_id") != turn_id:
+                return None
+            turn = self.get_turn(session_id, turn_id)
+            if not turn or turn["status"] != "clarify":
+                return None
+            self.upsert_session_memory(session_id, pause={})
+            result = dict(turn["result"], status="boundary", clarify=None, answer="已取消这次提问。")
+            for step in result.get("steps") or []:
+                if step.get("stage") == "clarify_gate" and step.get("status") == "running":
+                    step.update(status="skipped", detail="已取消", tags=[])
+            self.save_turn(session_id, turn_id, turn["question"], turn["date"], result)
+            return self.patch_turn(turn_id, view={"dismissed": True})
+
     def delete_session(self, session_id: str) -> bool:
         sid = str(session_id or "").strip()
         if not sid:
@@ -669,22 +705,20 @@ class ChatHistoryStore:
 
         now = _now_iso()
         stored_payload = dict(payload) if isinstance(payload, dict) else {}
-        stored_payload["evidence_id"] = eid
-        stored_payload["session_id"] = sid
-        if tid:
-            stored_payload.setdefault("turn_id", tid)
-        if task:
-            stored_payload.setdefault("task_id", task)
+        for key, value in (("session_id", sid), ("turn_id", tid), ("task_id", task), ("evidence_id", eid)):
+            if stored_payload.get(key) and stored_payload[key] != value:
+                raise ValueError("证据归属与保存目标不一致")
+            stored_payload[key] = value
         payload_json = _dumps_json(stored_payload)
 
         with self._connect() as conn:
             self._ensure_session_row(conn, sid, now)
             existing = conn.execute(
-                "SELECT session_id FROM chat_evidence WHERE evidence_id = ?",
+                "SELECT session_id, turn_id, task_id FROM chat_evidence WHERE evidence_id = ?",
                 (eid,),
             ).fetchone()
-            if existing is not None and str(existing["session_id"]) != sid:
-                raise ValueError("不能跨会话覆盖证据记录")
+            if existing is not None and tuple(existing) != (sid, tid, task):
+                raise ValueError("不能变更证据的原会话、轮次或任务")
 
             conn.execute(
                 """
@@ -693,8 +727,6 @@ class ChatHistoryStore:
                 )
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(evidence_id) DO UPDATE SET
-                    turn_id = excluded.turn_id,
-                    task_id = excluded.task_id,
                     payload_json = excluded.payload_json,
                     created_at = excluded.created_at
                 """,

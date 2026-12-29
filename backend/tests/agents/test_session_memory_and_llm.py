@@ -606,14 +606,14 @@ class SessionMemoryManagerTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_optional_llm_rolling_summary_compression(self) -> None:
+    def test_rolling_summary_is_local_even_with_model_client(self) -> None:
         async def run() -> None:
             mgr = SessionMemoryManager(store=self.store, window_size=2)
             client = LLMClient(enabled=True, api_key="sk-summary-test", model="deepseek-chat")
 
             with patch(
-                "app.agents.graph.memory.generate_json",
-                new=AsyncMock(return_value={"summary": "用户先查了浦东新区日充电量Top5街道。"}),
+                "app.agents.llm.generate_json",
+                new=AsyncMock(side_effect=AssertionError("memory must not invoke a model")),
             ) as mock_gen:
                 for i in range(1, 4):
                     await mgr.append_turn(
@@ -625,10 +625,12 @@ class SessionMemoryManagerTests(unittest.TestCase):
                         llm_client=client,
                     )
 
-            mock_gen.assert_awaited_once()
+            mock_gen.assert_not_awaited()
             loaded = mgr.load("sess-llm-sum")
             self.assertEqual([m["turn_id"] for m in loaded["messages"]], ["t-2", "t-3"])
-            self.assertEqual(loaded["summary"], "用户先查了浦东新区日充电量Top5街道。")
+            self.assertIn("问题 1", loaded["summary"])
+            self.assertIn("回答 1", loaded["summary"])
+            self.assertNotIn("问题 2", loaded["summary"])
 
         asyncio.run(run())
 

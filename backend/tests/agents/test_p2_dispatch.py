@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 
-from app.agents.graph.dispatch import approve_followup
 from app.agents.graph.planning import validate_dag
 from app.agents.local_ports import DAY, SamplePorts
 from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
@@ -116,7 +115,7 @@ def test_three_turns_reverse_order_and_restart_without_parent_turn_id(slow, firs
         assert abs(ports.calls[2]["at"] - ports.calls[3]["at"]) < 0.12
         by_id = {item["task_id"]: item for item in second["plan"]}
         assert by_id["B"]["depends_on"] == by_id["C"]["depends_on"] == ["A"]
-        assert by_id["D"]["depends_on"] == ["A", "B"] and by_id["E"]["depends_on"] == ["C"]
+        assert by_id["D"]["depends_on"] == ["A", "B"] and by_id["E"]["depends_on"] == ["A", "C"]
         assert by_id["C"]["inputs"]["window"]["slot"] == 79 and by_id["C"]["inputs"]["horizon"] == 1
         partial = [e["output"] for e in stream if e["type"] == "partial"]
         assert len(partial) == 2 and partial[0]["output_id"] == first_output
@@ -143,7 +142,7 @@ def test_three_turns_reverse_order_and_restart_without_parent_turn_id(slow, firs
         assert "100_122" in facts["common_grid_ids"]
         assert third["outputs"][0]["window"] == comparison["window"]
         assert third["trace"][-1]["row_count"] == 240
-        assert {p["attempt"] for p in third["plan"] if p["task_id"] == "D"} == {1, 2}
+        assert {p["attempt"] for p in third["plan"] if p["task_id"] == "D"} == {1}
         assert all(s["status"] != "running" for s in third["steps"])
 
         # Turn 4 after restart: reuses latest + history + details -> ZERO DB calls!
@@ -242,13 +241,11 @@ def test_invalid_dag_and_unapproved_followup_requests():
     with pytest.raises(ValueError):
         validate_dag(valid_tasks, evidence_index=[], remaining=0.0)
 
-    # Controlled 1-shot followup approval
-    need = dict(goal="details", scope=SCOPE, window={"date": DAY, "slot": 79})
-    evidence = dict(latest=dict(status="ok", scope=SCOPE, window={"date": DAY, "slot": 79}))
-    seen: set[str] = set()
-    assert not approve_followup(dict(need, scope={}), evidence, seen, 10.0)
-    assert approve_followup(need, evidence, seen, 10.0)
-    assert not approve_followup(need, evidence, seen, 10.0)
+    # Only explicitly authorized references may enter another batch.
+    with pytest.raises(ValueError):
+        validate_dag([{**valid_tasks[0], "input_refs": ["foreign"]}], current_evidence=[])
+    with pytest.raises(ValueError):
+        validate_dag(valid_tasks, previous_tasks=valid_tasks)
 
 
 def test_main_agent_llm_can_plan_flexible_multi_output_dag():
@@ -269,14 +266,13 @@ def test_main_agent_llm_can_plan_flexible_multi_output_dag():
         with (
             patch.object(type(agent.llm_client), "is_configured", new_callable=PropertyMock, return_value=True),
             patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=plan)),
-            patch("app.agents.analysis.graph.generate_json", AsyncMock(return_value={"common_only": False, "need_data": None})) as analyze,
+            patch("app.agents.llm.generate_json", AsyncMock()) as analyze,
         ):
             data, _ = await ask(agent, "长海路街道把刚结束的用电读数单列，跟往常三日相同刻度比一比，再附日内折线", sid="flex-dag")
             assert [o["output_id"] for o in data["outputs"]] == ["current", "comparison", "curve"]
             assert data["outputs"][1]["facts"]["days"] == 3
             assert all(o["status"] == "ok" for o in data["outputs"])
-            analyze.assert_awaited_once()
-            assert "SELECT" not in analyze.await_args.args[1]
+            analyze.assert_not_awaited()
             assert set(calls(ports)) == {"hbase", "hive", "realtime"}
 
     asyncio.run(run())

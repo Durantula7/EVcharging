@@ -134,9 +134,8 @@ function formatMeasureValue(val: unknown, unit = ''): { valueText: string; unitT
         unitText: '',
       };
     }
-    const digits = Math.abs(val) >= 1000 ? 1 : 2;
     return {
-      valueText: val.toLocaleString('zh-CN', { maximumFractionDigits: digits }),
+      valueText: val.toLocaleString('zh-CN', { maximumFractionDigits: 2 }),
       unitText: u,
     };
   }
@@ -291,7 +290,7 @@ function onPickOutput(outputId: string) {
         class="inline-table-footer"
         data-testid="inline-table-more"
       >
-        <span>共 {{ totalRows }} 行 · 点击右侧查看完整图表与明细</span>
+        <span>共 {{ totalRows }} 行 · 查看完整图表与明细</span>
       </div>
     </div>
 
