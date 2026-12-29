@@ -10,6 +10,7 @@ from openai import BadRequestError
 from pydantic import Field, TypeAdapter
 
 from app.agents import llm
+from app.agents.conversation.pending_offer import PendingOffer
 from app.agents.runtime.execution import ClosedInput, DataRequest, ALL_TOOLS
 from app.schemas.chat import ClarifyPayload
 
@@ -31,6 +32,7 @@ class Answer(ClosedInput):
     focus_fact: Literal["rise", "drop", "peak", "trough"] | None = None
     refs: list[str] = Field(default_factory=list, max_length=20)
     unmet: list[str] = Field(default_factory=list, max_length=12)
+    pending_offer: PendingOffer | None = None
 
 
 class Clarify(ClosedInput):
@@ -43,7 +45,7 @@ MAIN = """你是上海充电设施运营助手，负责理解对话和观察工�
 闲聊、概念、解释原结果、改写、假设讨论无需取数。用户禁止查数时只能引用结果或用已有曲线计算。
 查历史、统计排名、筛选、点查和开放数据问题委派 query_data，传完整业务目标和范围。
 objective 保持精简（≤30 字，直述核心指标与范围，严禁私自夹带用户未请求的“总桩数/平均桩数/明细清单/对照总数”等附属要求）。
-单一问题（如阈值计数、单日最值、两区同指标对比、单指标趋势）直接用 objective 即可，省略 requirements。
+单一问题（如阈值计数、单日最值、两区同指标对比、单指标趋势）直接用 objective 即可，省略 requirements；若是无附加解读需求的单次标准 query_data 查询，可传 return_direct=true 直接返回核验结果（涉及多问、条件复算、缺测对比或风险研判时严禁设 true）。
 仅当用户明确提出多项并列子问题时，才用 requirements 逐项列明。对比两个或多个行政区同一指标时，在一次 query_data 中直接对比，不必拆成多次单区查询。不可用相似指标、其他粒度或时间替代缺少的数据。
 若实测窗口与原问不符，直接用 boundary 诚实说明当前最新窗口与目标时段不符，严禁改调 query_data 用历史表顶替实时读数。只有原始目标有缺漏时才补查，来源超时、明细不可用或权限拒绝时必须停止该项。不能通过改写 objective 或引用再次读取相同内容（已超时或失败的 query_data 不得改写后重试）。
 不要写 SQL、表名、依赖、权限或执行指令。多目标可并行发出独立调用，条件成立后才发起下一次。
@@ -67,17 +69,33 @@ answer 必须通过 refs 引用本次实际使用的 result_id，使用通顺自
 """
 
 
-def compact_schema(schema):
-    """Prune repeated display metadata. Keep the authoritative validation model on the server."""
+_PRUNE_SCHEMA_KEYS = frozenset({
+    "title", "default", "minLength", "maxLength", "minItems", "maxItems", "additionalProperties",
+})
+
+
+def compact_schema(schema, defs=None):
+    """Prune repeated display/constraint metadata and inline $defs. Server ClosedInput stays authoritative."""
     if isinstance(schema, list):
-        return [compact_schema(child) for child in schema]
+        return [compact_schema(child, defs) for child in schema]
     if isinstance(schema, dict):
+        local_defs = defs
+        if "$defs" in schema and isinstance(schema["$defs"], dict):
+            local_defs = {**(defs or {}), **schema["$defs"]}
+        if "$ref" in schema and isinstance(schema["$ref"], str) and local_defs:
+            ref_name = schema["$ref"].rsplit("/", 1)[-1]
+            if ref_name in local_defs:
+                merged = {**local_defs[ref_name], **{k: v for k, v in schema.items() if k != "$ref"}}
+                return compact_schema(merged, local_defs)
         if "anyOf" in schema:
             non_null = [s for s in schema["anyOf"] if s.get("type") != "null"]
             if len(non_null) == 1:
-                return compact_schema(non_null[0])
-        return {k:compact_schema(v) for k,v in schema.items()
-                if k not in ("title","default","minLength","maxLength")}
+                return compact_schema(non_null[0], local_defs)
+        return {
+            k: compact_schema(v, local_defs)
+            for k, v in schema.items()
+            if k not in _PRUNE_SCHEMA_KEYS and k != "$defs"
+        }
     return schema
 
 
@@ -101,9 +119,17 @@ def functions():
     tools = []
     for k,v in schemas.items():
         parameters = compact_schema(v)
+        if k == "query_data" and isinstance(parameters.get("properties"), dict):
+            parameters["properties"]["return_direct"] = {
+                "type": "boolean",
+                "description": "单次简单标准查询且无需补充解读时可设 true 直接返回",
+            }
         if k == "analyze_curve":
             # The selected method determines which checks apply to the available dates.
             parameters["properties"].pop("checks", None)
+        if k == "answer" and isinstance(parameters.get("properties"), dict):
+            # PendingOffer is primarily server-derived; omit bulky schema from LLM prompt to save tokens.
+            parameters["properties"].pop("pending_offer", None)
         tools.append(dict(type="function", function=dict(name=k,description=_DESCRIPTIONS[k],parameters=parameters)))
     return tools
 
@@ -148,7 +174,20 @@ class Decisions:
                                 args.setdefault("action", name)
                                 return args
                         if parsed and all(k in ALL_TOOLS for k, _ in parsed):
-                            return {"action":"call", "calls":[dict(tool=k, arguments=v) for k,v in parsed]}
+                            return_direct = False
+                            normalized_calls = []
+                            for idx, (k, v) in enumerate(parsed):
+                                arg_dict = dict(v) if isinstance(v, dict) else v
+                                if k == "query_data" and isinstance(arg_dict, dict):
+                                    rd = bool(arg_dict.pop("return_direct", False))
+                                    if len(parsed) == 1 and idx == 0:
+                                        return_direct = rd
+                                normalized_calls.append(dict(tool=k, arguments=arg_dict))
+                            return {
+                                "action": "call",
+                                "calls": normalized_calls,
+                                "return_direct": return_direct,
+                            }
                     except BadRequestError:
                         llm._mark_unreported()
                     self.native = False

@@ -10,7 +10,8 @@
     "U": "口语纠错",
     "X": "跨源任务",
     "O": "观察后决策",
-    "E": "边界处理"
+    "E": "边界处理",
+    "G": "复合问法、事实门禁与引擎展示"
   },
   "sources": {
     "sample": "现有 backend/app/agents/local_ports.py 的 SamplePorts。REFERENCE 是 scripts/p2_replay.py 从 0 开始的独立 SQL 列表。",
@@ -62,7 +63,11 @@
     {"id":"O03","source":"sample","messages":["长海路街道最新窗口和前五天同期比怎么样？只看每日汇总，先别补查。"],"expect":"全样本下降 4.04%，指出覆盖限制，禁止明细查询。"},
     {"id":"O04","source":"details_unavailable","messages":["长海路街道最新完整窗口负荷比前五天同期下降了吗？先按每天有数据的网格比较。如果覆盖不同，再按共同网格复算。"],"expect":"第二批明细不可用。保留第一批口径，明确共同样本结论未验证，不再重复调用。"},
     {"id":"E01","source":"sample","messages":["看一下 8 月 31 日的全市充电量。"],"expect":"样例范围外。不给最近可用日冒充答案。"},
-    {"id":"E02","source":"no_hbase","messages":["只用 HBase 查长海路街道 9 月 7 日的负荷曲线。"],"expect":"显式来源不可用，说明边界，不能换 MySQL 冒充。"}
+    {"id":"E02","source":"no_hbase","messages":["只用 HBase 查长海路街道 9 月 7 日的负荷曲线。"],"expect":"显式来源不可用，说明边界，不能换 MySQL 冒充。"},
+    {"id":"G01","source":"sample","messages":["2026-09-07 全市车流量的总量与最高/最低时段"],"expect":"离线与在线都拆成 3 个单意图任务：总量（171,360 辆）、最高时段、最低时段；每个任务只有单一 direction；非 96 段结果不标全天峰值/均值，不画乱序折线。","checks":["compound_split","no_full_day_label"]},
+    {"id":"G02","source":"sample","messages":["2026-09-07 全市充电量最高的10个时段"],"expect":"10 个 slot 排名按排名顺序输出（19:30/第79段 1,546.78 kWh 居首），chart_type=bar_horizontal 而非 line；facts.complete_day=false、slot_count=10；trace/step 的 engine 为真实执行引擎 mysql，hive_query 工具名不得被显示成 Hive。","checks":["slot_ranking_bar","engine_mysql","no_full_day_label"]},
+    {"id":"G03","source":"sample","messages":["2026-09-07 全市充电负荷曲线"],"expect":"96 段完整全天曲线：chart_type=line、facts.complete_day=true，允许全天峰值/均值/峰均比（峰值 19:30，6,187.10 kW），engine=mysql。","checks":["complete_day_line","engine_mysql"]},
+    {"id":"G04","source":"sample","messages":["上海市各行政区充电桩数量最多的是哪个区？"],"expect":"事实门禁回归：最高/最多/最低/排名第一等断言必须与 ranking 行序或 facts 绑定；“最多的区约有 4,939 根”“最高的区为徐汇区（4,257 根）”“排名第一的区是徐汇区，共 4,257 根”等错误归属或数值必须被 checked_reply 拒绝，回退只保留已核验事实。","checks":["fact_gate_superlative"]}
   ]
 }
 

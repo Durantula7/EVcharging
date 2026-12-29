@@ -409,3 +409,199 @@ async def test_realtime_mismatch_blocks_offline_load_fallback_but_allows_static_
     assert any(o.status == "ok" for o in res.outputs)
     assert res.status == "partial"
 
+
+async def test_wave6_schema_defs_dedup_and_safe_return_direct():
+    import json
+    from pydantic import ValidationError
+    from app.agents.conversation.model import functions
+    from app.agents.runtime.execution import DataRequest
+
+    tools = functions()
+    dumped = json.dumps(tools, ensure_ascii=False)
+    assert '"$defs"' not in dumped and '"$ref"' not in dumped
+    q_tool = next(t for t in tools if t["function"]["name"] == "query_data")
+    assert "return_direct" in q_tool["function"]["parameters"]["properties"]
+    with pytest.raises(ValidationError):
+        DataRequest.model_validate({"objective": "查桩数", "return_direct": True})
+
+    # Clean single query_data with return_direct=True skips the 2nd main LLM synthesis turn
+    from app.agents.local_ports import SamplePorts
+    ports = SamplePorts()
+    ports.mode = "real"
+    main_calls = [0]
+
+    async def decide_direct(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
+        main_calls[0] += 1
+        return {
+            "action": "call",
+            "calls": [{"tool": "query_data", "arguments": {"objective": "查全市充电桩数"}}],
+            "return_direct": True,
+        }
+
+    # Ensure zero limitations (real mode on card)
+    orig_select = ports.select
+
+    async def real_select(*args, **kwargs):
+        r = await orig_select(*args, **kwargs)
+        return {**r, "mode": "real", "source": "cpw_app.dim_pile_info"}
+
+    ports.select = real_select
+    res = (await agent(ports, decide_direct).handle_turn(req("上海市有多少根充电桩"))).data
+    assert res.status == "answered" and main_calls[0] == 1 and "250" in res.answer
+
+    # Conditional recompute wording (O01) blocks return_direct so main LLM runs step 2
+    main_calls_o01 = [0]
+
+    async def decide_o01(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
+        main_calls_o01[0] += 1
+        if main_calls_o01[0] == 1:
+            return {
+                "action": "call",
+                "calls": [{"tool": "query_data", "arguments": {"objective": "查全市充电桩数"}}],
+                "return_direct": True,
+            }
+        rid = payload["observations"][0]["result_id"]
+        return dict(action="answer", answer="上海市共有 250 根充电桩。", refs=[rid], unmet=[])
+
+    res2 = (await agent(ports, decide_o01).handle_turn(req("查全市充电桩数，如果不一致再按共同口径复算"))).data
+    assert res2.status == "answered" and main_calls_o01[0] == 2
+
+
+async def test_wave6_semantic_split_source_inheritance_and_model_required_strip():
+    from app.agents.local_ports import SamplePorts
+    ports = SamplePorts()
+    a = agent(ports)
+
+    # 1. Turn 1 explicit required=hive -> Turn 2 "昨天呢" MUST NOT inherit required=hive
+    r1 = (await a.handle_turn(req("只用 Hive 查 9 月 7 日全市充电量", sid="split-req"))).data
+    assert r1.status == "answered" and ports.calls[-1]["port"] == "hive"
+    r2 = (await a.handle_turn(req("昨天呢", sid="split-req"))).data
+    assert r2.status == "answered" and ports.calls[-1]["port"] == "mysql"
+
+    # 2. Turn 1 explicit exclude=hbase -> Turn 2 "昨天呢" DOES inherit exclude=["hbase"]
+    ports2 = SamplePorts()
+    seen_policy = []
+
+    async def decide_excl(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "energy_kwh", "date": "2026-09-06"}}
+        obs = payload["observations"]
+        if not obs:
+            seen_policy.append(payload.get("conditions", {}).get("source"))
+            # Even if model tries to inject required="hive" ungrounded, it is stripped!
+            return call("query_data", "查 9 月 6 日全市充电量", source={"required": "hive"})
+        return dict(action="answer", answer=obs[0]["answer"], refs=[obs[0]["result_id"]], unmet=[])
+
+    a2 = agent(ports2, decide_excl)
+    await a2.handle_turn(req("不用 HBase，查 9 月 7 日全市充电量", sid="split-excl"))
+    r_ex2 = (await a2.handle_turn(req("昨天呢", sid="split-excl"))).data
+    assert r_ex2.status == "answered"
+    assert ports2.calls[-1]["port"] == "mysql"
+    assert "hbase" in (seen_policy[-1] or {}).get("exclude", [])
+
+
+async def test_wave6_pending_offer_confirm_reject_and_bare_affirm():
+    from app.agents.local_ports import SamplePorts
+    ports = SamplePorts()
+    llm_calls = [0]
+
+    async def spy_decide(system, payload, purpose):
+        llm_calls[0] += 1
+        return dict(action="answer", answer="不应调用模型。", refs=[], unmet=[])
+
+    # 1. Bare affirmation without active offer -> 0 LLM, 0 SQL
+    res_bare = (await agent(ports, spy_decide).handle_turn(req("好的", sid="bare-aff"))).data
+    assert res_bare.status == "answered" and llm_calls[0] == 0 and not ports.calls
+    assert "具体区域" in res_bare.answer
+
+    # 2. Diverging daily comparison attaches PendingOffer -> "需要" executes common recompute at 0 LLM!
+    a_off = agent(ports)
+    r1 = (await a_off.handle_turn(req("长海路街道最新完整窗口负荷比前五天同期变化多少？", sid="offer-yes"))).data
+    assert r1.status == "answered"
+    ports.calls.clear()
+    a_spy = agent(ports, spy_decide)
+    r2 = (await a_spy.handle_turn(req("需要", sid="offer-yes"))).data
+    assert llm_calls[0] == 0
+    assert r2.status == "answered" and r2.outputs and r2.outputs[0].facts.get("common_only") is True
+
+    # 3. Diverging daily comparison -> "不用了" clears offer at 0 LLM and 0 SQL!
+    await a_off.handle_turn(req("长海路街道最新完整窗口负荷比前五天同期变化多少？", sid="offer-no"))
+    ports.calls.clear()
+    r3 = (await a_spy.handle_turn(req("不用了", sid="offer-no"))).data
+    assert llm_calls[0] == 0 and not ports.calls and "暂不" in r3.answer
+
+
+async def test_wave6_four_hard_guards_and_memory_hygiene():
+    from app.agents.conversation.history import compact
+    from app.agents.local_ports import SamplePorts
+
+    # Guard 1: Out-of-range date pre-check -> 0 LLM, 0 SQL, boundary
+    llm_count = [0]
+
+    async def fail_if_called(system, payload, purpose):
+        llm_count[0] += 1
+        return dict(action="answer", answer="不应该被调用", refs=[], unmet=[])
+
+    ports = SamplePorts()
+    oor = (await agent(ports, fail_if_called).handle_turn(req("看一下 8 月 31 日的全市充电量"))).data
+    assert oor.status == "boundary" and llm_count[0] == 0 and not ports.calls
+
+    # Guard 2 & 3: Citywide scope leak & clock-only compare_realtime_load rejected before read
+    async def bad_calls(system, payload, purpose):
+        obs = payload["observations"]
+        if not obs:
+            return dict(action="call", calls=[
+                dict(tool="query_data", arguments={"objective": "全市充电量", "scope": {"district": "杨浦区"}}),
+                dict(tool="compare_realtime_load", arguments={"objective": "18点负荷", "scope": {"date": "2026-09-07", "slot": 73}}),
+            ])
+        return dict(action="boundary", answer="条件冲突，已停止。", refs=[], unmet=[])
+
+    res_guard = (await agent(ports, bad_calls).handle_turn(req("9月7日18点全市充电负荷是多少？"))).data
+    assert not ports.calls
+    assert all(o.status == "rejected" for o in res_guard.outputs)
+
+    # Guard 4: False refusal of registered metric (veh_count) triggers 1-step ReAct self-heal
+    step = [0]
+
+    async def decide_heal(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "veh_count", "date": "2026-09-07"}}
+        step[0] += 1
+        obs = payload["observations"]
+        if step[0] == 1:
+            return dict(action="boundary", answer="我这边没有车流量指标，所以查不到。", refs=[], unmet=[])
+        if step[0] == 2:
+            assert any("veh_count" in n for n in (payload.get("notes") or []))
+            return call("query_data", "2026-09-07 全市车流量总计")
+        return dict(action="answer", answer=obs[0]["answer"], refs=[obs[0]["result_id"]], unmet=[])
+
+    res_heal = (await agent(SamplePorts(), decide_heal).handle_turn(req("2026-09-07 全市车流量是多少？"))).data
+    assert res_heal.status == "answered" and "171,360" in res_heal.answer and step[0] == 3
+
+    # Memory hygiene: compact rounds 16-digit floats cleanly & empty result does not clobber valid focus
+    c = compact({"result_id": "r1", "status": "ok", "facts": {"total": 2465487.4500000002, "ratio": 0.0143153}})
+    assert c["facts"]["total"] == 2465487.45 and c["facts"]["ratio"] == 0.0143
+
+    ports_ok = SamplePorts()
+    a_mem = agent(ports_ok)
+    ok_turn = (await a_mem.handle_turn(req("杨浦区 9 月 7 日充电量", sid="mem-empty"))).data
+    ok_rid = ok_turn.primary_result_id
+    orig_sel = ports_ok.select
+
+    async def empty_select(*args, **kwargs):
+        res = await orig_sel(*args, **kwargs)
+        return {**res, "rows": []}
+
+    ports_ok.select = empty_select
+    empty_turn = (await a_mem.handle_turn(req("9 月 7 日全市充电量", sid="mem-empty"))).data
+    assert empty_turn.outputs and empty_turn.outputs[0].status == "empty"
+    from app.agents.storage import get_chat_history_store
+    saved_state = get_chat_history_store().get_session_memory("mem-empty")["active_state"]
+    assert saved_state["focus"] == ok_rid
+    assert saved_state["conditions"].get("district") == "杨浦区"
+
+

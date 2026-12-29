@@ -12,14 +12,20 @@ from pydantic import ValidationError
 from app.agents.business import BUSINESS_GUIDE, run_business
 from app.agents.business.contracts import MODELS
 from app.agents.conversation.history import History
-from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, MAIN
+from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, Invocation, MAIN
 from app.agents.conversation.offline import question_for_user, shortcut
+from app.agents.conversation.pending_offer import (
+    build_common_grid_offer,
+    is_short_affirm,
+    is_short_reject,
+    valid_offer,
+)
 from app.agents.data_agent import run_data, local_conditions
 from app.agents.chart import slot_to_time_label
 from app.agents.evidence.verify import _CURVE_CLAIM, checked_reply_detail, has_empirical_claim
 from app.agents.evidence.report import verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
-from app.agents.lexicon import extract_slots, normalize_calendar_day
+from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
 from app.agents.query.conditions import OutsideCoverage, parse_source_policy
 from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
@@ -211,6 +217,7 @@ class Turn:
         self.failed_query_sigs: set[str] = set()
         self.realtime_mismatch: list[tuple[dict, dict]] = []
         self.guard_notes: list[str] = []
+        self._self_heal_used = False
         self.unmet = []
         self.transient_cards = {}
         self.query_succeeded = False
@@ -230,15 +237,31 @@ class Turn:
     def clarify_with(self, text):
         self.clarify = DECISION.validate_python(question_for_user(text)).clarify
 
-    def _source(self, source):
+    def _source(self, source, *, name: str = "", spec=None):
         if self.policy.required and source.required and self.policy.required != source.required:
             raise PermissionError("工具选择与指定来源冲突。")
-        return SourceConstraint(required=self.policy.required or source.required,
+        req = self.policy.required or source.required
+        # Strip model-invented required=hive/hbase when the user did not request them
+        # (preserve HBase only for street/grid point lookups, and never touch exclude).
+        if not self.policy.required and req in ("hive", "hbase"):
+            allow_hbase_point = (
+                name == "query_data"
+                and req == "hbase"
+                and spec is not None
+                and bool(getattr(spec.scope, "street", "") or getattr(spec.scope, "grid_id", ""))
+            )
+            if not allow_hbase_point:
+                req = None
+        return SourceConstraint(required=req,
                                 exclude=sorted(set(self.policy.exclude) | set(source.exclude)))
 
     def add_result(self, card, evidence, name, conditions, ports=None, references=()):
         self.b.check()
         self.history.remember(card, evidence, name, conditions, ports, references)
+        if name == "compare_realtime_load" and card["status"] == "ok":
+            offer = build_common_grid_offer(card, conditions, self.owner.settings.chat_evidence_ttl_sec)
+            if offer:
+                self.history.pending_offer = offer
         self.emit("result", output=card)
         if card["status"] not in {"ok", "empty", "partial"}:
             self.unmet.append(card["answer"])
@@ -294,9 +317,40 @@ class Turn:
         try:
             self.b.reserve_tool(name)
             spec = MODELS.get(name, DataRequest).model_validate(args)
-            source = self._source(spec.source)
+            source = self._source(spec.source, name=name, spec=spec)
             if self.no_reads and (name == "query_data" or not spec.references):
                 raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
+            # Guard 2: Citywide explicit question must not leak a local district/street/grid filter.
+            q_slots = extract_slots(self.history.question, street_cache=self.owner.street_cache)
+            if (
+                re.search(r"全市|全上海", self.history.question)
+                and not (q_slots.district or q_slots.street or q_slots.grid_id)
+                and (spec.scope.district or spec.scope.street or spec.scope.grid_id)
+            ):
+                raise ValueError("原问明确查询全市范围，不能附带局部行政区、街镇或网格筛选。")
+            # Guard 3: Clock-only historical question without realtime/comparison cues must not call
+            # compare_realtime_load; fixed historical date comparisons must not use window_mode='latest'.
+            if name == "compare_realtime_load":
+                is_clock_only = bool(
+                    q_slots.slot is not None
+                    or re.search(r"\d{1,2}\s*[:：点时]|第\s*\d+\s*段", self.history.question)
+                )
+                if (
+                    is_clock_only
+                    and not spec.references
+                    and not re.search(
+                        r"实时|最新|当前|刚完成|现在|此刻|同期|同一时段|前[一二三四五六七1-7][天日]|往常|过去|共同网格|共同样本|六天都有|对比|比较|各日|有效网格",
+                        self.history.question,
+                    )
+                ):
+                    raise ValueError("原问未涉及实时窗口或同期比较，查询历史钟点请改用 query_data。")
+                if (
+                    spec.window_mode == "latest"
+                    and spec.scope.date
+                    and spec.scope.date != VALID_DATE_MAX
+                    and not re.search(r"最新|实时|刚完成|当前|现在|此刻", self.history.question)
+                ):
+                    raise ValueError("指定历史日期的同期比较不能使用 latest 实时锚点，请改用 window_mode='fixed'。")
             # Rephrasing a calculation does not justify re-running it with identical inputs.
             signature = spec.model_dump()
             if name != "query_data":
@@ -433,8 +487,14 @@ class Turn:
         h = self.history
         try:
             self.policy = SourceConstraint.model_validate(parse_source_policy(h.question))
-            if self.policy == SourceConstraint() and re.match("^(换成|改成|全市呢|它们|昨天呢|重新排名)", h.question):
-                self.policy = SourceConstraint.model_validate(h.conditions.get("source") or {})
+            # Semantic-split source inheritance: NEVER inherit `required`; ONLY inherit explicit
+            # `exclude` constraints on immediate follow-ups.
+            if self.policy == SourceConstraint() and re.match(
+                r"^(?:换成|改成|全市呢|它们|昨天呢|前一天呢|重新排名|那.{1,12}呢)", h.question
+            ):
+                prev_exclude = (h.conditions.get("source") or {}).get("exclude") or []
+                if prev_exclude:
+                    self.policy = SourceConstraint(exclude=list(prev_exclude))
         except ValueError:
             if not self.no_reads:
                 self.clarify_with("请确认本次允许使用的数据来源。")
@@ -443,7 +503,38 @@ class Turn:
         if h.request.focus_ref and not h.visible(h.request.focus_ref.result_id):
             self.answer, self.boundary = "所选结果已失效或与本次来源限制不符，请重新选择。", True
             return
+
+        # Minimal server-side PendingOffer short-reply handler (0 LLM)
+        active_offer = valid_offer(h.pending_offer)
+        h.pending_offer = None
+        if is_short_reject(h.question) and active_offer:
+            self.answer = "好的，暂不按共同网格复算。"
+            return
+        if is_short_affirm(h.question):
+            if active_offer:
+                offer_refs = active_offer.arguments.get("references") or []
+                if all(h.visible(r.get("result_id")) for r in offer_refs if isinstance(r, dict)):
+                    await self.execute(Invocation(tool=active_offer.tool, arguments=dict(active_offer.arguments)), 0)
+                    return
+                self.answer, self.boundary = "原比对窗口已失效或与当前来源限制不符，请重新查询。", True
+                return
+            self.answer = "请说明您想查询的具体区域、日期和指标，例如「浦东新区 9 月 7 日充电量前 5 街道」。"
+            return
+
         slots = extract_slots(h.question,street_cache=self.owner.street_cache)
+        # Guard 1: Out-of-range date pre-check (0 LLM, 0 SQL)
+        if (
+            slots.date_out_of_range
+            and not self.no_reads
+            and not re.fullmatch(r"(你好|您好|谢谢|嗨|再见|hello|hi)[！!。]*", h.question, re.I)
+            and not re.search(r"什么意思|什么是|怎么定义|口径是什么|公式", h.question)
+        ):
+            self.answer = (
+                f"日期 {slots.date_out_of_range} 超出系统历史数据覆盖范围"
+                f"（{VALID_DATE_MIN} 至 {VALID_DATE_MAX}），无法提供该日数据。"
+            )
+            self.boundary = True
+            return
         hints = {k:v for k,v in {
             "date":slots.data_date, "date_range":slots.date_range, "slot":slots.slot,
             "slot_window":slots.slot_window, "district":slots.district, "street":slots.street,
@@ -490,6 +581,35 @@ class Turn:
                 self.clarify = action.clarify
                 return
             if isinstance(action, Answer):
+                # Guard 4: 1-step ReAct self-heal when model falsely refuses a registered metric
+                # or echoes a stale historical curve for a "最新 + 同期" question without reading.
+                if not self.offline and not self.no_reads and not h.cards and not self._self_heal_used:
+                    if (
+                        slots.metric
+                        and slots.metric in METRIC_REGISTRY
+                        and re.search(
+                            r"(?:没有|暂无|不包含|不支持|查不到|无法查询|缺少)[^。！？\n]{0,14}"
+                            r"(?:车流量|车辆数|充电车|负荷|充电量|负载率|缺测率|桩数|充电桩|网格)",
+                            action.answer,
+                        )
+                    ):
+                        self._self_heal_used = True
+                        mdef = METRIC_REGISTRY[slots.metric]
+                        self.guard_notes.append(
+                            f"系统指标目录已完整支持 {mdef.key}（{mdef.label}），请直接调用 query_data 查询，不要误拒答。"
+                        )
+                        continue
+                    if (
+                        re.search(r"最新|实时|刚完成", h.question)
+                        and re.search(r"同期|前[一二三四五1-5][天日]|同一时段", h.question)
+                        and action.refs
+                        and all((h.index.get(r) or {}).get("tool") != "compare_realtime_load" for r in action.refs)
+                    ):
+                        self._self_heal_used = True
+                        self.guard_notes.append(
+                            "用户请求最新实时窗口与同期对比，不能仅复述旧历史曲线卡片，请调用 compare_realtime_load。"
+                        )
+                        continue
                 self.boundary = action.action == "boundary"
                 self.unmet.extend(action.unmet)
                 if action.action == "answer" and not action.unmet:
@@ -536,6 +656,8 @@ class Turn:
                         if not self.answer:
                             self.unmet.append("缺少支持该结论的可核验结果。")
                 self.answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", self.answer)
+                if action.pending_offer and valid_offer(action.pending_offer.model_dump()):
+                    h.pending_offer = action.pending_offer.model_dump()
                 if h.focus in action.refs:
                     h.select_event(h.focus, self.answer, action.focus_fact)
                 return
@@ -544,16 +666,33 @@ class Turn:
                 for position, invocation in enumerate(action.calls):
                     group.create_task(self.execute(invocation,position))
             # Preserve completion order for streaming, choose focus by request order.
+            # Never let an empty result overwrite an existing valid focus or conditions.
             accepted = [k for k in list(h.cards)[before:] if h.valid(k)]
-            if accepted:
-                h.focus = min(accepted, key=lambda k:(h.cards[k]["status"] != "ok",self.order[k]))
+            non_empty = [k for k in accepted if h.cards[k]["status"] != "empty"]
+            if non_empty:
+                h.focus = min(non_empty, key=lambda k:(h.cards[k]["status"] != "ok",self.order[k]))
                 if h.index[h.focus]["tool"] != "analyze_curve":
                     h.conditions = h.index[h.focus]["conditions"]
+            elif accepted and not h.focus:
+                h.focus = min(accepted, key=lambda k: self.order[k])
             if self.clarify or self.offline or len(h.cards) == before:
                 return
-            if action.return_direct and len(action.calls)==1 and len(h.cards)==1 and not self.unmet:
+            if action.return_direct and len(action.calls) == 1 and len(h.cards) == 1 and not self.unmet and not self.transient_cards:
                 op = action.calls[0]
-                if op.tool == "query_data" and len(op.arguments.get("requirements", [])) <= 1:
+                only_card = next(iter(h.cards.values()))
+                benign_limits = {
+                    "本项使用本地样例数据。",
+                    "模型未参与本项解读，使用已校验的规则/算子模板。",
+                }
+                real_limits = [x for x in (only_card.get("limitations") or []) if x not in benign_limits]
+                if (
+                    op.tool == "query_data"
+                    and len(op.arguments.get("requirements", [])) <= 1
+                    and only_card.get("status") == "ok"
+                    and only_card.get("query_method") in ("semantic", "template", "tool_lookup")
+                    and not real_limits
+                    and not re.search(r"如果|若|不一致|有差异|再按|否则|并且.*复算", h.question)
+                ):
                     return
         self.unmet.append("本轮决策额度已用完。")
 

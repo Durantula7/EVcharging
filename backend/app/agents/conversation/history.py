@@ -1,16 +1,37 @@
 """Keep dialogue, query conditions, focus and evidence independently."""
 from __future__ import annotations
 
+import math
 import time
 from copy import deepcopy
 
 from app.agents.chart import slot_to_time_label
+from app.agents.conversation.pending_offer import valid_offer
 from app.agents.storage import get_chat_history_store
 from app.agents.runtime.execution import Reference
 
 
+def _round_compact(value):
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return round(value, 4) if 0 < abs(value) < 1 else round(value, 2)
+    if isinstance(value, dict):
+        return {k: _round_compact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_round_compact(item) for item in value]
+    return value
+
+
 def compact(card):
-    return {k:card.get(k) for k in ("result_id", "status", "title", "answer", "facts", "window", "limitations")}
+    out = {k: card.get(k) for k in ("result_id", "status", "title", "answer", "facts", "window", "limitations")}
+    if isinstance(out.get("facts"), dict):
+        out["facts"] = _round_compact(out["facts"])
+    if isinstance(out.get("window"), dict):
+        out["window"] = _round_compact(out["window"])
+    return out
 
 
 class History:
@@ -38,6 +59,7 @@ class History:
         self.event = self.state.get("event") or {}
         if self.focus != self.event.get("result_id"):
             self.event = {}
+        self.pending_offer = self.state.get("pending_offer") or None
         self.pending = {}
         self.cards = {}
         self.question = request.message
@@ -123,9 +145,11 @@ class History:
                                depends_on=[r.result_id for r in references],
                                conditions=conditions, title=card["title"], status=card["status"],
                                window=card["window"])
-        self.focus = rid
-        if name != "analyze_curve":
-            self.conditions = conditions
+        # Never let an empty result overwrite an existing valid focus or active conditions.
+        if card["status"] != "empty" or not self.focus:
+            self.focus = rid
+            if card["status"] != "empty" and name != "analyze_curve":
+                self.conditions = conditions
 
     def select_event(self, ref, text, fact=None):
         """Only verified, adjacent measurements can become the focus of a handover."""
@@ -156,12 +180,16 @@ class History:
         recent = [m if not m.get("result_id") or self.visible(m["result_id"]) else
                   {"question":m["question"], "answer":"原证据不可用，请重新查询。"} for m in self.messages]
         event = self.event if self.visible(self.focus) and self.event.get("result_id")==self.focus else None
-        return dict(question=self.question, recent=recent, summary=self.summary, focus_event=event,
-                    conditions=self.conditions, page_defaults=self.context,
-                    focus=compact(self.card(self.focus)) if self.visible(self.focus) else None,
-                    results={k:{field:v[field] for field in ("tool","title","status","window","conditions")}
-                             for k,v in self.index.items() if self.visible(k)},
-                    observations=[compact(c) for c in self.cards.values()])
+        offer = valid_offer(self.pending_offer)
+        out = dict(question=self.question, recent=recent, summary=self.summary, focus_event=event,
+                   conditions=self.conditions, page_defaults=self.context,
+                   focus=compact(self.card(self.focus)) if self.visible(self.focus) else None,
+                   results={k:{field:v[field] for field in ("tool","title","status","window","conditions")}
+                            for k,v in self.index.items() if self.visible(k)},
+                   observations=[compact(c) for c in self.cards.values()])
+        if offer:
+            out["pending_offer"] = {"kind": offer.kind, "prompt": offer.prompt}
+        return out
 
     def save(self, data):
         settings = self.budget.settings
@@ -173,12 +201,14 @@ class History:
         if self.request.resume and self.messages:
             self.messages.pop()
         self.messages.append(dict(question=self.question, answer=data.answer[:800],
-                                  unmet=data.unmet, result_id=data.primary_result_id or self.focus))
+                                  unmet=[str(u)[:80] for u in (data.unmet or [])[:3]],
+                                  result_id=data.primary_result_id or self.focus))
         while len(self.messages)>settings.chat_memory_window:
             old = self.messages.pop(0)
             self.summary = (self.summary + "\n" + old["question"] + " " + ("曾查询数据" if old.get("result_id") else old["answer"][:120]))[-1400:]
         keys = list(self.index)[-settings.chat_evidence_index_limit:]
         index = {k:self.index[k] for k in keys if self.valid(k)}
+        saved_offer = self.pending_offer if valid_offer(self.pending_offer) else None
         with self.store.transaction():
             self.store.save_turn(self.sid, data.turn_id, self.question, self.conditions.get("date") or "",
                                  data.model_dump(mode="json"))
@@ -186,4 +216,5 @@ class History:
                 self.store.save_evidence(self.sid, data.turn_id, ev["task_id"], eid, ev)
             self.store.upsert_session_memory(self.sid, summary=self.summary, messages=self.messages, pause=pause,
                                              active_state=dict(index=index, focus=self.focus, conditions=self.conditions,
-                                                               event=self.event if self.event.get("result_id")==self.focus else {}))
+                                                               event=self.event if self.event.get("result_id")==self.focus else {},
+                                                               pending_offer=saved_offer))
