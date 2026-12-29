@@ -75,9 +75,17 @@ const labels = {boundary: '范围说明', partial: '部分完成', failed: '查�
   clarify: '口径确认', answered: ''};
 const stateLabel = computed(() => props.turn.result.archived ? '历史归档' : labels[props.turn.result.status]);
 const capsuleSource = computed(() => selected.value.result.sources?.map(s => s.name).join('、'));
-const fullAnswer = computed(() =>
-  humanizeClockText(props.turn.result.answer || selected.value.result.answer || '').trim(),
-);
+const fullAnswer = computed(() => {
+  const raw = humanizeClockText(props.turn.result.answer || selected.value.result.answer || '').trim();
+  const unmet = props.turn.result.unmet ?? [];
+  if (!raw || !unmet.length) return raw;
+  const unmetSet = new Set(unmet.map((item) => humanizeClockText(item).trim()).filter(Boolean));
+  const kept = raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !unmetSet.has(line));
+  return kept.join('\n') || raw;
+});
 
 function toggleSteps() {
   manualExpanded.value = !manualExpanded.value;

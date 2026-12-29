@@ -15,7 +15,7 @@ from app.agents.conversation.history import History
 from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, MAIN
 from app.agents.conversation.offline import question_for_user, shortcut
 from app.agents.data_agent import run_data, local_conditions
-from app.agents.evidence.verify import checked_reply
+from app.agents.evidence.verify import _CLAIM, _CURVE_CLAIM, checked_reply
 from app.agents.evidence.report import verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import extract_slots, normalize_calendar_day
@@ -29,6 +29,17 @@ TITLES = {"query_data":"查询业务数据", "compare_realtime_load":"对比负�
           "analyze_forecast_risk":"核对预测风险", "diagnose_fault_window":"核对故障与缺测",
           "analyze_supply_gap":"评估供需", "analyze_curve":"分析已有曲线"}
 NO_READ = re.compile(r"(?:先别|不要|不用|无需|禁止|别|停止|不再|不)(?:再|重|重新|去|另|新|额外|继续|访问数据库|新增)*(?:查(?:询)?(?!看)|读|取数|调库|访问数据)|只(?:根据|基于|用)(?:刚才|上次|已有|现有|上述)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
+
+
+def _concise_query_title(objective: str, ev: dict) -> str:
+    """Keep card/chart titles concise instead of leaking long internal delegation prompts."""
+    text = " ".join((objective or "").split()).strip()
+    if len(text) <= 28:
+        return text or "数据查询"
+    head = re.split(r"[，。；,;]", text, maxsplit=1)[0].strip()
+    if 4 <= len(head) <= 32:
+        return head
+    return text[:28].rstrip("，。；,;、 ") + "…"
 
 
 class Turn:
@@ -47,6 +58,9 @@ class Turn:
         self.receipts = set()
         self.unavailable = []
         self.unmet = []
+        self.transient_cards = {}
+        self.query_succeeded = False
+        self.model_answered_clean = False
         self.answer = ""
         self.clarify = None
         self.boundary = False
@@ -148,7 +162,7 @@ class Turn:
                         self.clarify_with(ev["question"])
                         continue
                     task = dict(role="query", task_id=ev["task_id"], question=spec.objective,
-                                goal=ev.get("kind"), title=spec.objective)
+                                goal=ev.get("kind"), title=_concise_query_title(spec.objective, ev))
                     parts.append(dict(task=task, evidence={ev["evidence_id"]:ev}, finding=None))
             else:
                 parts = await run_business(name, args, cfg)
@@ -195,6 +209,17 @@ class Turn:
                     self.unavailable.append((name, first.get("scope") or {}, first.get("window") or {}, spec))
                 self.order[card["result_id"]] = position
                 self.add_result(card, evs, name, dict(conditions), ports, spec.references)
+                if name == "query_data":
+                    if card["status"] in ("ok", "partial"):
+                        self.query_succeeded = True
+                    elif (first.get("error_code") == "INVALID_TASK"
+                          and first.get("actual_source") == "未执行"):
+                        # Remember pre-execution delegation-planning errors so a later successful
+                        # retry in the same turn does not keep obsolete error lines in the reply.
+                        gaps = list(first.get("unmet") or [])
+                        if card["answer"] not in gaps:
+                            gaps.append(card["answer"])
+                        self.transient_cards[card["result_id"]] = gaps
                 success &= card["status"] == "ok"
             self.stage(call_id, actor, title, "ok" if success else "failed", f"返回 {len(parts)} 项")
             return
@@ -270,6 +295,8 @@ class Turn:
             if isinstance(action, Answer):
                 self.boundary = action.action == "boundary"
                 self.unmet.extend(action.unmet)
+                if action.action == "answer" and not action.unmet:
+                    self.model_answered_clean = True
                 try:
                     # Failed current actions can be mentioned as gaps, never as factual evidence.
                     usable = [k for k in action.refs if k not in h.cards or h.valid(k)]
@@ -287,6 +314,9 @@ class Turn:
                     text, rejected = checked_reply(action.answer, refs, action.refs,
                                                    user_messages=[m["question"] for m in h.messages]+[h.question])
                     if not rejected:
+                        self.answer = text
+                    elif text and refs and (_CLAIM.search(text) or _CURVE_CLAIM.search(text)):
+                        # Keep verified factual sentences instead of discarding the entire reply.
                         self.answer = text
                     elif not h.cards:
                         if h.event and h.event.get("result_id") in action.refs:
@@ -323,6 +353,11 @@ class Turn:
 
     def finish(self, stop=None):
         h = self.history
+        # If an early pre-execution INVALID_TASK retry was later resolved in the same turn,
+        # drop its stale unmet strings (keep outputs immutable to match streamed result events).
+        if self.query_succeeded and self.model_answered_clean and self.transient_cards:
+            stale = {msg for msgs in self.transient_cards.values() for msg in msgs}
+            self.unmet = [x for x in self.unmet if x not in stale]
         cards = list(h.cards.values())
         valid = [c for c in cards if c["status"] in ("ok","partial")]
         if self.clarify and (h.rounds >= 2 or cards):
@@ -349,8 +384,8 @@ class Turn:
             status = "boundary"
         else:
             status = "answered"
-        lines = [self.answer] if self.answer else [c["answer"] for c in cards]
-        lines.extend(x for x in self.unmet if x not in lines)
+        lines = [self.answer] if self.answer else [c["answer"] for c in (valid or cards)]
+        lines.extend(x for x in self.unmet if x not in lines and not (self.answer and x in self.answer))
         answer = "\n".join(dict.fromkeys(filter(None, lines))) or "当前无法核实该问题。"
         if self.offline:
             answer += "\n" + FALLBACK_NOTICE

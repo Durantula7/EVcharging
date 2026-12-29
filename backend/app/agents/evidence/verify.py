@@ -365,16 +365,24 @@ def grounded_answer(
             if not _same_value(float(pct), abs(expected)) or (expected < 0) != bool(re.fullmatch(_DOWN, word)):
                 return False
     # 9. Prevent swapping group identifiers with another row's numbers
+    # Strip date-range headers (e.g. "2026-09-01 至 2026-09-07") so the end date
+    # of an interval header is not mistaken for the subject of the next figure.
+    clean_no_range = re.sub(r"\d{4}-\d{2}-\d{2}\s*(?:至|到|~|[-–—])\s*\d{4}-\d{2}-\d{2}", " ", clean)
     for key in ("build_year", "district", "street", "grid_id", "date"):
         if len({r.get(key) for r in clean_rows if isinstance(r, dict)}) < 2:
             continue
+        subject_text = clean_no_range if key == "date" else clean
         for row in clean_rows:
             if not isinstance(row, dict):
                 continue
             name = str(row.get(key, ""))
-            if not name or name not in clean:
+            if not name or name not in subject_text:
                 continue
-            fragment = clean.split(name, 1)[1]
+            before_name, fragment = subject_text.split(name, 1)
+            # If the identifier closes a parenthetical attribution like "20,832,904 辆（2026-09-01）",
+            # do not bleed past the closing parenthesis into the next clause's value.
+            if before_name.rstrip().endswith(("（", "(")) and fragment.lstrip().startswith(("）", ")")):
+                continue
             for other in clean_rows:
                 if isinstance(other, dict) and other.get(key) != row.get(key) and other.get(key):
                     fragment = fragment.split(str(other[key]), 1)[0]
@@ -401,7 +409,11 @@ _HYPOTHESIS = re.compile(r"假设|假如|如果|举例|例如|比如|示例|仅�
 _CURVE_CLAIM = re.compile(r"\d+\s*条(?:网格(?:记录)?|记录)缺测|缺测\s*\d+\s*条|(?:最大回落|最大上升|绝对差最大)[^\n。]{0,12}\d{1,2}:\d{2}")
 
 
-def _compatible_claims(a, b, sentence):
+def _scope_mentions(scope: dict[str, Any]) -> list[str]:
+    return [str(scope[k]) for k in ("grid_id", "street", "district") if scope.get(k)]
+
+
+def _compatible_claims(a, b, sentence, piece_a="", piece_b=""):
     if a is b:
         return True
     def context(o):
@@ -413,8 +425,17 @@ def _compatible_claims(a, b, sentence):
         return scope, day, window.get("slot_window"), modes
     scope, day, bounds, modes = context(a)
     other, date, other_bounds, other_modes = context(b)
-    if scope != other or not day or day != date or modes != other_modes:
+    if not day or day != date or modes != other_modes:
         return False
+    if scope != other:
+        # Multi-region comparison in one sentence is valid only when both clauses
+        # explicitly name their own region (preventing silent scope conflation).
+        a_names, b_names = _scope_mentions(scope), _scope_mentions(other)
+        if not (a_names and b_names and piece_a and piece_b):
+            return False
+        if not (any(n in piece_a for n in a_names) and any(n in piece_b for n in b_names)):
+            return False
+        return bounds == other_bounds
     if bounds == other_bounds:
         return True
     # Cross-metric statements about a point must lie in both measured intervals.
@@ -430,8 +451,24 @@ def checked_reply(
     text: str, outputs: list[dict[str, Any]], refs: list[str], *, user_messages: list[str] | None = None,
 ) -> tuple[str, bool]:
     """Check empirical statements against one output at a time. Keep independent discussion."""
-    usable = [o for o in outputs if o.get("status", "ok") == "ok" and (
+    usable = [o for o in outputs if o.get("status", "ok") in ("ok", "partial") and (
         not refs or o.get("result_id") in refs or set(refs).intersection(o.get("evidence_ids") or []))]
+    scope_tokens = sorted(
+        {
+            name
+            for o in usable
+            for name in _scope_mentions(o.get("scope") or ((o.get("evidence") or [{}])[0].get("scope") or {}))
+            if name
+        },
+        key=len,
+        reverse=True,
+    )
+    split_terms = ["固定", "共同网格", "全样本", "各日", "每日", "充电车辆数", "网侧缺测率"]
+    if len(scope_tokens) >= 2:
+        split_terms.extend(re.escape(tok) for tok in scope_tokens)
+    piece_split_re = re.compile(
+        r"，(?=(?:但|而|换成|改用|再按|按|其中|相比之下|对比之下)?(?:" + "|".join(split_terms) + "))"
+    )
     kept = []
     rejected = False
     sentences = []
@@ -460,7 +497,7 @@ def checked_reply(
                 kept.append("按你提出的假设，" + sentence)
                 continue
         # Several comparisons may share one sentence. Check each independently.
-        pieces = re.split(r"，(?=(?:但|而|换成|改用|再按|按)?(?:固定|共同网格|全样本|各日|每日|充电车辆数|网侧缺测率))", sentence)
+        pieces = piece_split_re.split(sentence)
         def matches(piece: str, out: dict[str, Any]) -> bool:
             draft = out.get("answer") or ""
             rows = (out.get("table") or {}).get("rows") or out.get("rows") or []
@@ -509,7 +546,9 @@ def checked_reply(
             rank = re.search(r"第([一二三四五六七八九十]|\d+)名", piece)
             # The ordinal is supported by row order rather than a metric token.
             claim_text = piece.replace(rank[0], "") if rank else piece
-            if not grounded_answer(claim_text, draft, rows, facts, scope, unit):
+            win = out.get("window") or {}
+            ctx_slots = {**scope, **{k: win[k] for k in ("date", "date_range") if win.get(k)}}
+            if not grounded_answer(claim_text, draft, rows, facts, ctx_slots, unit):
                 return False
             if rank:
                 n = int(rank[1]) if rank[1].isdigit() else "零一二三四五六七八九十".index(rank[1])
@@ -520,10 +559,15 @@ def checked_reply(
                 if name and str(name) not in piece:
                     return False
             return True
-        grouped = [[o for o in usable if matches(p, o)] for p in pieces
-                   if len(pieces) == 1 or _CLAIM.search(p) or _CURVE_CLAIM.search(p)]
-        if grouped and any(all(any(_compatible_claims(anchor, o, sentence) for o in group)
-                               for group in grouped[1:]) for anchor in grouped[0]):
+        claim_pieces = [p for p in pieces if len(pieces) == 1 or _CLAIM.search(p) or _CURVE_CLAIM.search(p)]
+        grouped = [(p, [o for o in usable if matches(p, o)]) for p in claim_pieces]
+        if grouped and any(
+            all(
+                any(_compatible_claims(anchor, o, sentence, grouped[0][0], piece_b) for o in group)
+                for piece_b, group in grouped[1:]
+            )
+            for anchor in grouped[0][1]
+        ):
             kept.append(sentence)
         else:
             rejected = True

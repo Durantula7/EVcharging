@@ -291,3 +291,82 @@ def test_bound_list_holds_position_for_missing_day_and_reports_partial(db):
     assert ev["rows"][2]["energy_kwh"] is None and ev["coverage"]["missing_positions"] == [3]
     assert [x["state"] for x in ev["requirements"]] == ["met", "partial"]
     assert ev["data_status"] == "partial" and ev["unmet"]
+
+
+def test_shared_checks_extrema_and_omitted_checks_recovery(db):
+    # 1. Multiple requirements sharing (kind, field) on a single district-compare query
+    cmp_req = {
+        "objective": "浦东新区和杨浦区的桩数对比",
+        "scope": {"date": DAY},
+        "requirements": [
+            {"id": "pd_piles", "text": "浦东新区充电桩总数"},
+            {"id": "yp_piles", "text": "杨浦区充电桩总数"},
+        ],
+    }
+    cmp_plan = {
+        **action(metric="pile_count", intent="compare", compare_districts=["浦东新区", "杨浦区"]),
+        "checks": [
+            {"id": "pd_piles", "kind": "metric", "field": "pile_count"},
+            {"id": "yp_piles", "kind": "metric", "field": "pile_count"},
+        ],
+    }
+    ev, _ = run(db, cmp_req, cmp_plan)
+    assert ev["status"] == "ok" and ev["data_status"] == "ok" and not ev["unmet"]
+    assert [r["state"] for r in ev["requirements"]] == ["met", "met"]
+
+    # 2. Daily time series satisfies both grouped/series and ranking check for max day
+    max_req = {
+        "objective": "2026-09-01 至 2026-09-07 哪一天电量最高",
+        "scope": {"date_range": ["2026-09-01", DAY]},
+        "requirements": [
+            {"id": "daily_energy", "text": "每日充电电量"},
+            {"id": "max_day", "text": "电量最高的一天"},
+        ],
+    }
+    max_plan = {
+        **action(metric="energy_kwh", intent="time", group_by=["date"]),
+        "checks": [
+            {"id": "daily_energy", "kind": "grouped", "field": "date"},
+            {"id": "max_day", "kind": "ranking", "field": "energy_kwh"},
+        ],
+    }
+    ev, _ = run(db, max_req, max_plan)
+    assert ev["status"] == "ok" and ev["data_status"] == "ok" and not ev["unmet"]
+    assert [r["state"] for r in ev["requirements"]] == ["met", "met"]
+
+    # 3. Omitted checks on a valid 7-day veh_count series recovers all 3 matching requirements
+    veh_req = {
+        "objective": "9月1日到9月7日全市车流量的最高与最低",
+        "scope": {"date_range": ["2026-09-01", DAY]},
+        "requirements": [
+            {"id": "daily_veh", "text": "2026-09-01 至 2026-09-07 每日车流量"},
+            {"id": "max_day", "text": "车流量最高的一天及数值"},
+            {"id": "min_day", "text": "车流量最低的一天及数值"},
+        ],
+    }
+    ev, _ = run(db, veh_req, action(metric="veh_count", intent="time", group_by=["date"]))
+    assert ev["status"] == "ok" and ev["data_status"] == "ok" and not ev["unmet"]
+    assert [r["state"] for r in ev["requirements"]] == ["met", "met", "met"]
+
+    # 4. Omitted checks on a threshold-filtered grid count satisfies count, not unqueried detail list
+    #    Also verifies comparison operator alias normalization ("gt" -> ">").
+    flt_req = {
+        "objective": "负载率超过1%的网格有几个",
+        "scope": {"date": DAY},
+        "requirements": [
+            {"id": "count", "text": "负载率超过1%的网格数量"},
+            {"id": "list", "text": "列出上述超阈值网格及其各自负载率清单"},
+        ],
+    }
+    ev, _ = run(db, flt_req, action(metric="load_ratio", intent="filter", op="gt", threshold=0.01, count_of="grid_id"))
+    assert ev["status"] == "ok" and ev["data_status"] == "partial"
+    assert [r["state"] for r in ev["requirements"]] == ["met", "unmet"]
+
+    # 5. Omitted checks NEVER satisfy a mismatched metric requirement
+    wrong_req = {
+        "objective": "查桩数",
+        "scope": {"date": DAY},
+        "requirements": [{"id": "piles", "text": "全市充电桩数"}],
+    }
+    ev, _ = run(db, wrong_req, action(metric="energy_kwh"))
+    assert ev["status"] == "ok" and [r["state"] for r in ev["requirements"]] == ["unmet"]

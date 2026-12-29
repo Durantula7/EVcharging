@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Literal
 
 from pydantic import Field, TypeAdapter, model_validator
 
+from app.agents.lexicon import extract_slots
 from app.agents.runtime.execution import ClosedInput, Requirement
-from app.agents.semantic.metrics import get_metric
+from app.agents.semantic.metrics import METRIC_REGISTRY, get_metric
 
 
 class Check(ClosedInput):
@@ -26,6 +28,10 @@ class Check(ClosedInput):
 
 
 _CHECKS = TypeAdapter(list[Check])
+_EXTREMA_RE = re.compile(r"最高|最低|最大|最小|最多|最少|排名|前\s*[一二三四五六七八九十\d]+|极值|首位|末位")
+_DETAIL_LIST_RE = re.compile(r"列出|清单|明细|逐个|编号及其|各自负载率")
+_COUNT_RE = re.compile(r"数量|个数|几个|多少个|总数|共几")
+_FILTER_RE = re.compile(r"超过|高于|低于|大于|小于|不低于|不超过|阈值|超阈值|[<>]=?")
 
 
 def validated_checks(raw, requirements: list[Requirement]) -> list[Check]:
@@ -35,9 +41,14 @@ def validated_checks(raw, requirements: list[Requirement]) -> list[Check]:
     checks = _CHECKS.validate_python(raw)
     if any(c.id not in ids for c in checks):
         raise ValueError("查询计划引用了未登记的要求编号。")
-    if len({(c.kind, c.field) for c in checks}) != len(checks):
-        raise ValueError("同一项证据不能重复用于不同的核验要求。")
-    return checks
+    deduped: list[Check] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for check in checks:
+        key = (check.id, check.kind, check.field)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(check)
+    return deduped
 
 
 def _evaluate(check: Check, ev: dict) -> tuple[str, str]:
@@ -74,13 +85,28 @@ def _evaluate(check: Check, ev: dict) -> tuple[str, str]:
     if check.kind == "ranking":
         order = semantic.get("ranked_by") or {}
         if spec.get("intent") != "ranking" and order.get("field") != field:
-            return "unmet", "未执行已核验的排名"
+            complete_series = (
+                not coverage.get("truncated")
+                and (
+                    spec.get("intent") in ("time", "compare")
+                    or (bool(spec.get("group_by")) and len(rows) > 1)
+                )
+            )
+            if not complete_series:
+                return "unmet", "未执行已核验的排名"
+            if (coverage.get("missing_dates") or coverage.get("missing_count")
+                    or coverage.get("observed_rows") != coverage.get("expected_rows")):
+                return "partial", "时序覆盖不完整"
         if spec.get("top_n", 0) > len(rows):
             return "partial", "排名对象数量不足"
     if check.kind in ("series", "total", "extrema"):
         if check.kind == "total" and not getattr(get_metric(field), "additive", False):
             return "unmet", "该指标不可按时段直接加总"
-        if spec.get("intent") != "time" and not (len(rows) == 96 and all("slot" in r for r in rows)):
+        is_time = spec.get("intent") == "time" or (len(rows) == 96 and all("slot" in r for r in rows))
+        is_ranked_extrema = check.kind == "extrema" and (
+            spec.get("intent") == "ranking" or (semantic.get("ranked_by") or {}).get("field") == field
+        )
+        if not is_time and not is_ranked_extrema:
             return "unmet", "缺少完整的时间序列"
         if (coverage.get("missing_dates") or coverage.get("missing_count")
                 or coverage.get("observed_rows") != coverage.get("expected_rows")):
@@ -90,11 +116,64 @@ def _evaluate(check: Check, ev: dict) -> tuple[str, str]:
     return "met", ""
 
 
+def _infer_checks_when_omitted(items: list[dict], ev: dict) -> list[Check]:
+    """Deterministically infer conservative checks only when the model omitted checks entirely."""
+    if ev.get("status") != "ok" or not ev.get("rows"):
+        return []
+    ev_metric = str(ev.get("metric") or "")
+    if not ev_metric:
+        return []
+    rows = ev["rows"]
+    row_keys = set(rows[0].keys()) if isinstance(rows[0], dict) else set()
+    semantic = ev.get("semantic") or {}
+    spec = semantic.get("query_spec") or {}
+    spec_metric = str(spec.get("metric") or "")
+    dims = set(spec.get("group_by") or semantic.get("group_by") or [])
+    metric_def = METRIC_REGISTRY.get(ev_metric)
+    metric_label = metric_def.label if metric_def else ""
+
+    inferred: list[Check] = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        rid = item["id"]
+        text = str(item.get("text") or "")
+        # Never claim a 1-row scalar count satisfies a request for an entity-level detail list.
+        if _DETAIL_LIST_RE.search(text) and len(rows) == 1 and "grid_id" not in row_keys and "street" not in row_keys:
+            continue
+
+        # Threshold-filtered grid count (intent=filter, count_of=grid_id, ev_metric=grid_count)
+        if ev_metric == "grid_count" and spec.get("intent") == "filter" and spec.get("count_of") == "grid_id":
+            if _COUNT_RE.search(text) and _FILTER_RE.search(text) and "对照" not in text:
+                inferred.append(Check(id=rid, kind="metric", field="grid_count"))
+            continue
+
+        req_slots = extract_slots(text)
+        req_metric = req_slots.metric
+        if req_metric and req_metric not in {ev_metric, spec_metric} and req_metric not in row_keys:
+            continue
+        if not req_metric and metric_label and metric_label not in text and ev_metric not in text:
+            if not (_EXTREMA_RE.search(text) and (spec.get("intent") in ("time", "ranking") or dims)):
+                continue
+
+        if _EXTREMA_RE.search(text):
+            kind = "extrema" if spec.get("intent") == "time" else "ranking"
+            inferred.append(Check(id=rid, kind=kind, field=ev_metric))
+        elif spec.get("intent") == "time" or "date" in dims or "slot" in dims:
+            inferred.append(Check(id=rid, kind="series", field=ev_metric))
+        else:
+            inferred.append(Check(id=rid, kind="metric", field=ev_metric))
+    return inferred
+
+
 def attach_coverage(items: list[dict], receipts: list[dict]) -> None:
     """One delegation can use several reads. Only attach a positive claim after checking its evidence."""
+    explicit_per_receipt = [ev.pop("_checks", []) for ev in receipts]
+    has_explicit = any(bool(checks) for checks in explicit_per_receipt)
     outcomes = {}
-    for ev in receipts:
-        for check in ev.pop("_checks", []):
+    for ev, checks in zip(receipts, explicit_per_receipt, strict=True):
+        effective = checks if has_explicit else _infer_checks_when_omitted(items, ev)
+        for check in effective:
             state, reason = _evaluate(check, ev)
             outcomes.setdefault(check.id, []).append((state, reason, ev["evidence_id"]))
     ledger, unmet = [], []

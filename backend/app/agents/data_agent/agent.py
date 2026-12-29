@@ -35,18 +35,18 @@ candidate_schema 是获准候选表，含真实字段及业务解释。用户需
 {"group_by":["实际字段名"],"metric":"标准指标键","top_n":1,"direction":"DESC"}，未知项省略。
 group_by 必须是 candidate_schema 中原字段，不能发明同义字段。下一步单独生成候选 SQL。
 必要时用 get_metric_definition 的 metric 或 search_schema 的 query 获取元数据。
-需多个标准指标可返回 {"calls":[{"tool":"query_standard_metric","arguments":{...}},...]}。
+需多个标准指标可返回 {"calls":[{"tool":"query_standard_metric","arguments":{...},"checks":[...]},...]}。
 歧义用 need_clarification 的 question；未授权或无法覆盖用 unsupported 的 reason。禁止回答用户或调用主控。"""
 _STANDARD_DIMENSIONS = {
     "date": "观测日，仅覆盖项目运行日期", "slot": "观测日内的 15 分钟时段 1..96",
     "district": "上海市行政区", "street": "街镇，与 district 一起使用", "grid_id": "地理网格编号",
 }
 _LOCATION = {"district", "street", "grid_id"}
-_CHECKS_GUIDE = """严格按已给的 requirements 绑定 checks。只能复制已有 id，不能生成新编号。每条取数调用外层除 tool 和 arguments 外还应提供 checks 列表。
-每项 {"id":"要求编号","kind":"核验类型","field":"实际返回字段"}，同一要求需多份证据时分别绑定。
+_CHECKS_GUIDE = """严格按已给的 requirements 绑定 checks（非空 requirements 时每条调用都必须提供 checks，禁止省略）。只能复制已有 id，不能生成新编号。
+每项 {"id":"要求编号","kind":"核验类型","field":"实际返回字段"}，同一要求需多份证据时分别绑定；同一查询同时覆盖多个对象或最高/最低极值时，可为不同要求 id 分别绑定对应核验项。
 kind 可选 metric 指标值、series 序列、total 时段合计、extrema 时序极值、column 列、
 grouped 按指定维度聚合（field 填实际分组字段）、ranking 排名或分组最值（field 填用于排序的指标键）。
-同一调用同时求分组聚合和最高/最低一项时，为两项要求分别给 grouped 与 ranking 核验。
+按日/按时段序列（intent=time）求每日数值与最高/最低极值时，使用 series 与 extrema 核验；按 top_n 排名（intent=ranking）使用 ranking 核验；阈值计数（count_of=grid_id）时实际返回字段为 grid_count。
 核验原名单顺序用 ordered_entities，时间范围用 window，这两类不带 field。
 不要宣称要求已经满足，执行器检查实际回执。无法覆盖的要求留空。
 """

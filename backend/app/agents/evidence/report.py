@@ -393,15 +393,33 @@ def _describe_query_output(
         valid = [r for r in rows if isinstance(r.get(primary_metric), (int, float))]
         if not valid:
             return "没有找到相关数据。"
-        low = conditions.get("direction") == "ASC" or "最低" in task.get("question", "")
+        q_text = task.get("question", "")
+        both_extrema = len(valid) >= 2 and (
+            ("最高" in q_text and "最低" in q_text) or ("最多" in q_text and "最少" in q_text)
+        )
+        low = conditions.get("direction") == "ASC" or "最低" in q_text
         best = (min if low else max)(valid, key=lambda r: r[primary_metric])
         days = (date.fromisoformat(interval[1]) - date.fromisoformat(interval[0])).days + 1
         missing_dates = (ev.get("coverage") or {}).get("missing_dates")
         missing = len(missing_dates) if missing_dates is not None else days - len(valid)
-        facts.update(extreme_date=best["date"], extreme_value=best[primary_metric],
-                     direction="最低" if low else "最高", missing_days=missing)
         details = "、".join(f"{r['date']} {_format_value(r[primary_metric], unit)}" for r in valid)
         caveat = f"区间缺少 {missing} 天，仅按已观测日期统计，" if missing else ""
+        if both_extrema:
+            high_row = max(valid, key=lambda r: r[primary_metric])
+            low_row = min(valid, key=lambda r: r[primary_metric])
+            facts.update(
+                extreme_date=high_row["date"], extreme_value=high_row[primary_metric],
+                max_date=high_row["date"], max_value=high_row[primary_metric],
+                min_date=low_row["date"], min_value=low_row[primary_metric],
+                direction="最高与最低", missing_days=missing,
+            )
+            return (
+                f"{name}{metric_label}分别为 {details}，{caveat}"
+                f"{high_row['date']} 最高（{_format_value(high_row[primary_metric], unit)}），"
+                f"{low_row['date']} 最低（{_format_value(low_row[primary_metric], unit)}）。"
+            )
+        facts.update(extreme_date=best["date"], extreme_value=best[primary_metric],
+                     direction="最低" if low else "最高", missing_days=missing)
         if len(valid) == 1:
             return f"{caveat}{name}{metric_label}{facts['direction']}的是 {best['date']}，为 {_format_value(best[primary_metric], unit)}。"
         return f"{name}{metric_label}分别为 {details}，{caveat}{best['date']} {facts['direction']}。"
@@ -424,6 +442,24 @@ def _describe_query_output(
             return f"按{metric_label}排序，{subj}{word}，为 {val_str}。"
         if primary_metric == "veh_count" and not window.get("slot"):
             return f"{subj}各时段车流量合计 {val_str}（未跨时段去重）。"
+        if (conditions.get("intent") == "filter" and conditions.get("threshold") is not None
+                and conditions.get("op") and conditions.get("count_of") == "grid_id"):
+            f_metric = METRIC_REGISTRY.get(str(conditions.get("metric") or ""))
+            f_label = f_metric.label if f_metric else str(conditions.get("metric") or "")
+            f_unit = f_metric.unit if f_metric else ""
+            op_label = {">": "超过", ">=": "不低于", "<": "低于", "<=": "不超过", "=": "等于", "!=": "不等于"}.get(
+                str(conditions["op"]), str(conditions["op"])
+            )
+            th = float(conditions["threshold"])
+            if f_unit == "ratio":
+                th_txt = f"{th * 100:g}%"
+            elif f_unit == "%":
+                th_txt = f"{th:g}%"
+            elif f_unit:
+                th_txt = f"{th:g} {f_unit}"
+            else:
+                th_txt = f"{th:g}"
+            return f"{subj} {f_label}{op_label} {th_txt} 的{metric_label}为 {val_str}。"
         return f"{subj}的{metric_label}为 {val_str}。"
 
     if primary_metric:

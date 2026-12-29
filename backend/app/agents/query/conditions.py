@@ -295,8 +295,21 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                     value = round(float(value[:-1]) / 100, 6)
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise ValueError("阈值必须是有效数值。")
-            elif key == "op" and value not in ("=", "!=", ">", "<", ">=", "<="):
-                raise ValueError("阈值比较符无效。")
+            elif key == "op":
+                op_map = {
+                    "gt": ">", "gte": ">=", "ge": ">=", "lt": "<", "lte": "<=", "le": "<=",
+                    "eq": "=", "ne": "!=", "neq": "!=",
+                    "大于": ">", "超过": ">", "高于": ">",
+                    "大于等于": ">=", "不低于": ">=", "不少于": ">=",
+                    "小于": "<", "低于": "<",
+                    "小于等于": "<=", "不超过": "<=", "不高于": "<=",
+                    "等于": "=", "不等于": "!=",
+                }
+                if isinstance(value, str):
+                    cleaned_op = value.strip().lower()
+                    value = op_map.get(cleaned_op, value.strip())
+                if value not in ("=", "!=", ">", "<", ">=", "<="):
+                    raise ValueError("阈值比较符无效。")
             elif key == "intent":
                 value = "ranking" if value == "rank" else value
                 if value not in ("aggregate", "ranking", "compare", "filter", "time", "navigate"):
