@@ -38,8 +38,12 @@ def _connect(settings, timeout_s):
 
     if not settings.hive_ro_user or settings.hive_ro_user.casefold() in ("root", "admin", "hive", "anonymous"):
         raise PermissionError("P2 需配置独立只读 Hive 用户")
+    connect_timeout = min(
+        float(timeout_s),
+        float(getattr(settings, "hive_connect_timeout_sec", 5) or 5),
+    )
     sock = TSocket.TSocket(settings.hive_host, settings.hive_port)
-    sock.setTimeout(int(timeout_s * 1000))
+    sock.setTimeout(int(max(1.0, connect_timeout) * 1000))
     transport = TTransport.TBufferedTransport(sock)
     if settings.hive_auth != "NOSASL":
         import thrift_sasl

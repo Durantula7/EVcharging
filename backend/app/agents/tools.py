@@ -1,7 +1,7 @@
 """Four registered data tools for the query agent.
 
 Registered exclusively on the backend per 开发与协作指南.md §10.6:
-1. `hive_query`      - Read-only SQL over 18 whitelisted tables (`cpw_ro`, LIMIT 500, 10s timeout)
+1. `hive_query`      - Read-only SQL over 18 whitelisted tables (`cpw_ro`, LIMIT 500, MySQL 10s / Hive configurable bounded timeout)
 2. `hbase_lookup`    - Street 96-slot prefix scan / grid snapshot lookup (MySQL fallback)
 3. `realtime_stats`  - Current realtime window & alerts via Role B service/API
 4. `forecast_lookup` - Forecast series, metrics & 4-slot warnings via Role C forecast service
@@ -168,7 +168,7 @@ class HiveQueryTool(BaseAgentTool):
             "sql": {"type": "string"},
             "params": {"type": ["array", "object"]},
             "engine": {"type": "string", "enum": ["mysql", "hive"]},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 10},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 60},
             "mode": {"type": "string", "enum": ["auto", "strict"]},
             "method": {"type": "string", "enum": ["template", "semantic", "model_sql"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
@@ -176,10 +176,23 @@ class HiveQueryTool(BaseAgentTool):
         "required": ["sql"],
     }
 
+    def _settings(self):
+        ports = self._ports
+        settings = getattr(ports, "settings", None) if ports is not None else None
+        if settings is None and ports is not None:
+            settings = getattr(getattr(ports, "real", None), "settings", None)
+        return settings or get_agent_settings()
+
     async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
-        timeout_s = max(1, min(10, int(params.get("timeout_s") or 10)))
+        settings = self._settings()
+        hive_cap = max(1, min(60, int(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
+        requested_timeout = params.get("timeout_s")
+        if engine == "hive":
+            timeout_s = max(1, min(hive_cap, int(requested_timeout or hive_cap)))
+        else:
+            timeout_s = max(1, min(10, int(requested_timeout or 10)))
         if params.get("mode") == "strict" and params.get("method") == "model_sql":
             return {"rows": [], "status": "rejected", "error": "严格模式禁止执行模型 SQL"}
         limit = max(1, min(500, int(params.get("limit") or 500)))

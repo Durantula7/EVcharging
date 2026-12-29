@@ -301,7 +301,12 @@ class AgentPorts:
         limit: int = 500,
     ) -> PortQueryResult:
         limit = min(500, max(1, int(limit)))
-        timeout_s = min(10, max(1, int(timeout_s)))
+        requested_timeout = max(1, int(timeout_s))
+        if engine == "hive":
+            hive_cap = max(1, min(60, int(getattr(self.settings, "hive_query_timeout_sec", 30) or 30)))
+            timeout_s = min(requested_timeout, hive_cap)
+        else:
+            timeout_s = min(10, requested_timeout)
         if engine == "hive":
             if not self.settings.hive_enabled:
                 raise DataSourceUnavailableError("Hive 集群未配置或不可用（要求 hive 时不静默回退 MySQL）")

@@ -288,7 +288,7 @@ def _resolve_llm_client(configurable: dict[str, Any], settings: AgentSettings) -
 def _remaining_seconds(configurable: dict[str, Any], default_budget: float = 10.0) -> float:
     deadline = configurable.get("deadline")
     if isinstance(deadline, (int, float)):
-        return min(10.0, float(deadline) - time.monotonic())
+        return max(0.0, float(deadline) - time.monotonic())
     return default_budget
 
 
@@ -1347,18 +1347,25 @@ async def _execute_tool_with_budget(
     configurable: dict[str, Any],
     summary: str,
 ) -> dict[str, Any]:
-    remaining = _remaining_seconds(configurable, default_budget=10.0)
+    engine = str(params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
+    settings = configurable.get("settings")
+    if tool_name == "hive_query" and engine == "hive":
+        budget_cap = max(1.0, min(60.0, float(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
+    else:
+        budget_cap = 10.0
+    remaining = _remaining_seconds(configurable, default_budget=budget_cap)
     if remaining <= 0:
         return {"rows": [], "status": "timeout", "error": f"{summary}超时。", "elapsed_ms": 0.0}
 
+    budget = min(budget_cap, remaining)
     eff_params = dict(params)
     if tool_name == "hive_query":
         eff_params["mode"] = configurable.get("mode", "auto")
-        eff_params["timeout_s"] = max(1, min(10, int(math.ceil(remaining))))
+        eff_params["timeout_s"] = max(1, min(int(budget_cap), int(math.ceil(budget))))
 
     started = time.perf_counter()
     try:
-        async with asyncio.timeout(min(10.0, remaining)):
+        async with asyncio.timeout(budget):
             result = await tools[tool_name].aexecute(eff_params)
     except TimeoutError:
         result = {"rows": [], "status": "timeout", "error": f"{summary}超时。"}

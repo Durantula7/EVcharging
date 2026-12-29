@@ -1,6 +1,7 @@
 """Adapter contract tests with stub drivers. These provide no live cluster evidence."""
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -66,7 +67,7 @@ def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
         assert "长海路街道" not in sql and "%(street)s" in sql and "`date`" in sql
         assert values["street"] == "长海路街道" and values["slot"] == 79
         assert out["sql"].count(":slot") == 1
-        connect.assert_called_once_with(ports.settings, 10)
+        connect.assert_called_once_with(ports.settings, 20)
         cursor.poll.return_value = SimpleNamespace(operationState=code.TIMEDOUT_STATE)
         with pytest.raises(DataSourceTimeoutError):
             asyncio.run(ports.select("hive", params["sql"], params["params"]))
@@ -76,6 +77,47 @@ def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
         hive_sql(params["sql"], {}, 500)
     with pytest.raises(PermissionError):
         hive_sql("select * from mysql.user", {}, 500)
+
+
+def test_hive_timeout_is_configurable_and_bounded_while_mysql_stays_ten_seconds():
+    from pyhive.hive import ttypes
+    from app.agents.query.strategies import _execute_tool_with_budget
+
+    settings = AgentSettings(hive_enabled=True, hive_query_timeout_sec=30)
+    ports = AgentPorts(settings)
+    params, _ = build_multi_day_history_sql(SCOPE, {"date": DAY, "slot": 79}, 5, False)
+    params["engine"] = "hive"
+    with patch("app.agents.hive.warehouse._connect") as connect:
+        cursor = connect.return_value.cursor.return_value
+        code = ttypes.TOperationState
+        cursor.poll.return_value = SimpleNamespace(operationState=code.FINISHED_STATE)
+        cursor.description = [("p.date",), ("p.slot",), ("charge_load_kw",)]
+        cursor.fetchmany.return_value = []
+        out = asyncio.run(HiveQueryTool(ports).aexecute(dict(params, timeout_s=60)))
+        assert out["status"] == "empty"
+        connect.assert_called_once_with(settings, 30)
+
+    class FakeTool:
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        async def aexecute(self, call_params):
+            self.calls.append(dict(call_params))
+            return {"rows": [{"ok": 1}], "status": "ok"}
+
+    hive_tool, mysql_tool = FakeTool(), FakeTool()
+    hive_cfg = {"settings": settings, "deadline": time.monotonic() + 25}
+    asyncio.run(_execute_tool_with_budget(
+        "hive_query", {"sql": "SELECT 1", "engine": "hive"},
+        tools={"hive_query": hive_tool}, configurable=hive_cfg, summary="hive",
+    ))
+    assert 10 < hive_tool.calls[0]["timeout_s"] <= 25
+    mysql_cfg = {"settings": settings, "deadline": time.monotonic() + 25}
+    asyncio.run(_execute_tool_with_budget(
+        "hive_query", {"sql": "SELECT 1", "engine": "mysql"},
+        tools={"hive_query": mysql_tool}, configurable=mysql_cfg, summary="mysql",
+    ))
+    assert mysql_tool.calls[0]["timeout_s"] == 10
 
 
 def test_completed_realtime_excludes_provisional_and_preserves_business_time():

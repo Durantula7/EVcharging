@@ -157,7 +157,7 @@ class SamplePorts:
 
     async def select(self, engine, sql, params=(), *, timeout_s=10, limit=500):
         await self._record(engine, sql=sql, params=params, limit=limit, timeout_s=timeout_s)
-        if engine not in ("mysql", "hive") or not 1 <= limit <= 500 or not 0 < timeout_s <= 10:
+        if engine not in ("mysql", "hive") or not 1 <= limit <= 500 or not 0 < timeout_s <= 60:
             raise ValueError("无效的引擎或查询预算")
         try:
             rows = self._rows(sql.replace("cpw_app.", ""), params, limit)
