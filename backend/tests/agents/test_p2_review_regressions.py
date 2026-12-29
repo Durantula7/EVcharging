@@ -12,7 +12,7 @@ import pytest
 
 from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, _new_requirement_cues, main_plan_node
 from app.agents.graph.nodes.verify import checked_reply, grounded_answer
-from app.agents.graph.planning import fallback_plan
+from app.agents.graph.planning import fallback_plan, validate_dag
 from app.agents.lexicon import extract_slots
 from app.agents.llm import LLMClient, turn_usage
 from app.agents.local_ports import SamplePorts
@@ -250,6 +250,89 @@ def test_stale_hive_timeout_reply_end_to_end_runs_mysql_query():
     assert data["trace"] and data["trace"][0]["engine"] == "mysql"
     main_step = [s for s in data["steps"] if s.get("stage") == "main_plan"][-1]
     assert "上下文重查" in main_step["tags"]
+
+
+def test_duplicate_query_task_from_observe_is_skipped_not_retried():
+    first = validate_dag([{
+        "task_id": "Q1", "role": "query", "question": "用hive查询9月1日到9月7日全市车流量的总量",
+        "source_hint": "hive", "query_spec": {
+            "metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"], "intent": "aggregate",
+        },
+    }])
+    first[0]["status"] = "failed"
+    state = _plan_state("用hive查询9月1日到9月7日全市车流量的总量")
+    state.update(tasks=first, batch_id=1, decisions=1)
+    retry = {"action": "execute", "return_direct": True, "tasks": [{
+        "task_id": "Q2", "role": "query", "title": "查询2026年9月1日至9月7日全市车流量总量",
+        "question": "查询2026年9月1日至9月7日全市车流量总量",
+        "source_hint": "hive",
+        "query_spec": {"metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"], "intent": "aggregate"},
+    }]}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=retry)):
+        result = asyncio.run(main_plan_node(state, _plan_config()))
+    assert result["action"] == "direct" and result["batch"] == []
+    assert [t["task_id"] for t in result["tasks"]] == ["Q1"]
+    assert not result["limit_reason"]
+    main_step = [s for s in result["steps"] if s.get("stage") == "main_plan"][-1]
+    assert "重复查询已跳过" in main_step["tags"]
+    assert "Q2" not in json.dumps(result, ensure_ascii=False, default=str)
+
+    # A genuinely new task alongside a duplicate is still executed, not blocked.
+    state2 = _plan_state("用hive查询9月1日到9月7日全市车流量的总量")
+    state2.update(tasks=first, batch_id=1, decisions=1)
+    mixed = {"action": "execute", "tasks": [
+        retry["tasks"][0],
+        {"task_id": "Q3", "role": "query", "question": "2026-09-02 全市充电量是多少？",
+         "source_hint": "mysql", "query_spec": {
+             "metric": "energy_kwh", "date": "2026-09-02", "intent": "aggregate",
+         }},
+    ]}
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=mixed)):
+        result2 = asyncio.run(main_plan_node(state2, _plan_config()))
+    assert result2["action"] == "execute"
+    assert [t["task_id"] for t in result2["tasks"]] == ["Q1", "Q3"]
+    assert [t["task_id"] for t in result2["batch"]] == ["Q3"]
+    main_step2 = [s for s in result2["steps"] if s.get("stage") == "main_plan"][-1]
+    assert "重复项已跳过" in main_step2["tags"]
+
+
+def test_hive_timeout_observe_retry_does_not_execute_twice():
+    plan1 = {"action": "execute", "return_direct": False, "tasks": [{
+        "task_id": "Q1", "role": "query", "title": "查询2026年9月1日至9月7日全市车流量总量",
+        "question": "用hive查询9月1日到9月7日全市车流量的总量",
+        "source_hint": "hive",
+        "query_spec": {"metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"], "intent": "aggregate"},
+    }]}
+    plan2 = {"action": "execute", "return_direct": True, "tasks": [{
+        "task_id": "Q2", "role": "query", "title": "2026年9月1日至9月7日全市车流量总量",
+        "question": "2026年9月1日至9月7日全市车流量总量",
+        "source_hint": "hive",
+        "query_spec": {"metric": "veh_count", "date_range": ["2026-09-01", "2026-09-07"], "intent": "aggregate"},
+    }]}
+    agent = AgentOrchestrator(
+        ports=SamplePorts(scenario="hive_timeout"),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+
+    async def run():
+        with patch("app.agents.graph.nodes.understand.generate_json",
+                   AsyncMock(side_effect=[plan1, plan2])) as mocked:
+            result = await agent.handle_turn(ChatTurnRequest(
+                session_id="hive-timeout-once", message="用hive查询9月1日到9月7日全市车流量的总量",
+            ))
+            return result.data.model_dump(), mocked.await_count
+
+    data, calls = asyncio.run(run())
+    assert calls == 2
+    assert [t["task_id"] for t in data["plan"]] == ["Q1"]
+    assert len(data["outputs"]) == 1 and len(data["trace"]) == 1
+    assert data["trace"][0]["task_id"] == "Q1" and data["trace"][0]["engine"] == "hive"
+    assert "Q2" not in json.dumps({"plan": data["plan"], "outputs": data["outputs"], "steps": data["steps"]},
+                                   ensure_ascii=False, default=str)
+    assert "存在重复的 task_id" not in data["answer"]
+    observe_step = [s for s in data["steps"] if s.get("stage") == "main_plan"][-1]
+    assert "重复查询已跳过" in observe_step["tags"]
 
 
 def test_range_slot_ranking_top_n_keeps_date_in_rows_answer_and_chart():

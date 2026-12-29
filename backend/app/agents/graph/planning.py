@@ -5,6 +5,7 @@ Main Agent NEVER holds 18-table column schemas and NEVER writes SQL.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date as dt_date
 from datetime import timedelta
@@ -419,6 +420,106 @@ def scope_of(slots: dict[str, Any] | ExtractedSlots | None) -> dict[str, str]:
     if isinstance(slots, ExtractedSlots):
         return {k: str(getattr(slots, k)) for k in SCOPE if getattr(slots, k, None)}
     return {k: str(slots[k]) for k in SCOPE if slots.get(k)}
+
+
+def query_task_signature(task: dict[str, Any]) -> str | None:
+    """Canonical signature for detecting repeated/duplicate query tasks within a turn.
+
+    Paraphrased retries (e.g. a second prompt with a new task_id and a reworded
+    question) normalize to the same metric/date/scope/grouping signature.
+    """
+    if not isinstance(task, dict) or task.get("role") != "query":
+        return None
+    question = str(task.get("question") or "").strip()
+    slots = extract_slots(question)
+    spec = task.get("query_spec") if isinstance(task.get("query_spec"), dict) else {}
+    extra = task.get("extra_params") if isinstance(task.get("extra_params"), dict) else {}
+    params = task.get("params") if isinstance(task.get("params"), dict) else {}
+    merged: dict[str, Any] = {**extra, **params, **spec}
+
+    def pick(*keys: str) -> Any:
+        for key in keys:
+            value = merged.get(key)
+            if value not in (None, "", [], ()):
+                return value
+        return None
+
+    scope_raw: dict[str, Any] = {}
+    raw_scope = merged.get("scope")
+    if isinstance(raw_scope, (dict, str)):
+        scope_raw = normalize_scope_value(raw_scope)
+    for key in SCOPE:
+        value = pick(key)
+        if value and key not in scope_raw:
+            scope_raw[key] = value
+    scope = normalize_scope_value(scope_raw) or scope_of(slots)
+    metric = (
+        normalize_metric_key(pick("metric"))
+        or normalize_metric_key(slots.metric)
+        or str(pick("metric") or slots.metric or "")
+    )
+    date_range = pick("date_range")
+    if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
+        date_range = [str(date_range[0])[:10], str(date_range[1])[:10]]
+    elif slots.date_range:
+        date_range = [str(slots.date_range[0])[:10], str(slots.date_range[1])[:10]]
+    else:
+        date_range = None
+    date_val = pick("date", "data_date") or slots.data_date
+    date_str = str(date_val)[:10] if date_val else None
+    slot = _coerce_optional_int(pick("slot")) or slots.slot
+    top_n = _coerce_optional_int(pick("top_n")) or slots.top_n
+    intent = str(pick("intent") or "").lower()
+    if intent == "rank":
+        intent = "ranking"
+    if not intent:
+        if any(k in question for k in ("最高", "最低", "排名", "排行", "前", "top", "TOP")):
+            intent = "ranking"
+        elif any(k in question for k in ("总量", "合计", "总计", "总数", "多少")):
+            intent = "aggregate"
+        elif metric and not pick("group_by") and top_n is None and not pick("direction"):
+            intent = "aggregate"
+    group_by = pick("group_by") or []
+    if isinstance(group_by, str):
+        group_by = [group_by]
+    group_by = sorted(str(g) for g in group_by) if isinstance(group_by, list) else []
+    direction = str(pick("direction") or "").upper()
+    threshold = pick("threshold")
+    if threshold is None and slots.threshold is not None:
+        threshold = slots.threshold
+    if isinstance(threshold, (int, float)) and not isinstance(threshold, bool):
+        threshold = float(threshold)
+    compare = pick("compare_districts") or slots.compare_districts or []
+    compare = sorted(str(x) for x in compare) if isinstance(compare, (list, tuple)) else []
+    street_keys = pick("street_keys") or []
+    try:
+        street_keys = sorted([str(a), str(b)] for a, b in street_keys)
+    except (TypeError, ValueError):
+        street_keys = []
+    goal = str(task.get("goal") or pick("goal") or "")
+    window_ref = task.get("window_ref") if isinstance(task.get("window_ref"), dict) else {}
+    depends_on = sorted(str(x) for x in (task.get("depends_on") or []))
+    input_refs = sorted(str(x) for x in (task.get("input_refs") or []))
+    core = {
+        "goal": goal, "metric": metric, "date": date_str, "date_range": date_range,
+        "slot": slot, "district": scope.get("district", ""), "street": scope.get("street", ""),
+        "grid_id": scope.get("grid_id", ""), "intent": intent, "group_by": group_by,
+        "top_n": top_n, "direction": direction, "threshold": threshold,
+        "op": str(pick("op") or slots.op or ""),
+        "count_of": str(pick("count_of") or slots.count_of or ""),
+        "compare_districts": compare, "street_keys": street_keys,
+        "window_ref": window_ref, "depends_on": depends_on, "input_refs": input_refs,
+        "reuse_evidence_id": str(task.get("reuse_evidence_id") or ""),
+    }
+    substantive = any([
+        metric, date_str, date_range, slot, scope, goal, intent, group_by, top_n,
+        compare, street_keys, window_ref,
+    ])
+    if not substantive:
+        norm = re.sub(r"[\s，,。？?！!：:;；]+", "", question.lower())
+        norm = re.sub(r"^(?:请|帮我|请帮我)?(?:查询|查一下|查下|看看|统计)?", "", norm)
+        core["question"] = norm
+    return json.dumps(core, sort_keys=True, ensure_ascii=False, default=str)
 
 
 def normalize_context(ctx: dict[str, Any] | None) -> dict[str, Any]:

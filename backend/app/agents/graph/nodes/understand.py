@@ -12,7 +12,7 @@ from langchain_core.runnables import RunnableConfig
 
 from app.agents.graph.events import emit_plan, emit_step, upsert_step
 from app.agents.graph.nodes.clarify import clarification_query_message, fallback_clarification_message
-from app.agents.graph.planning import fallback_plan, validate_dag
+from app.agents.graph.planning import fallback_plan, query_task_signature, validate_dag
 from app.agents.graph.state import TurnState
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
 from app.agents.llm import generate_json, turn_usage
@@ -46,7 +46,7 @@ analysis用operator_id与params，period_compare依赖latest和history，params.
 - 条件任务只派条件判断之前的工作。若用户要求视覆盖差异再做下一步，未观察前禁止提前读明细，首批只派 A、B、C，用 common_only=false，return_direct=false，等待观察。"""
 
 OBSERVE = """
-现在请核对原问还有哪些要求未完成。如果指定的条件已经成立且还可执行，直接履行用户已授权的下一步，不要只建议用户再提问。same_keys=false 表示集合不同，true 是集合一致证明。遵守禁止补查等限制，失败的步骤不重试。
+现在请核对原问还有哪些要求未完成。如果指定的条件已经成立且还可执行，直接履行用户已授权的下一步，不要只建议用户再提问。same_keys=false 表示集合不同，true 是集合一致证明。遵守禁止补查等限制，已失败或已完成的查询不得重试，也不得换一个新 task_id 重复提交同一查询；失败时直接说明原因和已有结果。
 如需用已有同期汇总补充共同网格比较，仅派以下两项，替换为实际证据ID，时间、天数、指标和地区由引用传递，勿加其他参数：
 {"action":"execute","tasks":[{"task_id":"M","role":"query","goal":"details","input_refs":["实时证据ID","历史证据ID"]},
 {"task_id":"D","role":"analysis","operator_id":"period_compare","depends_on":["M"],"input_refs":["实时证据ID","历史证据ID"],"params":{"common_only":true}}]}
@@ -109,6 +109,45 @@ def _is_stale_or_source_direct_reply(message: str, reply: str, intent: str) -> b
     ):
         return False
     return True
+
+
+def _dedupe_query_tasks(
+    tasks: list[Any], previous: list[dict[str, Any]]
+) -> tuple[list[Any], bool]:
+    """Drop retries or duplicates of query tasks already executed in this turn."""
+    sig_to_id: dict[str, str] = {}
+    for prev in previous or []:
+        sig = query_task_signature(prev) if isinstance(prev, dict) else None
+        if sig and prev.get("task_id"):
+            sig_to_id[sig] = str(prev["task_id"])
+    kept: list[Any] = []
+    remap: dict[str, str] = {}
+    skipped = False
+    for item in tasks:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        sig = query_task_signature(item)
+        if sig and sig in sig_to_id:
+            skipped = True
+            tid = str(item.get("task_id") or "")
+            if tid:
+                remap[tid] = sig_to_id[sig]
+            continue
+        if sig:
+            tid = str(item.get("task_id") or "")
+            if tid:
+                sig_to_id[sig] = tid
+        kept.append(dict(item))
+    if remap:
+        for item in kept:
+            if not isinstance(item, dict):
+                continue
+            for key in ("depends_on", "optional_depends_on", "input_refs"):
+                refs = item.get(key)
+                if isinstance(refs, list):
+                    item[key] = [remap.get(str(x), x) for x in refs]
+    return kept, skipped
 
 
 def _strip_unrequested_sources(raw: dict[str, Any], source_text: str) -> None:
@@ -301,6 +340,8 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     fidelity_rejected = False
     refusal_rejected = False
     stale_reply_rejected = False
+    duplicate_skipped = False
+    duplicate_skipped_all = False
     if action == "execute" and not offline:
         fidelity_source = source_message
         raw_tasks = raw.get("tasks")
@@ -351,6 +392,17 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
             intent = str(raw.get("direct_intent") or "direct")
     if action == "execute" and not offline:
         _strip_unrequested_sources(raw, source_message)
+    if action == "execute" and isinstance(raw.get("tasks"), list):
+        deduped, skipped = _dedupe_query_tasks(raw.get("tasks"), tasks)
+        if skipped:
+            duplicate_skipped = True
+            raw = {**raw, "tasks": deduped}
+            if not deduped:
+                duplicate_skipped_all = True
+                action = "direct"
+                clarification = None
+                reply = ""
+                intent = "direct"
     if action == "execute":
         try:
             if not can_execute:
@@ -392,7 +444,7 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
             }
             if offline and isinstance(raw.get("active_state"), dict):
                 active = raw["active_state"]
-    elif action != "direct" or (not reply and not offline):
+    elif action != "direct" or (not reply and not offline and not duplicate_skipped_all):
         action, intent = "direct", "boundary"
         limit = "未收到可用的模型动作，本轮没有继续执行。"
     if offline and tasks:
@@ -400,6 +452,7 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
     if limit and not tasks:
         reply = limit
     tags = []
+    skipped_note = "已跳过与已执行任务重复的查询，未重复执行。" if duplicate_skipped else ""
     if action == "execute" and batch:
         tags = ["规则规划" if offline else ("DeepSeek 规划" if "deepseek" in client.model.lower() else "模型规划"),
                 f"{len(batch)} 项子任务"]
@@ -409,9 +462,13 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
             tags.append("指标误拒纠正")
         if stale_reply_rejected:
             tags.append("上下文重查")
+        if duplicate_skipped:
+            tags.append("重复项已跳过")
         emit_plan([*tasks, *batch])
     elif not tasks:
         tags = [{"chitchat": "闲聊直答", "concept": "概念口径"}.get(intent, "直接回复"), "0 查库"]
+    elif duplicate_skipped:
+        tags = ["重复查询已跳过"]
     if failure:
         tags.append({
             "timeout": "模型超时",
@@ -426,7 +483,7 @@ async def main_plan_node(state: TurnState, config: RunnableConfig) -> dict[str, 
         "main_plan", "failed" if limit else "ok", step_id=step_id,
         batch_id=max(1, state.get("batch_id", 0)), title=title, tags=tags,
         elapsed_ms=(time.monotonic() - start) * 1000,
-        detail=limit or (f"模型失败：{failure}" if failure else ""),
+        detail=limit or skipped_note or (f"模型失败：{failure}" if failure else ""),
     )
     return {
         "action": action, "direct_intent": intent, "direct_reply": reply, "limit_reason": limit,
