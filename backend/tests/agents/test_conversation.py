@@ -328,3 +328,39 @@ async def test_rephrased_query_data_retry_after_hive_timeout_is_skipped_not_retr
     assert res.status == "failed"
     assert len(ports.calls) == 1
     assert calls_seen.count("data_plan") == 1
+
+
+async def test_headless_and_truncated_ranking_partial_replies_fall_back_to_card_summary():
+    async def decide_headless(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
+        obs = payload["observations"]
+        if not obs:
+            return call("query_data", "查询全市充电桩数")
+        rid = obs[0]["result_id"]
+        # First sentence fabricated (wrong number -> rejected), second sentence starts with dangling intro + valid number
+        return dict(
+            action="answer",
+            answer="全市充电桩总数为 999,999 根。\n需要说明两点：本次统计共 250 根。",
+            refs=[rid],
+            unmet=[],
+        )
+
+    res = (await agent(decide=decide_headless).handle_turn(req("全市有多少充电桩"))).data
+    assert res.status == "answered"
+    assert not res.answer.startswith("需要说明")
+    assert "250" in res.answer
+
+
+async def test_boundary_honest_refusal_with_time_span_is_preserved():
+    async def decide(system, payload, purpose):
+        return dict(
+            action="boundary",
+            answer="当前 Hive 不可达，实测负荷与前5天同期对比暂无法完成，请稍后重试。",
+            refs=[],
+            unmet=[],
+        )
+
+    res = (await agent(decide=decide).handle_turn(req("查最新窗口与前5天同期"))).data
+    assert res.status == "boundary"
+    assert "前5天同期对比暂无法完成" in res.answer

@@ -15,7 +15,7 @@ from app.agents.conversation.history import History
 from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, MAIN
 from app.agents.conversation.offline import question_for_user, shortcut
 from app.agents.data_agent import run_data, local_conditions
-from app.agents.evidence.verify import _CLAIM, _CURVE_CLAIM, checked_reply
+from app.agents.evidence.verify import _CURVE_CLAIM, checked_reply_detail, has_empirical_claim
 from app.agents.evidence.report import verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import extract_slots, normalize_calendar_day
@@ -29,6 +29,63 @@ TITLES = {"query_data":"查询业务数据", "compare_realtime_load":"对比负�
           "analyze_forecast_risk":"核对预测风险", "diagnose_fault_window":"核对故障与缺测",
           "analyze_supply_gap":"评估供需", "analyze_curve":"分析已有曲线"}
 NO_READ = re.compile(r"(?:先别|不要|不用|无需|禁止|别|停止|不再|不)(?:再|重|重新|去|另|新|额外|继续|访问数据库|新增)*(?:查(?:询)?(?!看)|读|取数|调库|访问数据)|只(?:根据|基于|用)(?:刚才|上次|已有|现有|上述)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
+
+
+_TRANSIENT_PRE_EXEC_CODES = frozenset({
+    "INVALID_TASK", "MISSING_SCOPE", "EMPTY_SQL", "AST_REJECTED", "BIND_REJECTED",
+})
+_DANGLING_LEAD_RE = re.compile(r"^(?:需要说明|补充说明|需要注意的是|注意|该值|这一数值|以上|其中|另外|此外|注[：:])")
+
+
+def _parens_balanced(text: str) -> bool:
+    pairs = {"(": ")", "（": "）", "[": "]", "【": "】"}
+    closers = set(pairs.values())
+    stack: list[str] = []
+    for ch in text:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closers:
+            if not stack or stack.pop() != ch:
+                return False
+    return not stack
+
+
+def _partial_reply_acceptable(
+    kept_text: str,
+    original_text: str,
+    refs: list[dict],
+    matched_ref_ids: set[str],
+    focus_id: str | None,
+) -> bool:
+    if not kept_text or not (has_empirical_claim(kept_text) or _CURVE_CLAIM.search(kept_text)):
+        return False
+    if not _parens_balanced(kept_text):
+        return False
+    # If the original opening sentence was dropped, never keep an orphaned anaphoric continuation.
+    orig_first = re.split(r"[。！？\n]", original_text.strip(), maxsplit=1)[0].strip()
+    if orig_first and orig_first not in kept_text and _DANGLING_LEAD_RE.match(kept_text.lstrip()):
+        return False
+    # Every ok/partial ref (and focus) must have at least one matched claim in kept_text.
+    required_refs = [r for r in refs if r.get("status", "ok") in ("ok", "partial")]
+    for r in required_refs:
+        r_ids = {str(x) for x in (r.get("result_id"), *(r.get("evidence_ids") or [])) if x}
+        if r_ids and not (r_ids & matched_ref_ids):
+            return False
+    if focus_id and any(r.get("result_id") == focus_id for r in required_refs):
+        f_card = next(r for r in required_refs if r.get("result_id") == focus_id)
+        f_ids = {str(x) for x in (f_card.get("result_id"), *(f_card.get("evidence_ids") or [])) if x}
+        if f_ids and not (f_ids & matched_ref_ids):
+            return False
+    # For ranking cards, require 100% of ranked row entities to survive (prevents B3/T04 truncated rankings).
+    for r in required_refs:
+        spec = r.get("query_spec") or (r.get("semantic") or {}).get("query_spec") or {}
+        rows = (r.get("table") or {}).get("rows") or r.get("rows") or []
+        if spec.get("intent") == "ranking" and rows:
+            for row in rows:
+                name = row.get("street") or row.get("district") or row.get("grid_id")
+                if name and str(name) not in kept_text:
+                    return False
+    return True
 
 
 def _concise_query_title(objective: str, ev: dict) -> str:
@@ -254,8 +311,10 @@ class Turn:
                 if name == "query_data":
                     if card["status"] in ("ok", "partial"):
                         self.query_succeeded = True
-                    elif (first.get("error_code") == "INVALID_TASK"
-                          and first.get("actual_source") == "未执行"):
+                    elif (card["status"] == "insufficient"
+                          and first.get("error_code") in _TRANSIENT_PRE_EXEC_CODES
+                          and first.get("actual_source") in ("", "未执行")
+                          and not card.get("sources")):
                         # Remember pre-execution delegation-planning errors so a later successful
                         # retry in the same turn does not keep obsolete error lines in the reply.
                         gaps = list(first.get("unmet") or [])
@@ -353,22 +412,31 @@ class Turn:
                 if self.offline and refs:
                     self.answer = refs[-1]["answer"]
                 else:
-                    text, rejected = checked_reply(action.answer, refs, action.refs,
-                                                   user_messages=[m["question"] for m in h.messages]+[h.question])
+                    text, rejected, matched_ids = checked_reply_detail(
+                        action.answer, refs, action.refs,
+                        user_messages=[m["question"] for m in h.messages] + [h.question],
+                    )
                     if not rejected:
                         self.answer = text
-                    elif text and refs and (_CLAIM.search(text) or _CURVE_CLAIM.search(text)):
-                        # Keep verified factual sentences instead of discarding the entire reply.
+                    elif self.boundary and not refs and action.answer.strip() and not has_empirical_claim(action.answer):
+                        self.answer = action.answer.strip()
+                    elif _partial_reply_acceptable(text, action.answer, refs, matched_ids, h.focus):
                         self.answer = text
+                    elif refs:
+                        # Fall back to verified referenced card summaries rather than publishing a headless
+                        # or half-truncated answer.
+                        notes = list(dict.fromkeys(
+                            n for o in refs for n in (o.get("limitations") or [])
+                            if "缺测" in n or "覆盖" in n
+                        ))
+                        if h.event and h.event.get("result_id") in action.refs and not h.cards:
+                            verified = h.event["summary"] + " ".join(h.event["limitations"][:1])
+                        else:
+                            verified = "\n".join(o["answer"] for o in refs if o.get("answer"))
+                        self.answer = "\n".join([verified, *[n for n in notes if n not in verified]]).strip()
                     elif not h.cards:
                         if h.event and h.event.get("result_id") in action.refs:
                             self.answer = h.event["summary"] + " ".join(h.event["limitations"][:1])
-                        elif refs:
-                            # Retain independently verified discussion without repeating a rejected claim.
-                            notes = list(dict.fromkeys(n for o in refs for n in o["limitations"]
-                                                      if "缺测" in n or "覆盖" in n))
-                            verified = text or " ".join(o["answer"] for o in refs)
-                            self.answer = "\n".join([verified, *[n for n in notes if n not in verified]])
                         if not self.answer:
                             self.unmet.append("缺少支持该结论的可核验结果。")
                 self.answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", self.answer)
