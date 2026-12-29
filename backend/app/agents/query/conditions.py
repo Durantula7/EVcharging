@@ -10,7 +10,7 @@ from typing import Any, Callable
 from app.agents.lexicon import MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, extract_slots
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
 from app.agents.semantic.dsl import ALLOWED_GROUP_BY_FIELDS, FilterSpec, OrderSpec, QuerySpec
-from app.agents.semantic.synonyms import parse_chinese_or_arabic_int
+from app.agents.semantic.synonyms import FILTER_OP_SYNONYMS, parse_chinese_or_arabic_int
 
 _CITY = {"上海市", "全市", "上海", "city", "all", "shanghai"}
 _SOURCES = {"auto", "mysql", "hive", "hbase", "realtime", "forecast"}
@@ -23,6 +23,24 @@ _TOOL_FIELDS = {
     "require_hbase", "require_hive", "query", "lookup_type", "issued_before", "from_slot", "details_only",
     "goal", "fault_slot_from", "fault_slot_to", "baseline_start", "baseline_end", "high_gap_threshold",
 }
+_OP_ALIASES: dict[str, str] = {phrase: symbol for phrase, symbol in FILTER_OP_SYNONYMS}
+_OP_ALIASES.update({
+    "gt": ">", "gte": ">=", "ge": ">=", "lt": "<", "lte": "<=", "le": "<=",
+    "eq": "=", "ne": "!=", "neq": "!=", "==": "=", "<>": "!=",
+    "≥": ">=", "≤": "<=", "＞": ">", "＜": "<", "＝": "=", "!＝": "!=",
+    "greater_than": ">", "greater_or_equal": ">=", "less_than": "<",
+    "less_or_equal": "<=", "equal": "=", "not_equal": "!=",
+})
+
+
+def _normalize_op(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("阈值比较符无效。")
+    cleaned = value.strip()
+    normalized = _OP_ALIASES.get(cleaned) or _OP_ALIASES.get(cleaned.lower())
+    if normalized is None:
+        raise ValueError("阈值比较符无效。")
+    return normalized
 
 
 class OutsideCoverage(ValueError):
@@ -160,8 +178,8 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                     value = round(float(value[:-1]) / 100, 6)
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise ValueError("阈值必须是有效数值。")
-            elif key == "op" and value not in ("=", "!=", ">", "<", ">=", "<="):
-                raise ValueError("阈值比较符无效。")
+            elif key == "op":
+                value = _normalize_op(value)
             elif key == "intent":
                 value = "ranking" if value == "rank" else value
                 if value not in ("aggregate", "ranking", "compare", "filter", "time", "navigate"):
@@ -327,9 +345,16 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
         raise ValueError("分组维度与原问不一致。")
     if "date_range" in conditions:
         original_groups = list(groups)
-        if spec.measure_filters or spec.compare_values or original_groups not in (
-            [], ["date"], ["district"], ["district", "street"], ["slot"], ["date", "slot"]
-        ):
+        allowed_groups = ([], ["date"], ["district"], ["district", "street"], ["slot"], ["date", "slot"])
+        range_grid_filter = (
+            spec.intent == "filter"
+            and spec.count_of == "grid_id"
+            and not spec.compare_values
+            and original_groups in ([], ["district"], ["district", "street"], ["grid_id"])
+        )
+        if spec.compare_values or (original_groups not in allowed_groups and not range_grid_filter):
+            raise ValueError("当前查询不支持该区间的筛选或分组。")
+        if spec.measure_filters and not range_grid_filter:
             raise ValueError("当前查询不支持该区间的筛选或分组。")
         spec.date = None
         spec.filters = [f for f in spec.filters if f.field != "date"]

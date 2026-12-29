@@ -12,12 +12,12 @@ import pytest
 
 from app.agents.graph.nodes.understand import MAIN_PLAN_SYSTEM_PROMPT, _new_requirement_cues, main_plan_node
 from app.agents.graph.nodes.verify import checked_reply, grounded_answer
-from app.agents.graph.planning import fallback_plan, validate_dag
+from app.agents.graph.planning import fallback_plan, normalize_metric_key, validate_dag
 from app.agents.lexicon import extract_slots
 from app.agents.llm import LLMClient, turn_usage
 from app.agents.local_ports import SamplePorts
 from app.agents.orchestrator import AgentOrchestrator, ChatTurnRequest
-from app.agents.query.conditions import apply_conditions
+from app.agents.query.conditions import apply_conditions, reconcile
 from app.agents.semantic.parser import parse_rule_based
 from app.agents.settings import AgentSettings
 
@@ -250,6 +250,72 @@ def test_stale_hive_timeout_reply_end_to_end_runs_mysql_query():
     assert data["trace"] and data["trace"][0]["engine"] == "mysql"
     main_step = [s for s in data["steps"] if s.get("stage") == "main_plan"][-1]
     assert "上下文重查" in main_step["tags"]
+
+
+def test_range_threshold_grid_count_with_district_works():
+    plan = {"action": "execute", "return_direct": True, "tasks": [{
+        "task_id": "Q1", "role": "query",
+        "question": "2026年9月1日至9月7日杨浦区负载率超过1%的网格有几个",
+        "query_spec": {
+            "district": "杨浦区", "date_range": ["2026-09-01", "2026-09-07"],
+            "metric": "load_ratio", "intent": "filter", "op": "gt", "threshold": 0.01,
+        },
+    }]}
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=plan)):
+        data = asyncio.run(agent.handle_turn(ChatTurnRequest(
+            session_id="range-op-fix", message="负载率超过 1% 的网格有几个",
+        ))).data.model_dump()
+    assert data["status"] == "answered"
+    out = data["outputs"][0]
+    assert out["status"] == "ok"
+    assert "BETWEEN" in out["sql"] and "load_ratio` > " in out["sql"] and "杨浦区" in out["sql"]
+    assert out["semantic"]["query_spec"]["op"] == ">"
+    assert "去重统计网格" in out["answer"] and "杨浦区" in out["answer"]
+    assert "不支持该区间" not in data["answer"]
+
+
+@pytest.mark.parametrize("raw_op,expected", [
+    ("gt", ">"), ("gte", ">="), ("GE", ">="), ("le", "<="),
+    ("超过", ">"), ("不低于", ">="), ("≥", ">="), ("!=", "!="), ("<>", "!="),
+])
+def test_threshold_op_aliases_are_normalized(raw_op, expected):
+    question = "2026-09-07 全市负载率网格有几个"
+    task = {
+        "task_id": "Q1", "role": "query", "question": question,
+        "query_spec": {"metric": "load_ratio", "date": "2026-09-07", "intent": "filter",
+                       "threshold": 0.01, "op": raw_op},
+    }
+    conditions = reconcile(task, extract_slots(question), normalize_metric_key)
+    assert conditions["op"] == expected
+    assert conditions["threshold"] == 0.01
+
+
+def test_llm_gt_op_filter_query_executes_instead_of_invalid_operator_error():
+    plan = {"action": "execute", "return_direct": True, "tasks": [{
+        "task_id": "Q1", "role": "query", "question": "2026-09-07 全市负载率超过1%的网格有几个",
+        "query_spec": {"metric": "load_ratio", "date": "2026-09-07", "intent": "filter",
+                       "threshold": 0.01, "op": "gt"},
+    }]}
+    agent = AgentOrchestrator(
+        ports=SamplePorts(),
+        llm_client=LLMClient(enabled=True, api_key="local-test", model="test"),
+        settings=AgentSettings(llm_enabled=False, _env_file=None),
+    )
+    with patch("app.agents.graph.nodes.understand.generate_json", AsyncMock(return_value=plan)):
+        data = asyncio.run(agent.handle_turn(ChatTurnRequest(
+            session_id="op-gt-fix", message="负载率超过 1% 的网格有几个",
+        ))).data.model_dump()
+    assert data["status"] == "answered"
+    out = data["outputs"][0]
+    assert out["status"] in ("ok", "empty")
+    assert "阈值比较符无效" not in data["answer"] and "阈值比较符无效" not in out["answer"]
+    assert out["semantic"]["query_spec"]["op"] == ">"
+    assert out["sql"] and "load_ratio" in out["sql"] and ">" in out["sql"]
 
 
 def test_duplicate_query_task_from_observe_is_skipped_not_retried():

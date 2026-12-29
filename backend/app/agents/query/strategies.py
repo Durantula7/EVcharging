@@ -1255,6 +1255,8 @@ async def select_strategy_node(state: QueryState, config: RunnableConfig) -> dic
                     semantic["correction"] = "业务目录中没有车道维度，已按街镇统计"
                 if slots.date_range and not metric:
                     semantic["correction"] = "未指定指标，本次按日充电量比较"
+                if slots.date_range and rule_spec.measure_filters and rule_spec.intent == "filter":
+                    semantic["correction"] = "区间内按每日阈值筛选并去重统计网格"
                 semantic["query_spec"] = confirmed
                 step = emit_step(
                     "select_strategy", "ok", elapsed_ms=(time.perf_counter() - t0) * 1000.0,
