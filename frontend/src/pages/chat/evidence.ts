@@ -33,6 +33,18 @@ export function provenanceBadge(result?: ResultViewData | null, mode?: string, e
   return [...new Set(tags)].join(' · ');
 }
 
+const windowKinds: Record<string, string> = {
+  latest_completed: '最新完整窗', fixed_window: '指定时段', range: '区间', window: '单时段', day: '按日',
+};
+export function sourceDetail(result?: ResultViewData | null, detail = false) {
+  const f = result?.facts?.data_freshness;
+  if (!f) return '';
+  const running = f.stream_state === 'running' && f.window_kind === 'latest_completed';
+  const nature = f.data_mode === 'replay' && (detail || !running) ? '业务时间回放' :
+    f.data_mode === 'live' ? '实时采集' : '';
+  return [nature, windowKinds[f.window_kind ?? ''], f.source_table].filter(Boolean).join(' · ');
+}
+
 export function dataNotice(outputs: ChatOutput[] = []) {
   return [...new Set(outputs.map(result => provenanceBadge(result)).filter(Boolean))].join('、');
 }
@@ -46,6 +58,8 @@ const labels: Record<string, string> = {
   slot: '时段', days: '天数', horizon: '预测步长', rows: '来源行数', start_date: '起始日', end_date: '截止日',
   valid_count: '有效配对数', expected_count: '应测数', paired_kw: '配对预测负荷', full_total_kw: '全量预测负荷',
   grid_count: '范围网格', observed_count: '有效网格', missing_count: '缺测网格', observed_by_day: '每日有效网格',
+  read_rows: '实际读取行数', observed_windows: '有效时段', expected_windows: '预期时段',
+  window_kind: '窗口类型', live_state: '实时链路状态', finalization: '收尾核对',
   experiment: '预测模式', run_id: '运行编号', stream_state: '运行状态',
   model: '模型', model_name: '模型', issued_at: '发布时间', batch_id: '发布批次', issued_before: '发布截止',
   origin_slot: '起算时段', origin_date: '起算日期', target_slots: '目标时段', target_date: '目标日期',
@@ -55,6 +69,8 @@ const labels: Record<string, string> = {
 
 function valueText(key: string, value: unknown): string {
   if (value == null) return '未知';
+  if (key === 'window_kind') return windowKinds[String(value)] ?? String(value);
+  if (key === 'finalization') return value === 'overdue' ? '超时' : '进行中';
   if (key === 'experiment') return value === 'blind' ? '整日盲测' : value === 'rolling' ? '滚动预测' : '未知';
   if (typeof value === 'boolean') return value ? '是' : '否';
   if (Array.isArray(value)) {

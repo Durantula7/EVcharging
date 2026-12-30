@@ -183,6 +183,8 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     location = Scope.model_validate({k: v for k, v in params.items() if k in _LOCATION and v is not None})
     spec = {key: value for key, value in params.items() if key != "lookup_type" and key not in _LOCATION}
     spec.update(location.model_dump(exclude_defaults=True))
+    if spec.get("metric") == "grid_count" and confirmed.get("count_of") == "grid_id" and confirmed.get("metric"):
+        spec["metric"] = confirmed["metric"]
     if name == "query_standard_metric" and default_day:
         day = repair_observation_day(spec.get("date"), spec.get("date_range"), default_day)
         if day:
@@ -446,7 +448,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             payload["references"] = [ref.model_dump() for ref in request.references]
         outputs = explicit_outputs(original)
         multi = (len(outputs) > 1 and len({(x.metric, x.scope) for x in outputs}) == 1
-                 and all(x.op != "value" for x in outputs))
+                 and all(x.op in ("sum", "argmin", "argmax") for x in outputs))
         prompt = _SYSTEM + (_MULTI if multi else "")
         payload["allowed_argument_names"] = sorted(_CONDITIONS | ({"stats"} if multi else set()))
         hints = extract_slots(original)
@@ -454,6 +456,9 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                                      if getattr(hints, k) is not None} if len(metrics(original)) <= 1 else {}
         payload.update(conditions={k: v for k, v in confirmed.items() if k != "street_keys"},
                        metrics=metric_capabilities(), date_coverage=[VALID_DATE_MIN, VALID_DATE_MAX])
+        if any(g.predicates for g in outputs):
+            payload["requested_counts"] = [g.label for g in outputs if g.predicates]
+            prompt += "\n按委派分别统计各项。双边界区间只提交其中一个原始边界，程序会同时应用另一侧。"
         if multi:
             payload["requested_statistics"] = [x.op for x in outputs]
         if "street_keys" in confirmed:
@@ -548,6 +553,13 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
     executor = QueryExecutor()
     cfg.setdefault("sql_budget", {"remaining": getattr(cfg.get("settings"), "chat_sql_budget", 2)})
     runtime = {**cfg, "decide": limited_decide, "allowed_tables": tables, "can_repair": lambda: decisions < 3}
+    # Keep separate goal receipts. Identical authorized SQL and parameters share
+    # the existing per-turn read cache, never a new cache outside the policy.
+    runtime["window_summary"] = (
+        not request.requirements and not request.references and len(expanded) > 1
+        and (multi or any(isinstance(c, dict) and isinstance(c.get("arguments"), dict)
+                          and "stats" in c["arguments"] for c in calls))
+    )
     runtime["candidate_tables"] = list(dict.fromkeys([
         *payload.get("search_schema", {}), *payload.get("candidate_schema", {}),
     ]))[:6]
@@ -589,7 +601,10 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             {"task": task, "turn_id": str(args.get("turn_id") or cfg.get("turn_id") or "turn")},
             config={"configurable": runtime},
         )
-        results.append({**state["evidence"], "_checks": bindings, "kind": state.get("goal")})
+        ev = {**state["evidence"], "_checks": bindings, "kind": state.get("goal")}
+        if ev.get("error_code") and task["query_spec"].get("op"):
+            ev["_attempt"] = task["query_spec"]
+        results.append(ev)
     return results
 
 

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { createApp, defineComponent, h, nextTick, ref, type Component } from 'vue';
+import WindowPanel from '@/pages/history/WindowPanel.vue';
+import { reactive, createApp, defineComponent, h, nextTick, ref, type Component } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { readFileSync } from 'node:fs';
 import { request } from '@/api/request';
@@ -18,7 +19,7 @@ import { useLive } from '@/pages/realtime/useLive';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartSpec, ResultViewData, ResultTable } from '@/api/models';
 import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
-import { provenanceBadge } from '@/pages/chat/evidence';
+import { provenanceBadge, sourceDetail } from '@/pages/chat/evidence';
 import { useChatThreadStore } from '@/stores/chatThread';
 import { extractBaselineFallbackNote } from '@/pages/chat/charting/highlights';
 import { resolveDefaultMark } from '@/pages/chat/charting/compat';
@@ -121,6 +122,24 @@ describe('M1 verified output presentation', () => {
       }
       mounted.unmount();
     }
+  });
+
+  it('repairs archived scalar axes without dropping genuine time or dimension columns', () => {
+    for (const columns of [[kw], [kw, prediction], [slot, kw]]) {
+      const { spec } = normalizeSpec({...base, table: {columns, rows:[row], row_count:1},
+        chart_spec: {mark:'kpi', encoding:{x:'actual_kw', y:'actual_kw'}}});
+      expect(spec.encoding.x).toBe(columns.includes(slot) ? 'slot' : null);
+      expect(spec.encoding.y).toBe('actual_kw');
+    }
+  });
+
+  it('keeps current state and replay provenance separate, with source details in evidence', () => {
+    const live = {...base, facts:{data_freshness:{channel:'realtime', data_mode:'replay', badge:'实时流',
+      stream_state:'running', window_kind:'latest_completed', source_table:'cpw_app.rt_grid_15min'}}} as const;
+    expect(provenanceBadge(live)).toBe('实时流');
+    expect(sourceDetail(live)).toBe('最新完整窗 · cpw_app.rt_grid_15min');
+    expect(sourceDetail(live,true)).toContain('业务时间回放');
+    expect(sourceDetail(base)).toBe('');
   });
 
   it('G5 keeps baseline diagnostics and model failures distinct from forecast fallback', () => {
@@ -959,6 +978,37 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
+  it('renders a dedicated waiting panel and a separate reconciliation message on a fixed latest URL', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{path:'/realtime',component:{render:()=>null}}] });
+    await router.push('/realtime?date=2026-09-07&slot=73');
+    let live!: ReturnType<typeof useLive>;
+    let waiting = true;
+    mockRequest.mockImplementation(async (path: string) => {
+      const state = waiting ? 'waiting' : 'running';
+      const window = waiting ? null : {slot:73, phase:'final', start:'2026-09-07T18:00', end:'2026-09-07T18:15'};
+      const data = path.endsWith('overview') ? {window, metrics:{}, comparison:[], connection:{
+        state, live_state:state, finalization:waiting ? null : 'pending', message:waiting ? '等待数据' : '正在核对末窗',
+        expected_windows: waiting ? null : 96, final_windows: waiting ? null : 95,
+      }} : path.endsWith('alerts') ? {items:[],total:0} : {slot:73,points:[]};
+      const e = makeEnvelope(data);
+      return {...e,meta:{...e.meta,mode:'replay',stream_state:state}};
+    });
+    const mounted = mountComp(defineComponent({setup(){
+      useDashboardStore().mockEnabled = false;
+      live = useLive();
+      const stream = reactive(live);
+      return () => h(WindowPanel,{ stream, live:true, mock:false });
+    }}), {}, [createPinia(), router]);
+    await vi.waitFor(() => expect(live.loading.value).toBe(false));
+    expect(mounted.root.textContent).toContain('等待数据');
+    expect(mounted.root.textContent).not.toMatch(/暂无告警|告警 0|当前窗口/);
+    waiting = false;
+    await live.refresh();
+    expect(live.stateLabel.value).toBe('正在核对末窗');
+    expect(mounted.root.textContent).toContain('已确认 95/96 窗');
+    mounted.unmount();
+  });
+
   it('AUTO-17 checks five states, scoped trends, restart isolation and transport errors while reviewing', async () => {
     const router = createRouter({history:createMemoryHistory(),routes:[{path:'/realtime',component:{render:()=>null}}]});
     await router.push('/realtime?slot=73&metric=veh_count&focus=杨浦区&street=长海路街道');
@@ -982,11 +1032,13 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     expect(live.alerts.value.total).toBe(1);
     liveState = 'stale';
     await live.refresh();
-    expect(live.stateLabel.value).toContain('回看 · 断流');
+    expect(live.stateLabel.value).toContain('回看');
+    expect(live.healthLabel.value).toBe('断流');
     expect(live.stale.value).toBe(true);
     liveState = 'completed';
     await live.refresh();
-    expect(live.stateLabel.value).toContain('回看 · 回放已结束');
+    expect(live.stateLabel.value).toContain('回看');
+    expect(live.healthLabel.value).toBe('回放已结束');
     expect(live.stale.value).toBe(false);
     liveState = undefined;
     run = 'b';
@@ -1005,12 +1057,15 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
       state = next;
       await live.refresh();
       expect(live.stateLabel.value).toContain(label);
+      expect(live.stateLabel.value).not.toContain('回看');
+      expect(live.healthLabel.value).toBe('');
       expect(live.stale.value).toBe(next === 'stale');
       if (next === 'waiting') expect(live.data.value?.window).toBeNull();
     }
     state = 'network';
     await live.refresh();
     expect(live.error.value).toContain('接口请求失败');
+    expect(live.stateLabel.value).toBe('连接异常');
     expect(live.stale.value).toBe(false);
     expect(live.data.value).toBeUndefined();
     mounted.unmount();

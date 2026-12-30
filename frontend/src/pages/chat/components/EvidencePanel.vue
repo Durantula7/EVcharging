@@ -2,7 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import type { ResultViewData } from '@/api/models';
 import { isUncertifiedResult } from '../charting/highlights';
-import { engineNames, fields, readDescription, provenanceBadge, windowLabel } from '../evidence';
+import { engineNames, fields, readDescription, provenanceBadge, sourceDetail, windowLabel } from '../evidence';
 
 const props = withDefaults(
   defineProps<{
@@ -123,6 +123,7 @@ onUnmounted(() => {
           {{ copied ? '✓ 已复制' : copyLabel }}
         </button>
       </div>
+      <p v-if="sourceDetail(result, true)" class="muted-note">{{ sourceDetail(result, true) }}</p>
       <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
         <b>{{ i + 1 }} · {{ engineNames[read.engine ?? ''] ?? (read.tool === 'hive_query' ? 'SQL 查询' : read.tool) }}</b>

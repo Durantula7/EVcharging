@@ -6,6 +6,30 @@ import re
 from decimal import Decimal
 
 
+def forecast_mode_edit(history, slots) -> dict:
+    """An experiment is independent of the observation time. Bind only an
+    unambiguous mode edit to a visible, verified point from the previous turn."""
+    if not history.visible(history.focus) or not history.question:
+        return {}
+    text = history.question
+    if ("盲测" in text) == ("滚动" in text):
+        return {}
+    previous = history.index[history.focus]
+    conditions, window = previous["conditions"], previous["window"]
+    if (previous["tool"] != "analyze_forecast_risk" or previous["status"] != "ok"
+            or conditions.get("method") != "series" or not window.get("slot")):
+        return {}
+    if (slots.date_range or slots.slot_window
+            or slots.data_date or slots.district or slots.street or slots.grid_id
+            or any(term in text.replace("整日盲测", "") for term in ("全市", "全天", "全日", "整日", "曲线", "最新"))):
+        return {}
+    experiment = "blind" if "盲测" in text else "rolling"
+    if experiment == window.get("experiment"):
+        return {}
+    scope = {key: conditions[key] for key in ("district", "street", "grid_id") if conditions.get(key)}
+    return dict(experiment=experiment, scope=dict(scope, date=window["date"], slot=slots.slot or window["slot"]))
+
+
 def asks_for_accuracy_comparison(question: str) -> bool:
     """A mode change or two values alone do not request a winner."""
     for clause in re.split(r"[，。！？,!?\n]", question):

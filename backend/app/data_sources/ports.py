@@ -27,6 +27,8 @@ class PortQueryResult(TypedDict):
     sql: NotRequired[str]
     truncated: NotRequired[bool]
     stream_state: NotRequired[str]
+    live_state: NotRequired[str]
+    finalization: NotRequired[str | None]
     run_id: NotRequired[str | None]
 
 

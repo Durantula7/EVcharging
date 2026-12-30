@@ -702,6 +702,32 @@ describe('问数交互', () => {
     } finally {app.unmount();}
   });
 
+  it('separates cumulative and paired durations and links one read to multiple cards', async () => {
+    const root = document.createElement('div');
+    const data = makeAnsweredTurn('log', { read_log: [
+      {read_id:'r1', call_id:'a', method:'sql_query', engine:'mysql', status:'ok',
+       source:'cpw_app.dws_panel', duration_ms:4, row_count:2, cache_hits:1, sql:'SELECT 1'},
+    ] });
+    data.progress[1].duration_ms = 9;
+    for (const o of data.outputs) o.trace = [{read_id:'r1', tool:'hive_query', engine:'mysql', step:1,
+      strategy:'semantic', status:'ok', summary:'查表', elapsed_ms:4}];
+    const app = createApp(AgentTimelineTurn, {turn:node('log','sess-1',data)});
+    app.mount(root);
+    try {
+      root.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!.click();
+      await nextTick();
+      const record = root.querySelector('.read-log')?.textContent;
+      expect(record).toContain('本轮实际读取 1 次');
+      expect(record).toContain('复用 1 次');
+      expect(record).toContain('全天充电量、预测风险');
+      expect(record).toContain('MySQL');
+      expect(record).not.toContain('Hive');
+      expect(root.querySelector('.step-list')?.textContent).toContain('累计 10 ms');
+      expect(root.querySelector('.step-list')?.textContent).toContain('9 ms');
+      expect(root.querySelector('.step-list')?.textContent).not.toContain('20 ms');
+    } finally { app.unmount(); }
+  });
+
   it('deduplicates unmet lines already shown in turn-status from the rendered answer body', () => {
     const root = document.createElement('div');
     const data = makeAnsweredTurn('dedup', {

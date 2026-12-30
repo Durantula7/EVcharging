@@ -10,13 +10,17 @@ import {
 } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
-import { provenanceBadge } from '../evidence';
+import { engineNames, provenanceBadge, sourceDetail } from '../evidence';
 import { MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
 import InlineCompactTable from './InlineCompactTable.vue';
 import MiniChartThumb from './MiniChartThumb.vue';
 import StageProgress from './StageProgress.vue';
+
+const readStatus: Record<string, string> = { ok: '成功', empty: '空结果', failed: '失败', unavailable: '不可用' };
+const linkedResults = (id: string) => props.turn.result.outputs
+  .filter(output => output.trace?.some(step => step.read_id === id)).map(output => output.title).join('、');
 
 const props = withDefaults(
   defineProps<{
@@ -177,6 +181,18 @@ function onToggleFavorite() {
 
         <p v-if="modelSummary" class="model-summary">{{ modelSummary }}</p>
         <StageProgress :progress="progress" :stages="turn.result.usage?.stages" />
+        <details v-if="turn.result.read_log?.length" class="read-log">
+          <summary>本轮实际读取 {{ turn.result.read_log.length }} 次</summary>
+          <div v-for="read in turn.result.read_log" :key="read.read_id">
+            <b>{{ read.read_id }} · {{ engineNames[read.engine] ?? read.engine }}</b>
+            {{ read.source }} · {{ readStatus[read.status] ?? read.status }}
+            <span v-if="read.row_count != null"> · {{ read.row_count }} 行</span>
+            <span v-if="read.cache_hits"> · 复用 {{ read.cache_hits }} 次</span>
+            <span v-if="read.duration_ms != null"> · {{ read.duration_ms }} ms</span>
+            <p v-if="linkedResults(read.read_id)">关联结果 · {{ linkedResults(read.read_id) }}</p>
+            <details v-if="read.sql"><summary>查看 SQL</summary><pre>{{ read.sql }}</pre></details>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -222,6 +238,7 @@ function onToggleFavorite() {
           </button>
         </div>
 
+        <p v-if="sourceDetail(selected.result)" class="source-detail">{{ sourceDetail(selected.result) }}</p>
         <p v-if="fullAnswer" class="card-answer" data-testid="turn-full-answer">
           {{ fullAnswer }}
         </p>
@@ -796,4 +813,9 @@ function onToggleFavorite() {
     transition: none;
   }
 }
+.source-detail { font-size: 12px; color: var(--ink-sub); overflow-wrap: anywhere; margin: 0; }
+.read-log { font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.read-log summary { cursor: pointer; }
+.read-log > div { margin: 6px 0; }
+.read-log pre { white-space: pre-wrap; }
 </style>

@@ -39,6 +39,12 @@ class StreamCursor:
     partial: frozenset[datetime]
     pile: frozenset[datetime]
     finished: bool
+    end_window: datetime | None = None
+    expected_windows: int | None = None
+
+    @property
+    def closing(self) -> bool:
+        return self.end_window is not None and not self.finished
 
     @classmethod
     def read(cls, rows):
@@ -61,8 +67,11 @@ class StreamCursor:
         # The end signal can overtake the last Flink window on another topic.
         signal, _, stamp = str(hb.get("detail") or "").partition("/")
         stamp, _, expected = stamp.partition("/")
-        finished = signal == "finished" and _local(stamp) in final and (not expected or len(final) == int(expected))
-        return cls(run_id, _local(hb.get("last_update")), final, partial, frozenset(markers["pile"]), finished)
+        end_window = _local(stamp) if signal == "finished" else None
+        count = int(expected) if end_window and expected else None
+        finished = end_window is not None and end_window in final and (count is None or len(final) == count)
+        return cls(run_id, _local(hb.get("last_update")), final, partial, frozenset(markers["pile"]),
+                   finished, end_window, count)
 
     def select(self, day=None, slot=None, *, partial=False):
         if not self.run_id and slot and (day or self.final):
@@ -74,11 +83,18 @@ class StreamCursor:
         return max((w for w in windows if (not day or w.date().isoformat() == day)
                     and (not slot or w.hour * 4 + w.minute // 15 + 1 == slot)), default=None)
 
-    def connection(self, now: datetime, threshold: float, selected: datetime | None = None, *, partial=False):
+    def connection(self, now: datetime, threshold: float, selected: datetime | None = None, *,
+                   partial=False, closing_timeout: float = 60.0):
         age = max(0., (now - self.updated).total_seconds()) if self.updated else None
         latest = self.select(partial=partial)
         state = classify_stream_status(age, threshold)
-        if self.run_id and not latest:
+        # Producers stop heartbeats after the end marker. Reconciliation has
+        # its own deadline, and a late final may still complete the same run.
+        finalization = None
+        if self.closing:
+            finalization = "overdue" if age is None or age > closing_timeout else "pending"
+            state = "running" if latest else "waiting"
+        elif self.run_id and not latest:
             state = "waiting"
         elif self.finished:
             state = "completed"
@@ -89,7 +105,12 @@ class StreamCursor:
             "waiting": "等待数据", "running": "实时流", "review": "回看",
             "completed": "回放已结束", "stale": f"断流，超过 {threshold:g} 秒未收到心跳，保留最后窗口",
         }[state]
+        if finalization:
+            message = "收尾核对超时，窗口尚未到齐" if finalization == "overdue" else "正在核对末窗"
         return dict(state=state, live_state=live_state, run_id=self.run_id, message=message,
+                    finalization=finalization, expected_windows=self.expected_windows,
+                    final_windows=len(self.final) if self.end_window else None,
+                    end_window=self.end_window.replace(tzinfo=SHANGHAI_TZ).isoformat() if self.end_window else None,
                     last_update=self.updated.replace(tzinfo=SHANGHAI_TZ).isoformat() if self.updated else None,
                     stale_seconds=round(age, 1) if age is not None else None)
 

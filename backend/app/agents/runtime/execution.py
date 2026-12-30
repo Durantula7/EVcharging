@@ -113,6 +113,7 @@ class Budget:
     sql: dict = field(default_factory=dict)
     windows: dict = field(default_factory=dict)
     cache: dict = field(default_factory=dict)
+    read_log: list[dict] = field(default_factory=list)
     read_locks: dict = field(default_factory=dict)
     failures: dict = field(default_factory=dict)
     attempts: int = 0
@@ -181,7 +182,9 @@ class AuthorizedPorts:
         async with asyncio.timeout_at(deadline), b.read_locks.setdefault(key, asyncio.Lock()):
             b.check()
             if key in b.cache:
-                return deepcopy(b.cache[key])
+                record, data = b.cache[key]
+                record["cache_hits"] = record.get("cache_hits", 0) + 1
+                return deepcopy(data)
             if key in b.failures:
                 # The failure is scoped to this turn. Rephrasing may not retry a timed-out read.
                 raise b.failures[key]
@@ -195,9 +198,11 @@ class AuthorizedPorts:
         b = self._budget
         start = time.monotonic()
         started = closed = False
+        record = {}
+        charged_at = start
 
         def charge():
-            nonlocal started
+            nonlocal started, charged_at
             with b.read_count_lock:
                 b.check()
                 left = deadline - time.monotonic()
@@ -206,6 +211,11 @@ class AuthorizedPorts:
                 if b.usage["reads"] >= b.settings.chat_max_reads:
                     raise PermissionError("本轮数据读取预算已用完。")
                 b.usage["reads"] += 1
+                charged_at = time.monotonic()
+                record.update(read_id=f"r{b.usage['reads']}", call_id=self.call_id,
+                              engine=source, method="sql_query" if method == "select" else method,
+                              status="failed", sql=args[1] if method == "select" else None)
+                b.read_log.append(record)
                 self.attempts += 1
                 started = True
                 return left
@@ -226,7 +236,13 @@ class AuthorizedPorts:
                     raise TimeoutError()
                 if len(response.get("rows", ())) > 500:
                     raise ValueError("数据源返回超出 500 行，无法核实完整性。")
-                b.cache[key] = deepcopy(response)
+                if started:
+                    rows = response.get("rows") or ()
+                    record.update(row_count=len(rows), source=response.get("source"),
+                                  status=response.get("status") or ("ok" if rows else "empty"))
+                    if method == "select":
+                        response = {**response, "read_id": record["read_id"]}
+                b.cache[key] = (record, deepcopy(response))
                 return response
             except asyncio.CancelledError:
                 # The tool/turn timeout can expire before our own timer. A
@@ -237,6 +253,8 @@ class AuthorizedPorts:
                         b.failures[key] = TimeoutError("本轮同一读取已超时或取消。")
                 raise
             finally:
+                if started:
+                    record["duration_ms"] = round((time.monotonic() - charged_at) * 1000, 1)
                 logger.info("p2 read turn=%s call=%s source=%s method=%s elapsed_ms=%.1f",
                             b.policy.turn_id, self.call_id, source, method, 1000*(time.monotonic()-start))
 

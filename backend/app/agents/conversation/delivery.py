@@ -10,13 +10,14 @@ from datetime import date
 import math
 import re
 
-from app.agents.lexicon import extract_slots
+from app.agents.lexicon import comparison_groups, extract_slots
+from app.agents.semantic.dsl import describe_bounds, threshold_scope
 from app.agents.query.conditions import scoped_sections
 from app.agents.semantic.metrics import METRIC_REGISTRY, TIME_ADDITIVE
-from app.agents.semantic.synonyms import METRIC_SYNONYMS
+from app.agents.semantic.synonyms import mentioned_metrics as metrics
 
 TERMS = {
-    "sum": ("总量", "总数", "合计", "总和", "累计"),
+    "sum": ("总量", "总数", "合计", "总和", "累计", "总共", "总计"),
     "argmax": ("最高", "最大", "最多", "峰值", "峰时"),
     "argmin": ("最低", "最小", "最少", "谷值", "谷时"),
 }
@@ -46,21 +47,12 @@ def operations(text: str) -> tuple[str, ...]:
     return tuple(result)
 
 
-def metrics(text: str) -> tuple[str, ...]:
-    # Longest non-overlapping labels, so 充电车辆数 is not also 车辆数.
-    found = {}
-    for label, key in sorted(METRIC_SYNONYMS, key=lambda pair: -len(pair[0])):
-        if key in METRIC_REGISTRY and label in text:
-            found.setdefault(key, text.index(label))
-            text = text.replace(label, " " * len(label))
-    return tuple(sorted(found, key=found.get))
-
-
 @dataclass(frozen=True)
 class Output:
     metric: str
     op: str
     scope: tuple = ()
+    predicates: tuple = ()
 
     @classmethod
     def bound(cls, key, op, text, slots):
@@ -79,7 +71,9 @@ class Output:
         if scope.get("slot"):
             when += f"第{scope['slot']}段"
         channel = {"realtime":"实时", "history":"历史"}.get(scope.get("channel"), "")
-        return f"{area}{when}{channel}{METRIC_REGISTRY[self.metric].label}{LABEL[self.op]}"
+        metric = METRIC_REGISTRY[self.metric]
+        suffix = describe_bounds(self.predicates, metric.unit) + "的网格数" if self.predicates else LABEL[self.op]
+        return f"{area}{when}{channel}{metric.label}{suffix}"
 
 
 def explicit_outputs(question: str) -> tuple[Output, ...]:
@@ -87,6 +81,24 @@ def explicit_outputs(question: str) -> tuple[Output, ...]:
     keys, ops = metrics(question), operations(question)
     if keys and not any(t in question for t in ("预测","最新","同期")):
         sections = scoped_sections(question)
+        # Multiple boundaries can ask for separate counts or a single intersection.
+        # Bind them to the user scope, independently of how many calls are proposed.
+        groups = comparison_groups(question)
+        if groups and not any(t in question for t in ("如果", "若", "任选", "无需", "不查")):
+            counts = []
+            parts = sections if len(sections) > 1 else [(question, extract_slots(question))]
+            for text, slots in parts:
+                measures = [k for k in metrics(text) if k != "grid_count"]
+                if (len(measures) != 1 or slots.count_of != "grid_id" or not comparison_groups(text)
+                        or slots.compare_districts):
+                    break
+                base = Output.bound(measures[0], "count", text, slots)
+                for group in comparison_groups(text):
+                    counts.append(Output(base.metric, "count",
+                                         (*base.scope, ("threshold_scope", threshold_scope(text))), group))
+            else:
+                if len(counts) > 1 or any(len(c.predicates) > 1 for c in counts):
+                    return tuple(dict.fromkeys(counts))
         if len(sections) > 1 and all(s.metric in METRIC_REGISTRY and (s.data_date or s.date_range)
                                      for _, s in sections):
             # Bind each independent predicate before combining operations. A high
@@ -171,6 +183,14 @@ def prove(goal: Output, card: dict) -> str | None:
                 actual = tuple(actual)
             if actual != expected:
                 return None
+    if goal.predicates:
+        tests = spec.get("bounds") or [(spec.get("op"), spec.get("threshold"))]
+        if (card.get("status") == "ok" and spec.get("metric") == goal.metric
+                and spec.get("count_of") == "grid_id" and not spec.get("group_by")
+                and tuple(map(tuple, tests)) == goal.predicates and len(rows) == 1
+                and isinstance(rows[0].get("grid_count"), (int, float))):
+            return card["answer"]
+        return None
     key = goal.metric
     if key != (facts.get("primary_metric") or spec.get("metric")):
         return None
@@ -291,6 +311,9 @@ def complete_reply(answer, facts):
     # Normalized evidence text is sufficient. Preserve the model's analysis;
     # never assume that citing a card means that its requested value is visible.
     lines = list(dict.fromkeys(facts.values()))
+    if facts and all(g.predicates for g in facts):
+        # Equal counts do not make different comparisons interchangeable.
+        return "\n".join(lines)
     if facts and all(g.op == "value" and dict(g.scope).get("grid_id") and dict(g.scope).get("slot") for g in facts):
         # A collective assertion cannot be verified against one grid at a time.
         return "\n".join(lines)

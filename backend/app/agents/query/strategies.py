@@ -1022,7 +1022,10 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                     return _finish_error(str(exc), code="INVALID_TASK")
         if rule_spec:
             try:
-                compiled = compile_queryspec(rule_spec, default_date=default_date)
+                compiled = compile_queryspec(
+                    rule_spec, default_date=default_date,
+                    window_summary=engine == "mysql" and configurable.get("window_summary", False),
+                )
             except (KeyError, ValueError):
                 compiled = None
             if compiled:
@@ -1037,7 +1040,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                 confirmed = {
                     **scope, **sem_window, "intent": rule_spec.intent,
                     "metric": metric or lead_metric, "group_by": list(rule_spec.group_by),
-                    **{k: extra[k] for k in ("op", "threshold", "compare_districts", "street_keys", "source") if k in extra},
+                    **{k: extra[k] for k in ("op", "threshold", "bounds", "compare_districts", "street_keys", "source") if k in extra},
                 }
                 if rule_spec.count_of:
                     confirmed["count_of"] = rule_spec.count_of
@@ -1071,6 +1074,8 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                 if slots.date_range and lead_metric in ("pile_count", "piled_grid_count", "capacity_kw") and "date" not in rule_spec.group_by:
                     semantic["snapshot_date"] = slots.date_range[-1]
                     semantic["correction"] = f"资产按{slots.date_range[-1]}期末快照统计，同一资产只计一次。"
+                if compiled.window_summary:
+                    semantic["window_summary"] = True
                 semantic["query_spec"] = confirmed
 
                 return {
@@ -1434,6 +1439,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
         display_sql = _inline_sql_params(res["sql"], res["params"])
         params = {"params": res["params"]}
     trace_item = {
+        "read_id": res.get("read_id"),
         "step": int(task.get("step") or 1),
         "task_id": task_id,
         "role": "query",
@@ -1631,6 +1637,8 @@ def _validate_realtime_completed(
             "slot": slot,
             "window_kind": window_kind,
             "stream_state": stream_state,
+            "live_state": row.get("live_state"),
+            "finalization": row.get("finalization"),
             "run_id": row.get("run_id"),
             "window_start": expected_start.isoformat(),
             "window_end": expected_end.isoformat(),
@@ -1834,6 +1842,41 @@ def _validate_street_curve(
     return filled
 
 
+def _project_window_summary(rows: list[dict], spec: dict, window: dict) -> list[dict]:
+    """Validate the joint receipt before projecting the requested operation only."""
+    if len(rows) not in (1, 2):
+        raise ValueError("时段汇总返回行数不完整。")
+    first = rows[0]
+    observed = int(first["_observed_windows"])
+    start, end = window.get("date_range") or [window.get("date")] * 2
+    left, right = window.get("slot_window") or (1, 96)
+    for row in rows:
+        if (int(row["_observed_windows"]) != observed or row["_total"] != first["_total"]
+                or not 1 <= int(row["_ties"]) <= observed or row["reading"] is None
+                or not left <= int(row["slot"]) <= right
+                or (start and not start <= str(row["date"]) <= end)):
+            raise ValueError("时段汇总与请求范围或覆盖证据不一致。")
+    high = [r for r in rows if r["_hi"] == 1]
+    low = [r for r in rows if r["_lo"] == 1]
+    if len(high) != 1 or len(low) != 1 or high[0]["reading"] < low[0]["reading"]:
+        raise ValueError("峰谷时段方向或数值无法核实。")
+    if ((len(rows) == 1 and int(first["_ties"]) != observed)
+            or (len(rows) == 2 and (high[0]["reading"] == low[0]["reading"]
+                or len({(r["date"], r["slot"]) for r in rows}) != 2
+                or sum(int(r["_ties"]) for r in rows) > observed))):
+        raise ValueError("峰谷时段或并列数量与有效时段数不一致。")
+    result = {"_observed_windows": observed}
+    if spec["intent"] == "aggregate":
+        if first["_total"] is None:
+            raise ValueError("没有可核实的累计值。")
+        result[spec["metric"]] = first["_total"]
+    else:
+        winner = {"DESC": high, "ASC": low}[spec["direction"]][0]
+        result.update({g: winner[g] for g in spec["group_by"]})
+        result.update({spec["metric"]: winner["reading"], "_ties": winner["_ties"]})
+    return [result]
+
+
 def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, limitations: list) -> None:
     """Move compiler-owned counts into the receipt, out of user metric columns."""
     dates = window.get("date_range") or [window.get("date")] * 2
@@ -1912,6 +1955,11 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         else:
             status = "unavailable"
 
+    if status == "empty" and semantic_summary.get("window_summary"):
+        status, error_code = "insufficient", "INVALID_RESULT"
+        error = "所选区间没有有效时段，无法核实汇总和峰谷。"
+        coverage["observed_windows"] = 0
+
     # Coverage checks apply identically on every retrieval path.
     if status == "ok" and rows:
         try:
@@ -1920,6 +1968,10 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                 raise ValueError("数据被截断或达到 500 行上限，不能用前 500 行推断总体，请缩小范围后重试。")
             if semantic_summary.get("query_spec"):
                 rows = [dict(row) for row in rows]
+                if semantic_summary.get("window_summary"):
+                    coverage["read_rows"] = len(rows)
+                    rows = _project_window_summary(rows, semantic_summary["query_spec"], window)
+                    coverage["rows"] = len(rows)
                 _record_aggregate_coverage(rows, window, coverage, limitations)
             if semantic_summary.get("include_ties"):
                 rows = [dict(row) for row in rows]

@@ -21,6 +21,10 @@ export type LiveOverview = {
   connection: {
     message: string;
     state: StreamState;
+    finalization?: 'pending' | 'overdue' | null;
+    expected_windows?: number | null;
+    final_windows?: number | null;
+    end_window?: string | null;
     live_state?: Exclude<StreamState, 'review'>;
     run_id?: string | null;
     last_update: string | null;

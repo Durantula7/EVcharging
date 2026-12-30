@@ -51,14 +51,18 @@ export function useLive(embedded = false) {
   const region = computed(() => regionParams(district.value, street.value, gridId.value));
   const streamState = ref<StreamState>('waiting');
   const health = computed(() => data.value?.connection.live_state ?? streamState.value);
-  const stale = computed(() => health.value === 'stale');
+  const stale = computed(() => !!data.value && health.value === 'stale');
+  const closing = computed(() => data.value?.connection.finalization);
   const stateLabel = computed(() => {
-    const reviewing = streamState.value === 'review' ||
-      (slot.value && data.value?.window && data.value.window.phase !== 'provisional');
-    const state = streamState.value === 'review' && health.value === 'running' ? 'review' : health.value;
-    const label = streamLabels[state] ?? '状态未知';
-    const review = reviewing && state !== 'review' ? '回看 · ' : '';
-    return review + label + (store.mockEnabled ? ' · 本地回放' : '');
+    if (!data.value && error.value) return '连接异常';
+    const label = closing.value && streamState.value !== 'review'
+      ? data.value?.connection.message : streamLabels[streamState.value];
+    return (label || '状态未知') + (store.mockEnabled ? ' · 本地回放' : '');
+  });
+  const healthLabel = computed(() => {
+    if (!data.value || streamState.value !== 'review') return '';
+    if (closing.value) return data.value.connection.message;
+    return health.value === 'stale' || health.value === 'completed' ? streamLabels[health.value] : '';
   });
   let runId = '';
   let trendKey = '';
@@ -198,9 +202,8 @@ export function useLive(embedded = false) {
         clearFrame();
         runId = nextRun;
       }
-      streamState.value = meta.stream_state ?? (meta.stale ? 'stale' : !summary.window ? 'waiting'
-        : slot.value && summary.window.phase !== 'provisional' && summary.connection.state === 'running'
-          ? 'review' : summary.connection.state);
+      streamState.value = meta.stream_state ?? summary.connection.state ??
+        (meta.stale ? 'stale' : summary.window ? 'running' : 'waiting');
       if (streamState.value === 'waiting' || !summary.window) {
         clearFrame();
         heatCache.clear();
@@ -270,7 +273,6 @@ export function useLive(embedded = false) {
       if (current() && !isAbortError(cause)) {
         data.value = undefined;
         clearFrame();
-        streamState.value = 'waiting';
         error.value = (cause as Error).message || '实时接口暂不可用';
       }
     } finally {
@@ -385,6 +387,7 @@ export function useLive(embedded = false) {
     district,
     street,
     stateLabel,
+    healthLabel,
     gridId,
     day,
     selected,

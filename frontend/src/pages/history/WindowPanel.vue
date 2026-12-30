@@ -54,9 +54,13 @@ function toggleRead() {
   <section class="panel window-panel" :class="{ stale: stream.stale }">
     <div class="panel-title">
       <h2>
-        实时流 <small :class="{ bad: stream.stale }">● {{ state }}</small>
+        实时流 <small :class="{ bad: stream.stale || stream.data?.connection.finalization === 'overdue' }">● {{ state }}</small>
+        <small v-if="stream.data?.connection.finalization && stream.data.connection.expected_windows != null">
+          已确认 {{ stream.data.connection.final_windows }}/{{ stream.data.connection.expected_windows }} 窗
+        </small>
+        <small v-if="stream.healthLabel" :class="{ bad: stream.stale }">运行状态 {{ stream.healthLabel }}</small>
       </h2>
-      <div class="window-links">
+      <div v-if="frame" class="window-links">
         <button type="button" @click="popup = 'compare'">同窗对照</button>
         <button type="button" @click="showRules">阈值规则</button>
         <button type="button" @click="popup = 'alerts'">告警 {{ format(stream.alerts.total) }} ›</button>
@@ -70,6 +74,7 @@ function toggleRead() {
       @retry="stream.refresh"
     />
     <SkeletonBlock v-else-if="stream.loading && !stream.data" variant="line" :lines="2" />
+    <StateView v-else-if="!frame" state="empty" compact :message="stream.data?.connection.message || '等待数据'" />
     <template v-else>
       <StateView
         v-if="stream.error"

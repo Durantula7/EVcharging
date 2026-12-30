@@ -267,14 +267,12 @@ def build_table_and_spec(
     dim_cols = [c["key"] for c in columns if c["role"] == "dimension"]
     measure_cols = [c["key"] for c in columns if c["role"] == "measure"]
 
-    eff_x = x_field
+    eff_x = x_field if x_field in time_cols or x_field in dim_cols else None
     if eff_x is None:
         if time_cols:
             eff_x = "slot" if "slot" in time_cols else time_cols[0]
         elif dim_cols:
             eff_x = dim_cols[0]
-        elif col_keys:
-            eff_x = col_keys[0]
 
     eff_y = y_field
     if eff_y is None:
@@ -284,6 +282,9 @@ def build_table_and_spec(
             eff_y = col_keys[1] if col_keys[0] == eff_x else col_keys[0]
         elif col_keys:
             eff_y = col_keys[0]
+
+    if eff_x == eff_y:
+        eff_x = None
 
     eff_mark = mark_hint
     if eff_mark is None:
@@ -307,9 +308,7 @@ def build_table_and_spec(
                 eff_unit = col["unit"]
                 break
 
-    encoding: dict[str, Any] = {}
-    if eff_x:
-        encoding["x"] = eff_x
+    encoding: dict[str, Any] = {"x": eff_x}
     if eff_y:
         encoding["y"] = eff_y
     if color_field:

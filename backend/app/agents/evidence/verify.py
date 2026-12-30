@@ -12,6 +12,7 @@ from app.agents.analysis.operators import register_builtin_operators
 from app.agents.analysis.operators._common import slot_to_time_label
 from app.agents.analysis.registry import get_operator
 from app.agents.chart import sanitize_rows, sanitize_value
+from app.agents.semantic.synonyms import mentioned_metrics
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS, STATIC_STREET_TO_DISTRICT
 
 register_builtin_operators()
@@ -1344,6 +1345,13 @@ def checked_reply_detail(
     # A row for every time slot does not imply a reading from every grid.
     incomplete_curve = any((o.get("facts") or {}).get("complete_coverage") is False for o in usable)
 
+    # A time-window statistic supports conclusions only about its measured
+    # indicator. Keep explicit caveats and hypotheses, not cross-metric claims.
+    summary_only = usable and all(
+        any((e.get("coverage") or {}).get("observed_windows") for e in o.get("evidence") or [])
+        for o in usable
+    )
+    measured_metrics = {(o.get("facts") or {}).get("primary_metric") for o in usable}
     for sentence, sep in _split_reply_segments(text):
         if not sentence.strip():
             if sep and kept_parts:
@@ -1375,6 +1383,11 @@ def checked_reply_detail(
                          or any(name in sentence for name in (*_DISTRICT_SHORT_TO_FULL, *STATIC_STREET_TO_DISTRICT))
                          or any((o.get("facts") or {}).get("intent") == "ranking" for o in usable))
         measured = re.search(r"查到|实测|数据显示|本项目实际|实际(?:下降|增长|上升|为)", sentence)
+        if (summary_only and set(mentioned_metrics(sentence)) - measured_metrics
+                and (measured or not (_HYPOTHESIS.search(sentence) or re.search(
+                    r"可能|推测|无法|不能|不足以|还需|需要|未查|建议|可以|是否", sentence)))):
+            rejected = True
+            continue
         if not claim or (_HYPOTHESIS.search(sentence) and not measured):
             if list_idx is not None:
                 expected_outline_idx = list_idx + 1 if list_idx == expected_outline_idx else 1

@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from app.agents.business import BUSINESS_GUIDE, run_business
 from app.agents.business.contracts import MODELS
 from app.agents.conversation.delivery import audit, complete_reply, explicit_outputs, metrics
-from app.agents.conversation.forecast_comparison import compare_forecast_errors, requested_point_comparison
+from app.agents.conversation.forecast_comparison import compare_forecast_errors, forecast_mode_edit, requested_point_comparison
 from app.agents.conversation.history import History
 from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, Invocation, MAIN
 from app.agents.conversation.offline import question_for_user, shortcut
@@ -35,6 +35,7 @@ from app.agents.query.conditions import (
 )
 from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
+from app.agents.semantic.dsl import describe_bounds
 from app.agents.tools import build_default_tool_registry
 from app.schemas.chat import ChatTurnData, ChatOutput, ClarifyPayload, Progress
 
@@ -210,7 +211,8 @@ def _concise_query_title(objective: str, ev: dict) -> str:
         elif intent == "compare":
             suffix = "对比"
         elif intent == "filter" and qspec.get("count_of") == "grid_id":
-            suffix = "阈值网格数"
+            bounds = qspec.get("bounds") or [(qspec.get("op"), qspec.get("threshold"))]
+            suffix = describe_bounds(bounds, mdef.unit) if mdef and qspec.get("threshold") is not None else "阈值网格数"
         elif ev.get("kind") == "curve" or qspec.get("group_by") == ["slot"]:
             suffix = "分时曲线"
         elif qspec.get("group_by") == ["date"]:
@@ -298,11 +300,18 @@ class Turn:
         self.boundary = False
         self.context = {}
         self.default_day = None
+        self.filter_context = {}
+        self.forecast_edit = {}
         self.policy = SourceConstraint()
 
     def stage(self, call_id, actor, title, status, detail=""):
+        elapsed = round((time.monotonic() - self.started) * 1000, 1)
+        previous = self.progress.get(call_id)
+        duration = None
+        if previous and previous["status"] == "running" and status != "running":
+            duration = round(elapsed - previous["elapsed_ms"], 1)
         item = Progress(call_id=call_id, actor=actor, title=title, status=status, detail=detail,
-                        elapsed_ms=round((time.monotonic()-self.started)*1000, 1)).model_dump()
+                        elapsed_ms=elapsed, duration_ms=duration).model_dump()
         self.progress[call_id] = item
         self.emit("progress", progress=item)
 
@@ -453,6 +462,10 @@ class Turn:
                               without_period.model_dump_json(), source.model_dump_json())
                 raise ValueError("委派的观测期超出覆盖范围。若原问只按静态属性分组，请省略观测日期后重试。")
             if name == "analyze_forecast_risk":
+                if (self.forecast_edit and spec.experiment == self.forecast_edit["experiment"]
+                        and not spec.references and spec.method == "series" and spec.slot_role == "target"
+                        and not spec.scope.slot_window):
+                    spec.scope = type(spec.scope).model_validate(self.forecast_edit["scope"])
                 # Changing a location on a forecast does not change experiments.
                 active = self.history.conditions.get("experiment")
                 if (active and not q_slots.metric and (q_slots.district or q_slots.street or q_slots.grid_id)
@@ -573,6 +586,8 @@ class Turn:
             conditions = dict(self.context)
             if name == "query_data":
                 args.update(task_id=call_id, turn_id=self.b.policy.turn_id)
+                if self.filter_context and not refs:
+                    args["context"] = {**self.context, **self.filter_context}
                 cfg["default_day"] = default_day
                 receipts = await run_data(args, cfg)
                 parts = []
@@ -592,6 +607,7 @@ class Turn:
                 conditions = dict(self.context)
                 evs = part["evidence"]
                 first = next(iter(evs.values()), {})
+                attempted = first.pop("_attempt", {})
                 task = dict(part["task"], result_id=new_id())
                 card = verify_and_build_output(task, finding=part["finding"], relevant_evidence=evs,
                                                offline=self.offline)
@@ -656,7 +672,7 @@ class Turn:
                     # but an ordinary empty table does not repair a failed read.
                     missing_point = card["status"] == "empty" and bool(audit(self.goals, [card])[0])
                     if card["status"] == "ok" or missing_point:
-                        self.completed_queries.add(self._repair_key(spec, source, first.get("metric")))
+                        self.completed_queries.add(self._repair_key(spec, source, first.get("metric"), query))
                         semantic = first.get("semantic") or {}
                         if (not spec.scope.date_range and not spec.scope.date and len(parts) == 1
                                 and semantic.get("group_by") and semantic.get("aggregates")
@@ -674,7 +690,7 @@ class Turn:
                         if card["answer"] not in gaps:
                             gaps.append(card["answer"])
                         self.transient_cards[card["result_id"]] = (
-                            self._repair_key(spec, source, first.get("metric")), gaps)
+                            self._repair_key(spec, source, first.get("metric"), attempted), gaps)
                 success &= card["status"] == "ok"
             if success or any(ev.get("actual_source") not in (None, "", "未执行")
                               for part in parts for ev in part["evidence"].values()):
@@ -713,7 +729,7 @@ class Turn:
         if repair:
             self.transient_cards[card.result_id] = (repair, [message])
 
-    def _repair_key(self, spec, source, actual_metric=None):
+    def _repair_key(self, spec, source, actual_metric=None, query=None):
         # Share a repair only with the same business item, never an unrelated success.
         # A grid count and its input measure are different names for the same
         # threshold operation. Bind by the requested measure, never by the count alias.
@@ -724,6 +740,13 @@ class Turn:
             metric = actual_metric
         if len(original) == 1 and not self.goals:
             metric = original[0]
+        if query and query.get("op"):
+            # Retain the attempted predicate even when validation stopped before SQL.
+            # Child calls may further specialize an identical parent scope.
+            scope = {**spec.scope.model_dump(exclude_defaults=True), **query}
+            metric = json.dumps({k:scope[k] for k in ("metric", "op", "threshold", "count_of", "group_by",
+                                "date", "date_range", "slot", "slot_window", "district", "street", "grid_id")
+                                 if k in scope and scope[k] not in (None, "", [])}, sort_keys=True)
         return (metric, spec.scope.model_dump_json(), source.model_dump_json(),
                 tuple((r.result_id, r.use) for r in spec.references))
 
@@ -804,6 +827,16 @@ class Turn:
             )
             self.boundary = True
             return
+        self.forecast_edit = forecast_mode_edit(h, slots)
+        # A threshold-only edit retains the measured quantity, not the COUNT output column.
+        prior = h.conditions
+        if (h.visible(h.focus) and prior.get("intent") == "filter" and prior.get("count_of") == "grid_id"
+                and slots.threshold is not None and slots.op and not slots.metric
+                and not (slots.district or slots.street or slots.grid_id or slots.data_date or slots.date_range
+                         or slots.slot or slots.slot_window or "全市" in h.question)):
+            self.filter_context = {k:prior[k] for k in ("metric","count_of","date","date_range","slot","slot_window",
+                                                      "district","street","grid_id") if k in prior}
+            self.filter_context.update(op=slots.op, threshold=slots.threshold)
         if not (h.messages or h.focus or h.conditions or h.rounds):
             self.default_day = default_observation_day(h.question, slots, h.context.get("date"))
         hints = {k:v for k,v in {
@@ -812,6 +845,8 @@ class Turn:
             "grid_id":slots.grid_id, "compare_districts":slots.compare_districts, "top_n":slots.top_n,
             "ambiguous_street":slots.street_candidates, "outside_history":slots.date_out_of_range,
         }.items() if v}
+        if self.forecast_edit:
+            hints.update(self.forecast_edit["scope"], experiment=self.forecast_edit["experiment"])
         for _ in range(self.b.settings.chat_max_decisions):
             self.b.check()
             raw = None
@@ -1076,7 +1111,7 @@ class Turn:
             primary = h.focus
         data = ChatTurnData(session_id=h.sid, turn_id=self.b.policy.turn_id, status=status, answer=answer,
                             outputs=cards, primary_result_id=primary, unmet=list(dict.fromkeys(self.unmet)),
-                            progress=list(self.progress.values()), usage=self.b.usage, clarify=self.clarify,
+                            progress=list(self.progress.values()), usage=self.b.usage, read_log=self.b.read_log, clarify=self.clarify,
                             elapsed_ms=round(1000*(time.monotonic()-self.started),1))
         h.save(data)
         return data

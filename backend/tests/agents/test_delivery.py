@@ -73,7 +73,14 @@ async def test_three_outputs_checked_independent_of_requirements(case):
     result = (await agent.handle_turn(ChatTurnRequest(contract_version=2,session_id="d"+str(case),message=Q))).data
     failed = case in (2,3,4,"invalid")
     assert result.status == ("partial" if failed else "answered"), (result.answer,result.unmet)
-    assert result.usage.reads == (2 if failed else 3)
+    shared = case in (4, "stats", "invalid")
+    assert result.usage.reads == len(result.read_log) == (1 if shared else 2 if failed else 3)
+    if case == "stats":
+        assert result.read_log[0].row_count == result.read_log[0].cache_hits == 2
+        assert all(p.duration_ms is None or 0 <= p.duration_ms <= p.elapsed_ms for p in result.progress)
+        assert any(p.duration_ms is not None for p in result.progress)
+        assert {o.trace[0].read_id for o in result.outputs} == {result.read_log[0].read_id}
+        assert all(o.evidence[0].coverage["observed_windows"] == 672 for o in result.outputs)
     assert all(i in result.answer.replace(",","") for i in expected[:2])
     if failed:
         assert any("最低" in item for item in result.unmet)
@@ -292,3 +299,116 @@ async def test_provider_payment_error_has_no_protocol_retry_and_survives_storage
     stored = get_chat_history_store().get_turn(request.session_id,data.turn_id)["result"]
     assert stored["usage"]["failures"] == data.usage.failures
     assert any("402" in item.title for item in data.progress)
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["tied", "missing", "truncated", "bad_winner", "outside", "all_null", "bad_ties", "scoped"])
+async def test_joint_statistics_require_both_windows_and_complete_coverage(case):
+    class Ports(SamplePorts):
+        async def select(self, *args, **kwargs):
+            receipt = await super().select(*args, **kwargs)
+            if case == "truncated":
+                receipt["truncated"] = True
+            if case == "bad_winner" and receipt["rows"]:
+                receipt["rows"][0]["_lo"] = 2
+            if case == "bad_ties" and receipt["rows"]:
+                receipt["rows"][0]["_ties"] = 1
+            if case == "outside" and receipt["rows"]:
+                receipt["rows"][0]["date"] = "2026-09-08"
+            return receipt
+
+    ports = Ports()
+    ports.db.execute("PRAGMA query_only=OFF")
+    with ports.db:
+        ports.db.execute("UPDATE dws_panel SET veh_count=10")
+        if case == "all_null":
+            ports.db.execute("UPDATE dws_panel SET veh_count=NULL")
+        if case == "missing":
+            ports.db.execute("DELETE FROM dws_panel WHERE date='2026-09-02' AND slot=55")
+    ports.db.execute("PRAGMA query_only=ON")
+
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return dict(tool="query_standard_metric", arguments=dict(metric="veh_count", stats=["sum","argmax","argmin"]))
+        if obs := payload["observations"]:
+            return dict(action="answer", refs=[o["result_id"] for o in obs], answer="完成了")
+        scope = dict(date_range=DAYS)
+        if case == "scoped":
+            scope.update(slot_window=[10, 13])
+        return dict(action="call", calls=[dict(tool="query_data", arguments=dict(objective="核对车流",scope=scope))])
+
+    agent = AgentOrchestrator(ports=ports, llm_client=LLMClient(enabled=False), decide=decide)
+    question = Q.replace("全市", "每天第10至13段全市") if case == "scoped" else Q
+    result = (await agent.handle_turn(ChatTurnRequest(contract_version=2, session_id="joint", message=question))).data
+    assert result.usage.reads == 1
+    if case == "scoped":
+        assert result.status == "answered" and len(result.outputs) == 3, result.answer
+        assert all(o.evidence[0].coverage["observed_windows"] == 28 for o in result.outputs)
+        assert result.outputs[1].table.rows[0]["slot"] == 10
+        return
+    if case != "tied":
+        assert result.status != "answered"
+        assert not any(o.status == "ok" for o in result.outputs)
+        return
+    assert result.status == "answered"
+    assert len(result.outputs) == 3 and result.read_log[0].row_count == 1
+    for o in result.outputs[1:]:
+        assert o.evidence[0].coverage["tie_count"] == 672
+        assert o.table.rows[0]["slot"] == 1 and o.table.rows[0]["date"] == DAYS[0]
+    assert "并列" in result.answer
+
+
+def test_single_metric_window_summary_does_not_establish_another_indicators_trend():
+    from app.agents.evidence.verify import checked_reply_detail
+    cards = [dict(result_id="s", facts={"primary_metric":"veh_count"},
+                  evidence=[{"coverage":{"observed_windows":672}}])]
+    verified, rejected, _ = checked_reply_detail(
+        "车流高峰意味着充电负荷远高于凌晨。仅凭车流无法判断充电负荷。", cards, ["s"])
+    assert rejected and "远高于" not in verified and "无法判断" in verified
+
+
+@pytest.mark.anyio
+async def test_complete_forecast_batch_distinguishes_queue_threshold_from_overload():
+    class CompleteBatch(SamplePorts):
+        async def forecast_read(self, kind, filters=None):
+            batch = await super().forecast_read(kind, filters)
+            for i, row in enumerate(batch["rows"]):
+                row.update(queue_threshold=.8, pile_count=10, predicted_charging_veh_count=9 if i == 0 else 8,
+                           predicted_kw=10, predicted_charge_load_kw=10, capacity_kw=100)
+            return batch
+
+    q = "按整日盲测，长海路街道9月7日18时有多少过载、多少排队风险网格？"
+    agent = AgentOrchestrator(ports=CompleteBatch(), llm_client=LLMClient(enabled=False))
+    result = (await agent.handle_turn(ChatTurnRequest(contract_version=2, session_id="full", message=q))).data
+    assert result.status == "answered" and not result.unmet
+    o, = result.outputs
+    assert o.facts["queue_trigger_count"] == 1 and o.facts["overload_count"] == 0
+    assert o.facts["forecast_context"]["experiment"] == o.link.experiment == "blind"
+    assert o.link.slot == 73
+
+
+@pytest.mark.parametrize("row,x,y", [
+    ({"grid_count":5}, None, "grid_count"),
+    ({"veh_count":9}, None, "veh_count"),
+    ({"charge_load_kw":5, "veh_count":9}, None, "charge_load_kw"),
+    ({"date":"2026-09-07","slot":73,"veh_count":9}, "slot", "veh_count"),
+    ({"district":"杨浦区","veh_count":9}, "district", "veh_count"),
+])
+def test_scalar_encoding_never_plots_the_measure_against_itself(row,x,y):
+    from app.agents.chart import build_table_and_spec
+    for hint in (None, y):
+        _, spec = build_table_and_spec([row], title="观测", x_field=hint, y_field=y)
+        assert spec["encoding"] == {"x":x, "y":y}
+
+
+@pytest.mark.parametrize("kind,state", [("fixed_window","review"),("latest_completed","running")])
+def test_replay_provenance_does_not_hide_historical_comparison_sources(kind,state):
+    from app.agents.evidence.provenance import annotate
+    card = dict(status="ok", facts={}, window={}, answer="结果")
+    receipts = dict(live=dict(expected_source="realtime", actual_source="cpw_app.rt_grid_15min",
+                              mode="replay", window=dict(window_kind=kind, stream_state=state)),
+                    history=dict(expected_source="mysql", actual_source="cpw_app.dws_panel, cpw_app.dim_grid"))
+    freshness = annotate(card, receipts)["facts"]["data_freshness"]
+    assert freshness["channel"] == "realtime" and freshness["data_mode"] == "replay"
+    assert freshness["window_kind"] == kind and freshness["stream_state"] == state
+    assert freshness["source_tables"] == ["cpw_app.rt_grid_15min","cpw_app.dws_panel","cpw_app.dim_grid"]
+    assert freshness["badge"] == ("实时流" if state == "running" else "回看")

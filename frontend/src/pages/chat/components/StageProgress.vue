@@ -27,7 +27,8 @@ const running = computed(() => props.progress.filter(p => p.status === 'running'
           <span class="actor">{{ actorName(item.actor) }}</span>
           <strong>{{ item.title }}</strong>
           <span>{{ status[item.status] }}</span>
-          <span v-if="item.elapsed_ms != null" class="time">{{ item.elapsed_ms }} ms</span>
+          <span v-if="item.duration_ms != null" class="time">{{ item.duration_ms }} ms</span>
+          <span v-else-if="item.elapsed_ms != null" class="time">累计 {{ item.elapsed_ms }} ms</span>
         </div>
         <p v-if="item.detail && item.detail !== item.title">{{ item.detail }}</p>
       </li>

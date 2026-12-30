@@ -43,12 +43,35 @@ def annotate(card: dict, receipts: dict) -> dict:
         return card
     channel = source if source in ("forecast", "realtime") else "history"
     title = {"history":"历史离线数据", "forecast":"预测数据", "realtime":"实时数据"}[channel]
-    freshness = {"channel":channel, "badge":title}
+    # Use executed receipts only. The individual evidence items retain the
+    # mapping of channel, scope and window to each physical source.
+    tables = list(dict.fromkeys(t.strip() for e in evidence
+                                for t in e["actual_source"].split(",") if t.strip()))
+    mode = primary.get("mode")
+    nature = mode if mode in ("replay", "mock", "placeholder") else (
+        "live" if channel == "realtime" else channel)
+    kind = window.get("window_kind")
+    if not kind:
+        kind = ("range" if window.get("date_range") or window.get("slot_window")
+                else "window" if window.get("slot") or window.get("target_slot")
+                else "day" if window.get("date") or window.get("target_date") else None)
+    freshness = {"channel": channel, "badge": title, "data_mode": nature,
+                 "source_tables": tables, "source_table": ", ".join(tables),
+                 "is_realtime": channel == "realtime", "is_historical": channel == "history"}
+    if kind:
+        freshness["window_kind"] = kind
     experiment = None
     if channel == "realtime":
         state = window.get("stream_state")
         if state in BADGES:
             freshness.update(stream_state=state, stale=state == "stale", badge=BADGES[state])
+        if window.get("live_state"):
+            freshness["live_state"] = window["live_state"]
+        if closing := window.get("finalization"):
+            freshness["finalization"] = closing
+            note = "收尾核对超时" if closing == "overdue" else "正在核对末窗"
+            freshness["badge"] = ("回看 · " if state == "review" else "") + note
+            card["limitations"].append(note + "，仅显示已落库窗口。")
         if window.get("run_id") is not None:
             freshness["run_id"] = window["run_id"]
     elif channel == "forecast":

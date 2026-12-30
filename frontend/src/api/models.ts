@@ -124,6 +124,7 @@ export type ChatProgress = {
   title: string;
   status: 'running' | 'ok' | 'failed' | 'skipped';
   elapsed_ms?: number | null;
+  duration_ms?: number | null;
   detail?: string;
 };
 
@@ -244,7 +245,21 @@ export type MapSpec = {
   grid_id?: string | null;
 };
 
+export type ChatRead = {
+  read_id: string;
+  cache_hits?: number;
+  call_id: string;
+  engine: string;
+  method: string;
+  status: string;
+  source?: string | null;
+  row_count?: number | null;
+  duration_ms?: number | null;
+  sql?: string | null;
+};
+
 export type ChatTraceStep = {
+  read_id?: string | null;
   task_id?: string | null;
   trace_id?: string;
   params?: Record<string, unknown>;
@@ -286,7 +301,21 @@ export type ResultViewData = {
   status?: string;
   query_method?: string;
   facts?: Record<string, unknown> & {
-    data_freshness?: {channel: 'history' | 'realtime' | 'forecast'; badge?: string; stream_state?: string; stale?: boolean; run_id?: string};
+    data_freshness?: {
+      channel: 'history' | 'realtime' | 'forecast';
+      badge?: string;
+      stream_state?: string;
+      live_state?: string;
+      finalization?: 'pending' | 'overdue';
+      stale?: boolean;
+      run_id?: string;
+      data_mode?: 'history' | 'live' | 'replay' | 'forecast' | 'mock' | 'placeholder';
+      window_kind?: string;
+      source_table?: string;
+      source_tables?: string[];
+      is_realtime?: boolean;
+      is_historical?: boolean;
+    };
     model_experiment?: Experiment;
     forecast_context?: {experiment: Experiment; model_name?: string; batch_id?: string; scope?: RegionScope} & Record<string, unknown>;
     data_fallback?: {kind: string; note?: string; reason?: string};
@@ -337,6 +366,7 @@ export type ChatTurnData = {
   unmet: string[];
   clarify?: ClarifyPayload | null;
   usage: ChatUsage | null;
+  read_log?: ChatRead[];
   progress: ChatProgress[];
   elapsed_ms?: number | null;
   follow_up_questions: string[];

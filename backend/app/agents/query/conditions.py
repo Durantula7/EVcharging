@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from typing import Any, Callable
 
 from app.agents.lexicon import (
-    MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, coordinated_grid_ids, extract_slots,
+    MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, coordinated_grid_ids, extract_slots,
 )
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
@@ -298,7 +298,7 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
             # Counting grids passing a cutoff is a reduction of the preceding
             # measure, not a second request for the total grid inventory.
             if (after.metric == "grid_count" and not (after.data_date or after.date_range)
-                    and extract_slots(sentence[start:]).threshold is not None):
+                    and comparison_groups(sentence[start:])):
                 continue
             street, _ = get_default_street_cache().match_in_text(sentence[start:])
             if street and street in sentence[start:]:
@@ -364,6 +364,10 @@ def _bind_excerpt(original: str, c: dict[str, Any]) -> tuple[str, ExtractedSlots
             if requested == coords:
                 exact.append((part, item))
         candidates = exact or candidates
+        if len(candidates) > 1 and "threshold" in c:
+            binding = (c.get("op"), c["threshold"])
+            candidates = [(text, item) for text, item in candidates
+                          if any(binding in g for g in comparison_groups(text))] or candidates
         if candidates and all(item == candidates[0][1] for _, item in candidates):
             return "；".join(text for text, _ in candidates), candidates[0][1]
         raise ValueError("无法将查询范围唯一对应到原问中的一项要求。")
@@ -399,11 +403,34 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
         raise ValueError("全市查询不能缩小到单个地区或网格。")
     if len(raw.street_candidates) > 1 and not c.get("district"):
         raise ValueError("街镇重名，请补充所属行政区。")
-    if raw.threshold is not None:
-        put("threshold", raw.threshold)
-        put("op", raw.op)
+    groups = comparison_groups(text)
+    if groups:
+        if len(groups) > 1 and "或" in text:
+            # Equivalent spellings collapse, but a union cannot be answered by independent counts.
+            left, right = text.split("或", 1)
+            if set(comparison_groups(right)) - set(comparison_groups(left)):
+                raise ValueError("请明确是分别计数，还是对满足任一条件的网格去重计数。")
+        proposed = c.get("op"), c.get("threshold")
+        choices = [g for g in groups if proposed in g]
+        if len(groups) > 1 and not choices:
+            raise ValueError("当前查询需要与原问中的一组比较符和阈值完全对应。")
+        selected = choices[0] if choices else groups[0]
+        if len(selected) > 1:
+            if task.get("action") != "query_standard_metric" or (any(x is not None for x in proposed) and not choices):
+                raise ValueError("区间边界与原问不一致，请按同一指标的上下界统计网格。")
+            c["bounds"] = list(selected)
+            c["op"], c["threshold"] = selected[0]
+        else:
+            op, value = selected[0]
+            if (raw.metric in ("load_ratio", "missing_rate") and proposed[1] is not None
+                    and proposed[1] != value and math.isclose(proposed[1] / 100, value)
+                    and ("%" in text or "％" in text or "百分之" in text)):
+                c["threshold"] = value
+            put("threshold", value)
+            put("op", op)
         if raw.count_of == "grid_id":
             put("count_of", raw.count_of)
+        c["threshold_scope"] = threshold_scope(text)
     if c.get("direction"):
         _check_direction(c["direction"], text)
     if c.get("intent") == "ranking" and raw.top_n and not _PRIOR_DAYS.search(text):
@@ -509,22 +536,6 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                     value = round(float(value[:-1]) / 100, 6)
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise ValueError("阈值必须是有效数值。")
-                # Normalize ratio thresholds when the user wrote e.g. "1%" and model passed 1 instead of 0.01.
-                if key == "threshold":
-                    raw_text = str(task.get("original_question") or task.get("question") or "")
-                    metric_hint = (
-                        conditions.get("metric")
-                        or (task.get("query_spec") or {}).get("metric")
-                        or (task.get("extra_params") or {}).get("metric")
-                        or slots.metric
-                    )
-                    if metric_hint in ("load_ratio", "missing_rate") and float(value) > 0:
-                        pct_mentions = [float(p) for p in re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[%％]", raw_text)]
-                        if pct_mentions:
-                            for pm in pct_mentions:
-                                if pm != 100.0 and math.isclose(float(value), pm, abs_tol=1e-6):
-                                    value = round(pm / 100.0, 6)
-                                    break
             elif key == "op":
                 value = _normalize_op(value)
                 if value not in ("=", "!=", ">", "<", ">=", "<="):
@@ -727,11 +738,13 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
             del conditions["district"]
         else:
             raise ValueError("单区筛选与多区比较范围冲突。")
+    if "threshold" in conditions and conditions.get("count_of") == "grid_id" and conditions.get("metric") == "grid_count":
+        raise ValueError("请指定筛选网格的业务指标，网格数本身不能作为逐网格筛选值。")
     if "threshold" in conditions and "op" not in conditions:
         raise ValueError("阈值缺少比较符。")
     if "op" in conditions and "threshold" not in conditions:
         raise ValueError("缺少比较阈值。")
-    if "threshold" in conditions:
+    if "threshold" in conditions and "threshold_scope" not in conditions:
         conditions["threshold_scope"] = threshold_scope(str(task.get("original_question") or task.get("question") or ""))
     return conditions
 
@@ -772,7 +785,8 @@ def standard_spec(c: dict[str, Any], default_date: str) -> QuerySpec:
         threshold_scope=c.get("threshold_scope", "row"),
         date=c.get("date", None if static else default_date), slot=c.get("slot"),
         compare_values=compare,
-        measure_filters=[MeasureFilterSpec(metric=metric, op=c["op"], value=c["threshold"])] if count else [],
+        measure_filters=[MeasureFilterSpec(metric=metric, op=op, value=value)
+                         for op, value in c.get("bounds", [(c["op"], c["threshold"])])] if count else [],
     )
     if metric == "piled_grid_count" and not count:
         spec.measure_filters = [MeasureFilterSpec(metric="pile_count", op=">", value=0)]

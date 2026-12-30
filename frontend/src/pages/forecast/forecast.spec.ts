@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
 import { createApp, nextTick } from 'vue';
+import { createMemoryHistory, createRouter } from 'vue-router';
 import { deviation, issuance } from './forecast';
 import ForecastPage from './ForecastPage.vue';
 import { chartData, heatLayer, errorColor } from './visuals';
 import type { Heat } from '@/api/models';
 
-vi.mock('vue-router', () => ({
-  useRoute: () => ({ fullPath: '/forecast', query: {} }),
-}));
+async function createForecastApp() {
+  const router = createRouter({history:createMemoryHistory(),
+    routes:[{name:'forecast', path:'/forecast', component:ForecastPage}]});
+  await router.push('/forecast');
+  return createApp(ForecastPage).use(router);
+}
 vi.mock('@/components/map/ShanghaiMap.vue', () => ({
   default: { render: () => null },
 }));
@@ -173,7 +177,7 @@ it('links risk, grid, rolling comparison, thresholds and acknowledgements across
       }
     },
   );
-  const app = createApp(ForecastPage);
+  const app = await createForecastApp();
   const root = document.createElement('div');
   const read = (selector: string) => root.querySelector(selector)?.textContent;
   const click = (selector: string) => root.querySelector<HTMLButtonElement>(selector)!.click();
@@ -323,7 +327,7 @@ it.each(['batch', 'experiment', 'placeholder'])('F8 clears the previous series o
       : {rules:[],items:[],total:0};
     return {meta,data};
   });
-  const app = createApp(ForecastPage);
+  const app = await createForecastApp();
   const root = document.createElement('div');
   document.body.append(root);
   app.mount(root);

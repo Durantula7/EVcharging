@@ -141,6 +141,20 @@ class Progress(BaseModel):
     status: StageStatus
     detail: str = ""
     elapsed_ms: float = 0
+    duration_ms: float | None = None
+
+
+class ReadRecord(BaseModel):
+    read_id: str
+    cache_hits: int = 0
+    call_id: str
+    engine: str
+    method: str
+    status: str
+    source: str | None = None
+    row_count: int | None = None
+    duration_ms: float | None = None
+    sql: str | None = None
 
 
 class VerifyCheck(BaseModel):
@@ -157,6 +171,7 @@ class SourceItem(BaseModel):
 
 
 class TraceStep(BaseModel):
+    read_id: str | None = None
     task_id: str | None = None
     attempt: int = 1
     params: dict[str, Any] = Field(default_factory=dict)
@@ -263,6 +278,7 @@ class ChatTurnData(BaseModel):
     primary_result_id: str | None = None
     unmet: list[str] = Field(default_factory=list)
     clarify: ClarifyPayload | None = None
+    read_log: list[ReadRecord] = Field(default_factory=list)
     usage: ModelUsage = Field(default_factory=ModelUsage)
     progress: list[Progress] = Field(default_factory=list)
     elapsed_ms: float = 0

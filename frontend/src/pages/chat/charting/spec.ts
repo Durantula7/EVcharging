@@ -162,6 +162,12 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
 
     if (result.chart_spec) {
       const defaults = defaultEncodingForTable(table, result.facts?.primary_metric);
+      const supplied = result.chart_spec.encoding;
+      const y = supplied?.y === undefined || table.rows.length === 1 && supplied.y == null
+        ? defaults.y : supplied.y;
+      // Archived scalar cards may have named the measure as both axes.
+      const x = supplied?.x === undefined || supplied.x === y || (table.rows.length === 1 && !defaults.x)
+        ? defaults.x : supplied.x;
       const specUnit =
         result.chart_spec.unit ||
         columns.find((c) => c.key === result.chart_spec?.encoding?.y)?.unit ||
@@ -170,11 +176,9 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
       const spec: ChartSpec = {
         mark: result.chart_spec.mark || mapLegacyMark(result.chart_type),
         encoding: {
-          x: result.chart_spec.encoding?.x !== undefined ? result.chart_spec.encoding.x : defaults.x,
-          y: table.rows.length === 1 || result.chart_spec.encoding?.y === undefined
-            ? result.chart_spec.encoding?.y ?? defaults.y : result.chart_spec.encoding.y,
-          color:
-            result.chart_spec.encoding?.color !== undefined ? result.chart_spec.encoding.color : defaults.color,
+          x: x === y ? null : x,
+          y,
+          color: supplied?.color !== undefined ? supplied.color : defaults.color,
         },
         sort: result.chart_spec.sort ?? 'none',
         top_n: result.chart_spec.top_n ?? null,

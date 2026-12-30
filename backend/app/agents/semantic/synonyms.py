@@ -297,3 +297,15 @@ __all__ = [
     "TIME_WINDOW_KEYWORDS",
     "parse_chinese_or_arabic_int",
 ]
+
+
+def mentioned_metrics(text: str) -> tuple[str, ...]:
+    from app.agents.semantic.metrics import METRIC_REGISTRY
+
+    # Longest non-overlapping labels, so 充电车辆数 is not also 车辆数.
+    found = {}
+    for label, key in sorted(METRIC_SYNONYMS, key=lambda pair: -len(pair[0])):
+        if key in METRIC_REGISTRY and label in text:
+            found.setdefault(key, text.index(label))
+            text = text.replace(label, " " * len(label))
+    return tuple(sorted(found, key=found.get))

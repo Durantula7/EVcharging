@@ -88,7 +88,26 @@ def inspect(name):
         if key in ("C1.1","D3.2","C2.1"):
             contains(*(("139,209,436","414,678","73,211","18:00","02:30","2026-09-01 至 2026-09-07")
                        if case=="C2" else ("20,761,632","412,834","107,144","17:45","04:00")))
-            check(reads==len(cards)==3,"分项或读数异常")
+            check(len(cards)==3, "缺少总量或峰谷卡")
+            if "read_log" not in data:
+                check(reads==3, "旧版三次独立读取异常")
+            else:
+                ledger = data["read_log"]
+                check(reads==len(ledger)==1, "同范围汇总应只读一次")
+                if ledger:
+                    read = ledger[0]
+                    check(read["status"]=="ok" and read["row_count"]==2 and read["cache_hits"]==2,
+                          "峰谷行数或共享读取次数异常")
+                    check(all(any(t.get("read_id")==read["read_id"] for t in c["trace"]) for c in cards),
+                          "三张结果卡未关联同一物理读取")
+                specs = [(c.get("semantic") or {}).get("query_spec") or {} for c in cards]
+                check({(s.get("intent"),s.get("direction")) for s in specs} ==
+                      {("aggregate",None),("ranking","ASC"),("ranking","DESC")}, "峰谷方向或合计不符")
+                windows = 672 if case=="C2" else 96
+                for card in cards:
+                    coverage = (card.get("evidence") or [{}])[0].get("coverage") or {}
+                    check(coverage.get("observed_windows")==coverage.get("expected_windows")==windows,
+                          "有效窗口不足")
             for c in cards:
                 t = c.get("table") or {}
                 if t.get("rows") and t["rows"][0].get("slot"):

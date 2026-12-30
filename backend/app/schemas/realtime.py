@@ -20,6 +20,10 @@ class RealtimeWindow(BaseModel):
 
 class RealtimeConnection(BaseModel):
     state: ConnectionState
+    finalization: Literal["pending", "overdue"] | None = None
+    expected_windows: int | None = None
+    final_windows: int | None = None
+    end_window: str | None = None
     live_state: Literal["waiting", "running", "stale", "completed"] | None = None
     run_id: str | None = None
     last_update: str | None = None

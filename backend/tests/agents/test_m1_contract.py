@@ -88,7 +88,7 @@ async def test_full_day_alias_deduplicates_overlapping_queries():
             for scope in (dates, dict(dates,slot_window=[1,96]))])
 
     data = (await agent(SamplePorts(), decide).handle_turn(req("9月2日至9月5日全市车流量合计、最高和最低时段"))).data
-    assert data.status == "answered" and data.usage.reads == len(data.outputs) == 3
+    assert data.status == "answered" and data.usage.reads == 1 and len(data.outputs) == 3
 
 
 @pytest.mark.anyio
@@ -176,3 +176,30 @@ def test_complete_timeline_does_not_prove_grid_coverage():
     assert rejected and "无缺测" not in text
     full = _curve_facts([dict(row, grid_count=7, observed_count=7) for row in rows])
     assert full["partial_slot_count"] == 0 and full["complete_coverage"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("follow,expected", [
+    ("改成整日盲测呢？", 73),
+    ("切换到盲测，看19:00。", 77),
+    ("切换到整日盲测，给我全天曲线。", 0),
+])
+async def test_forecast_mode_is_independent_of_time_window(follow, expected):
+    async def decide(system, payload, purpose):
+        if obs := payload["observations"]:
+            return summarize(obs)
+        initial = "滚动" in payload["question"]
+        scope = dict(district="杨浦区",street="长海路街道",date="2026-09-07")
+        if initial:
+            scope["slot"] = 73
+        return action("analyze_forecast_risk", "查询预测", scope=scope,
+                      method="series", experiment="rolling" if initial else "blind")
+    runner = agent(SamplePorts(),decide)
+    first = (await runner.handle_turn(req("按滚动预测查长海路街道9月7日18:00的充电负荷"))).data
+    assert first.outputs[0].link.slot == 73
+    second = (await runner.handle_turn(req(follow))).data
+    assert second.status == "answered" and second.usage.reads == 1
+    output, = second.outputs
+    assert output.link.experiment == "blind" and output.link.street == "长海路街道"
+    assert output.link.slot == expected
+    assert output.facts["forecast_context"]["target_slots"] == ([expected] if expected else list(range(1,97)))

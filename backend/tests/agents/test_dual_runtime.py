@@ -52,7 +52,8 @@ async def test_shared_read_budget_authorizes_even_on_cache_hit():
     b.cancelled = True
     with pytest.raises(asyncio.CancelledError):
         await ports.select("mysql", sql)
-    assert len(raw.calls) == b.usage["reads"] == 1
+    assert len(raw.calls) == b.usage["reads"] == len(b.read_log) == 1
+    assert b.read_log[0]["cache_hits"] == 1 and b.read_log[0]["status"] == "ok"
 
 
 @pytest.mark.anyio
@@ -163,6 +164,7 @@ async def test_outer_timeout_memoizes_a_started_read_including_different_task_id
     with pytest.raises(TimeoutError):
         await second.select(engine, SQL, timeout_s=1)
     assert b.usage["reads"] == first.attempts == 1 and second.attempts == 0
+    assert len(b.read_log) == 1 and b.read_log[0]["status"] == "failed"
 
 
 @pytest.mark.anyio

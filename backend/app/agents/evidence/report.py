@@ -17,6 +17,7 @@ from app.agents.evidence.verify import (
 )
 
 from app.agents.lexicon import VALID_DATE_MAX
+from app.agents.semantic.dsl import describe_bounds
 from app.agents.query.errors import display_error as _display_error
 from app.agents.semantic.metrics import METRIC_REGISTRY, TIME_ADDITIVE
 from app.schemas.chat import ChatOutput, Evidence
@@ -481,19 +482,8 @@ def _describe_query_output(
             f_metric = METRIC_REGISTRY.get(str(conditions.get("metric") or ""))
             f_label = f_metric.label if f_metric else str(conditions.get("metric") or "")
             f_unit = f_metric.unit if f_metric else ""
-            op_label = {">": "超过", ">=": "不低于", "<": "低于", "<=": "不超过", "=": "等于", "!=": "不等于"}.get(
-                str(conditions["op"]), str(conditions["op"])
-            )
-            th = float(conditions["threshold"])
-            if f_unit == "ratio":
-                th_txt = f"{th * 100:g}%"
-            elif f_unit == "%":
-                th_txt = f"{th:g}%"
-            elif f_unit:
-                th_txt = f"{th:g} {f_unit}"
-            else:
-                th_txt = f"{th:g}"
-            return f"{subj} {f_label}{op_label} {th_txt} 的{metric_label}为 {val_str}。"
+            bounds = conditions.get("bounds") or [(conditions["op"], conditions["threshold"])]
+            return f"{subj} {f_label}{describe_bounds(bounds, f_unit)} 的{metric_label}为 {val_str}。"
         return f"{subj}的{metric_label}为 {val_str}。"
 
     if primary_metric:

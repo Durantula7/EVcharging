@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onActivated, onDeactivated } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { regionParams } from '@/stores/dashboard';
 import { request } from '@/api/request';
 import { timeLabel, type Heat, type Grid } from '@/api/models';
@@ -27,8 +27,9 @@ import {
 } from './forecast';
 
 const route = useRoute();
-const experiment = '2026-09-07';
-const date = ref(experiment);
+const router = useRouter();
+const EXPERIMENT_DATE = '2026-09-07';
+const date = ref(EXPERIMENT_DATE);
 const first = ref(73);
 const daily = ref(false);
 const active = ref(0);
@@ -73,12 +74,20 @@ const evaluation = ref<InstanceType<typeof Evaluation>>();
 const onlyMissing = ref(false);
 const blind = ref(true);
 const modelParams = computed(() => ({ experiment: blind.value ? 'blind' : 'rolling' }));
+const implicitMode = computed(() => !['blind', 'rolling'].includes(String(route.query.experiment ?? '')));
 function compareMode(frozen: boolean) {
-  const chosen = selectedSlot.value;
+  const chosen = daily.value ? 0 : selectedSlot.value;
+  // Invalidate the previous batch immediately, before navigation resolves.
   blind.value = frozen;
-  first.value = chosen;
+  first.value = chosen || 1;
   active.value = 0;
   seek.value = undefined;
+  // Make a mode switch shareable and restore it on browser back/forward.
+  void router.push({query: {
+    ...route.query, experiment: frozen ? 'blind' : 'rolling', date: date.value,
+    slot: String(chosen), view: view.value,
+    focus: district.value || undefined, street: street.value || undefined, grid: grid.value || undefined,
+  }});
 }
 const methodOpen = ref(false);
 const pageActive = ref(true);
@@ -101,15 +110,16 @@ watch(
     }
     if (route.fullPath === lastSyncedPath) return;
     lastSyncedPath = route.fullPath;
-    if (!Object.keys(route.query).length) return;
     layer.value = 'load';
     onlyMissing.value = false;
     const requestedView = String(route.query.view ?? '');
     view.value = Object.hasOwn(views, requestedView) ? (requestedView as View) : 'overview';
-    const slot = Number(route.query.slot);
-    blind.value =
-      route.query.experiment === 'blind' ||
-      (route.query.experiment !== 'rolling' && route.query.source !== 'mock' && route.query.slot == null);
+    const slot = route.query.slot == null || route.query.slot === '' ? NaN : Number(route.query.slot);
+    // Legacy links with a valid window (including all-day slot 0) used rolling.
+    const legacyWindow = Number.isInteger(slot) && slot >= 0 && slot <= 96;
+    blind.value = implicitMode.value
+      ? route.query.source !== 'mock' && !legacyWindow
+      : route.query.experiment === 'blind';
     daily.value = slot === 0;
     first.value = daily.value ? 1 : Number.isInteger(slot) && slot >= 1 && slot <= 96 ? slot : 73;
     active.value = 0;
@@ -118,7 +128,7 @@ watch(
     date.value =
       /^\d{4}-\d{2}-\d{2}$/.test(requested) && Number.isFinite(Date.parse(requested))
         ? requested
-        : experiment;
+        : EXPERIMENT_DATE;
     district.value = String(route.query.focus || '');
     grid.value = String(route.query.grid || '');
     street.value = String(route.query.street || '');
@@ -366,6 +376,9 @@ async function exportCombinedChart() {
           <button type="button" :aria-pressed="blind" @click="compareMode(true)">整日盲测</button>
           <button type="button" :aria-pressed="!blind" @click="compareMode(false)">15 分钟滚动</button>
         </div>
+        <small v-if="implicitMode && !preview" class="mode-default">
+          未指定模式，默认{{ blind ? '整日盲测' : '15 分钟滚动' }}
+        </small>
         <small v-if="preview || seriesMeta?.placeholder" class="error"
           >placeholder · 本地基线演示，仅供预览</small
         >
@@ -373,7 +386,7 @@ async function exportCombinedChart() {
           summary.model_name.includes('lightgbm') ? 'LightGBM' : summary.model_name
         }}</small>
       </div>
-      <div class="timeline" v-if="date === experiment && !preview">
+      <div class="timeline" v-if="date === EXPERIMENT_DATE && !preview">
         <span>09.01 历史特征</span><Icon name="arrow" :size="15" /> <span>09.02–04 训练</span
         ><Icon name="arrow" :size="15" /> <span>09.05–06 验证</span><Icon name="arrow" :size="15" />
         <b>09.07 实验集</b>
@@ -406,9 +419,9 @@ async function exportCombinedChart() {
     </div>
 
     <StateView
-      v-if="date !== experiment"
+      v-if="date !== EXPERIMENT_DATE"
       state="empty"
-      :message="'当前实验集只覆盖 ' + experiment + '，' + date + ' 暂无回测结果。'"
+      :message="'当前实验集只覆盖 ' + EXPERIMENT_DATE + '，' + date + ' 暂无回测结果。'"
       class="notice"
     >
       <template #action>
@@ -416,7 +429,7 @@ async function exportCombinedChart() {
           type="button"
           class="primary"
           @click="
-            date = experiment;
+            date = EXPERIMENT_DATE;
             choose(73);
           "
         >

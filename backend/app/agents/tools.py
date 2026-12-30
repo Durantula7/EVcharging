@@ -373,6 +373,7 @@ class HiveQueryTool(BaseAgentTool):
             return {"rows": [], "status": "unavailable", "error": "无法核实 Hive 实际读取来源",
                     "source": res.get("source") or "未知"}
         return {
+            "read_id": res.get("read_id"),
             "rows": rows[:limit],
             "row_count": min(len(rows), limit),
             "truncated": bool(res.get("truncated") or len(rows) >= limit),

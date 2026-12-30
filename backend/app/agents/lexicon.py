@@ -252,43 +252,64 @@ def _extract_top_n(question: str) -> int | None:
     return None
 
 
+_OPS = dict(FILTER_OP_SYNONYMS)
+_OPERATOR = re.compile("|".join(map(re.escape, sorted(_OPS, key=len, reverse=True))))
+_AMOUNT = re.compile(r"(\d+(?:\.\d+)?)(?![\d.]|\s*(?:月|日|号|点|:|：|-))")
+Predicate = tuple[str, float]
+
+
+def _percentage(match: re.Match) -> float | None:
+    token = match[1]
+    if token[0].isdigit():
+        return percent_to_ratio(float(token))
+    whole, _, decimal = token.partition("点")
+    number = {"零": 0, "一百": 100}.get(whole, parse_chinese_or_arabic_int(whole))
+    if number is not None:
+        digits = decimal.translate(str.maketrans("零一二三四五六七八九", "0123456789"))
+        return percent_to_ratio(float(f"{number}.{digits}"))
+    return None
+
+
+def comparisons(text: str) -> tuple[Predicate, ...]:
+    """Match the longest operator *at each position*, with its adjacent amount only."""
+    pairs = []
+    operators = list(_OPERATOR.finditer(text))
+    for match in operators:
+        tail = text[match.end():].lstrip()
+        percent = _PERCENT_RE.match(tail) or _SPOKEN_PERCENT_RE.match(tail)
+        number = _AMOUNT.match(tail)
+        value = _percentage(percent) if percent else float(number[1]) if number else None
+        if value is not None:
+            pairs.append((_OPS[match[0]], value))
+    if not pairs and len(operators) <= 1:
+        # Standalone percentages and follow-ups such as “门槛设为…，超过的有几格”.
+        percents = [*_PERCENT_RE.finditer(text), *_SPOKEN_PERCENT_RE.finditer(text)]
+        op = _OPS[operators[0][0]] if operators else ">"
+        if len(percents) == 1 and (value := _percentage(percents[0])) is not None:
+            pairs.append((op, value))
+        elif operators:
+            cutoffs = re.findall(r"(?:阈值|门槛)\s*(?:改为|改成|调整为|设为|为|是)\s*(\d+(?:\.\d+)?)", text)
+            if len(cutoffs) == 1:
+                pairs.append((op, float(cutoffs[0])))
+    return tuple(dict.fromkeys(pairs))
+
+
+def comparison_groups(text: str) -> tuple[tuple[Predicate, ...], ...]:
+    """One group per requested count. A bounded interval has two conjunctive predicates."""
+    pairs = comparisons(text)
+    if len(pairs) == 2 and {op[0] for op, _ in pairs} == {"<", ">"} and not re.search(
+            r"分别|各有|各是|[？?；;]|或", text.rstrip("？?；;。 ")):
+        return (tuple(sorted(pairs, reverse=True)),)
+    return tuple((pair,) for pair in pairs)
+
+
 def _extract_op_and_threshold(question: str) -> tuple[str | None, float | None]:
-    detected_op: str | None = None
-    op_end_idx = -1
-    for phrase, op_symbol in FILTER_OP_SYNONYMS:
-        idx = question.find(phrase)
-        if idx >= 0:
-            detected_op = op_symbol
-            op_end_idx = idx + len(phrase)
-            break
-
-    m_pct = _PERCENT_RE.search(question)
-    if m_pct:
-        pct_val = float(m_pct.group(1))
-        return detected_op or ">", percent_to_ratio(pct_val)
-    spoken = _SPOKEN_PERCENT_RE.search(question)
-    if spoken:
-        token = spoken.group(1)
-        if token[0].isdigit():
-            return detected_op or ">", percent_to_ratio(float(token))
-        whole, _, decimal = token.partition("点")
-        number = {"零": 0, "一百": 100}.get(whole, parse_chinese_or_arabic_int(whole))
-        if number is not None:
-            digits = decimal.translate(str.maketrans("零一二三四五六七八九", "0123456789"))
-            return detected_op or ">", percent_to_ratio(float(f"{number}.{digits}"))
-
-    if detected_op is not None and op_end_idx >= 0:
-        tail = question[op_end_idx : op_end_idx + 24]
-        # Avoid consuming dates ("9月", "09-07") or clock times ("18点", "18:00")
-        m_num = re.match(r"\s*(\d+(?:\.\d+)?)(?!\s*(?:月|日|号|点|:|：|-))", tail)
-        if m_num:
-            return detected_op, float(m_num.group(1))
-        # Follow-ups can state the new cutoff separately from its comparison.
-        cutoffs = re.findall(r"(?:阈值|门槛)\s*(?:改为|改成|调整为|设为|为|是)\s*(\d+(?:\.\d+)?)", question)
-        if len(cutoffs) == 1:
-            return detected_op, float(cutoffs[0])
-
-    return detected_op, None
+    pairs = comparisons(question)
+    if len(pairs) == 1:
+        return pairs[0]
+    if not pairs and (match := _OPERATOR.search(question)):
+        return _OPS[match[0]], None
+    return None, None
 
 
 def coordinated_grid_ids(text: str) -> tuple[str, ...]:

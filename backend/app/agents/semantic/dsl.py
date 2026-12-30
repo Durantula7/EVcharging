@@ -15,6 +15,15 @@ MeasureOp = Literal["=", "!=", ">", ">=", "<", "<=", "BETWEEN"]
 ThresholdScope = Literal["row", "any_slot", "any_day", "all_days", "cumulative"]
 
 
+def describe_bounds(bounds, unit: str) -> str:
+    labels = {">":"超过", ">=":"不低于", "<":"低于", "<=":"不超过", "=":"等于", "!=":"不等于"}
+    def quantity(value):
+        if unit == "ratio":
+            return f"{value * 100:g}%"
+        return f"{value:g} {unit}".strip()
+    return "且".join(f"{labels.get(op, op)} {quantity(value)}" for op, value in bounds)
+
+
 def threshold_scope(text: str) -> ThresholdScope:
     """The date interval alone does not determine where a threshold applies."""
     if re.search(r"任[一意何]?(?:个)?(?:时段|窗口)|某一?时段|单个?时段", text):

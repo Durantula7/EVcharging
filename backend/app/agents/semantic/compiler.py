@@ -33,6 +33,7 @@ class CompiledQuery:
     grain: str
     unit: str
     formula: str
+    window_summary: bool = False
 
 
 def _owning_table(col_name: str, primary: str, secondary: str | None) -> str | None:
@@ -129,13 +130,29 @@ def _count_eligible_grids(
 
 
 def _reduce_windows(
-    query: exp.Select, metric: str, groups: list[str], by: list[exp.Column], *, ranked: bool,
+    query: exp.Select, metric: str, groups: list[str], by: list[exp.Column], *, ranked: bool, window_summary: bool = False,
 ) -> exp.Select:
     """The inner row is a region's date/slot total, never an individual grid."""
     dimensions = list(dict.fromkeys([*groups, "date", "slot"]))
     value = query.expressions[-1].copy()
     query.set("expressions", [*by, value])
     query.set("group", exp.Group(expressions=[c.copy() for c in by]))
+    if window_summary:
+        # One canonical statement for all requested reductions. Only the two winning
+        # windows cross the row limit. Both directions break ties chronologically.
+        query.set("expressions", [*by, exp.alias_(value.unalias().copy(), "reading")])
+        total = "SUM(w.reading) OVER()" if metric in TIME_ADDITIVE else "NULL"
+        ranked_query = sqlglot.parse_one(f"""
+            SELECT w.date, w.slot, w.reading, {total} AS _total,
+                   COUNT(*) OVER() AS _observed_windows,
+                   COUNT(*) OVER(PARTITION BY w.reading) AS _ties,
+                   ROW_NUMBER() OVER(ORDER BY w.reading DESC, w.date, w.slot) AS _hi,
+                   ROW_NUMBER() OVER(ORDER BY w.reading ASC, w.date, w.slot) AS _lo
+            WHERE w.reading IS NOT NULL
+        """, read="mysql").from_(query.subquery("w"))
+        return (exp.select("z.date", "z.slot", "z.reading", "z._total", "z._observed_windows",
+                           "z._ties", "z._hi", "z._lo").from_(ranked_query.subquery("z"))
+                .where("z._hi = 1 OR z._lo = 1").limit(2))
     col = exp.column(metric, table="w")
     if ranked or (metric == "peak_load_kw" and not groups):
         fields = groups if ranked else dimensions
@@ -158,6 +175,7 @@ def compile_queryspec(
     spec: QuerySpec,
     *,
     default_date: str = "2026-09-07",
+    window_summary: bool = False,
 ) -> CompiledQuery:
     """Compile a validated `QuerySpec` into parameterized MySQL SQL + `display_sql`."""
     decision: RouteDecision = route_query(spec)
@@ -360,15 +378,22 @@ def compile_queryspec(
         select_ast = _count_eligible_grids(
             select_ast, [_col_expr(g, primary, secondary) for g in dict.fromkeys(keys)], scope, spec, next_param,
         )
+    window_summary = bool(
+        window_summary and reduce_windows and locked_order is None and spec.slot is None
+        and metric in {"veh_count", "charging_veh_count", "charge_load_kw"}
+        and ((ranked_windows and spec.limit == 1 and spec.order and spec.order.field == metric)
+             or (spec.intent == "aggregate" and not group_cols and metric in TIME_ADDITIVE))
+    )
     if reduce_windows:
-        keys = dict.fromkeys([*group_cols, "date", "slot"])
+        keys = ["date", "slot"] if window_summary else dict.fromkeys([*group_cols, "date", "slot"])
         select_ast = _reduce_windows(
             select_ast, metric, group_cols, [_col_expr(g, primary, secondary) for g in keys], ranked=ranked_windows,
+            window_summary=window_summary,
         )
 
     if locked_order is not None:
         select_ast = select_ast.order_by(locked_order, copy=False)
-    elif spec.order is not None:
+    elif spec.order is not None and not window_summary:
         order_field = spec.order.field
         if order_field in eff_metrics:
             order_target: exp.Expression = exp.column(order_field)
@@ -387,7 +412,7 @@ def compile_queryspec(
         if group_cols == ["date", "slot"] and order_field == "date":
             select_ast = select_ast.order_by(_col_expr("slot", primary, secondary).asc(), copy=False)
 
-    if spec.limit is not None:
+    if spec.limit is not None and not window_summary:
         select_ast = select_ast.limit(int(spec.limit), copy=False)
 
     sql = select_ast.sql(dialect="mysql", identify=True)
@@ -411,6 +436,7 @@ def compile_queryspec(
         grain=decision.grain,
         unit=lead_metric.unit,
         formula=lead_metric.formula,
+        window_summary=window_summary,
     )
 
 

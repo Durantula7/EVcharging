@@ -52,6 +52,13 @@ CASES = {
 
 async def run(args):
     os.environ.update(CHAT_HISTORY_DB_PATH=":memory:", LLM_ENABLED=str(args.online).lower())
+    selected = args.cases or CASES
+    if args.local_sources:
+        os.environ.update(HIVE_ENABLED="false", HBASE_ENABLED="false")
+        # B2 and B3 explicitly request Hive. Do not count them as local checks.
+        selected = [key for key in selected if key not in ("B2", "B3")]
+        if not selected:
+            raise ValueError("No eligible local scenarios")
     from app.main import create_app
     from app.agents.orchestrator import get_default_orchestrator
     from app.agents.storage import get_chat_history_store
@@ -84,6 +91,19 @@ async def run(args):
             or str(get_chat_history_store().db_path) != ":memory:"):
         raise RuntimeError("Use the configured read-only ports and a temporary conversation store")
     agent.ports._execute_ro_sync("SELECT 1 AS ok")
+    if args.local_sources:
+        original_select = agent.ports.select
+
+        async def mysql_only(engine, *params, **kwargs):
+            if engine != "mysql":
+                raise PermissionError("External sources excluded by local check")
+            return await original_select(engine, *params, **kwargs)
+
+        async def blocked(*params, **kwargs):
+            raise PermissionError("External sources excluded by local check")
+
+        agent.ports.select = mysql_only
+        agent.ports.grid_get = agent.ports.street_scan = blocked
     model = agent.llm_client
     if args.online and not (model.is_configured and model.model.startswith("deepseek-")
             and model.base_url.rstrip("/") in ("https://api.deepseek.com","https://api.deepseek.com/v1")):
@@ -136,7 +156,7 @@ async def run(args):
                     print(key,i,response.status_code,data.get("status"),usage.get("reads"),usage.get("calls"),
                           str(data.get("answer") or body.get("error"))[:80].replace("\n"," "),flush=True)
         with out.open("x",encoding="utf8") as file:
-            await asyncio.gather(*(scenario(k) for k in args.cases or CASES))
+            await asyncio.gather(*(scenario(k) for k in selected))
     Decisions.__call__ = original
     print("calls",calls,"tokens",tokens,"stop",stop.is_set())
 
@@ -144,6 +164,7 @@ async def run(args):
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--online",action="store_true")
+    parser.add_argument("--local-sources",action="store_true",help="MySQL, local realtime and forecast only")
     parser.add_argument("--name",required=True)
     parser.add_argument("--jobs",type=int,choices=[1,2,3],default=2)
     parser.add_argument("--limit",type=int,default=610000,help="stop starting new turns after reported token count")

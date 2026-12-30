@@ -114,3 +114,21 @@ def test_legacy_feed_keeps_review_and_cannot_claim_success_by_timeout():
     assert cursor.connection(NOW + timedelta(seconds=9), 8)["state"] == "stale"
     view = cursor.connection(NOW + timedelta(seconds=9), 8, FIRST)
     assert view["state"] == "review" and view["live_state"] == "stale"
+
+
+def test_end_marker_stops_heartbeat_timer_but_does_not_attest_missing_windows():
+    end = SECOND.replace(tzinfo=SHANGHAI_TZ) + timedelta(minutes=15)
+    done = signal(finish_marker(int(end.timestamp() * 1000), 2))
+    for windows in ([], [marker(FIRST)], [marker(SECOND)]):
+        cursor = StreamCursor.read([done, *windows])
+        for seconds, expected in ((9, "pending"), (61, "overdue")):
+            conn = cursor.connection(NOW + timedelta(seconds=seconds), 8)
+            assert conn["finalization"] == expected
+            assert conn["expected_windows"] == 2 and conn["final_windows"] == len(windows)
+            assert conn["end_window"] == SECOND.replace(tzinfo=SHANGHAI_TZ).isoformat()
+            assert conn["live_state"] == ("running" if windows else "waiting")
+            assert "断流" not in conn["message"]
+    settled = StreamCursor.read([done, marker(FIRST), marker(SECOND)])
+    latest = settled.connection(NOW + timedelta(hours=1), 8, SECOND)
+    assert latest["state"] == "completed" and not latest["finalization"]
+    assert settled.connection(NOW, 8, FIRST)["state"] == "review"

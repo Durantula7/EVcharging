@@ -468,7 +468,8 @@ class AgentPorts:
         selected = cursor.select(flt.get("date"), flt.get("slot"))
         now = datetime.now(SHANGHAI_TZ).replace(tzinfo=None)
         conn = cursor.connection(now, self.settings.realtime_stale_threshold_sec, selected)
-        stamp = dict(stream_state=conn["state"], run_id=conn["run_id"])
+        stamp = dict(stream_state=conn["state"], run_id=conn["run_id"], live_state=conn["live_state"],
+                     finalization=conn["finalization"])
         if cursor.run_id and not selected:
             return PortQueryResult(rows=[], source="cpw_app.rt_alert" if kind == "alerts" else "cpw_app.rt_grid_15min",
                                    data_time=None, mode="replay", elapsed_ms=meta_ms, **stamp)
