@@ -72,7 +72,7 @@ realtime/gen_10s_stream.py ──Kafka──► cpw-vehicle / cpw-power / cpw-pi
 ```
 
 关键设计点：
-1. **两套离线加工并存、口径一致**：本地 Python ETL 写 MySQL 全量（含 `dws_panel`），Hive/Spark 链路写 Hive DWD/DWS/ADS 并覆盖 MySQL 7 张 `ads_*`；两者逐 cell 比对 0 diff（见 §6）。MySQL `dws_panel` 仍由 Python ETL 写入，Hive `dws_panel` 在 HDFS 供 C 的 `hive_query` 与 Spark 读取。
+1. **两套离线加工并存、口径一致**：本地 Python ETL 写 MySQL 全量（含 `dws_panel`），Hive/Spark 链路写 Hive DWD/DWS/ADS 并覆盖 MySQL 7 张 `ads_*`；两者逐 cell 比对 0 diff（见 §6）。MySQL `dws_panel` 仍由 Python ETL 写入，Hive `dws_panel` 在 HDFS 供 C 的 `sql_query` 与 Spark 读取。
 2. **问数白名单 18 个对象**：B 提供 01–15（12 张数据表 + `rt_grid_15min`、`rt_alert`、`rt_rule_config`），C 提供 16–18；另 3 张内部表（`rt_grid_15min_partial`、`rt_stream_state`、`rt_pile_15min`）不在白名单。
 3. **降级如实标注**：HBase 不可用 → 自动回退 MySQL，`source` 写 `mysql.*`；Hive 未开/不可达 → `select(engine="hive")` 503 不静默降级；health 逐源真实探测。
 

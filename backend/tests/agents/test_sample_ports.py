@@ -39,8 +39,8 @@ def test_sample_ports_are_opt_in_and_read_raw_observations():
 def test_mixed_status_does_not_count_samples_or_mysql_as_hive():
     agent = AgentOrchestrator(settings=AgentSettings(chat_sample_ports="mysql,realtime,forecast",
                                                      hive_enabled=False, hbase_enabled=False))
-    assert build_default_tool_registry(ports=agent.ports)["hive_query"].source_status() == "mock"
-    assert build_default_tool_registry(ports=agent.ports)["hive_query"].source_status("hive") == "unavailable"
+    assert build_default_tool_registry(ports=agent.ports)["sql_query"].source_status() == "mock"
+    assert build_default_tool_registry(ports=agent.ports)["sql_query"].source_status("hive") == "unavailable"
     assert build_default_tool_registry(ports=agent.ports)["hbase_lookup"].source_status() == "unavailable"
 
 

@@ -35,12 +35,20 @@ from app.agents.semantic.dsl import QuerySpec
 from app.agents.semantic.metrics import METRIC_REGISTRY, get_metric
 from app.agents.semantic.parser import parse_rule_based
 from app.agents.settings import AgentSettings, get_agent_settings
-from app.agents.tools import BaseAgentTool, build_default_tool_registry
+from app.agents.tools import (
+    BaseAgentTool,
+    SQL_TOOL_NAME,
+    build_default_tool_registry,
+    canonical_tool_name,
+    is_sql_tool,
+    resolve_sql_tool,
+)
 from app.schemas.common import SHANGHAI_TZ
 
 ENGINES: dict[str, str] = {
     "realtime_stats": "realtime",
     "forecast_lookup": "forecast",
+    "sql_query": "mysql",
     "hive_query": "hive",
     "hbase_lookup": "hbase",
 }
@@ -397,8 +405,8 @@ def _pick_sql_engine(
         # truthful source failure instead of silently reading MySQL.
         return "hive", "hive"
     if prefer_hive:
-        hive_tool = tools.get("hive_query")
-        if hive_tool is not None and hive_tool.source_status("hive") in ("ready", "mock"):
+        sql_tool = resolve_sql_tool(tools)
+        if sql_tool is not None and sql_tool.source_status("hive") in ("ready", "mock"):
             return "hive", "hive"
         if note_sink is not None:
             note_sink.append("首选 Hive 当前不可用，已按自动来源改用 MySQL 读取。")
@@ -530,7 +538,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
         code: str,
         out_of_range: bool = False,
         expected_source: str = "mysql",
-        tool_name: str = "hive_query",
+        tool_name: str = SQL_TOOL_NAME,
         window: dict[str, Any] | None = None,
         goal: str = "",
     ) -> dict[str, Any]:
@@ -663,7 +671,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
 
         return {
             "strategy": "tool_lookup",
-            "tool_name": "hive_query",
+            "tool_name": SQL_TOOL_NAME,
             "params": sql_params,
             "sql": sql_params["sql"],
             "display_sql": display_sql,
@@ -1136,7 +1144,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
 
                 return {
                     "strategy": "semantic" if certified else "fallback",
-                    "tool_name": "hive_query",
+                    "tool_name": SQL_TOOL_NAME,
                     "params": {"sql": compiled.sql, "params": compiled.params, "limit": 500,
                                "engine": engine, "method": "semantic"},
                     "sql": compiled.sql, "display_sql": compiled.display_sql,
@@ -1169,7 +1177,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
 
         return {
             "strategy": "model_sql",
-            "tool_name": "hive_query",
+            "tool_name": SQL_TOOL_NAME,
             "params": {"engine": engine, "limit": min(500, max(1, int(settings.nl2sql_max_rows)))},
             "sql": None,
             "display_sql": None,
@@ -1199,7 +1207,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
         "当前无法生成受控 SQL，请使用标准指标或稍后重试。",
         code="LLM_UNAVAILABLE",
         expected_source=expected_source,
-        tool_name="hive_query",
+        tool_name=SQL_TOOL_NAME,
     )
 
 
@@ -1217,19 +1225,24 @@ async def _execute_tool_with_budget(
     default_timeout = (
         float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
     )
-    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s", default_timeout)) if tool_name == "hive_query" else 10.0
+    is_sql = is_sql_tool(tool_name)
+    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s", default_timeout)) if is_sql else 10.0
     remaining = _remaining_seconds(configurable, default_budget=budget_cap)
     if remaining <= 0:
         return {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。", "elapsed_ms": 0.0}
 
     budget = min(budget_cap, remaining)
-    if tool_name == "hive_query":
+    if is_sql:
         eff_params["timeout_s"] = budget
+    tool = resolve_sql_tool(tools) if is_sql else tools.get(tool_name)
+    if tool is None:
+        return {"rows": [], "status": "unavailable", "engine": engine,
+                "error": f"未注册查询工具：{tool_name}", "elapsed_ms": 0.0}
 
     started = time.perf_counter()
     try:
         async with asyncio.timeout(budget):
-            result = await tools[tool_name].aexecute(eff_params)
+            result = await tool.aexecute(eff_params)
     except TimeoutError:
         result = {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。"}
     except (ValueError, OSError, RuntimeError):
@@ -1256,7 +1269,7 @@ async def _generate_and_execute_model_sql(
     *,
     is_repair: bool,
 ) -> dict[str, Any]:
-    """Generate (or repair) model SQL -> 6-gate AST -> bind_generated_sql -> execute hive_query."""
+    """Generate (or repair) model SQL -> 6-gate AST -> bind_generated_sql -> execute sql_query."""
 
     tools = _resolve_tools(configurable)
     settings = _resolve_settings(configurable)
@@ -1368,7 +1381,7 @@ async def _generate_and_execute_model_sql(
         "method": "model_sql",
     }
     res = await _execute_tool_with_budget(
-        "hive_query",
+        SQL_TOOL_NAME,
         exec_params,
         tools=tools,
         configurable=configurable,
@@ -1383,7 +1396,7 @@ async def _generate_and_execute_model_sql(
         "task_id": task_id,
         "role": "query",
         "attempt": 2 if is_repair else 1,
-        "tool": "hive_query",
+        "tool": SQL_TOOL_NAME,
         "engine": engine,
         "strategy": "llm",
         "status": "ok" if res_status == "ok" else ("empty" if res_status == "empty" else "failed"),
@@ -1455,13 +1468,13 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     tools = _resolve_tools(configurable)
     task = state.get("task") or {}
     task_id = str(task.get("task_id") or "query")
-    tool_name = str(state.get("tool_name") or "hive_query")
+    tool_name = canonical_tool_name(state.get("tool_name") or SQL_TOOL_NAME)
     params = dict(state.get("params") or {})
     trace_list = list(state.get("trace") or [])
     summary = str(task.get("summary") or task.get("question") or tool_name)
 
-    # Mandatory AST check before executing any SQL through hive_query
-    if tool_name == "hive_query":
+    # Mandatory AST check before executing any SQL through sql_query
+    if is_sql_tool(tool_name):
         raw_sql = str(params.get("sql") or "")
         guard = validate_sql_ast(raw_sql, max_limit=int(params.get("limit") or 500))
         if (not guard.allowed or not guard.rewritten_sql
@@ -1490,7 +1503,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     rows = list(res.get("rows") or [])
     engine = str(res.get("engine") or params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
     expected_source = str(state.get("expected_source") or engine)
-    trace_strategy = "template" if (tool_name == "hive_query" and strategy != "fallback") else (
+    trace_strategy = "template" if (is_sql_tool(tool_name) and strategy != "fallback") else (
         "fallback" if strategy == "fallback" else "lookup"
     )
     if res.get("fallback_used") and res.get("sql"):
@@ -1523,7 +1536,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     src_hint = str(task.get("source_hint") or "auto").lower()
     source_note = ""
     can_fallback_mysql = (
-        tool_name == "hive_query"
+        is_sql_tool(tool_name)
         and engine == "hive"
         and res_status == "unavailable"
         and res.get("mode") != "mock"
@@ -2023,7 +2036,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
     turn_id = str(state.get("turn_id") or "turn")
     question = str(task.get("question") or "").strip()
     strategy = str(state.get("strategy") or "fallback")
-    tool_name = str(state.get("tool_name") or "hive_query")
+    tool_name = canonical_tool_name(state.get("tool_name") or SQL_TOOL_NAME)
     goal = str(state.get("goal") or "")
     scope = _as_dict(state.get("scope"))
     window = _as_dict(state.get("window"))
@@ -2387,7 +2400,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
             "attempt": int(task.get("attempt") or 1),
             "tool": tool_name,
             "engine": actual_engine,
-            "strategy": "llm" if strategy == "model_sql" else ("fallback" if strategy == "fallback" else ("template" if tool_name == "hive_query" else "lookup")),
+            "strategy": "llm" if strategy == "model_sql" else ("fallback" if strategy == "fallback" else ("template" if is_sql_tool(tool_name) else "lookup")),
             "status": "skipped" if status == "out_of_range" else (status if status in ("ok", "empty") else "failed"),
             "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
             "row_count": len(rows),
@@ -2615,7 +2628,7 @@ def _build_diagnostic_query(
     display_sql = _inline_sql_params(sql, params)
     return {
         "strategy": "tool_lookup",
-        "tool_name": "hive_query",
+        "tool_name": SQL_TOOL_NAME,
         "params": {"sql": sql, "params": params, "limit": limit, "engine": engine, "method": "template"},
         "sql": sql,
         "display_sql": display_sql,

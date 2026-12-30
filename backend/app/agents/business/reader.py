@@ -11,6 +11,7 @@ from app.agents.query.executor import QueryExecutor
 from app.agents.query.strategies import build_multi_day_history_sql
 from app.agents.runtime.execution import DataRequest, new_id
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
+from app.agents.tools import SQL_TOOL_NAME, resolve_sql_tool
 
 Record = dict[str, Any]
 REGION_KEYS = ("district", "street", "grid_id")
@@ -161,14 +162,17 @@ class Reader:
         )
         deadline = self.cfg.get("deadline")
         remaining = max(1, int(math.ceil(deadline - time.monotonic()))) if isinstance(deadline, (int, float)) else cap
-        result = await self.cfg["tools"]["hive_query"].aexecute({
+        sql_tool = resolve_sql_tool(self.cfg.get("tools") or {})
+        if sql_tool is None:
+            raise ValueError("当前未注册 SQL 查询工具，无法完成覆盖证明。")
+        result = await sql_tool.aexecute({
             "engine": engine, "sql": sql, "params": base["params"], "limit": 1,
             "method": "template", "timeout_s": min(cap, remaining),
         })
         task_id = self.next_id()
         actual_engine = str(result.get("engine") or engine)
         trace = {
-            "step": 1, "task_id": task_id, "tool": "hive_query", "strategy": "template", "engine": actual_engine,
+            "step": 1, "task_id": task_id, "tool": SQL_TOOL_NAME, "strategy": "template", "engine": actual_engine,
             "sql": result.get("sql", sql), "params": base["params"], "source": result.get("source"),
             "status": "ok" if result["status"] == "ok" else "failed",
             "elapsed_ms": result.get("elapsed_ms") or 0.0, "row_count": len(result.get("rows") or []),

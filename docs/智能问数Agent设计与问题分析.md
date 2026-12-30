@@ -69,7 +69,7 @@ WHERE h.date = :p1
 
 ### 第四步　查库、整形、核验、呈现
 
-[工具执行](../backend/app/agents/graph/nodes/execute_tools.py#L338)对 SQL 做语法树校验，再把校验后的 SQL 和参数传给 `hive_query`。离线复核返回 `[{"grid_count": 230}]`。[analyze](../backend/app/agents/graph/nodes/analyze.py#L183)生成表格、图表配置和用于结论的事实。[verify](../backend/app/agents/graph/nodes/verify.py#L28)检查结果。[present](../backend/app/agents/graph/nodes/present.py#L586)生成回答、推荐追问和定位参数。这个例子应得到一张单值卡。
+[工具执行](../backend/app/agents/graph/nodes/execute_tools.py#L338)对 SQL 做语法树校验，再把校验后的 SQL 和参数传给 `sql_query`。离线复核返回 `[{"grid_count": 230}]`。[analyze](../backend/app/agents/graph/nodes/analyze.py#L183)生成表格、图表配置和用于结论的事实。[verify](../backend/app/agents/graph/nodes/verify.py#L28)检查结果。[present](../backend/app/agents/graph/nodes/present.py#L586)生成回答、推荐追问和定位参数。这个例子应得到一张单值卡。
 
 一条更完整的模板句可以写成“2026 年 9 月 7 日，杨浦区有 230 个网格的日均负载率超过 1%”。当前模板只说“杨浦区 2026-09-07 的网格数为 230 个”，省掉了阈值。**应让用户在结论里也能确认筛选条件**，尤其在连续追问时。
 
@@ -103,7 +103,7 @@ WHERE h.date = :p1
 
 | [注册工具](../backend/app/agents/tools.py#L1085) | 示例用途 | 默认实现需要注意的地方 |
 |---|---|---|
-| `hive_query` | 全市桩数、分区对比、Top N | 常规语义查询默认用只读 MySQL。工具名称不足以证明请求经过 Hive |
+| `sql_query` | 全市桩数、分区对比、Top N | 常规语义查询默认用只读 MySQL。工具名称不足以证明请求经过 Hive |
 | `hbase_lookup` | 网格最新快照、指定街道的日值和曲线 | 默认 Agent 端口在 HBase 关闭时读 MySQL，启用开关后点查方法仍报告适配器未启用 |
 | `realtime_stats` | 实时窗口、趋势、告警、规则 | 读取 P3 产出的窗口和告警表，必须对齐窗口时间 |
 | `forecast_lookup` | 预测曲线、误差、预警 | 读取 P4 结果。部分测试日预测表或批次缺失时可回退历史同段均值，需显示来源 |

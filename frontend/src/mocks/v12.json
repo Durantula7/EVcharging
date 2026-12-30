@@ -702,7 +702,7 @@
     "plan": [
       {
         "step": 1,
-        "tool": "hive_query",
+        "tool": "sql_query",
         "status": "ok",
         "summary": "查询指定网格的分时负荷"
       }
@@ -710,7 +710,7 @@
     "trace": [
       {
         "step": 1,
-        "tool": "hive_query",
+        "tool": "sql_query",
         "strategy": "template",
         "status": "ok",
         "elapsed_ms": 12,

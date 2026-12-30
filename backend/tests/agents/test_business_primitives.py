@@ -29,6 +29,7 @@ from app.agents.tools import (  # noqa: E402
     HBaseLookupTool,
     HiveQueryTool,
     RealtimeStatsTool,
+    SqlQueryTool,
     build_default_tool_registry,
 )
 from app.data_sources.ports import (  # noqa: E402
@@ -267,9 +268,10 @@ class FakePorts:
 
 
 class ToolsContractAndExecutionTests(unittest.TestCase):
-    def test_hive_query_tool_ast_revalidation_params_and_nan_sanitization(self) -> None:
+    def test_sql_query_tool_ast_revalidation_params_and_nan_sanitization(self) -> None:
         ports = FakePorts()
-        tool = HiveQueryTool(ports=ports)
+        self.assertIs(HiveQueryTool, SqlQueryTool)
+        tool = SqlQueryTool(ports=ports)
         self.assertEqual(tool.input_schema["properties"]["params"]["type"], ["array", "object"])
         self.assertEqual(tool.source_status(), "ready")
 
@@ -294,15 +296,15 @@ class ToolsContractAndExecutionTests(unittest.TestCase):
         self.assertEqual(res_arr["status"], "ok")
         self.assertEqual(res_arr["row_count"], 1)
 
-    def test_hive_query_unavailable_and_timeout_no_fabricated_rows(self) -> None:
-        unavail_tool = HiveQueryTool(ports=FakePorts(fail_select=DataSourceUnavailableError("MySQL 1045")))
+    def test_sql_query_unavailable_and_timeout_no_fabricated_rows(self) -> None:
+        unavail_tool = SqlQueryTool(ports=FakePorts(fail_select=DataSourceUnavailableError("MySQL 1045")))
         res_u = unavail_tool.execute({"sql": "SELECT date, energy_kwh FROM ads_kpi LIMIT 5"})
         self.assertEqual(res_u["status"], "unavailable")
         self.assertEqual(res_u["rows"], [])
         self.assertEqual(res_u["row_count"], 0)
         _assert_no_nan_or_inf(res_u)
 
-        timeout_tool = HiveQueryTool(ports=FakePorts(fail_select=DataSourceTimeoutError("Timeout >10s")))
+        timeout_tool = SqlQueryTool(ports=FakePorts(fail_select=DataSourceTimeoutError("Timeout >10s")))
         res_t = timeout_tool.execute({"sql": "SELECT date, energy_kwh FROM ads_kpi LIMIT 5"})
         self.assertEqual(res_t["status"], "timeout")
         self.assertEqual(res_t["rows"], [])

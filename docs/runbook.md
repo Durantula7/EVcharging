@@ -241,7 +241,7 @@ HDFS /cpw/ods (CSV 外部表) + /cpw/dim
   └─ 06_ads.sql        ADS 7 张（ads_kpi / district_supply / street_daily / grid_heatmap /
                        grid_gap / pile_structure / quality）+ 4 张 staging
   └─ 07_cpw_app_views.sql   cpw_app 逻辑视图（dim_* / dws_panel / ads_*；Hive 侧用 data_date + dt）
-  └─ infra/spark/sync_hive_to_mysql.py   Spark 3.5.0 读 HDFS ORC → JDBC overwrite MySQL cpw_app.ads_*
+  └─ infra/spark/sync_hive_to_mysql.py   Spark 3.5.0 读 HDFS ORC → JDBC staging + 单事务按日期幂等替换 MySQL cpw_app.ads_*
 ```
 
 ### 3.4.1 一次性准备（镜像、JDBC 驱动、Tez、HDFS 上传）
@@ -300,13 +300,15 @@ docker compose ps    # 等 namenode/datanode/resourcemanager/hive-metastore/hive
 # 5) cpw_app 逻辑视图（视图暴露 `data_date`、`dt` 以及反引号 `date` 别名，兼容 MySQL 方言 WHERE `date`=...）
 .\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --files 07_cpw_app_views.sql
 
-# 6) Spark 3.5.0 JDBC 回写 MySQL（约 22 秒；覆盖 cpw_app 的 7 张 ads_* 表）
-docker compose --profile spark run --rm spark /opt/spark/bin/spark-submit `
+# 6) Spark 3.5.0 JDBC 幂等回写 MySQL（独立运行约 35–37 秒，setup -WithHive 并行实时栈时实测约 69 秒；写 staging → 单事务按日期替换 → 逐日行数复核）
+#    setup.bat -WithHive 会在 Hive 校验/构建通过后自动执行本步骤，以下为等价手动命令。
+docker compose --profile spark run --rm --no-deps spark /opt/spark/bin/spark-submit `
   --master local[2] --driver-memory 1g `
   --jars /spark-sync/jars/mysql-connector-j-8.4.0.jar `
   /spark-sync/sync_hive_to_mysql.py
-# 实测日志: ads_kpi 7 / district_supply 112 / street_daily 1582 / grid_heatmap 196770 /
-#           grid_gap 196770 / pile_structure 28 / quality 112，DONE tables=7 total_elapsed≈22s
+# 实测日志（2026-12-30，两次全量复跑）: ads_kpi 7 / district_supply 112 / street_daily 1582 /
+#   grid_heatmap 196770 / grid_gap 196770 / pile_structure 28 / quality 112；
+#   DONE tables=7 total_elapsed≈35–37s；两次复跑 7 表 CHECKSUM 完全一致，无 staging 残留
 ```
 
 ### 3.4.3 查询验证与实测口径（2026-12-26）
@@ -320,7 +322,7 @@ docker compose --profile spark run --rm spark /opt/spark/bin/spark-submit `
 .\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --query "SELECT data_date, energy_kwh, peak_load_kw, peak_slot, load_ratio, capacity_kw, pile_count, outage_missing_rate_all, outage_missing_rate_piled, outage_missing_rate_all_observed FROM cpw_app.ads_kpi WHERE dt='20260907'"
 # 期望: 2026-09-07 | 2465487.45 | 204550.6 | 72 | 0.014315298543340266 | 7176144.0 | 56708 | 0.0311840389 | 0.1753166667 | 0.1686173367
 
-# Hive 视图供 C 的 hive_query 工具使用
+# Hive 视图供 C 的 sql_query 工具（engine=hive）使用
 .\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --query "SELECT * FROM cpw_app.ads_kpi ORDER BY dt"
 # MySQL 侧（Spark 回写结果）
 docker compose exec mysql mysql -uroot -pchange_me_dev -e "SELECT date, energy_kwh, peak_slot, load_ratio FROM cpw_app.ads_kpi ORDER BY date; SELECT COUNT(*) FROM cpw_app.dws_panel;"
@@ -332,7 +334,7 @@ docker compose exec mysql mysql -uroot -pchange_me_dev -e "SELECT date, energy_k
 - **ADS**（7 张，合计 **395,381 行**）：`ads_kpi` 7（每天 1 行）｜`ads_district_supply` 112（16×7）｜`ads_street_daily` 1,582（226×7）｜`ads_grid_heatmap` 196,770（28,110×7）｜`ads_grid_gap` 196,770（28,110×7）｜`ads_pile_structure` 28（4×7）｜`ads_quality` 112（16 指标×7 天）。
 - **09-07 KPI（Hive → Spark → MySQL 与本地 Python ETL 一致）**：`energy_kwh=2,465,487.45`、`peak_load_kw=204,550.6`、`peak_slot=72`、`load_ratio=0.0143152985433403`（日均口径）、`avg_charge_load_kw=102,728.64375`、`capacity_kw=7,176,144`、`normal_capacity_kw=6,972,965`、`pile_count=56,708`、`normal_pile_count=54,987`、`grid_count=28,110`、`grid_with_pile_count=5,000`、`district_count=16`、`street_count=226`；峰值负载率 `peak_load_kw / capacity_kw = 0.028504`（2.8504%）；`outage_missing_rate_all = 10,519 / 337,320 = 0.0311840389`、`outage_missing_rate_piled = 10,519 / 60,000 = 0.1753166667`、`outage_missing_rate_all_observed = 56,878 / 337,320 = 0.1686173367`。
 - **09-07 质量审计（`ads_quality`，16 指标/天）**：`aligned_count=451,542`、`median_diff_kw=0`、`over_1kw_count=0`、`negative_power_rows=23`、`negative_pile_rows=43`、`pile_balance_error_rows=0/458,400`、`vehicle_duplicate_rows=2,079/5,207,190`、`invalid_vehicle_grid_rows=2,082/5,207,190`、`outage_slot_start=69`、`outage_slot_end=80`（后两者仅 09-07 有值）。
-- **Spark JDBC 回写**：`sync_hive_to_mysql.py` 一次覆盖写 7 张表（`ads_kpi 7 / ads_district_supply 112 / ads_street_daily 1,582 / ads_grid_heatmap 196,770 / ads_grid_gap 196,770 / ads_pile_structure 28 / ads_quality 112`），全量耗时约 **22–25 秒**（表级 0.7–10.4s；`ads_grid_gap` 单表回归 13.5s），`mode=overwrite, truncate=true`。
+- **Spark JDBC 回写（2026-12-30 幂等升级）**：`sync_hive_to_mysql.py` 不再整表 `overwrite/truncate`，而是 Spark 读 HDFS ORC 后通过 JDBC 写入 `CREATE TABLE ... LIKE` 的 staging 表，再在单个 MySQL 事务里按 staging 中出现的 `date` 执行 `DELETE` + `INSERT`，并逐日核对目标行数后提交；失败回滚并清理 staging。覆盖 7 张表（`ads_kpi 7 / ads_district_supply 112 / ads_street_daily 1,582 / ads_grid_heatmap 196,770 / ads_grid_gap 196,770 / ads_pile_structure 28 / ads_quality 112`，合计 395,381 行），独立手动运行全量实测约 **35–37 秒**；通过 `setup.ps1 -WithHive` 自动触发（Kafka/Flink 同时运行）实测约 **69 秒**，退出码 0，随后通过 MySQL 7 天 ADS 完整性复核。两次连续全量同步后 7 表 `CHECKSUM TABLE` 完全一致；在 `ads_kpi` 临时放入 `2026-09-08` 行后只同步 `ads_kpi`，该非 Hive 日期保持不变（清理后校验和恢复），验证了按日期幂等。`setup.bat -WithHive` 现会在 Hive 校验/构建后自动执行该步骤并复核 MySQL 7 天 ADS 完整性，Python ETL 保留为 MySQL-only 默认模式、兜底与对账基线。
 - **与本地 Python ETL 逐 cell 对比**：先用 `CREATE TABLE cpw_app_pyref.ads_* AS SELECT * FROM cpw_app.ads_*` 保留 Python 基线，Spark 回写后对比 7 张表：行数/主键集合完全一致，**全部数值列 cell_diffs=0**（相对容差 1e-6；`ads_grid_gap` 最大绝对差 4.0e-13、`ads_grid_heatmap.load_ratio` 最大绝对差 4.4e-16，仅为浮点表示误差）。`ads_grid_gap` 改用精确分位数前曾有 34,663 个 cell 超出 1e-4 容差（见下）。
 - **耗时参考（本机 7.5GB Docker VM，7 天全量）**：`dwd_vehicle_15min` 575–611s、`dwd_pile_long` 191s、`tri_aligned` 149–317s、`dws_panel` 203–296s、ADS 全量约 7–8 分钟（463s）、`ads_grid_gap` 单表精确分位数重跑 84s、Spark 全量 22–25s。离线全量执行前建议停 Kafka/Flink 释放内存。
 - **自动化测试（最终 MySQL 数据）**：`python -m unittest discover -s tests -v` 9/9 通过；`python -m unittest discover -s backend/tests -v` 86/86 通过（共 95）（含 `test_hive_integration.py` 通过 `LocalDataSourcePorts.select('hive', ...)` 真实查询 `cpw_app.ads_kpi`、`dim_grid` 与 `/api/v1/health` Hive connected=true）。
@@ -351,7 +353,7 @@ docker compose exec mysql mysql -uroot -pchange_me_dev -e "SELECT date, energy_k
   3. **`ads_quality` 指标字段**：`negative_power_rows` / `negative_pile_rows` 按 Python 口径 numerator、denominator 应为 NULL，仅 `metric_value` 记录行数；初版把计数同时写入 numerator，已修正。
   4. **分位数精度**：`ads_grid_gap` 用 `percentile_approx` 与 pandas `Series.quantile` 线性插值有可见差异（34,663 个 cell 超出 1e-4 容差，`gap_score` 最大相对差约 3%）；改为 Hive 窗口函数 `ROW_NUMBER + (n-1)*p` 线性插值精确分位数后 0 diff。
 - 环境/版本如实记录：Hadoop 3.4.1 官方镜像仅 Java 8，本项目自建 `evcharging-hadoop:3.4.1-java17`（temurin:17-jre + 官方 `/opt/hadoop`）；Hive 4.1.0（非 3.x）+ Tez 0.10.5 on YARN；Spark 3.5.0；HBase 2.6.6 由 Apache 官方 tarball 自建（`evcharging-hbase:2.6.6`）；Hive 中 `date` 为保留字，`cpw_app` 视图同时提供 `data_date`、`dt` 与反引号 `` `date` `` 别名（例如 `` WHERE `date`='2026-09-07' `` 可直接在 Hive 执行，兼容 C 的 MySQL 方言 SQL）。
-- 未改变任何 HTTP API 契约与 01–15 表结构；本地 Python ETL 与 `cpw_app` 表仍保留为口径基线，Spark 回写只覆盖 7 张 `ads_*`（`dws_panel` 的 MySQL 表仍由 Python ETL 写入；Hive `dws_panel` 已在 HDFS 落地 3,360,000 行供 `hive_query` 与 Spark 读取）。
+- 未改变任何 HTTP API 契约与 01–15 表结构；本地 Python ETL 与 `cpw_app` 表仍保留为口径基线/MySQL-only 兜底，启用 Hive/Spark 时 Spark JDBC 回写为 7 张 `ads_*` 的正式路径（只替换本次 Hive 快照包含的日期；`dws_panel` 的 MySQL 表仍由 Python ETL 写入；Hive `dws_panel` 已在 HDFS 落地 3,360,000 行供 `sql_query` 的 Hive 引擎与 Spark 读取）。
 
 ## 4. FastAPI 与实时最小验证
 

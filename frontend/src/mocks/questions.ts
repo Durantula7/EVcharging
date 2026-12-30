@@ -146,7 +146,7 @@ async function buildYangpuLoadAnswer(
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'demo_csv',
           status: 'ok',
           elapsed_ms: 9,
@@ -221,7 +221,7 @@ async function buildYangpuLoadAnswer(
     trace: [
       {
         step: 1,
-        tool: 'hive_query',
+        tool: 'sql_query',
         strategy: 'demo_csv',
         status: 'ok',
         elapsed_ms: 8,
@@ -346,7 +346,7 @@ async function buildFaultWindowSample(input: ChatInput, load: Load, examples: st
     trace: [
       {
         step: 1,
-        tool: 'hive_query',
+        tool: 'sql_query',
         strategy: 'mock:fault_window',
         status: 'ok',
         elapsed_ms: 14,
@@ -459,7 +459,7 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<DemoAn
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'demo_csv',
           status: 'ok',
           elapsed_ms: 8,
@@ -527,7 +527,7 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<DemoAn
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'demo_csv',
           status: 'ok',
           elapsed_ms: 7,
@@ -584,7 +584,7 @@ export async function sampleAnswer(input: ChatInput, load: Load): Promise<DemoAn
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'demo_csv',
           status: 'ok',
           elapsed_ms: 5,

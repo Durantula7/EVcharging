@@ -319,7 +319,7 @@ function buildOpenSqlFallback(
     trace: [
       {
         step: 1,
-        tool: 'hive_query',
+        tool: 'sql_query',
         strategy: 'llm',
         status: 'ok',
         elapsed_ms: 14,
@@ -469,7 +469,7 @@ async function buildGridCurveFallback(
     trace: [
       {
         step: 1,
-        tool: 'hive_query',
+        tool: 'sql_query',
         strategy: 'semantic',
         status: 'ok',
         elapsed_ms: 92,
@@ -620,7 +620,7 @@ async function buildStreetRankingFallback(
     trace: [
       {
         step: 1,
-        tool: 'hive_query',
+        tool: 'sql_query',
         strategy: 'semantic',
         status: 'ok',
         elapsed_ms: 48,
@@ -715,7 +715,7 @@ async function buildTopicSample(
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'mock:data_quality',
           status: 'ok',
           elapsed_ms: 42,
@@ -823,7 +823,7 @@ async function buildTopicSample(
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'mock:supply_gap',
           status: 'ok',
           elapsed_ms: 54,
@@ -911,7 +911,7 @@ async function buildTopicSample(
       trace: [
         {
           step: 1,
-          tool: 'hive_query',
+          tool: 'sql_query',
           strategy: 'mock:realtime_risk',
           status: 'ok',
           elapsed_ms: 46,
@@ -1076,7 +1076,7 @@ async function buildResumeFallback(
     trace: [
       {
         step: 1,
-        tool: 'hive_query',
+        tool: 'sql_query',
         strategy: 'template',
         status: 'ok',
         elapsed_ms: 12,

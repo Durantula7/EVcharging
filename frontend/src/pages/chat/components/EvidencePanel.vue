@@ -62,6 +62,12 @@ function checkLabel(name: string): string {
   return CHECK_LABELS[name] || name;
 }
 
+// New traces use sql_query; hive_query is only kept for archived traces.
+const SQL_TOOL_NAMES = new Set(['sql_query', 'hive_query']);
+function toolLabel(tool?: string | null, engine?: string | null): string {
+  return engineNames[engine ?? ''] ?? (tool && SQL_TOOL_NAMES.has(tool) ? 'SQL 查询' : tool ?? '');
+}
+
 async function copySql() {
   if (!copyable.value) return;
   try {
@@ -126,7 +132,7 @@ onUnmounted(() => {
       <p v-if="sourceDetail(result, true)" class="muted-note">{{ sourceDetail(result, true) }}</p>
       <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
-        <b>{{ i + 1 }} · {{ engineNames[read.engine ?? ''] ?? (read.tool === 'hive_query' ? 'SQL 查询' : read.tool) }}</b>
+        <b>{{ i + 1 }} · {{ toolLabel(read.tool, read.engine) }}</b>
         <pre class="sql-code">{{ read.sql }}</pre>
         <details v-if="read.params && Object.keys(read.params).length">
           <summary>绑定参数</summary>
@@ -134,7 +140,7 @@ onUnmounted(() => {
         </details>
       </div>
       <p v-for="(read, i) in lookups" :key="'read' + i" class="ev-read">
-        <b>{{ engineNames[read.engine ?? ''] ?? (read.tool === 'hive_query' ? 'SQL 查询' : read.tool) }} · {{ read.source }}</b>
+        <b>{{ toolLabel(read.tool, read.engine) }} · {{ read.source }}</b>
         {{ readDescription(read) }}
       </p>
       <p v-if="!sqlText && !lookups.length" class="muted-note">
@@ -207,7 +213,7 @@ onUnmounted(() => {
       <summary>执行日志 · {{ summaryCountText }}</summary>
       <div v-if="traceList.length" class="trace-list">
         <div v-for="(t, i) in traceList" :key="i" class="trace-line">
-          <b class="trace-tool">{{ engineNames[t.engine ?? ''] ?? (t.tool === 'hive_query' ? 'SQL 查询' : t.tool) }}</b>
+          <b class="trace-tool">{{ toolLabel(t.tool, t.engine) }}</b>
           <span class="trace-summary">{{ t.summary }}</span>
           <code v-if="t.params && Object.keys(t.params).length">{{ t.params }}</code>
           <span class="trace-meta">

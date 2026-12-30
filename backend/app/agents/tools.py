@@ -1,7 +1,7 @@
 """Four registered data tools for the query agent.
 
 Registered exclusively on the backend per 开发与协作指南.md §10.6:
-1. `hive_query`      - Read-only SQL over 18 whitelisted tables (`cpw_ro`, LIMIT 500, 10s timeout)
+1. `sql_query`      - Read-only SQL over 18 whitelisted tables (`cpw_ro`/Hive, LIMIT 500; MySQL 10s / Hive configured timeout)
 2. `hbase_lookup`    - Street 96-slot prefix scan / grid snapshot lookup (MySQL fallback)
 3. `realtime_stats`  - Current realtime window & alerts via Role B service/API
 4. `forecast_lookup` - Forecast series, metrics & 4-slot warnings via Role C forecast service
@@ -143,6 +143,28 @@ def _derive_date_slot_from_window(window_start: Any) -> tuple[str | None, int | 
         return None, None
 
 
+SQL_TOOL_NAME = "sql_query"
+LEGACY_SQL_TOOL_NAME = "hive_query"
+SQL_TOOL_NAMES = (SQL_TOOL_NAME, LEGACY_SQL_TOOL_NAME)
+
+
+def canonical_tool_name(tool_name: str | None) -> str:
+    """Return the current name for legacy SQL tool references."""
+    name = str(tool_name or "")
+    return SQL_TOOL_NAME if name == LEGACY_SQL_TOOL_NAME else name
+
+
+def is_sql_tool(tool_name: str | None) -> bool:
+    return str(tool_name or "") in SQL_TOOL_NAMES
+
+
+def resolve_sql_tool(tools: Mapping[str, "BaseAgentTool"] | None) -> "BaseAgentTool | None":
+    """Resolve the controlled SQL tool from a new or legacy (hive_query) registry."""
+    if not tools:
+        return None
+    return tools.get(SQL_TOOL_NAME) or tools.get(LEGACY_SQL_TOOL_NAME)
+
+
 class BaseAgentTool(ABC):
     """Unified minimal contract required by 开发与协作指南.md §3."""
 
@@ -189,7 +211,7 @@ class BaseAgentTool(ABC):
         """Keep the source label accurate even when the port fails before returning rows."""
         result = await self._read(params)
         engine = self._engine(params)
-        if self.tool_name == "hive_query":
+        if is_sql_tool(self.tool_name):
             # Engine is an execution fact, never inferred from the shared tool name.
             result["engine"] = str(result.get("engine") or engine)
         elif self.tool_name == "hbase_lookup":
@@ -210,8 +232,8 @@ class BaseAgentTool(ABC):
         return _run_sync(self.aexecute(params))
 
 
-class HiveQueryTool(BaseAgentTool):
-    tool_name = "hive_query"
+class SqlQueryTool(BaseAgentTool):
+    tool_name = SQL_TOOL_NAME
     input_schema = {
         "type": "object",
         "properties": {
@@ -254,7 +276,7 @@ class HiveQueryTool(BaseAgentTool):
         def elapsed_ms() -> float:
             return round((time.perf_counter() - started) * 1000.0, 2)
 
-        def failure(status: str, error: str, *, error_kind: str, source: str = "hive_query",
+        def failure(status: str, error: str, *, error_kind: str, source: str = SQL_TOOL_NAME,
                     sql: str = raw_sql, tables: list[str] | None = None) -> dict[str, Any]:
             return {
                 "rows": [],
@@ -1246,10 +1268,14 @@ class ForecastLookupTool(BaseAgentTool):
         }
 
 
+# Backward-compatible import alias: the implementation is a shared read-only SQL tool.
+HiveQueryTool = SqlQueryTool
+
+
 def build_default_tool_registry(ports: DataSourcePorts | None = None) -> dict[str, BaseAgentTool]:
     """Instantiate the 4 standard backend-registered Agent tools."""
     tools: tuple[BaseAgentTool, ...] = (
-        HiveQueryTool(ports=ports),
+        SqlQueryTool(ports=ports),
         HBaseLookupTool(ports=ports),
         RealtimeStatsTool(ports=ports),
         ForecastLookupTool(ports=ports),
@@ -1262,7 +1288,14 @@ __all__ = [
     "ForecastLookupTool",
     "HBaseLookupTool",
     "HiveQueryTool",
+    "LEGACY_SQL_TOOL_NAME",
     "RealtimeStatsTool",
+    "SQL_TOOL_NAME",
+    "SQL_TOOL_NAMES",
+    "SqlQueryTool",
     "ToolSourceStatus",
     "build_default_tool_registry",
+    "canonical_tool_name",
+    "is_sql_tool",
+    "resolve_sql_tool",
 ]

@@ -15,7 +15,7 @@ class RoleCAgentContractTests(unittest.TestCase):
     def test_bounded_registry_of_four_source_adapters(self) -> None:
         from app.agents.tools import ForecastLookupTool
         from app.agents.tools import HBaseLookupTool
-        from app.agents.tools import HiveQueryTool
+        from app.agents.tools import HiveQueryTool, SqlQueryTool
         from app.agents.orchestrator import AgentOrchestrator
         from app.agents.tools import RealtimeStatsTool
         from app.agents.tools import build_default_tool_registry
@@ -23,9 +23,11 @@ class RoleCAgentContractTests(unittest.TestCase):
         registry = build_default_tool_registry()
         self.assertEqual(
             set(registry.keys()),
-            {"hive_query", "hbase_lookup", "realtime_stats", "forecast_lookup"},
+            {"sql_query", "hbase_lookup", "realtime_stats", "forecast_lookup"},
         )
-        self.assertIsInstance(registry["hive_query"], HiveQueryTool)
+        self.assertIsInstance(registry["sql_query"], SqlQueryTool)
+        # Legacy import alias stays available without adding a fifth registry entry.
+        self.assertIs(HiveQueryTool, SqlQueryTool)
         self.assertIsInstance(registry["hbase_lookup"], HBaseLookupTool)
         self.assertIsInstance(registry["realtime_stats"], RealtimeStatsTool)
         self.assertIsInstance(registry["forecast_lookup"], ForecastLookupTool)

@@ -14,7 +14,8 @@
          只补齐缺失/不完整的日期，完整日期已有数据不覆写；除非显式传入 -Force
       8. 导入/校验预测快照（已有批次不覆盖），完成后提示手动运行 start.bat（本脚本不启动服务）
       9. 可选 -WithHBase：启动 HBase + 导入/校验 7 天三张表
-      10. 可选 -WithHive：启动 Hadoop/Hive + HDFS 数据/Tez + Hive ODS→DWD→DWS→ADS 全量校验/导入
+      10. 可选 -WithHive：启动 Hadoop/Hive + HDFS 数据/Tez + Hive ODS→DWD→DWS→ADS 全量校验/导入，
+          随后自动执行 Spark JDBC 按日期幂等回写 MySQL 7 张 ads_* 并复核完整性
 
 .EXAMPLE
     .\setup.bat
@@ -34,7 +35,8 @@
 
 .EXAMPLE
     .\setup.bat -WithHive
-    额外启动 Hadoop/Hive 容器、上传/校验 HDFS 7 天 ODS+Tez、导入/校验 Hive ODS/DWD/DWS/ADS/视图。
+    额外启动 Hadoop/Hive 容器、上传/校验 HDFS 7 天 ODS+Tez、导入/校验 Hive ODS/DWD/DWS/ADS/视图，
+    并由 Spark JDBC 自动、幂等地回写 MySQL 7 张 ads_*（dws_panel/DIM 仍由 Python ETL 负责）。
 
 .EXAMPLE
     .\setup.bat -WithHBase -WithHive
@@ -843,6 +845,21 @@ function Get-HiveProblems {
     }
     return @($problems)
 }
+function Invoke-SparkAdsSync {
+    Write-Step "Spark JDBC 回写 Hive ADS → MySQL cpw_app.ads_*（按日期幂等）"
+    Invoke-Checked -Exe "docker" -Arguments @(
+        "compose", "--profile", "spark", "run", "--rm", "--no-deps", "spark",
+        "/opt/spark/bin/spark-submit", "--master", "local[2]", "--driver-memory", "1g",
+        "--jars", "/spark-sync/jars/mysql-connector-j-8.4.0.jar",
+        "/spark-sync/sync_hive_to_mysql.py"
+    ) -Label "Spark JDBC 回写 Hive ADS 到 MySQL（自动）"
+    $sparkCoverage = Get-DataCoverage
+    $sparkMissing = Get-MissingDates -Coverage $sparkCoverage
+    if ($sparkMissing.Count -gt 0) {
+        throw "Spark JDBC 回写后 MySQL ADS 数据不完整，缺失/不完整日期：$($sparkMissing -join ', ')"
+    }
+    Write-Ok "Spark JDBC 回写完成，MySQL 7 天 ADS 完整性复核通过"
+}
 function Ensure-Hive {
     Write-Step "Hadoop + Hive on Tez 初始化与数据校验（-WithHive）"
     Ensure-LfFiles -RelativePaths $LfMountFiles
@@ -950,6 +967,7 @@ function Ensure-Hive {
         Write-Ok "Hive 已包含完整 7 天 ODS/DWD/DWS/ADS 与 cpw_app 视图，跳过重算"
     }
     Write-Ok "Hive 数据校验通过：6 个库表齐全、20 张分区表各 7 天、dws_panel=$($probe.counts.dws_panel) 行"
+    Invoke-SparkAdsSync
     Enable-OptionalEnvFlag "HIVE_ENABLED"
 }
 
@@ -968,7 +986,7 @@ if ($DryRun) {
         Write-Host "  9) -WithHBase：检查/下载 HBase tarball，启动 evcharging-hbase，校验/灌入 3 张表并确认容器 healthy"
     }
     if ($WithHive) {
-        Write-Host "  9) -WithHive：检查 JDBC 驱动，启动 Hadoop/Hive 容器，校验/上传 HDFS 7 天 ODS + DIM + Tez，校验/构建 Hive ODS→DWD→DWS→ADS→视图 并确认容器运行"
+        Write-Host "  9) -WithHive：检查 JDBC 驱动，启动 Hadoop/Hive 容器，校验/上传 HDFS 7 天 ODS + DIM + Tez，校验/构建 Hive ODS→DWD→DWS→ADS→视图，并由 Spark JDBC 自动幂等回写 MySQL 7 张 ads_* 后复核完整性"
     }
     Write-Host "  10) 完成后检查数据容器状态并打印后续启动命令，不自动调用 start.ps1"
     Write-Host "  RepoRoot=$RepoRoot  Force=$Force  WithHBase=$WithHBase  WithHive=$WithHive"

@@ -709,7 +709,7 @@ describe('问数交互', () => {
        source:'cpw_app.dws_panel', duration_ms:4, row_count:2, cache_hits:1, sql:'SELECT 1'},
     ] });
     data.progress[1].duration_ms = 9;
-    for (const o of data.outputs) o.trace = [{read_id:'r1', tool:'hive_query', engine:'mysql', step:1,
+    for (const o of data.outputs) o.trace = [{read_id:'r1', tool:'sql_query', engine:'mysql', step:1,
       strategy:'semantic', status:'ok', summary:'查表', elapsed_ms:4}];
     const app = createApp(AgentTimelineTurn, {turn:node('log','sess-1',data)});
     app.mount(root);
@@ -877,7 +877,7 @@ describe('问数交互', () => {
           link: { page: 'history', date: '2026-09-07', focus: '浦东新区', metric: 'pile_count' },
           map_spec: null,
           sources: [{ name: 'ads_district_supply', mode: 'real' }],
-          trace: [{ tool: 'hive_query', engine: 'mysql', sql: 'SELECT 1', summary: 'MySQL' }],
+          trace: [{ tool: 'sql_query', engine: 'mysql', sql: 'SELECT 1', summary: 'MySQL' }],
           table: {
             columns: [
               { key: 'district', label: '行政区', role: 'dimension' },
@@ -902,7 +902,7 @@ describe('问数交互', () => {
       appWb.unmount();
     }
 
-    // 4. EvidencePanel renders real engine badge (MySQL) and never exposes raw hive_query tool name
+    // 4. EvidencePanel renders real engine badge (MySQL) and never exposes raw SQL tool names
     const rootEv = document.createElement('div');
     const appEv = createApp(EvidencePanel, {
       result: {
@@ -910,7 +910,7 @@ describe('问数交互', () => {
         answer: 'ok',
         link: null,
         sources: [{ name: 'cpw_app.ads_kpi', mode: 'real' }],
-        trace: [{ tool: 'hive_query', engine: 'mysql', sql: 'SELECT 1', summary: 'ok' }],
+        trace: [{ tool: 'sql_query', engine: 'mysql', sql: 'SELECT 1', summary: 'ok' }],
         evidence: [{
           evidence_id: 'e1', expected_source: 'hive', actual_source: 'cpw_app.ads_kpi', engine: 'mysql',
           mode: 'real', scope: {}, window: {}, coverage: {},
@@ -920,9 +920,28 @@ describe('问数交互', () => {
     appEv.mount(rootEv);
     try {
       expect(rootEv.textContent).toContain('MySQL');
-      expect(rootEv.textContent).not.toContain('hive_query');
+      expect(rootEv.textContent).not.toContain('sql_query');
     } finally {
       appEv.unmount();
+    }
+
+    // 5. Archived hive_query traces without engine still render the generic SQL label.
+    for (const tool of ['sql_query', 'hive_query']) {
+      const rootLegacy = document.createElement('div');
+      const appLegacy = createApp(EvidencePanel, {
+        result: {
+          status: 'ok', answer: 'ok', link: null, sources: [],
+          trace: [{ tool, sql: 'SELECT 1', summary: 'ok' }],
+          evidence: [],
+        },
+      });
+      appLegacy.mount(rootLegacy);
+      try {
+        expect(rootLegacy.textContent).toContain('SQL 查询');
+        expect(rootLegacy.textContent).not.toContain(tool);
+      } finally {
+        appLegacy.unmount();
+      }
     }
   });
 

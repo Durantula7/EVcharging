@@ -14,7 +14,7 @@ from app.agents.hive.warehouse import hive_sql
 from app.agents.local_ports import DAY
 from app.agents.query.strategies import build_multi_day_history_sql
 from app.agents.settings import AgentSettings
-from app.agents.tools import HBaseLookupTool, HiveQueryTool
+from app.agents.tools import HBaseLookupTool, SqlQueryTool
 
 SCOPE = dict(district="杨浦区", street="长海路街道")
 
@@ -59,7 +59,7 @@ def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
         cursor.poll.return_value = SimpleNamespace(operationState=code.FINISHED_STATE)
         cursor.description = [("p.date",), ("p.slot",), ("charge_load_kw",)]
         cursor.fetchmany.return_value = [(DAY, 79, 123.45)]
-        out = asyncio.run(HiveQueryTool(ports).aexecute(dict(params, timeout_s=20)))
+        out = asyncio.run(SqlQueryTool(ports).aexecute(dict(params, timeout_s=20)))
         assert out["status"] == "ok" and out["source"].startswith("HiveServer2 ")
         assert out["rows"][0]["date"] == DAY and out["rows"][0]["charge_load_kw"] == 123.45
         sql, values = cursor.execute.call_args.args
@@ -137,7 +137,7 @@ def test_sql_timeout_honors_shorter_hive_configuration_and_common_ceiling(config
         cursor.poll.return_value = SimpleNamespace(operationState=ttypes.TOperationState.FINISHED_STATE)
         cursor.description = [("p.date",), ("p.slot",), ("charge_load_kw",)]
         cursor.fetchmany.return_value = [(DAY, 79, 100.0)]
-        out = asyncio.run(HiveQueryTool(ports).aexecute(dict(params, timeout_s=45)))
+        out = asyncio.run(SqlQueryTool(ports).aexecute(dict(params, timeout_s=45)))
         assert out["status"] == "ok" and out["engine"] == "hive"
         connect.assert_called_once()
         assert 0 < connect.call_args.args[1] <= configured
@@ -145,7 +145,7 @@ def test_sql_timeout_honors_shorter_hive_configuration_and_common_ceiling(config
             assert connect.call_args.args[1] > 10
     # MySQL stays capped at 10s even when a larger timeout is requested.
     with patch.object(ports, "_execute_ro_sync", return_value=([{"pile_count": 250}], 5.0)) as exec_mysql:
-        out_m = asyncio.run(HiveQueryTool(ports).aexecute({
+        out_m = asyncio.run(SqlQueryTool(ports).aexecute({
             "sql": "SELECT COUNT(*) AS pile_count FROM dim_pile_info",
             "engine": "mysql",
             "timeout_s": 30,
@@ -165,7 +165,7 @@ def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachab
     b = Budget(Access("s1", "t1"), settings, ModelUsage().model_dump(), time.monotonic() + 30)
     auth = AuthorizedPorts(real_ports, b, SourceConstraint(), "c1")
     with patch("app.agents.tools.socket.create_connection", side_effect=OSError("refused")) as conn:
-        tool = HiveQueryTool(auth)
+        tool = SqlQueryTool(auth)
         assert tool.source_status("hive") == "unavailable"
         # Negative cache hits within 10s TTL without extra TCP probe
         assert tool.source_status("hive") == "unavailable"

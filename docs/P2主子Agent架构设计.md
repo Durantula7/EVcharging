@@ -37,7 +37,7 @@ flowchart TD
 
     subgraph EXEC["主 Agent · 统一并发调度器 dispatch（1..N 任务统一路径）"]
         DISP["DAG 并发调度（Semaphore ≤ 4，共享 Turn Deadline）\n优先命中 chat_evidence 复用证据，跳过重复查库"]
-        QA["查询子 Agent（无状态 · QueryState）\nselect_strategy → execute_or_generate → repair_if_needed(≤1) → inspect_coverage\n独占 4 工具：hive_query / hbase_lookup / realtime_stats / forecast_lookup"]
+        QA["查询子 Agent（无状态 · QueryState）\nselect_strategy → execute_or_generate → repair_if_needed(≤1) → inspect_coverage\n独占 4 工具：sql_query / hbase_lookup / realtime_stats / forecast_lookup"]
         AA["分析子 Agent（无状态 · AnalysisState · 物理隔离工具/DB）\nselect_operator → check_or_compute\n5 大算子：period_compare / forecast_risk / fault_missing / supply_gap / multi_compare"]
         APP{"主 Agent 审批补查\napprove_followup\n同范围同窗 ≤ 1 次"}
 
@@ -68,7 +68,7 @@ flowchart TD
 | 角色 | 代码位置 | 持有上下文与能力 | 严格禁止边界（Hard Isolation） |
 |---|---|---|---|
 | **主 Agent（Main Agent）** | `backend/app/agents/orchestrator.py`<br>`backend/app/agents/graph/{state,planning,dispatch,report,builder}.py`<br>`backend/app/agents/graph/nodes/{understand,clarify,verify}.py` | 会话滑动窗口（最近 8 轮）、早期滚动摘要、活跃实体状态、轻量证据索引（无原始明细行）、概念知识库、DAG 校验与并发调度、统一核验与流式润色 | **不持有 18 张表列结构 Schema、不拼写 SQL、不直接调用 4 大数据源端口** |
-| **查询子 Agent（Query Sub-Agent）** | `backend/app/agents/query/{state,strategies,graph,sql}.py`<br>`backend/app/agents/semantic/*`<br>`backend/app/agents/guard.py` | 4 大只读工具（`hive_query` / `hbase_lookup` / `realtime_stats` / `forecast_lookup`）、18 张白名单表与指标语义层、6 关 sqlglot AST 护栏、参数绑定与 1 次报错自修、数据覆盖质检 | **无状态，不读取多轮会话历史、不感知会话记忆、不做最终润色** |
+| **查询子 Agent（Query Sub-Agent）** | `backend/app/agents/query/{state,strategies,graph,sql}.py`<br>`backend/app/agents/semantic/*`<br>`backend/app/agents/guard.py` | 4 大只读工具（`sql_query` / `hbase_lookup` / `realtime_stats` / `forecast_lookup`）、18 张白名单表与指标语义层、6 关 sqlglot AST 护栏、参数绑定与 1 次报错自修、数据覆盖质检 | **无状态，不读取多轮会话历史、不感知会话记忆、不做最终润色** |
 | **分析子 Agent（Analysis Sub-Agent）** | `backend/app/agents/analysis/{registry,graph}.py`<br>`backend/app/agents/analysis/operators/*.py` | 5 类可扩展确定性算子库、经 `sanitize_evidence_map` 白名单裁剪的内存证据（`evidence_id/scope/window/unit/metric/coverage/rows/status/mode/actual_source`） | **物理隔离 `tools`、`ports`、`mysql_ro`、`sqlglot` 与凭证（经 AST 导入测试强验证），严禁查库** |
 
 ---
@@ -93,7 +93,7 @@ flowchart TD
 
 子图 `select_strategy -> execute_or_generate -> repair_if_needed (≤1) -> inspect_coverage` 运行于独立的 `QueryState`：
 
-1. **策略路由优先级**：安全/日期/地区越界前置拦截 → 认证诊断模板与受控窗口工具（`realtime_stats` / `forecast_lookup` / `hbase_lookup` / 多日同期 `hive_query`）→ 受控 `QuerySpec` 语义编译快路径（毫秒级、`certified=True`）→ 检索 4~6 张相关表进入受控 `model_sql`（`certified=False`）。
+1. **策略路由优先级**：安全/日期/地区越界前置拦截 → 认证诊断模板与受控窗口工具（`realtime_stats` / `forecast_lookup` / `hbase_lookup` / 多日同期 `sql_query`）→ 受控 `QuerySpec` 语义编译快路径（毫秒级、`certified=True`）→ 检索 4~6 张相关表进入受控 `model_sql`（`certified=False`）。
 2. **安全护栏与报错自修**：所有 SQL 执行前必须通过 **6 关 sqlglot AST 护栏**（仅单语句 SELECT、18 张表白名单、列白名单、显式 JOIN ON、禁止危险函数/注释、`LIMIT ≤ 500`）与 `bind_generated_sql` 参数绑定及范围保留校验；若 `model_sql` 遭 AST/绑定拦截或数据库执行报错，自动携带具体错误信息自修重试 1 次。
 3. **统一覆盖质检**：统一检查不截断（≤500 行）、全 NULL 聚合不按零伪造、地区/日期/时段一致、96 段曲线缺段补 `None`（绝不填 0）、已发布预测批次唯一且剔除回测实测值，封装标准化 21 字段 `EvidenceRecord`。
 

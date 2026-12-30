@@ -85,6 +85,7 @@ async def test_explicit_hive_unavailable_offers_mysql_and_resume_replays_query()
     assert ports.calls.count("mysql") == 1
     out = resumed.outputs[0]
     assert out.status == "ok" and out.trace and out.trace[0].engine == "mysql"
+    assert out.trace[0].tool == "sql_query"
 
 
 @pytest.mark.anyio
@@ -185,7 +186,7 @@ def test_hive_timeout_keeps_safe_specific_message():
     import asyncio
 
     from app.agents.settings import AgentSettings
-    from app.agents.tools import HiveQueryTool
+    from app.agents.tools import SqlQueryTool
 
     class TimeoutPorts:
         def __init__(self):
@@ -194,8 +195,36 @@ def test_hive_timeout_keeps_safe_specific_message():
         async def select(self, engine, sql, params=(), *, timeout_s=10, limit=500):
             raise TimeoutError("query took too long")
 
-    result = asyncio.run(HiveQueryTool(TimeoutPorts()).aexecute({
+    result = asyncio.run(SqlQueryTool(TimeoutPorts()).aexecute({
         "engine": "hive", "sql": "SELECT COUNT(*) AS n FROM dim_grid", "params": {}, "limit": 1,
     }))
     assert result["status"] == "timeout" and result["error_kind"] == "timeout"
     assert result["error"].startswith("Hive 查询超时") and result["elapsed_ms"] > 0
+
+
+def test_legacy_hive_query_state_and_registry_execute_as_canonical_sql_query():
+    import asyncio
+
+    from app.agents.query.strategies import execute_or_generate_node
+    from app.agents.settings import AgentSettings
+    from app.agents.tools import SqlQueryTool
+
+    ports = SamplePorts()
+    legacy_tools = {"hive_query": SqlQueryTool(ports)}
+    state = {
+        "task": {
+            "task_id": "legacy-1", "question": "legacy", "summary": "legacy",
+            "source_hint": "auto", "exclude_sources": [],
+        },
+        "tool_name": "hive_query",
+        "strategy": "tool_lookup",
+        "params": {"sql": "SELECT COUNT(*) AS n FROM dim_grid", "engine": "mysql", "limit": 1},
+        "expected_source": "mysql",
+    }
+    out = asyncio.run(execute_or_generate_node(
+        state,
+        {"configurable": {"tools": legacy_tools, "ports": ports, "settings": AgentSettings()}},
+    ))
+    assert out["tool_result"]["status"] == "ok"
+    assert out["trace"] and out["trace"][0]["tool"] == "sql_query"
+    assert out["trace"][0]["engine"] == "mysql"

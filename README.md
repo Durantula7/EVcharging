@@ -103,7 +103,8 @@ d:\EVcharging/
 |---|---|---|---|
 | 原始 CSV `01-数据` | 必须（MySQL 离线 ETL、Mock 数据） | 从课程数据目录复制或 junction 挂载；4 个 DIM + 7 天 × power/pile/vehicle ODS | 不涉及 |
 | MySQL 库表/规则/只读账号 | 必须 | `infra/etl/bootstrap_db.py` 建 `cpw_app` 表、4 条 `rt_rule_config` 种子、`cpw_ro` 只读账号 | `mysql` |
-| MySQL 离线 dws/ADS 指标 | 必须（全部 7 天） | `setup.bat` 校验 2026-09-01 ~ 2026-09-07 全部 7 天完整性，只补齐缺失日期；等价手动 `infra/etl/build_all_tables.py --dates all` | `mysql` |
+| MySQL 离线 dws_panel / DIM / ADS 基线 | 必须（全部 7 天） | `setup.bat` 校验 2026-09-01 ~ 2026-09-07 全部 7 天完整性，只补齐缺失日期；等价手动 `infra/etl/build_all_tables.py --dates all`（`dws_panel`、4 张 DIM 与 Python ADS 口径基线） | `mysql` |
+| MySQL 7 张 ADS（Hive/Spark 正式回写） | 启用 `-WithHive` 时自动 | Hive 校验/构建通过后，`setup.bat -WithHive` 自动运行 `infra/spark/sync_hive_to_mysql.py`：Spark JDBC 写 staging → 单事务按日期替换 7 张 `ads_*` → 逐日行数复核；不覆盖其他日期，`dws_panel`/DIM 仍由 Python ETL 写入 | `spark`（一次性）+ `mysql` |
 | 预测 ADS 批次 | 预测页必须 | `scripts/forecast/import_bundle.py`（已有批次保留不覆盖；`start.ps1` 启动时也会自动导入） | `mysql` |
 | Flink Kafka Connector JAR | 默认 `start.bat` 实时链路必须 | 从 Maven 下载 `infra/flink/lib/flink-sql-connector-kafka-3.3.0-1.20.jar` | `jobmanager` / `taskmanager` |
 | Kafka/Flink 实时表 `rt_*` | 默认 `start.bat` 实时链路 | 由 `start.ps1` 重置后启动消费者 + 回放生成器自动写入；无需手工灌库 | `broker`、`jobmanager`、`taskmanager`、一次性 `kafka-init` |
@@ -222,7 +223,7 @@ docker compose --profile all config -q
 | 参数 | 行为 | 校验/产出 |
 |---|---|---|
 | `-WithHBase` | 必要时下载 HBase 2.6.6 tarball、构建/启动 `evcharging-hbase`，启动 MySQL + Kafka/Flink/Spark 等其余项目容器并复查全部常驻容器运行 | 校验/补齐 `cpw:street_daily`(1,582)、`cpw:street_15min`(151,872)、`cpw:grid_latest`(28,110) 全部 7 天数据；新建 `.env` 自动 `HBASE_ENABLED=true`（已有 `.env` 不改，只提示） |
-| `-WithHive` | 检查 JDBC 驱动、构建/启动 Hadoop 4 节点 + `hive-metastore` + `hive`；必要时通过 `hdfs_upload.sh` 上传 01-数据 DIM + 7 天 ODS 到 HDFS，并从 Hive 镜像上传 Tez 0.10.5；启动其余项目容器并复查全部常驻容器 | 校验 HDFS 7 天 ODS+DIM+Tez；校验 Hive 6 个库全部表、20 张分区表各 7 天分区、`dws_panel` 3,360,000 行与全部 ADS 行数；缺失才执行 03→07 SQL（首次约 15 分钟）；新建 `.env` 自动 `HIVE_ENABLED=true`（已有 `.env` 不改，只提示） |
+| `-WithHive` | 检查 JDBC 驱动、构建/启动 Hadoop 4 节点 + `hive-metastore` + `hive`；必要时通过 `hdfs_upload.sh` 上传 01-数据 DIM + 7 天 ODS 到 HDFS，并从 Hive 镜像上传 Tez 0.10.5；启动其余项目容器并复查全部常驻容器 | 校验 HDFS 7 天 ODS+DIM+Tez；校验 Hive 6 个库全部表、20 张分区表各 7 天分区、`dws_panel` 3,360,000 行与全部 ADS 行数；缺失才执行 03→07 SQL（首次约 15 分钟）；**随后自动运行 Spark JDBC 幂等回写 MySQL 7 张 `ads_*` 并复核 7 天完整性**；新建 `.env` 自动 `HIVE_ENABLED=true`（已有 `.env` 不改，只提示） |
 
 > 说明：`-WithHBase` / `-WithHive` 会额外启动 `broker`/`jobmanager`/`taskmanager`/`spark` 等常驻容器并检查状态（`kafka-init` 为一次性任务，正常退出 0 不算异常）；默认不带这两个参数时只启动 Docker MySQL，不启动 Kafka/Flink/HBase/Hive。Hive/Spark/HBase 的详细手动命令仍见 §2.6。
 
@@ -374,8 +375,11 @@ docker compose --profile hive up -d
 .\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --files 06_ads.sql
 .\.venv\Scripts\python.exe infra\etl\hive_bootstrap.py --files 07_cpw_app_views.sql
 
-# 5) Spark JDBC 把 Hive ADS 回写 MySQL cpw_app.ads_*（7 张表约 22 秒）
-docker compose --profile spark run --rm spark /opt/spark/bin/spark-submit `
+# 5) Spark JDBC 把 Hive ADS 回写 MySQL cpw_app.ads_*（7 张表独立运行约 35–37 秒；实时栈并行时实测约 69 秒）
+#    说明：setup.bat -WithHive 会在 Hive 校验/构建后自动执行本步骤，这里保留等价手动命令。
+#    幂等语义：写 staging 表 → 单事务 DELETE 本次 Hive 含有的日期 → INSERT → 逐日行数复核；
+#    不再整表 TRUNCATE，Hive 未包含的日期在 MySQL 中保持不变；失败自动回滚并清理 staging。
+docker compose --profile spark run --rm --no-deps spark /opt/spark/bin/spark-submit `
   --master local[2] --driver-memory 1g `
   --jars /spark-sync/jars/mysql-connector-j-8.4.0.jar `
   /spark-sync/sync_hive_to_mysql.py
@@ -385,3 +389,5 @@ docker compose --profile spark run --rm spark /opt/spark/bin/spark-submit `
 ```
 
 > 注意：Hive/Spark 全量链路需要 Docker VM 至少 8GB 内存，运行离线任务前建议先 `docker compose --profile realtime stop` 释放 Kafka/Flink 内存；Tez 参数、`HIVE_HOST_PORT`、HDFS 上传细节和故障排查见 `docs/runbook.md` §3.4。Hive/Spark/HBase 数据卷都在 Docker Compose 项目内，`docker compose down -v` 会清空上述全部业务数据卷，慎用。
+>
+> 数据链路定位：默认 `setup.bat`（MySQL-only）与 Hive/Spark 不可用时，Python `build_all_tables.py` 负责生成 7 张 ADS 作为兜底与口径基线；启用 `-WithHive` 时，Spark JDBC 回写是 7 张 `ads_*` 的正式导入路径。`dws_panel`、4 张 DIM 仍由 Python ETL 写入 MySQL，HBase 三表仍由 `infra/etl/load_hbase.py` 从 MySQL 投影装载（`load_hbase.py --with-grid-15min` 可补 `cpw:grid_15min`）。

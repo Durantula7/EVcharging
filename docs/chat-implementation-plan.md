@@ -201,7 +201,7 @@ T07 九问的编译目标（单测按这些 SQL 做黄金对比）：全市桩�
 - **understand**：词典和规则抽取槽位，与继承槽位合并，优先级为“本轮输入 > 显式页面筛选 > 父链继承”。
 - **clarify_gate**：发现阻断性歧义时调用 `interrupt(payload)`，例如指标有歧义（“负荷”是日均还是某个时段）、街道重名、点查缺少街道或网格、对比只给了一个对象。节点逻辑保持幂等，然后通过条件边回到自身，直到没有歧义或已澄清 2 次。
 - **route**：semantic / playbook / lookup / realtime / forecast / explore_sql / boundary。严谨模式未命中时直接走 boundary：说明边界、给出改问建议，并附“切换探索模式”。
-- **execute_tools**：只调用 4 个已注册工具；`hive_query` 内部会**再校验一次**护栏。
+- **execute_tools**：只调用 4 个已注册工具；`sql_query` 内部会**再校验一次**护栏。
 - **analyze**：从结果行计算事实（峰值、占比、偏差），构建 `table` 和 `chart_spec`。
 - **verify**：空结果时回答“没有找到相关数据”；NaN / inf 一律转成 None；检查 slot 在 1–96；检查窗口是否对齐；每个结论事实都要能从返回行复算。
 - **present**：回答由模板生成（LLM 不生成数字），同时组装 follow-ups、link、sources、semantic、steps。

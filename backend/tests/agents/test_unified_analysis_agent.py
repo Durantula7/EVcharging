@@ -966,7 +966,7 @@ def test_physical_tool_isolation_state_sanitization_and_zero_db_imports():
             # Forbidden extras
             "sql": "SELECT * FROM dws_panel",
             "ports": object(),
-            "tools": {"hive_query": object()},
+            "tools": {"sql_query": object()},
             "credentials": "pw123",
             "trace": {"sql": "SELECT 1"},
         }

@@ -246,7 +246,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
             {"district": "浦东新区", "street": "张江镇", "energy_kwh": 12000.0},
             {"district": "浦东新区", "street": "陆家嘴街道", "energy_kwh": 11000.0},
         ],
-        "trace": {"step": 1, "tool": "hive_query", "strategy": "semantic", "status": "ok", "elapsed_ms": 5.0, "summary": "ok"},
+        "trace": {"step": 1, "tool": "sql_query", "strategy": "semantic", "status": "ok", "elapsed_ms": 5.0, "summary": "ok"},
     }
     out = verify_and_build_output({"role": "query", "task_id": "t1"}, finding=None, relevant_evidence={"ev1": ev_range_energy})
     assert out["map_spec"] == {
