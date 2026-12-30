@@ -391,3 +391,5 @@ docker compose --profile spark run --rm --no-deps spark /opt/spark/bin/spark-sub
 > 注意：Hive/Spark 全量链路需要 Docker VM 至少 8GB 内存，运行离线任务前建议先 `docker compose --profile realtime stop` 释放 Kafka/Flink 内存；Tez 参数、`HIVE_HOST_PORT`、HDFS 上传细节和故障排查见 `docs/runbook.md` §3.4。Hive/Spark/HBase 数据卷都在 Docker Compose 项目内，`docker compose down -v` 会清空上述全部业务数据卷，慎用。
 >
 > 数据链路定位：默认 `setup.bat`（MySQL-only）与 Hive/Spark 不可用时，Python `build_all_tables.py` 负责生成 7 张 ADS 作为兜底与口径基线；启用 `-WithHive` 时，Spark JDBC 回写是 7 张 `ads_*` 的正式导入路径。`dws_panel`、4 张 DIM 仍由 Python ETL 写入 MySQL，HBase 三表仍由 `infra/etl/load_hbase.py` 从 MySQL 投影装载（`load_hbase.py --with-grid-15min` 可补 `cpw:grid_15min`）。
+>
+> Hive 查询性能：后端通过 `HiveSessionPool` 复用 HiveServer2/Tez 会话（`HIVE_SESSION_POOL_SIZE=1`、`HIVE_SESSION_IDLE_SEC=600` 可调），HiveServer2 启动时预热默认 Tez Session 并开启 ORC 向量化（`hive-site.xml`）；修改 Hive 配置后执行 `docker compose restart hive`。实测 Hive 查询由 10–19 秒降至热身后约 1–5 秒，详见 `docs/runbook.md` §3.4.4。

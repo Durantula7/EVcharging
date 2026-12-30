@@ -105,7 +105,11 @@
   </property>
   <property>
     <name>hive.server2.tez.initialize.default.sessions</name>
-    <value>false</value>
+    <value>true</value>
+  </property>
+  <property>
+    <name>hive.server2.tez.default.queues</name>
+    <value>default</value>
   </property>
   <property>
     <name>hive.server2.webui.host</name>
@@ -121,7 +125,11 @@
   </property>
   <property>
     <name>hive.vectorized.execution.enabled</name>
-    <value>false</value>
+    <value>true</value>
+  </property>
+  <property>
+    <name>hive.vectorized.execution.reduce.enabled</name>
+    <value>true</value>
   </property>
   <property>
     <name>hive.exec.parallel</name>

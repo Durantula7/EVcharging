@@ -25,7 +25,7 @@ from pymysql.cursors import DictCursor
 from sqlglot import exp
 
 from app.agents.guard import validate_sql_ast
-from app.agents.hive.warehouse import hive_sql, read_hive
+from app.agents.hive.warehouse import HiveSessionPool, hive_sql, read_hive
 from app.agents.runtime.execution import sql_timeout
 from app.agents.settings import AgentSettings, get_agent_settings
 from app.services.realtime.stream import STATE_SQL, StreamCursor
@@ -177,6 +177,7 @@ class AgentPorts:
 
     def __init__(self, settings: AgentSettings | None = None) -> None:
         self.settings = settings or get_agent_settings()
+        self._hive_pool = HiveSessionPool(self.settings)
         self._loop_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
             WeakKeyDictionary()
         )
@@ -319,7 +320,9 @@ class AgentPorts:
                 rendered = hive_sql(sql, params, limit)
                 bound, values = _bind_sql_params(rendered, params)
                 rows, elapsed = await self._sql_worker(
-                    deadline, lambda left: read_hive(self.settings, bound, values, left, limit), _on_start
+                    deadline,
+                    lambda left: read_hive(self.settings, bound, values, left, limit, self._hive_pool),
+                    _on_start,
                 )
             except TimeoutError as exc:
                 raise DataSourceTimeoutError("Hive 查询执行超时") from exc

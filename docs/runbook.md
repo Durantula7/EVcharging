@@ -355,6 +355,33 @@ docker compose exec mysql mysql -uroot -pchange_me_dev -e "SELECT date, energy_k
 - 环境/版本如实记录：Hadoop 3.4.1 官方镜像仅 Java 8，本项目自建 `evcharging-hadoop:3.4.1-java17`（temurin:17-jre + 官方 `/opt/hadoop`）；Hive 4.1.0（非 3.x）+ Tez 0.10.5 on YARN；Spark 3.5.0；HBase 2.6.6 由 Apache 官方 tarball 自建（`evcharging-hbase:2.6.6`）；Hive 中 `date` 为保留字，`cpw_app` 视图同时提供 `data_date`、`dt` 与反引号 `` `date` `` 别名（例如 `` WHERE `date`='2026-09-07' `` 可直接在 Hive 执行，兼容 C 的 MySQL 方言 SQL）。
 - 未改变任何 HTTP API 契约与 01–15 表结构；本地 Python ETL 与 `cpw_app` 表仍保留为口径基线/MySQL-only 兜底，启用 Hive/Spark 时 Spark JDBC 回写为 7 张 `ads_*` 的正式路径（只替换本次 Hive 快照包含的日期；`dws_panel` 的 MySQL 表仍由 Python ETL 写入；Hive `dws_panel` 已在 HDFS 落地 3,360,000 行供 `sql_query` 的 Hive 引擎与 Spark 读取）。
 
+### 3.4.4 Hive 查询性能优化（2026-12-30）
+
+**优化前定位**：HiveServer2 日志显示 `read_hive()` 每次新建 PyHive 连接，查询结束即关闭；连接关闭时非默认 Tez Session 被销毁（`Closing tez session if not default ... current sessions:0`），下一条查询重新 `Opening new Tez Session` 并申请 YARN 容器。`dws_panel` 7 天 ORC 压缩后仅约 30MB/单日约 4.3MB，15 秒级耗时的主因是会话/Tez AM 与任务容器反复启动，而不是扫描计算本身。
+
+**已落地优化**：
+
+- **后端 Hive 会话池**（`backend/app/agents/hive/warehouse.py`、`mysql_ro.py`）：每个 `AgentPorts` 持有一个 `HiveSessionPool`，复用同一 PyHive 连接/HiveServer2 Session/Tez Session；查询成功归还、超时/取消/异常丢弃并重建；复用连接遇到 HS2 会话失效等传输错误自动换新连接重试一次；`hive.query.timeout.seconds` 固定为会话最大配置值，实际剩余预算由客户端轮询 + socket 超时 + `cursor.cancel()` 控制；FastAPI 退出时 `close_all_hive_pools()` 关闭空闲连接。
+  - 新配置（`.env`，可选）：`HIVE_SESSION_POOL_SIZE=1`（默认 1，0 禁用复用，最大 4）、`HIVE_SESSION_IDLE_SEC=600`（默认 10 分钟）。
+- **默认 Tez Session 预热**（`infra/hive/conf-cluster/hive-site.xml`）：`hive.server2.tez.initialize.default.sessions=true` + 显式 `hive.server2.tez.default.queues=default` + `hive.server2.tez.sessions.per.default.queue=1`；HiveServer2 启动时即拉起默认 Tez Session，首条查询不再等待 AM 启动。
+- **ORC 向量化执行**：`hive.vectorized.execution.enabled=true`、`hive.vectorized.execution.reduce.enabled=true`（`dws_panel` 与 ADS 均为 ORC）。
+- **分区裁剪确认**：`cpw_app` 视图的 `date` 是 `dt` 的计算别名；`EXPLAIN FORMATTED` 显示单日过滤条件（`date='2026-09-01'`）的 HiveTableScan 统计为 480,000 行（仅 1 个分区），说明 Hive 已能裁剪 `dt`，无需改写 SQL 加入 `dt` 条件。
+- 修改 `hive-site.xml` 后需 `docker compose restart hive` 生效；HiveServer2 重启日志应出现 `Created new tez session for queue: default` / `Opening new Tez Session`，随后多次查询的 TezSession 名保持同一个。
+
+**优化前后实测**（同一套真实 Hive/Tez/MySQL；优化前每次查询新建连接，优化后同一 `AgentPorts` 先热身 1 次再连续 3 轮取中位数）：
+
+| 查询 | 优化前 | 优化后（热身 3 轮） | 结果校验 |
+|---|---:|---:|---|
+| `dim_grid` 总数 | 10.72s | 4.19–4.84s（中位 4.41s） | 28,110 |
+| 9/1 单日 `dws_panel.veh_count` 合计 | 15.17s | 1.15–5.04s（中位 1.42s） | 20,832,904 |
+| 9/1–9/7 七天 `dws_panel.veh_count` 合计 | 19.03s | 1.19–7.23s（中位 3.14s） | 139,209,436 |
+
+- 冷启动首条查询（Hive 刚重启、后端刚热身上下文）实测约 8.2s（优化前同量级约 12–15s）；后续稳定窗口为 1–5s 级，YARN 任务容器复用使连续查询进一步降至约 1.2s。
+- 端到端编排器实测（规则/降级路径）：`用 hive 查询 2026年9月1日全市车流量的总量` 5.71s；自动偏好 Hive 的多日同期问题 `长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？` 9.28s，结果口径不变。
+- 超时恢复实测：以 `timeout_s=0.2` 查询在 0.22s 返回 `Hive 查询执行超时` 并丢弃连接；下一条正常查询自动重建会话并成功返回 28,110（约 5.16s），未复用半取消连接。
+- HiveServer2 日志验证：多条查询共用同一 Tez Session/Application（`dag_..._1` … `_6`），不再出现每次查询 `Closing tez session ... isDefault=false`；后端调用 `close_all_hive_pools()` 后连接和 session 才关闭。
+- `hive.vectorized.execution.enabled` 与连接池为叠加配置；本机 `dws_panel` 单日数据量较小，主要收益来自会话复用与默认 Tez Session 预热，向量化在更大扫描/聚合查询上保留进一步收益。
+
 ## 4. FastAPI 与实时最小验证
 
 ```powershell

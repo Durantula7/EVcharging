@@ -174,3 +174,19 @@
   - `frontend/src/pages/history/useHistory.ts`：实时页首帧完成后再激活离线日级基线资源（9 个历史/元数据请求），避免与实时首屏争抢连接；历史页不受影响。
 - **验证（本地，2026-12-28）**：实时旧窗口 4 并发由约 0.5–0.8s 降到约 0.19s（单 overview ~30–50ms、heatmap ~47–183ms），缓存命中约 30ms；`history/timeseries` 热数据约 0.1–0.25s、冷页约 0.7s（原约 0.5–1.1s），历史总览 10 并发首屏约 0.7–1.0s（冷）或缓存命中约 42ms；热力图 GZip 后实时窗口约 0.74MB→48KB、全天快照约 3.97MB→227KB（实际随内容变化）；`pytest tests backend/tests -q` → 139 passed, 10 skipped；`npm test` → 68 passed；`npm run typecheck`/`npm run build` 通过。
 - **边界/约定**：缓存为进程内、非跨 worker 共享；实时 `stale` 永远以当次心跳查询为准，不被缓存延迟；回放重置/重跑最多在 TTL 内看到旧缓存后自动更新；批量写入/ETL 后如页面仍看到旧值，等待 TTL 或重启后端清空缓存。
+
+## ADR-18：Hive 查询提速（持久会话池 + 默认 Tez Session 预热 + ORC 向量化）（Shared Base + B）
+
+- **背景**：Hive 查询 10–20 秒级，`dws_panel` 7 天压缩后仅约 30MB/单日 4.3MB。HiveServer2 日志显示每次 `read_hive()` 新建连接并在查询结束后关闭，非默认 Tez Session 随之销毁（`Closing tez session if not default ... isDefault=false`），下一条查询重新 `Opening new Tez Session` 并启动 YARN AM/容器；`hive-site.xml` 同时关闭了 `hive.vectorized.execution.enabled`。`EXPLAIN FORMATTED` 验证视图 `date` 过滤已裁到单日分区（480,000 行），分区裁剪不是瓶颈。
+- **后端**：
+  - `backend/app/agents/hive/warehouse.py`：新增 `HiveSessionPool`（每个 `AgentPorts` 一个，默认保留 1 条空闲连接，可按 `HIVE_SESSION_POOL_SIZE` 0–4、`HIVE_SESSION_IDLE_SEC` 配置）；成功查询归还连接以复用 HiveServer2 Session 与 Tez Session，超时/取消/异常丢弃并重建；复用连接遇到会话失效等传输错误自动换新连接重试一次；记录底层 socket 以便按每次查询剩余预算设置超时；`close_all_hive_pools()` 在 FastAPI 退出时清理。
+  - `backend/app/agents/hive/mysql_ro.py`：`AgentPorts.select(engine='hive')` 传入 `self._hive_pool`；不改变 SQL 护栏、超时返回、显式 Hive 失败 clarify、自动 Hive 回退 MySQL 等契约。
+  - `backend/app/agents/settings.py`、`.env.example`：新增 `HIVE_SESSION_POOL_SIZE=1`、`HIVE_SESSION_IDLE_SEC=600`；`backend/app/main.py` lifespan 关闭连接池。
+- **Hive 配置**（`infra/hive/conf-cluster/hive-site.xml`）：`hive.server2.tez.initialize.default.sessions=true` + `hive.server2.tez.default.queues=default` + 既有 `sessions.per.default.queue=1`（HS2 启动即预热默认 Tez Session）；`hive.vectorized.execution.enabled=true`、`hive.vectorized.execution.reduce.enabled=true`。修改后需 `docker compose restart hive`。
+- **验证（2026-12-30，真实 Hive/Tez/YARN）**：对比同一组查询（`dim_grid` 总数、9/1 单日 `veh_count` 合计、9/1–9/7 七天合计）：
+  - 优化前（每次新建连接）：10.72s / 15.17s / 19.03s；
+  - 优化后（同一连接池热身 1 次，连续 3 轮中位数）：4.41s / 1.42s / 3.14s；结果分别为 28,110 / 20,832,904 / 139,209,436，均一致；
+  - HiveServer2 日志确认 6 条连续查询共用同一默认 Tez Session（`application_...0015` 的 `dag_..._1..6`），不再逐查询关闭；冷启动首条查询约 8.2s；
+  - 编排器端到端（规则/降级路径）：显式 Hive 单日全市车流 5.71s；自动 Hive 多日同期街道负荷对比 9.28s；结果口径正常。
+- **测试**：新增 `backend/tests/agents/test_hive_session_pool.py`（复用、陈旧连接重试、超时丢弃、禁用池、`AgentPorts` 集成与关闭）；全量 `pytest backend/tests -q` 通过（见最终记录）。
+- **边界/取舍**：池按 `AgentPorts` 实例隔离，不跨进程共享；连接空闲超过 TTL 后回收（重新查询会重新预热 Tez Session）；默认预热 1 个 Tez AM 常驻约 512MB，若并发增大可调大 `HIVE_SESSION_POOL_SIZE` 与 `sessions.per.default.queue`，但需评估 7.5GB Docker VM 内存；超时/取消后的连接不复用，避免半取消状态污染后续查询。

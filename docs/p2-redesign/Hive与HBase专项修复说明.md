@@ -70,3 +70,38 @@ docker compose --profile hive --profile hbase up -d
   - 日期隔离：在 `ads_kpi` 临时加入 `2026-09-08` 行后只同步 `ads_kpi`，该行保留，Hive 7 天数据替换正确；清理后校验和恢复。
   - 自动路径：实际执行 `powershell -File setup.ps1 -WithHive`，退出码 0；Spark 回写 7 表耗时 68.9s，随后 `[OK] Spark JDBC 回写完成，MySQL 7 天 ADS 完整性复核通过`，并启动 `evcharging-spark` 常驻容器。
 - 回归结果（2026-12-30）：`pytest backend/tests -q` **763 passed, 15 skipped**；`unittest discover -s tests -q` **15 passed**；`npm test` **128 passed**；`npm run typecheck` 通过；`compileall` 通过。
+
+## 6. Hive 查询性能优化（2026-12-30）
+
+### 6.1 原因定位
+
+- HiveServer2 日志显示 `read_hive()` 每次新建 PyHive 连接、查询结束立即关闭；连接关闭时非默认 Tez Session 被销毁（`Closing tez session if not default ... isDefault=false`），下一条查询重新 `Opening new Tez Session` 并启动 YARN AM/容器。
+- `dws_panel` 7 天 ORC 压缩后约 30MB（单日约 4.3MB），`dim_grid` 仅 2.8 万行；10–20 秒耗时主要来自反复启动 Tez 会话与任务容器，不是扫描计算。
+- `hive-site.xml` 原先 `hive.server2.tez.initialize.default.sessions=false`、`hive.vectorized.execution.enabled=false`。
+- `EXPLAIN FORMATTED` 验证单日 `date` 过滤的 `HiveTableScan` 统计仅 480,000 行（已裁到 1 个 `dt` 分区），分区裁剪已生效，无需改写 SQL 加 `dt`。
+
+### 6.2 已实现修改
+
+- `backend/app/agents/hive/warehouse.py`：
+  - 新增 `HiveSessionPool`：每个 `AgentPorts` 一个池（`HIVE_SESSION_POOL_SIZE` 默认 1、范围 0–4；`HIVE_SESSION_IDLE_SEC` 默认 600s，0 表示不保留空闲连接）；成功查询归还连接以复用 HiveServer2 Session 和 Tez Session；超时/取消/异常丢弃连接；复用连接遇到会话失效等传输错误自动换新连接重试一次；按每次查询剩余预算调整底层 socket 超时；会话 `hive.query.timeout.seconds` 固定为配置最大值，客户端仍按剩余预算轮询/取消；`close_all_hive_pools()` 在应用退出时关闭空闲连接。
+  - `read_hive(..., pool=None)` 兼容直接调用（不传池时仍单次连接）；`_connect` 记录底层 socket 供复用连接调整超时。
+- `backend/app/agents/hive/mysql_ro.py`：`AgentPorts` 持有 `HiveSessionPool` 并在 `select('hive')` 传入；不改变 SQL 护栏、超时错误、显式 Hive 失败 clarify、自动 Hive 回退 MySQL 等契约。
+- `backend/app/agents/settings.py`、`.env.example`：新增 `HIVE_SESSION_POOL_SIZE=1`、`HIVE_SESSION_IDLE_SEC=600`。
+- `backend/app/main.py`：FastAPI shutdown 时调用 `close_all_hive_pools()`。
+- `infra/hive/conf-cluster/hive-site.xml`：`hive.server2.tez.initialize.default.sessions=true`、`hive.server2.tez.default.queues=default`（保留 `sessions.per.default.queue=1`）、`hive.vectorized.execution.enabled=true`、`hive.vectorized.execution.reduce.enabled=true`。修改后需 `docker compose restart hive`；启动日志出现 `Created new tez session for queue: default` / `Opening new Tez Session`。
+
+### 6.3 真实联验结果
+
+真实 Hive/Tez/YARN/MySQL 环境，同一 `AgentPorts` 池先热身 1 次，再连续运行 3 轮：
+
+| 查询 | 优化前（每查询新连接） | 优化后（3 轮，中位数/范围） | 结果 |
+|---|---:|---:|---|
+| `SELECT COUNT(*) FROM cpw_app.dim_grid` | 10.72s | 4.41s（4.19–4.84s） | 28,110 |
+| 9/1 单日 `SUM(veh_count)` | 15.17s | 1.42s（1.15–5.04s） | 20,832,904 |
+| 9/1–9/7 `SUM(veh_count)` | 19.03s | 3.14s（1.19–7.23s） | 139,209,436 |
+
+- HiveServer2 日志确认连续多条查询共用同一个默认 Tez Session（`application_1798625997602_0015` 的 `dag_..._1..6`），不再逐查询销毁重建。
+- 冷启动首条 Hive 查询约 8.2s（优化前约 12–15s）；后续稳定窗口约 1–5s，YARN 任务容器复用后连续查询可降至约 1.2s。
+- 编排器端到端：`用 hive 查询 2026年9月1日全市车流量的总量` 5.71s，`长海路街道 2026-09-07 18:00 的充电负荷比前 5 天同期偏高还是偏低？` 9.28s，trace 仍为 `sql_query / engine=hive`，答案口径不变。
+- 超时恢复：`timeout_s=0.2` 查询在 0.22s 返回 `Hive 查询执行超时` 并丢弃连接；随后正常查询重建会话并成功返回 28,110（约 5.16s），未复用半取消连接。
+- 回归（2026-12-30）：新增 `backend/tests/agents/test_hive_session_pool.py`（复用、陈旧连接重试、超时丢弃、禁用池、`AgentPorts` 集成与关闭）；`pytest backend/tests -q` **768 passed, 15 skipped**；`unittest discover -s tests -q` **15 passed**；`compileall` 通过。

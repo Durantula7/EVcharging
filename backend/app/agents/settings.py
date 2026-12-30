@@ -74,6 +74,9 @@ class AgentSettings(BaseSettings):
     hive_ro_password: str = ""
     hive_connect_timeout_sec: int = Field(5, ge=1, le=30)
     hive_query_timeout_sec: int = Field(30, ge=1, le=60)
+    # Persistent HiveServer2/Tez session reuse. 0 disables pooling (one connection per query).
+    hive_session_pool_size: int = Field(1, ge=0, le=4)
+    hive_session_idle_sec: int = Field(600, ge=0, le=3600)
 
     # Agent execution limits
     app_env: str = "development"

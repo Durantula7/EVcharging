@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
+import weakref
 from collections.abc import Mapping
 from contextlib import suppress
 
@@ -55,59 +57,175 @@ def _connect(settings, timeout_s):
                                             username=settings.hive_ro_user,
                                             password=settings.hive_ro_password or "x"), "PLAIN", sock)
     try:
+        # Keep the server-side session query timeout at the configured maximum; each caller's
+        # actual remaining budget is still enforced by the client poll loop and socket timeout.
+        session_timeout = max(
+            1,
+            math.ceil(max(float(timeout_s), float(getattr(settings, "hive_query_timeout_sec", 30) or 30))),
+        )
         conn = hive.Connection(thrift_transport=transport, username=settings.hive_ro_user, database="cpw_app",
-                               configuration={"hive.query.timeout.seconds": str(max(1, math.ceil(timeout_s))),
+                               configuration={"hive.query.timeout.seconds": str(session_timeout),
                                               "hive.resultset.use.unique.column.names": "false"})
         # After handshake succeeds, widen socket timeout to the query budget so HiveServer2 SQL compilation/poll
         # does not trip the shorter connect timeout.
         sock.setTimeout(max(1, int(timeout_s * 1000)))
+        conn._hive_socket = sock
         return conn
     except Exception:
         transport.close()
         raise
 
 
-def read_hive(settings, sql, bound_params, timeout_s, limit):
+class HiveSessionPool:
+    """Small per-orchestrator pool of persistent HiveServer2/Tez sessions.
+
+    Each PyHive connection keeps its HiveServer2 session (and therefore its Tez session/AM)
+    alive between queries. Connections are never shared concurrently: one lease is checked
+    out per query and returned only after a successful result fetch.
+    """
+
+    def __init__(self, settings) -> None:
+        self.settings = settings
+        self.max_size = max(0, min(4, int(getattr(settings, "hive_session_pool_size", 1) or 0)))
+        self.idle_ttl_sec = max(0, int(getattr(settings, "hive_session_idle_sec", 600) or 0))
+        self._lock = threading.Lock()
+        self._idle: list[tuple[object, float]] = []
+        with _POOLS_LOCK:
+            _POOLS.add(self)
+
+    def acquire(self, timeout_s: float):
+        now = time.monotonic()
+        while True:
+            with self._lock:
+                if not self._idle:
+                    break
+                connection, released_at = self._idle.pop()
+            if self.idle_ttl_sec <= 0 or now - released_at > self.idle_ttl_sec:
+                _close_quietly(connection)
+                continue
+            return connection, True
+        return _connect(self.settings, timeout_s), False
+
+    def release(self, connection) -> None:
+        if connection is None or self.max_size <= 0 or self.idle_ttl_sec <= 0:
+            _close_quietly(connection)
+            return
+        with self._lock:
+            if len(self._idle) < self.max_size:
+                self._idle.append((connection, time.monotonic()))
+                return
+        _close_quietly(connection)
+
+    def close(self) -> None:
+        with self._lock:
+            connections = [conn for conn, _ in self._idle]
+            self._idle.clear()
+        for conn in connections:
+            _close_quietly(conn)
+
+
+_POOLS: "weakref.WeakSet[HiveSessionPool]" = weakref.WeakSet()
+_POOLS_LOCK = threading.Lock()
+
+
+def close_all_hive_pools() -> None:
+    """Close idle pooled Hive sessions (called on FastAPI shutdown)."""
+    with _POOLS_LOCK:
+        pools = list(_POOLS)
+    for pool in pools:
+        with suppress(Exception):
+            pool.close()
+
+
+def _close_quietly(connection) -> None:
+    if connection is not None:
+        with suppress(Exception):
+            connection.close()
+
+
+def _set_socket_timeout(connection, timeout_s: float) -> None:
+    sock = getattr(connection, "_hive_socket", None)
+    if sock is not None:
+        with suppress(Exception):
+            sock.setTimeout(max(1, int(math.ceil(max(0.001, timeout_s) * 1000))))
+
+
+def _is_stale_session_error(exc: Exception) -> bool:
+    """Transport/session loss on a reused connection can be retried once on a fresh one."""
+    if isinstance(exc, (TimeoutError, PermissionError, ValueError)):
+        return False
+    if isinstance(exc, (ConnectionError, EOFError)):
+        return True
+    names = {cls.__name__.lower() for cls in type(exc).__mro__}
+    if names & {"ttransportexception", "brokenpipeerror", "connectionreseterror",
+                "connectionrefusederror", "connectionabortederror"}:
+        return True
+    text = str(exc).lower()
+    return any(token in text for token in (
+        "invalid session", "session is closed", "session closed", "broken pipe",
+        "connection reset", "connection refused", "connection aborted", "transportexception",
+        "could not connect",
+    ))
+
+
+def read_hive(settings, sql, bound_params, timeout_s, limit, pool=None):
     from pyhive.hive import ttypes
 
     started = time.monotonic()
     deadline = started + timeout_s
-    connection = _connect(settings, timeout_s)
-    cursor = None
-    try:
-        if time.monotonic() >= deadline:
+    attempt = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError
-        cursor = connection.cursor()
-        cursor.execute(sql, bound_params or None, async_=True)
-        codes = ttypes.TOperationState
-        while True:
+        if pool is not None:
+            connection, reused = pool.acquire(remaining)
+        else:
+            connection, reused = _connect(settings, remaining), False
+        cursor = None
+        keep = False
+        try:
+            _set_socket_timeout(connection, remaining)
+            cursor = connection.cursor()
+            cursor.execute(sql, bound_params or None, async_=True)
+            codes = ttypes.TOperationState
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                status = cursor.poll(get_progress_update=False).operationState
+                if status == codes.FINISHED_STATE:
+                    break
+                if status == codes.TIMEDOUT_STATE:
+                    raise TimeoutError
+                if status not in (codes.INITIALIZED_STATE, codes.RUNNING_STATE, codes.PENDING_STATE):
+                    raise RuntimeError("HiveServer2 未能完成查询")
+                time.sleep(max(0, min(.04, deadline - time.monotonic())))
+            columns = [d[0].split(".")[-1].lower() for d in cursor.description]
+            if len(columns) != len(set(columns)):
+                raise ValueError("Hive 查询存在同名结果列，请指定唯一别名")
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            status = cursor.poll(get_progress_update=False).operationState
-            if status == codes.FINISHED_STATE:
-                break
-            if status == codes.TIMEDOUT_STATE:
+            rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchmany(limit + 1)]
+            if time.monotonic() >= deadline:
                 raise TimeoutError
-            if status not in (codes.INITIALIZED_STATE, codes.RUNNING_STATE, codes.PENDING_STATE):
-                raise RuntimeError("HiveServer2 未能完成查询")
-            time.sleep(max(0, min(.04, deadline - time.monotonic())))
-        columns = [d[0].split(".")[-1].lower() for d in cursor.description]
-        if len(columns) != len(set(columns)):
-            raise ValueError("Hive 查询存在同名结果列，请指定唯一别名")
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchmany(limit + 1)]
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        return rows, round((time.monotonic() - started) * 1000, 2)
-    except TimeoutError:
-        if cursor:
-            with suppress(Exception):
-                cursor.cancel()
-        raise
-    finally:
-        if cursor:
-            with suppress(Exception):
-                cursor.close()
-        with suppress(Exception):
-            connection.close()
+            keep = True
+            return rows, round((time.monotonic() - started) * 1000, 2)
+        except TimeoutError:
+            if cursor:
+                with suppress(Exception):
+                    cursor.cancel()
+            raise
+        except Exception as exc:
+            if (pool is not None and reused and attempt == 0
+                    and _is_stale_session_error(exc) and time.monotonic() < deadline):
+                attempt += 1
+                continue
+            raise
+        finally:
+            if cursor:
+                with suppress(Exception):
+                    cursor.close()
+            if keep and pool is not None:
+                pool.release(connection)
+            else:
+                _close_quietly(connection)

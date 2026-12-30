@@ -57,6 +57,12 @@ def create_app() -> FastAPI:
             yield
         finally:
             db_manager.close_pools()
+            try:
+                from app.agents.hive.warehouse import close_all_hive_pools
+
+                close_all_hive_pools()
+            except Exception:  # noqa: BLE001 - shutdown cleanup must not block app exit
+                pass
 
     app = FastAPI(
         title="Shanghai EV Charging Monitoring Platform API",
