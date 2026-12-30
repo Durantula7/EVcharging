@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { createApp, nextTick } from 'vue';
-import { createMemoryHistory, createRouter } from 'vue-router';
+import { KeepAlive, createApp, h, nextTick } from 'vue';
+import { RouterView, createMemoryHistory, createRouter } from 'vue-router';
 import {
   deleteChatSession,
   getChatSession,
@@ -816,6 +816,88 @@ describe('问数交互', () => {
       expect(sent).toHaveLength(1);
       expect(root.querySelector('select[aria-label="查询日期"]')).toBeNull();
       expect(errors).toEqual([]);
+    } finally {
+      app.unmount();
+      root.remove();
+    }
+  });
+
+  it('opens sessions at the latest turn after refresh, session switch and KeepAlive return', async () => {
+    setupQuestions();
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const dashboard = useDashboardStore();
+    dashboard.mockEnabled = true;
+
+    let scrollerTop = 0;
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+      return this.classList?.contains('timeline-scroll') ? 1600 : 0;
+    });
+    vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(function (this: Element) {
+      return this.classList?.contains('timeline-scroll') ? scrollerTop : 0;
+    });
+    vi.spyOn(Element.prototype, 'scrollTop', 'set').mockImplementation(function (this: Element, value: number) {
+      if (this.classList?.contains('timeline-scroll')) scrollerTop = Number(value) || 0;
+    });
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({
+      top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+
+    const store = useChatThreadStore();
+    store.nodes = {
+      a1: node('a1', 'sess-a'),
+      a2: node('a2', 'sess-a'),
+    };
+    store.order = ['a1', 'a2'];
+    store.session = 'sess-a';
+    store.activeId = 'a2';
+    store.date = '2026-09-07';
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/chat', name: 'chat', component: ChatPage },
+        { path: '/realtime', name: 'realtime', component: { render: () => h('div', 'realtime') } },
+        { path: '/other', name: 'other', component: { render: () => h('div', 'other') } },
+      ],
+    });
+    await router.push('/chat');
+    await router.isReady();
+
+    const Root = {
+      render: () => h(RouterView, null, {
+        default: ({ Component }: { Component?: ReturnType<typeof h> | null }) => Component
+          ? h(KeepAlive, null, { default: () => Component })
+          : null,
+      }),
+    };
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const app = createApp(Root).use(pinia).use(router);
+    app.mount(root);
+    try {
+      // Refresh/mount with a pre-populated history: jump straight to the latest turn.
+      await vi.waitFor(() => expect(scrollerTop).toBe(1600));
+
+      // KeepAlive deactivation detaches the page; browsers may reset scrollTop on return.
+      scrollerTop = 0;
+      await router.push('/other');
+      await nextTick();
+      await router.push('/chat');
+      await vi.waitFor(() => expect(scrollerTop).toBe(1600));
+
+      // Switching sessions must also land on that session's latest turn.
+      scrollerTop = 0;
+      store.nodes = {
+        ...store.nodes,
+        b1: node('b1', 'sess-b'),
+        b2: node('b2', 'sess-b'),
+      };
+      store.order = ['a1', 'a2', 'b1', 'b2'];
+      store.activeId = 'b2';
+      store.session = 'sess-b';
+      await nextTick();
+      await vi.waitFor(() => expect(scrollerTop).toBe(1600));
     } finally {
       app.unmount();
       root.remove();

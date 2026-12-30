@@ -64,6 +64,7 @@ const stats: ReadonlyArray<readonly [string, string]> = [
 ];
 
 let disposed = false;
+let latestScrollFrame: number | null = null;
 
 chatThread.syncModeStorageIfNeeded();
 
@@ -200,27 +201,43 @@ watch(drawerOpen, (open) => {
   }
 });
 
+function applyTimelineBottom() {
+  const el = timelineScroll.value;
+  if (!el) return;
+  el.scrollTop = el.scrollHeight;
+  // Tall tables should not push the beginning of the latest reply off screen.
+  if (!chatThread.error && !chatThread.pause) {
+    const answer = el.querySelector(chatThread.pending
+      ? '.streaming-answer-card' : '.timeline-turn.latest .output-row');
+    if (answer) {
+      const offset = answer.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      if (offset < 0) el.scrollTop += offset - 12;
+    }
+  }
+}
+
 function scrollTimelineToBottom() {
   nextTick(() => {
-    const el = timelineScroll.value;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-      // Tall tables should not push the beginning of the latest reply off screen.
-      if (!chatThread.error && !chatThread.pause) {
-        const answer = el.querySelector(chatThread.pending
-          ? '.streaming-answer-card' : '.timeline-turn.latest .output-row');
-        if (answer) {
-          const offset = answer.getBoundingClientRect().top - el.getBoundingClientRect().top;
-          if (offset < 0) el.scrollTop += offset - 12;
-        }
+    if (disposed) return;
+    applyTimelineBottom();
+    // KeepAlive re-insertion and async chart/table layout can still settle after nextTick.
+    if (typeof requestAnimationFrame === 'function') {
+      if (latestScrollFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(latestScrollFrame);
       }
+      latestScrollFrame = requestAnimationFrame(() => {
+        latestScrollFrame = null;
+        if (!disposed) applyTimelineBottom();
+      });
     }
   });
 }
 
 watch(
   [
+    () => chatThread.session,
     () => sessionTurns.value.length,
+    () => sessionTurns.value[sessionTurns.value.length - 1]?.id ?? '',
     () => chatThread.pending?.progress.length ?? 0,
     () => chatThread.pending?.outputs.length ?? 0,
     () => Boolean(chatThread.pending),
@@ -232,6 +249,10 @@ watch(
   },
   { flush: 'post' },
 );
+
+watch(mobileTab, (tab) => {
+  if (tab === 'timeline') scrollTimelineToBottom();
+}, { flush: 'post' });
 
 function togglePopover(kind: Exclude<PopoverKind, null>) {
   if (activePopover.value === kind) {
@@ -268,12 +289,17 @@ function onMobileTabKeydown(index: number, e: KeyboardEvent) {
 
 onMounted(() => {
   if (!store.mockEnabled) {
-    void chatThread.hydrateFromBackend();
+    void chatThread.hydrateFromBackend().finally(() => {
+      if (!disposed) scrollTimelineToBottom();
+    });
   }
+  scrollTimelineToBottom();
 });
 
 onActivated(() => {
   pageActive.value = true;
+  // KeepAlive detaches the page while on other routes; browsers reset the detached scroller.
+  scrollTimelineToBottom();
 });
 
 onDeactivated(() => {
@@ -283,6 +309,10 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   disposed = true;
+  if (latestScrollFrame !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(latestScrollFrame);
+    latestScrollFrame = null;
+  }
 });
 
 function startOver() {
