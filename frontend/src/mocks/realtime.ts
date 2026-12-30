@@ -39,11 +39,15 @@ function stamp(date: string, step: number) {
 function windowOf(date: string, slot: number): LiveWindow {
   return { start: stamp(date, slot - 1), end: stamp(date, slot), slot, phase: 'final' };
 }
-function sum(frame: Frame, index: number) {
+function selectedRows(day: Day, p: Query) {
+  const key = p.scope === 'grid' ? 'grid_id' : p.scope;
+  return day.grids.filter(g => g.pile_count && (!key || key === 'city' || g[String(key)] === p.id));
+}
+function sum(frame: Frame, index: number, rows: Day['grids']) {
   let total = 0,
     hasValue = false;
-  for (const row of Object.values(frame)) {
-    const value = row[index];
+  for (const row of rows) {
+    const value = frame[row.grid_id]?.[index];
     if (value != null) {
       total += value;
       hasValue = true;
@@ -54,6 +58,27 @@ function sum(frame: Frame, index: number) {
 function metric(value: Value, unit: string) {
   return { value, unit, quality: value == null ? 'missing' : 'ok' };
 }
+export async function localSeries(day: Day, end: number, p: Query, read: (slot: number) => Promise<Frame>) {
+  const rows = selectedRows(day, p);
+  const curve = day.curves[String(p.id || 'city')];
+  const metric = String(p.metric || 'charge_load_kw');
+  const index = { charge_load_kw: 0, veh_count: 3, charging_veh_count: 4, online_pile_count: 5 }[metric] ?? 0;
+  const length = Math.min(end, Number(p.limit || 12));
+  const points = await Promise.all(Array.from({ length }, async (_, i) => {
+    const slot = end - length + i + 1;
+    const window = windowOf(day.date, slot);
+    if (curve && (metric === 'charge_load_kw' || metric === 'veh_count')) {
+      return { ...window, value: curve[slot - 1][index === 0 ? 0 : 1] };
+    }
+    const frame = await read(slot);
+    const value = sum(frame, index, rows);
+    if (metric !== 'load_ratio') return { ...window, value };
+    const capacity = rows.reduce((n, g) => n + (frame[g.grid_id]?.[0] == null ? 0 : g.capacity_kw), 0);
+    return { ...window, value: capacity && value != null ? value / capacity : null };
+  }));
+  return { points };
+}
+
 export function localWindow(
   day: Day,
   frame: Frame,
@@ -65,16 +90,6 @@ export function localWindow(
 ) {
   const date = day.date;
   const window = windowOf(date, slot);
-  if (path === '/realtime/timeseries') {
-    // Keep the latest 12 completed windows visible while reviewing an earlier slot.
-    const end = Math.max(69, slot);
-    return {
-      points: day.curves.city
-        .slice(0, end)
-        .map((pair, i) => ({ ...windowOf(date, i + 1), value: pair[0] }))
-        .slice(-Number(p.limit || 12)),
-    };
-  }
   if (path === '/realtime/rules') return { rules: structuredClone(rules) };
   if (method === 'PUT') {
     const rule = rules.find((r) => r.rule_id === path.split('/').pop());
@@ -84,11 +99,12 @@ export function localWindow(
     rule.threshold = t;
     return { ...rule };
   }
+  const rows = selectedRows(day, p);
   const metrics = {
-    charge_load_kw: metric(sum(frame, 0), 'kW'),
-    veh_count: metric(sum(frame, 3), '辆'),
-    charging_veh_count: metric(sum(frame, 4), '辆'),
-    online_pile_count: metric(sum(frame, 5), '根'),
+    charge_load_kw: metric(sum(frame, 0, rows), 'kW'),
+    veh_count: metric(sum(frame, 3, rows), '辆'),
+    charging_veh_count: metric(sum(frame, 4, rows), '辆'),
+    online_pile_count: metric(sum(frame, 5, rows), '根'),
   };
   const alerts: LiveAlert[] = [];
   function add(rule: Rule, title: string, message: string, value: number, grid?: Day['grids'][number]) {
@@ -108,11 +124,11 @@ export function localWindow(
       state: acknowledged.has(id) ? 'acknowledged' : 'open',
     });
   }
-  const rows = day.grids.filter((g) => g.pile_count);
+  const city = !p.scope || p.scope === 'city';
   const missing = rows.filter((g) => frame[g.grid_id]?.[0] == null).length / rows.length;
-  if (missing > rules[1].threshold) add(rules[1], '网侧数据缺测', '有桩网格缺测率超过阈值', missing);
+  if (city && missing > rules[1].threshold) add(rules[1], '网侧数据缺测', '有桩网格缺测率超过阈值', missing);
   const total = metrics.charge_load_kw.value;
-  if (total != null && total > rules[2].threshold) add(rules[2], '全市负荷超限', '窗口负荷超过阈值', total);
+  if (city && total != null && total > rules[2].threshold) add(rules[2], '全市负荷超限', '窗口负荷超过阈值', total);
   const overloaded = rows
     .map((g) => ({ g, ratio: (frame[g.grid_id]?.[0] ?? 0) / g.capacity_kw }))
     .filter((x) => x.ratio > rules[0].threshold)
@@ -125,7 +141,7 @@ export function localWindow(
   }
   if (path === '/realtime/alerts') {
     const list = alerts.filter((a) => !p.state || p.state === 'all' || a.state === p.state);
-    return { items: list.slice(0, Number(p.limit || 50)), total: list.length };
+    return { window, items: list.slice(0, Number(p.limit || 50)), total: list.length };
   }
   const comparison = (['charge_load_kw', 'veh_count', 'charging_veh_count'] as const).map((key) => {
     const v = metrics[key];

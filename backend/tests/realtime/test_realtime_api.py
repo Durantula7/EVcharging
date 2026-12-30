@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from datetime import timedelta
@@ -47,6 +48,29 @@ class RealtimeApiTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._ctx.__exit__(None, None, None)
         cls._publish_patch.stop()
+
+    def setUp(self):
+        # A test runner can reach a real replay through localhost. Only the two
+        # mutation tests may write, and only inside a disposable schema.
+        if self._testMethodName not in {"test_alerts_ack_idempotent", "test_rules_threshold_recompute"}:
+            return
+        from app.services.realtime import RealtimeService
+        database = os.getenv("TEST_REALTIME_WRITE_DATABASE", "")
+        if not database.startswith("test_") or not database.isidentifier():
+            self.skipTest("requires a dedicated test_* real-time snapshot")
+        base = MySQLRepository(readonly=False)
+        self.assertNotEqual(base.settings.mysql_database.casefold(), database.casefold())
+        base.settings = base.settings.model_copy(update={"mysql_database":database})
+        self.assertEqual(base.fetch_one("SELECT DATABASE() AS db")["db"], database)
+        self.addCleanup(base.close)
+        connection = self.enterContext(base._connect())
+        connection.begin()
+        self.addCleanup(connection.rollback)
+        base._transaction_connection = connection
+        factory = patch("app.api.v1.realtime.RealtimeService",
+                        side_effect=lambda **kw: RealtimeService(repo=base, **kw))
+        factory.start()
+        self.addCleanup(factory.stop)
 
     def _get(self, path: str, params: dict | None = None):
         r = self.client.get(path, params=params)

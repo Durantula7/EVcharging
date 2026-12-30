@@ -66,7 +66,9 @@ def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
         assert "长海路街道" not in sql and "%(street)s" in sql and "`date`" in sql
         assert values["street"] == "长海路街道" and values["slot"] == 79
         assert out["sql"].count(":slot") == 1
-        connect.assert_called_once_with(ports.settings, 20)
+        connect.assert_called_once()
+        assert connect.call_args.args[0] is ports.settings
+        assert 0 < connect.call_args.args[1] <= 10
         cursor.poll.return_value = SimpleNamespace(operationState=code.TIMEDOUT_STATE)
         with pytest.raises(DataSourceTimeoutError):
             asyncio.run(ports.select("hive", params["sql"], params["params"]))
@@ -123,9 +125,10 @@ def test_published_forecast_batch_and_horizon_no_baseline():
         fallback.assert_not_awaited()
 
 
-def test_hive_timeout_is_configurable_and_bounded_while_mysql_stays_ten_seconds():
+@pytest.mark.parametrize("configured", [3, 30])
+def test_sql_timeout_honors_shorter_hive_configuration_and_common_ceiling(configured):
     from pyhive.hive import ttypes
-    settings = AgentSettings(hive_enabled=True, hive_query_timeout_sec=30)
+    settings = AgentSettings(hive_enabled=True, hive_query_timeout_sec=configured)
     ports = AgentPorts(settings)
     params, _ = build_multi_day_history_sql(SCOPE, {"date": DAY, "slot": 79}, 5, False)
     params["engine"] = "hive"
@@ -136,7 +139,8 @@ def test_hive_timeout_is_configurable_and_bounded_while_mysql_stays_ten_seconds(
         cursor.fetchmany.return_value = [(DAY, 79, 100.0)]
         out = asyncio.run(HiveQueryTool(ports).aexecute(dict(params, timeout_s=45)))
         assert out["status"] == "ok" and out["engine"] == "hive"
-        connect.assert_called_once_with(settings, 30)
+        connect.assert_called_once()
+        assert 0 < connect.call_args.args[1] <= min(configured, 10)
     # MySQL stays capped at 10s even when a larger timeout is requested.
     with patch.object(ports, "_execute_ro_sync", return_value=([{"pile_count": 250}], 5.0)) as exec_mysql:
         out_m = asyncio.run(HiveQueryTool(ports).aexecute({
@@ -145,7 +149,7 @@ def test_hive_timeout_is_configurable_and_bounded_while_mysql_stays_ten_seconds(
             "timeout_s": 30,
         }))
         assert out_m["status"] == "ok" and out_m["engine"] == "mysql"
-        assert exec_mysql.call_args.kwargs["timeout_s"] == 10
+        assert 0 < exec_mysql.call_args.kwargs["timeout_s"] <= 10
 
 
 def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachable_hive():

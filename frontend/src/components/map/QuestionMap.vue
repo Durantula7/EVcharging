@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { request } from '@/api/request';
 import {
   format,
@@ -8,11 +8,12 @@ import {
   type MapSpec,
   type Point,
 } from '@/api/models';
+import type { MapSelection } from '@/stores/dashboard';
 import StateView from '@/components/ui/StateView.vue';
 import ShanghaiMap from './ShanghaiMap.vue';
 
-const props = defineProps<{ mapSpec: MapSpec }>();
-const emit = defineEmits<{ (e: 'clearMapOverride'): void }>();
+const props = defineProps<{ mapSpec: MapSpec; batchId?: string; runId?: string }>();
+const emit = defineEmits<{ (e: 'regionChange', region: MapSelection): void }>();
 const map = shallowRef<Heat | null>(null);
 const busy = ref(false),
   error = ref(''),
@@ -59,7 +60,6 @@ const dateLabel = computed(() =>
   dateRange.value ? `${dateRange.value[0]} 至 ${dateRange.value[1]}` : date.value,
 );
 const title = computed(() => names[map.value?.metric || props.mapSpec.metric] || '地理分布');
-let ignoreNextSpecSync = false;
 
 function specRange(spec: MapSpec): [string, string] | null {
   const range = spec.date_range;
@@ -72,19 +72,15 @@ function isAbort(cause: unknown): boolean {
   return err.name === 'AbortError' || err.code === 'ABORT_ERR';
 }
 
-function clearLinkedOverride() {
-  ignoreNextSpecSync = true;
-  emit('clearMapOverride');
-  nextTick(() => {
-    ignoreNextSpecSync = false;
-  });
+function publishRegion() {
+  emit('regionChange', { district: place.value, street: focusStreet.value, grid_id: choice.value });
 }
 
 function select(p: Point) {
   choice.value = p.grid_id;
   place.value = p.district;
   focusStreet.value = p.street || '';
-  clearLinkedOverride();
+  publishRegion();
 }
 
 function filter(d: string) {
@@ -92,23 +88,22 @@ function filter(d: string) {
   if (!d) {
     place.value = '';
     focusStreet.value = '';
-    clearLinkedOverride();
+    publishRegion();
     return;
   }
   if (place.value === d && focusStreet.value) {
     focusStreet.value = '';
-    clearLinkedOverride();
+    publishRegion();
     return;
   }
   place.value = place.value === d ? '' : d;
   focusStreet.value = '';
-  clearLinkedOverride();
+  publishRegion();
 }
 
 watch(
   () => props.mapSpec,
   (spec) => {
-    if (ignoreNextSpecSync) return;
     place.value = spec.focus || '';
     focusStreet.value = spec.street || '';
     choice.value = spec.grid_id || '';
@@ -122,8 +117,10 @@ watch(
       const spec = props.mapSpec;
       const range = specRange(spec);
       const rangeKey = range ? `${range[0]}~${range[1]}` : '';
-      return `${spec.page || 'history'}|${spec.date}|${rangeKey}|${Number(spec.slot ?? 0)}|${spec.metric}|${spec.mode || 'grid'}`;
+      return `${spec.page || 'history'}|${spec.date}|${rangeKey}|${Number(spec.slot ?? 0)}|${spec.metric}|${spec.mode || 'grid'}|${spec.experiment || ''}`;
     },
+    () => props.batchId,
+    () => props.runId,
     reload,
   ],
   async (_values, _old, cleanup) => {
@@ -140,10 +137,15 @@ watch(
     busy.value = true;
     error.value = '';
     map.value = null;
+    source.value = '';
     try {
+      if (page === 'forecast' && (!slot || !spec.experiment)) {
+        error.value = '缺少预测模式或目标时段，无法核对地图。';
+        return;
+      }
       const params =
         page === 'forecast'
-          ? { date: spec.date, target_slot: slot || 73, metric: spec.metric }
+          ? { date: spec.date, target_slot: slot, experiment: spec.experiment, metric: spec.metric }
           : page === 'realtime'
             ? { date: slot ? spec.date : undefined, slot: slot || undefined, metric: spec.metric }
             : {
@@ -160,7 +162,20 @@ watch(
         { signal: controller.signal },
       );
       if (old || controller.signal.aborted) return;
-      map.value = result.data;
+      const { data, meta } = result;
+      if ((data.date && data.date !== spec.date) || (slot && data.slot !== slot) ||
+          (range && (data.date_range?.[0] !== range[0] || data.date_range?.[1] !== range[1])) ||
+          (data.metric && data.metric !== spec.metric)) {
+        throw Error('地图返回的日期、时段或指标与结果不符。');
+      }
+      if (page === 'forecast' && ((meta.experiment && meta.experiment !== spec.experiment) ||
+          (props.batchId && meta.batch_id !== props.batchId) || (meta.mode !== 'mock' && meta.placeholder))) {
+        throw Error('地图预测模式或批次与结果不符，请重新查询。');
+      }
+      if (page === 'realtime' && props.runId && meta.run_id !== props.runId) {
+        throw Error('实时运行已切换，请重新查询。');
+      }
+      map.value = data;
       source.value = result.meta.placeholder
         ? '占位预测'
         : result.meta.mode === 'mock'
@@ -212,7 +227,7 @@ watch(
           </b>
         </span>
       </template>
-      <span v-else>{{ format(focusedCount) }} 个网格 · {{ source }}</span>
+      <span v-else-if="!error">{{ format(focusedCount) }} 个网格 · {{ source }}</span>
       <button v-if="place || focusStreet" type="button" @click="filter('')">显示全市</button>
       <span v-else title="按相邻课程网格的街道归属估算，内部细线仅作参考">点选网格 · 街道线示意</span>
     </div>

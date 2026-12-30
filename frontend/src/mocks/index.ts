@@ -2,7 +2,7 @@ import { sampleAnswer, type ChatInput } from './questions';
 import type { ApiEnvelope, QualityFlag } from '@/api/client';
 import { timeLabel, type Grid, type Structure, type Value } from '@/api/models';
 import type { Query } from '@/api/request';
-import { localWindow } from './realtime';
+import { localSeries, localWindow } from './realtime';
 import samples from './v12.json';
 
 type DailyGrid = Grid & {
@@ -30,6 +30,7 @@ const labels: Record<string, [string, string]> = {
   charge_load_kw: ['充电负荷', 'kW'],
   veh_count: ['车流量', '辆'],
   charging_veh_count: ['充电车', '辆'],
+  online_pile_count: ['在线桩数', '根'],
   station_load_kw: ['台区负荷', 'kW'],
   pv_gen_kw: ['光伏出力', 'kW'],
   capacity_kw: ['额定容量', 'kW'],
@@ -403,7 +404,9 @@ export async function fixture<T>(
     const step = slot || 69;
     if (!Number.isInteger(step) || step < 1 || step > 96) throw Error('时段超出范围');
     if (path === '/realtime/heatmap') data = await history('/history/heatmap', { ...p, date, slot: step });
-    else
+    else if (path === '/realtime/timeseries') {
+      data = await localSeries(await load<Day>(date, 'day'), Math.max(69, step), p, n => load<Frame>(date, n));
+    } else
       data = localWindow(
         await load<Day>(date, 'day'),
         await load<Frame>(date, step),

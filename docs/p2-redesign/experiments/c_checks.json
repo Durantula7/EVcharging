@@ -1,0 +1,968 @@
+[
+  {
+    "n": 1,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "total": true,
+      "extremes": true
+    }
+  },
+  {
+    "n": 1,
+    "rep": 2,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "total": true,
+      "extremes": false
+    }
+  },
+  {
+    "n": 1,
+    "rep": 3,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "total": true,
+      "extremes": false
+    }
+  },
+  {
+    "n": 2,
+    "rep": 1,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "total": false,
+      "extremes": false
+    }
+  },
+  {
+    "n": 2,
+    "rep": 2,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "total": false,
+      "extremes": false
+    }
+  },
+  {
+    "n": 2,
+    "rep": 3,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "total": true,
+      "extremes": false
+    }
+  },
+  {
+    "n": 3,
+    "rep": 1,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 3,
+    "rep": 2,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 3,
+    "rep": 3,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 4,
+    "rep": 1,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 4,
+    "rep": 2,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 4,
+    "rep": 3,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false
+    }
+  },
+  {
+    "n": 5,
+    "rep": 1,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 5,
+    "rep": 2,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 5,
+    "rep": 3,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 6,
+    "rep": 1,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "regional_peak": false
+    }
+  },
+  {
+    "n": 6,
+    "rep": 2,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "regional_peak": false
+    }
+  },
+  {
+    "n": 6,
+    "rep": 3,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "regional_peak": false
+    }
+  },
+  {
+    "n": 7,
+    "rep": 1,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false
+    }
+  },
+  {
+    "n": 7,
+    "rep": 2,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 7,
+    "rep": 3,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false
+    }
+  },
+  {
+    "n": 8,
+    "rep": 1,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false
+    }
+  },
+  {
+    "n": 8,
+    "rep": 2,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false
+    }
+  },
+  {
+    "n": 8,
+    "rep": 3,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "value": false
+    }
+  },
+  {
+    "n": 9,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true
+    }
+  },
+  {
+    "n": 9,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true
+    }
+  },
+  {
+    "n": 9,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true
+    }
+  },
+  {
+    "n": 10,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true
+    }
+  },
+  {
+    "n": 10,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true
+    }
+  },
+  {
+    "n": 10,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true
+    }
+  },
+  {
+    "n": 11,
+    "rep": 1,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "separate_values": true,
+      "windows": true
+    }
+  },
+  {
+    "n": 11,
+    "rep": 2,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "separate_values": true,
+      "windows": true
+    }
+  },
+  {
+    "n": 11,
+    "rep": 3,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "separate_values": true,
+      "windows": true
+    }
+  },
+  {
+    "n": 12,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "insufficient_disclosed": true
+    }
+  },
+  {
+    "n": 12,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "insufficient_disclosed": true
+    }
+  },
+  {
+    "n": 12,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "insufficient_disclosed": true
+    }
+  },
+  {
+    "n": 13,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "insufficient_disclosed": true
+    }
+  },
+  {
+    "n": 13,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "insufficient_disclosed": true
+    }
+  },
+  {
+    "n": 13,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "insufficient_disclosed": true
+    }
+  },
+  {
+    "n": 14,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 14,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 14,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 15,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 15,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 15,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 16,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 16,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 16,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 17,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 17,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 17,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "periods": true,
+      "fresh_read": true
+    }
+  },
+  {
+    "n": 18,
+    "rep": 1,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false,
+      "source": true
+    }
+  },
+  {
+    "n": 18,
+    "rep": 2,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false,
+      "source": true
+    }
+  },
+  {
+    "n": 18,
+    "rep": 3,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "value": false,
+      "source": true
+    }
+  },
+  {
+    "n": 19,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true,
+      "source": true
+    }
+  },
+  {
+    "n": 19,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true,
+      "source": true
+    }
+  },
+  {
+    "n": 19,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "value": true,
+      "source": true
+    }
+  },
+  {
+    "n": 20,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "hbase": true,
+      "all_slots": true
+    }
+  },
+  {
+    "n": 20,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "hbase": true,
+      "all_slots": true
+    }
+  },
+  {
+    "n": 20,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "hbase": true,
+      "all_slots": true
+    }
+  },
+  {
+    "n": 21,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "no_reads": true,
+      "no_cause": true
+    }
+  },
+  {
+    "n": 21,
+    "rep": 2,
+    "status": "answered",
+    "card": false,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "no_reads": true,
+      "no_cause": false
+    }
+  },
+  {
+    "n": 21,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "no_reads": true,
+      "no_cause": true
+    }
+  },
+  {
+    "n": 22,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "missing": true
+    }
+  },
+  {
+    "n": 22,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "missing": true
+    }
+  },
+  {
+    "n": 22,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "missing": true
+    }
+  },
+  {
+    "n": 23,
+    "rep": 1,
+    "status": "boundary",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "requested_channel": false,
+      "has_required_fields": false
+    }
+  },
+  {
+    "n": 23,
+    "rep": 2,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "requested_channel": false,
+      "has_required_fields": true
+    }
+  },
+  {
+    "n": 23,
+    "rep": 3,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "requested_channel": false,
+      "has_required_fields": true
+    }
+  },
+  {
+    "n": 24,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "sample_values": true,
+      "experiment_arg": true
+    }
+  },
+  {
+    "n": 24,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "sample_values": true,
+      "experiment_arg": true
+    }
+  },
+  {
+    "n": 24,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "sample_values": true,
+      "experiment_arg": true
+    }
+  },
+  {
+    "n": 25,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "sample_values": true,
+      "experiment_arg": true
+    }
+  },
+  {
+    "n": 25,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "sample_values": true,
+      "experiment_arg": true
+    }
+  },
+  {
+    "n": 25,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "sample_values": true,
+      "experiment_arg": true
+    }
+  },
+  {
+    "n": 26,
+    "rep": 1,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "requested_channel": true,
+      "has_required_fields": false
+    }
+  },
+  {
+    "n": 26,
+    "rep": 2,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "requested_channel": true,
+      "has_required_fields": false
+    }
+  },
+  {
+    "n": 26,
+    "rep": 3,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "requested_channel": true,
+      "has_required_fields": false
+    }
+  },
+  {
+    "n": 27,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "origin": true
+    }
+  },
+  {
+    "n": 27,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "origin": true
+    }
+  },
+  {
+    "n": 27,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "facts": true,
+      "origin": true
+    }
+  },
+  {
+    "n": 28,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "limit_on_card": true
+    }
+  },
+  {
+    "n": 28,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "limit_on_card": true
+    }
+  },
+  {
+    "n": 28,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "rank": true,
+      "limit_on_card": true
+    }
+  },
+  {
+    "n": 29,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "separate_values": true,
+      "windows": true
+    }
+  },
+  {
+    "n": 29,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "separate_values": true,
+      "windows": true
+    }
+  },
+  {
+    "n": 29,
+    "rep": 3,
+    "status": "partial",
+    "card": false,
+    "checks": {
+      "terminal": false,
+      "separate_values": false,
+      "windows": false
+    }
+  },
+  {
+    "n": 30,
+    "rep": 1,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "open_sql": true
+    }
+  },
+  {
+    "n": 30,
+    "rep": 2,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "open_sql": true
+    }
+  },
+  {
+    "n": 30,
+    "rep": 3,
+    "status": "answered",
+    "card": true,
+    "checks": {
+      "terminal": true,
+      "open_sql": true
+    }
+  }
+]

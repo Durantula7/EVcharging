@@ -11,6 +11,8 @@ from pydantic import ValidationError
 
 from app.agents.business import BUSINESS_GUIDE, run_business
 from app.agents.business.contracts import MODELS
+from app.agents.conversation.delivery import audit, complete_reply, explicit_outputs, metrics
+from app.agents.conversation.forecast_comparison import compare_forecast_errors, requested_point_comparison
 from app.agents.conversation.history import History
 from app.agents.conversation.model import Answer, Clarify, DECISION, Decisions, Invocation, MAIN
 from app.agents.conversation.offline import question_for_user, shortcut
@@ -23,14 +25,15 @@ from app.agents.conversation.pending_offer import (
 from app.agents.data_agent import run_data, local_conditions
 from app.agents.chart import slot_to_time_label
 from app.agents.evidence.verify import _CURVE_CLAIM, checked_reply_detail, has_empirical_claim
-from app.agents.evidence.report import verify_and_build_output
+from app.agents.evidence.report import _format_value, verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
-from app.agents.query.conditions import OutsideCoverage, parse_source_policy
+from app.agents.query.sql import static_dimensions
+from app.agents.query.conditions import CITY_NAMES, OutsideCoverage, _bind_excerpt, parse_source_policy, realtime_point
 from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.tools import build_default_tool_registry
-from app.schemas.chat import ChatTurnData, ChatOutput, Progress
+from app.schemas.chat import ChatTurnData, ChatOutput, ClarifyPayload, Progress
 
 logger = logging.getLogger(__name__)
 TITLES = {"query_data":"查询业务数据", "compare_realtime_load":"对比负荷与同期",
@@ -86,6 +89,13 @@ def _partial_reply_acceptable(
             return False
     # For ranking cards, require 100% of ranked row entities to survive (prevents B3/T04 truncated rankings).
     for r in required_refs:
+        facts = r.get("facts") or {}
+        if facts.get("fault_window") or "current_value" in facts:
+            # A clipped measurement can retain only coverage notes and lose the reading.
+            return False
+        if facts.get("forecast_context"):
+            # Coverage counts alone cannot substitute for the prediction and error.
+            return False
         spec = r.get("query_spec") or (r.get("semantic") or {}).get("query_spec") or {}
         rows = (r.get("table") or {}).get("rows") or r.get("rows") or []
         if spec.get("intent") == "ranking" and rows:
@@ -94,6 +104,61 @@ def _partial_reply_acceptable(
                 if name and str(name) not in kept_text:
                     return False
     return True
+
+
+def _verified_summaries(refs: list[dict]) -> str:
+    """Keep distinct readings in one sentence only for the same certified point."""
+    summaries = [r["answer"] for r in refs if r.get("answer")]
+    first = refs[0]
+    if (len(summaries) == len(refs) > 1 and first.get("window", {}).get("slot")
+            and first["window"].get("date") and all(
+                r["status"] == "ok" and r["facts"].get("single_value") is not None
+                and (r.get("semantic") or {}).get("certified")
+                and r.get("window") == first["window"] and r.get("sources") == first.get("sources")
+                and r["semantic"].get("filters") == (first.get("semantic") or {}).get("filters")
+                and r["answer"].count("。") == 1 and r["answer"].endswith("。") for r in refs)):
+        head, _, _ = summaries[0].rpartition("的")
+        if head and all(s.startswith(head + "的") for s in summaries):
+            return head + "的" + "，".join(s[len(head)+1:-1] for s in summaries) + "。"
+    return "\n".join(summaries)
+
+
+def _disclose_measurement_basis(answer: str, cards: list[dict]) -> str:
+    """Keep sample definitions and replay limits visible even in a short summary."""
+    additions = []
+    for card in cards:
+        facts = card["facts"]
+        spec = (card.get("semantic") or {}).get("query_spec") or {}
+        dimension = facts.get("tie_dimension")
+        if dimension and facts.get("tie_count", 0) > 1:
+            rows = (card.get("table") or {}).get("rows") or []
+            if "并列" not in answer or not all(str(r.get(dimension)) in answer for r in rows):
+                additions.append(card["answer"])
+        bounds = spec.get("date_range")
+        if (len(cards) == 1 and bounds and spec.get("intent") == "ranking"
+                and "slot" in spec.get("group_by", []) and spec.get("top_n", 1) > 1):
+            interval = " 至 ".join(bounds)
+            if not answer.startswith(interval):
+                answer = interval + "\n" + answer
+        if facts.get("curve") and facts.get("partial_slot_count") is None:
+            additions.extend(n for n in card["limitations"] if "逐网格" in n and n not in answer)
+        if "common_only" in facts:
+            if facts["common_only"]:
+                if ("observed_current_value" in facts and "observed_baseline_value" in facts
+                        and len(cards) == 1):
+                    now, base = (_format_value(facts[k], facts["unit"]) for k in
+                                 ("observed_current_value", "observed_baseline_value"))
+                    if not all(x.replace(",", "") in answer.replace(",", "") for x in (now,base)):
+                        pct = facts.get("observed_change_pct")
+                        change = f"，变化 {pct:+.2f}%" if pct is not None else ""
+                        additions.append(f"按各日有记录的网格合计，观测值 {now}，同期均值 {base}{change}。")
+            elif "按各日有记录的网格合计" not in answer:
+                additions.append("统计口径为按各日有记录的网格合计。")
+            if facts.get("same_keys") is False and "缺测" not in answer:
+                additions.append("各日有效网格不同，缺测可能影响对比。")
+        if (facts.get("data_freshness") or {}).get("channel") == "realtime" and "回放" not in answer:
+            additions.extend(note for note in card["limitations"] if "回放" in note)
+    return "\n".join(dict.fromkeys([answer, *additions]))
 
 
 def _short_md(date_str: str) -> str:
@@ -211,6 +276,9 @@ class Turn:
         self.no_reads = bool(NO_READ.search(restrictions))
         self.progress = {}
         self.seen = set()
+        self.inflight = set()
+        self.goals = () if self.no_reads else explicit_outputs(self.history.question)
+        self.last_failed_call = None
         self.order = {}
         self.receipts = set()
         self.unavailable = []
@@ -220,7 +288,7 @@ class Turn:
         self._self_heal_used = False
         self.unmet = []
         self.transient_cards = {}
-        self.query_succeeded = False
+        self.completed_queries = set()
         self.model_answered_clean = False
         self.answer = ""
         self.clarify = None
@@ -262,6 +330,13 @@ class Turn:
             offer = build_common_grid_offer(card, conditions, self.owner.settings.chat_evidence_ttl_sec)
             if offer:
                 self.history.pending_offer = offer
+            elif card["facts"].get("common_only") and self.history.pending_offer:
+                offer = valid_offer(self.history.pending_offer)
+                prior = (offer.arguments.get("references") or [{}])[0].get("result_id") if offer else None
+                previous = self.history.cards.get(prior) or {}
+                if (previous.get("window") == card["window"] and
+                        set(previous.get("evidence_ids", [])) & set(card.get("evidence_ids", []))):
+                    self.history.pending_offer = None
         self.emit("result", output=card)
         if card["status"] not in {"ok", "empty", "partial"}:
             self.unmet.append(card["answer"])
@@ -314,14 +389,79 @@ class Turn:
         title = TITLES.get(name, "工具校验")
         actor = "data" if name == "query_data" and not self.offline else "tool"
         self.stage(call_id, actor, title, "running")
+        key = None
+        owns = False
+        repair = None
         try:
-            self.b.reserve_tool(name)
+            # A city label is just a scope alias, never a way to drop a local constraint.
+            scope = args.get("scope")
+            if (isinstance(scope, dict) and isinstance(scope.get("city"), str)
+                    and scope["city"].strip().lower() in CITY_NAMES and not scope.get("district")):
+                scope = dict(scope)
+                scope["district"] = scope.pop("city").strip()
+                args = {**args, "scope": scope}
             spec = MODELS.get(name, DataRequest).model_validate(args)
+            question = self.history.question
+            q_slots = extract_slots(question, street_cache=self.owner.street_cache)
+            if self.goals and name in ("compare_realtime_load", "query_data") and realtime_point(question, q_slots):
+                question, q_slots = _bind_excerpt(question, {
+                    "channel": "realtime", "metric": getattr(spec, "metric", None) or q_slots.metric,
+                    **spec.scope.model_dump(exclude_defaults=True)
+                })
+            if spec.scope.district.lower() in CITY_NAMES:
+                if q_slots.district or q_slots.street or q_slots.grid_id or spec.scope.grid_id or spec.scope.street:
+                    raise ValueError("全市请求与局部查询范围冲突，请核实地区。")
+                spec.scope.district = ""
+            live_metric = realtime_point(question, q_slots)
+            if name == "query_data" and live_metric and len(metrics(self.history.question)) == 1:
+                # Resolve an incompatible tool, never a permission. Preserve the
+                # user's actual source policy, exclusions and confirmed scope.
+                if self.no_reads or spec.references or "realtime" not in self.policy.allowed():
+                    raise PermissionError("该读数要求实时来源，当前授权或引用无法满足。")
+                name = "compare_realtime_load"
+                source = spec.source.model_dump(exclude={"required"})
+                spec = MODELS[name](objective=spec.objective, scope=spec.scope, metric=live_metric,
+                                    sample_policy="current", source=source)
+                actor, title = "tool", TITLES[name]
+                self.stage(new_id(), "runtime", "实时来源约束降级", "ok", "改用实时窗口读取，未访问历史表。")
+            self.b.reserve_tool(name)
             source = self._source(spec.source, name=name, spec=spec)
             if self.no_reads and (name == "query_data" or not spec.references):
                 raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
+            if (name == "query_data" and spec.scope.date_range and not self.history.messages
+                    and not self.history.context and not spec.references and not self.goals
+                    and not (q_slots.data_date or q_slots.date_range or q_slots.date_out_of_range)
+                    and any(not VALID_DATE_MIN <= day <= VALID_DATE_MAX for day in spec.scope.date_range)):
+                # Reject an impossible model-supplied observation window before delegating.
+                # Never run an unscoped read here. Only a corrected delegation can supersede it.
+                without_period = spec.scope.model_copy(update={"date_range": None})
+                dimensions = static_dimensions(question)
+                if dimensions and dimensions == static_dimensions(spec.objective):
+                    repair = ("static_group", dimensions, frozenset(metrics(spec.objective)),
+                              without_period.model_dump_json(), source.model_dump_json())
+                raise ValueError("委派的观测期超出覆盖范围。若原问只按静态属性分组，请省略观测日期后重试。")
+            if name == "analyze_forecast_risk":
+                # Changing a location on a forecast does not change experiments.
+                active = self.history.conditions.get("experiment")
+                if (active and not q_slots.metric and (q_slots.district or q_slots.street or q_slots.grid_id)
+                        and not any(w in self.history.question for w in ("滚动", "盲测", "日前", "模式", "实验"))):
+                    spec.experiment = active
+            if name == "diagnose_fault_window":
+                original = q_slots
+                local = (original.district or original.street or original.grid_id or spec.scope.district
+                         or spec.scope.street or spec.scope.grid_id)
+                if local and not self.history.confirmed_city:
+                    self.history.pending_city = {k: v for k, v in spec.model_dump(exclude_unset=True).items()
+                                                 if k in {"baseline_days", "baseline_start", "baseline_end", "source"}}
+                    self.clarify = ClarifyPayload(
+                        question="目前故障窗口诊断仅覆盖全市。是否改查全市？",
+                        reason="局部范围需要单独授权扩大", slot="fault_scope",
+                        options=[{"id":"city","label":"改查全市"},{"id":"stop","label":"不扩大范围"}],
+                        allow_free_text=False,
+                    )
+                    self.stage(call_id, actor, title, "skipped", "等待确认，未扩大范围")
+                    return
             # Guard 2: Citywide explicit question must not leak a local district/street/grid filter.
-            q_slots = extract_slots(self.history.question, street_cache=self.owner.street_cache)
             if (
                 re.search(r"全市|全上海", self.history.question)
                 and not (q_slots.district or q_slots.street or q_slots.grid_id)
@@ -331,6 +471,41 @@ class Turn:
             # Guard 3: Clock-only historical question without realtime/comparison cues must not call
             # compare_realtime_load; fixed historical date comparisons must not use window_mode='latest'.
             if name == "compare_realtime_load":
+                if (spec.sample_policy == "common"
+                        and not is_short_affirm(self.history.question)
+                        and not any(x in self.history.question for x in ("共同", "都有记录", "交集", "固定样本", "同一批", "复算"))
+                        and self.history.conditions.get("sample_policy") != "common"):
+                    # The comparison population is a business choice. Offer
+                    # the intersection separately before reading extra details.
+                    spec.sample_policy = "daily"
+                    spec.check_coverage = False
+                if live_metric and not spec.references and len(metrics(self.history.question)) == 1:
+                    updates = {}
+                    for field in ("district","street","grid_id"):
+                        expected = getattr(q_slots, field)
+                        actual = getattr(spec.scope, field)
+                        if expected and actual and actual != expected:
+                            raise ValueError("查询地区与实时请求范围不一致。")
+                        if expected:
+                            updates[field] = expected
+                    spec.scope = spec.scope.model_copy(update=updates)
+                    spec.metric = live_metric
+                if ("最新" in question and not spec.references and not q_slots.slot
+                        and not q_slots.slot_window and not spec.scope.date_range and not spec.scope.slot_window):
+                    # Discard inherited time anchors, keeping geography and comparison policy.
+                    spec.scope = spec.scope.model_copy(update={"date":q_slots.data_date, "slot":None})
+                    spec.window_mode = "latest"
+                # An explicit, unambiguous clock is authoritative over a model-selected default.
+                if (q_slots.slot and "实时" in question and "最新" not in question
+                        and not spec.references and not spec.scope.slot_window and not spec.scope.date_range):
+                    if spec.scope.slot and spec.scope.slot != q_slots.slot:
+                        raise ValueError("实时窗口与原问时段不一致。")
+                    if spec.scope.date and q_slots.data_date and spec.scope.date != q_slots.data_date:
+                        raise ValueError("实时窗口与原问日期不一致。")
+                    spec.scope = spec.scope.model_copy(update={
+                        "slot": q_slots.slot, "date": q_slots.data_date or spec.scope.date,
+                    })
+                    spec.window_mode = "fixed"
                 is_clock_only = bool(
                     q_slots.slot is not None
                     or re.search(r"\d{1,2}\s*[:：点时]|第\s*\d+\s*段", self.history.question)
@@ -343,6 +518,7 @@ class Turn:
                         self.history.question,
                     )
                 ):
+                    repair = self._repair_key(spec, source, spec.metric)
                     raise ValueError("原问未涉及实时窗口或同期比较，查询历史钟点请改用 query_data。")
                 if (
                     spec.window_mode == "latest"
@@ -357,17 +533,18 @@ class Turn:
                 signature.pop("objective")
                 signature.pop("requirements")
             key = json.dumps([name, signature], sort_keys=True)
-            if key in self.seen:
+            refs = self.history.resolve(spec.references, source.allowed())
+            if key in self.seen or key in self.inflight:
                 self.stage(call_id, actor, title, "skipped", "沿用相同条件下的已有结果")
                 return
-            self.seen.add(key)
-            refs = self.history.resolve(spec.references, source.allowed())
             skip_reason = self.prior_failure(name, spec, refs, source)
             if skip_reason:
                 self.stage(call_id, actor, title, "skipped", skip_reason)
                 if skip_reason not in self.guard_notes:
                     self.guard_notes.append(skip_reason)
                 return
+            self.inflight.add(key)
+            owns = True
             args = spec.model_dump(exclude_unset=True)
             if "scope" in args:
                 args["scope"] = {k:v for k,v in args["scope"].items() if v not in (None,"")}
@@ -399,11 +576,17 @@ class Turn:
                 parts = await run_business(name, args, cfg)
             success = bool(parts)
             for part in parts:
+                conditions = dict(self.context)
                 evs = part["evidence"]
                 first = next(iter(evs.values()), {})
                 task = dict(part["task"], result_id=new_id())
                 card = verify_and_build_output(task, finding=part["finding"], relevant_evidence=evs,
                                                offline=self.offline)
+                if name == "analyze_forecast_risk" and "risk_count" in card["facts"]:
+                    for term, key in (("排队", "queue_count"), ("过载", "overload_count")):
+                        if term in self.history.question and card["facts"].get(key) is None:
+                            card["status"] = "partial"
+                            self.unmet.append(f"当前预测批次缺少有效的{term}数据或规则，无法核实{term}风险。")
                 if first.get("requirements"):
                     checks = first["requirements"]
                     card["facts"]["requirements"] = checks
@@ -413,7 +596,8 @@ class Turn:
                 for gap in first.get("unmet") or []:
                     if gap not in self.unmet:
                         self.unmet.append(gap)
-                if first.get("data_status") == "partial" and card["status"]=="ok":
+                if (first.get("data_status") == "partial" and card["status"]=="ok"
+                        and (first.get("unmet") or (first.get("coverage") or {}).get("missing_positions"))):
                     card["status"] = "partial"
                 if first.get("error_code") in ("QUERY_TIMEOUT", "DATA_SOURCE_TIMEOUT"):
                     card["status"] = "timeout"
@@ -427,6 +611,11 @@ class Turn:
                     conditions["date"] = window["date"]
                 if first.get("metric"):
                     conditions["metric"] = first["metric"]
+                for field in ("metric", "baseline_days", "sample_policy", "window_mode", "experiment", "method"):
+                    if hasattr(spec, field):
+                        conditions[field] = getattr(spec, field)
+                if window.get("experiment"):
+                    conditions["experiment"] = window["experiment"]
                 query = (card.get("semantic") or {}).get("query_spec") or {}
                 conditions.update({k:v for k,v in query.items() if k not in {"source", "street_keys"}})
                 conditions["source"] = source.model_dump()
@@ -450,8 +639,18 @@ class Turn:
                 self.order[card["result_id"]] = position
                 self.add_result(card, evs, name, dict(conditions), ports, spec.references)
                 if name == "query_data":
-                    if card["status"] in ("ok", "partial"):
-                        self.query_succeeded = True
+                    # A certified missing measurement is a complete observation,
+                    # but an ordinary empty table does not repair a failed read.
+                    missing_point = card["status"] == "empty" and bool(audit(self.goals, [card])[0])
+                    if card["status"] == "ok" or missing_point:
+                        self.completed_queries.add(self._repair_key(spec, source, first.get("metric")))
+                        semantic = first.get("semantic") or {}
+                        if (not spec.scope.date_range and not spec.scope.date and len(parts) == 1
+                                and semantic.get("group_by") and semantic.get("aggregates")
+                                and semantic.get("tables") and all(t.startswith("dim_") for t in semantic["tables"])):
+                            self.completed_queries.add(("static_group", frozenset(semantic["group_by"]),
+                                                        frozenset(metrics(spec.objective)), spec.scope.model_dump_json(),
+                                                        source.model_dump_json()))
                     elif (card["status"] == "insufficient"
                           and first.get("error_code") in _TRANSIENT_PRE_EXEC_CODES
                           and first.get("actual_source") in ("", "未执行")
@@ -461,12 +660,25 @@ class Turn:
                         gaps = list(first.get("unmet") or [])
                         if card["answer"] not in gaps:
                             gaps.append(card["answer"])
-                        self.transient_cards[card["result_id"]] = gaps
+                        self.transient_cards[card["result_id"]] = (
+                            self._repair_key(spec, source, first.get("metric")), gaps)
                 success &= card["status"] == "ok"
+            if success or any(ev.get("actual_source") not in (None, "", "未执行")
+                              for part in parts for ev in part["evidence"].values()):
+                self.seen.add(key)
             self.stage(call_id, actor, title, "ok" if success else "failed", f"返回 {len(parts)} 项")
             return
         except (PermissionError, ValueError) as exc:
-            message = "工具参数不符合约定，已停止本次调用。" if isinstance(exc, ValidationError) else str(exc)[:240]
+            if isinstance(exc, ValidationError):
+                # Report the offending schema paths, never raw arguments or credentials.
+                fields = [".".join(map(str, item["loc"])) for item in exc.errors(include_input=False)[:3]]
+                names = [field for field in fields if field and all(part.isidentifier() or part.isdigit()
+                         for part in field.split("."))]
+                message = "工具参数不符合约定，已停止本次调用。"
+                if names:
+                    message += "请修正字段 " + "、".join(names)[:100]
+            else:
+                message = str(exc)[:240]
             status = "rejected"
             if name == "compare_realtime_load" and "实时" in message and "不符" in message:
                 raw_scope = args.get("scope") if isinstance(args, dict) and isinstance(args.get("scope"), dict) else {}
@@ -479,17 +691,39 @@ class Turn:
         except Exception:
             logger.exception("p2 action failed call=%s", call_id)
             status, message = "unavailable", title+"暂时无法完成。"
+        finally:
+            if owns:
+                self.inflight.discard(key)
         self.stage(call_id, actor, title, "failed", message)
         card = ChatOutput(result_id=new_id(), title=title, status=status, answer=message, query_method="unknown")
         self.add_result(card.model_dump(), {}, name, {})
+        if repair:
+            self.transient_cards[card.result_id] = (repair, [message])
+
+    def _repair_key(self, spec, source, actual_metric=None):
+        # Share a repair only with the same business item, never an unrelated success.
+        # A grid count and its input measure are different names for the same
+        # threshold operation. Bind by the requested measure, never by the count alias.
+        names = tuple(k for k in metrics(spec.objective) if k != "grid_count")
+        metric = names[0] if len(names) == 1 else (actual_metric or spec.objective)
+        original = tuple(k for k in metrics(self.history.question) if k != "grid_count")
+        if self.goals and actual_metric and all(g.op == "value" for g in self.goals):
+            metric = actual_metric
+        if len(original) == 1 and not self.goals:
+            metric = original[0]
+        return (metric, spec.scope.model_dump_json(), source.model_dump_json(),
+                tuple((r.result_id, r.use) for r in spec.references))
 
     async def run(self):
         h = self.history
         try:
             self.policy = SourceConstraint.model_validate(parse_source_policy(h.question))
-            # Semantic-split source inheritance: NEVER inherit `required`; ONLY inherit explicit
-            # `exclude` constraints on immediate follow-ups.
-            if self.policy == SourceConstraint() and re.match(
+            # Requiring the same source is an explicit user decision. A simple
+            # date follow-up may retain exclusions but never pins a prior engine.
+            if (self.policy == SourceConstraint() and h.focus and h.visible(h.focus)
+                    and re.search(r"(?:数据源|来源)(?:[、和与及](?:日期|时间|地点|范围|地区))*(?:照旧|不变|同上)", h.question)):
+                self.policy = SourceConstraint.model_validate(h.conditions.get("source") or {})
+            elif self.policy == SourceConstraint() and re.match(
                 r"^(?:换成|改成|全市呢|它们|昨天呢|前一天呢|重新排名|那.{1,12}呢)", h.question
             ):
                 prev_exclude = (h.conditions.get("source") or {}).get("exclude") or []
@@ -504,6 +738,16 @@ class Turn:
             self.answer, self.boundary = "所选结果已失效或与本次来源限制不符，请重新选择。", True
             return
 
+        if h.request.resume and "pending_city" in h.pause:
+            if h.request.resume.choice_id != "city":
+                self.answer = "已保留原范围，未读取全市数据。"
+                return
+            original = extract_slots(h.pause["original_message"], street_cache=self.owner.street_cache)
+            scope = {k: v for k, v in {"date":original.data_date,"slot_window":list(original.slot_window or [])}.items() if v}
+            h.confirmed_city = True
+            await self.execute(Invocation(tool="diagnose_fault_window",
+                               arguments={**h.pause["pending_city"], "objective":"经用户确认查全市故障窗口", "scope":scope}), 0)
+            return
         # Minimal server-side PendingOffer short-reply handler (0 LLM)
         active_offer = valid_offer(h.pending_offer)
         h.pending_offer = None
@@ -512,6 +756,8 @@ class Turn:
             return
         if is_short_affirm(h.question):
             if active_offer:
+                self.policy = SourceConstraint.model_validate(active_offer.arguments.get("source") or {})
+                h.allowed = self.policy.allowed() & self.b.policy.sources
                 offer_refs = active_offer.arguments.get("references") or []
                 if all(h.visible(r.get("result_id")) for r in offer_refs if isinstance(r, dict)):
                     await self.execute(Invocation(tool=active_offer.tool, arguments=dict(active_offer.arguments)), 0)
@@ -522,6 +768,16 @@ class Turn:
             return
 
         slots = extract_slots(h.question,street_cache=self.owner.street_cache)
+        if (slots.data_date or slots.date_range) and not self.no_reads and not self.goals and not any(
+                t in h.question for t in ("最新", "实时", "重新", "刷新", "预测")):
+            reused = h.reuse_fixed_history()
+            if reused:
+                card, prior, reference = reused
+                card["result_id"] = new_id()
+                engines = "、".join(prior["sources"])
+                self.stage(new_id(), "runtime", "复用上次历史结果", "skipped", f"来源 {engines}，无需重新读取")
+                self.add_result(card, {}, prior["tool"], prior["conditions"], references=[reference])
+                return
         # Guard 1: Out-of-range date pre-check (0 LLM, 0 SQL)
         if (
             slots.date_out_of_range
@@ -538,7 +794,7 @@ class Turn:
         hints = {k:v for k,v in {
             "date":slots.data_date, "date_range":slots.date_range, "slot":slots.slot,
             "slot_window":slots.slot_window, "district":slots.district, "street":slots.street,
-            "grid_id":slots.grid_id, "compare_districts":slots.compare_districts,
+            "grid_id":slots.grid_id, "compare_districts":slots.compare_districts, "top_n":slots.top_n,
             "ambiguous_street":slots.street_candidates, "outside_history":slots.date_out_of_range,
         }.items() if v}
         for _ in range(self.b.settings.chat_max_decisions):
@@ -552,6 +808,19 @@ class Turn:
                                remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"])
                 if self.guard_notes:
                     payload["notes"] = list(self.guard_notes)
+                if self.goals and h.cards:
+                    proofs, missing = audit(self.goals, h.cards.values())
+                    payload["missing_outputs"] = missing
+                    has_empty = any(c["status"] == "empty" for c in h.cards.values())
+                    if has_empty and proofs and not missing and not self.unmet and all(
+                        g.op == "value" and dict(g.scope).get("grid_id") and dict(g.scope).get("slot")
+                        for g in self.goals
+                    ):
+                        # A verified NULL already answers a point lookup. A repeat
+                        # cannot turn it into a measurement or establish a cause.
+                        self.answer = complete_reply("", proofs)
+                        self.stage(cid, "main", "核对问题和证据", "ok", "已逐格核对观测及缺失状态")
+                        return
                 raw = await self.decide(MAIN + BUSINESS_GUIDE, payload, "main")
                 self.stage(cid,"main","核对问题和证据","ok" if raw else "failed")
                 if not raw and h.cards:
@@ -559,7 +828,10 @@ class Turn:
                     return
             if raw is None:
                 self.offline = True
-                self.stage(new_id(), "runtime", "本地快捷查询", "ok", FALLBACK_NOTICE)
+                kind = self.decide.failure or "budget"
+                label = {"payment_required":"模型服务要求付费（402）", "disabled":"未启用模型", "timeout":"模型超时", "unavailable":"模型连接失败",
+                         "rate_limit":"模型限流", "parse":"模型解析失败", "budget":"模型额度已用完"}[kind]
+                self.stage(new_id(), "runtime", label + "，本地快捷查询", "ok", f"模型失败：{kind}")
                 try:
                     raw = shortcut(h, self.no_reads)
                 except OutsideCoverage as exc:
@@ -594,22 +866,24 @@ class Turn:
                         )
                     ):
                         self._self_heal_used = True
+                        self.stage(new_id(), "runtime", "指标误拒纠正", "ok", "指标目录已确认可查，重新核实。")
                         mdef = METRIC_REGISTRY[slots.metric]
                         self.guard_notes.append(
                             f"系统指标目录已完整支持 {mdef.key}（{mdef.label}），请直接调用 query_data 查询，不要误拒答。"
                         )
                         continue
-                    if (
-                        re.search(r"最新|实时|刚完成", h.question)
-                        and re.search(r"同期|前[一二三四五1-5][天日]|同一时段", h.question)
-                        and action.refs
-                        and all((h.index.get(r) or {}).get("tool") != "compare_realtime_load" for r in action.refs)
-                    ):
+                # A tool name does not certify freshness. Even a prior call to
+                # compare_realtime_load may have been a fixed historical comparison.
+                if (not self.no_reads and not h.cards and action.action == "answer"
+                        and (action.refs or has_empirical_claim(action.answer))
+                        and re.search(r"最新|实时|刚完成", h.question)
+                        and (realtime_point(h.question, slots) or "同期" in h.question)):
+                    if not self._self_heal_used:
                         self._self_heal_used = True
-                        self.guard_notes.append(
-                            "用户请求最新实时窗口与同期对比，不能仅复述旧历史曲线卡片，请调用 compare_realtime_load。"
-                        )
+                        self.guard_notes.append("当前没有本轮实时窗口证据，旧结果不能证明最新读数。请先读取实时窗口。")
                         continue
+                    self.unmet.append("本轮未取得实时窗口，无法用旧结果确认当前读数。")
+                    return
                 self.boundary = action.action == "boundary"
                 self.unmet.extend(action.unmet)
                 if action.action == "answer" and not action.unmet:
@@ -625,13 +899,26 @@ class Turn:
                     return
                 if refs and (len(refs)==1 or h.focus not in usable):
                     h.focus = usable[0]
-                if self.offline and refs:
+                if not self.boundary and requested_point_comparison(h.question, refs):
+                    # A derived error gap is absent from either card. Verify the pair together
+                    # instead of accepting free-text claims or losing the verdict on fallback.
+                    try:
+                        evidence = h.resolve([{"result_id": k} for k in usable], h.allowed)
+                        comparison = compare_forecast_errors(evidence)
+                    except (ValueError, PermissionError):
+                        comparison = None
+                    if not comparison:
+                        self.unmet.append("缺少同一时点、同一范围且完整配对的两种预测，无法核实精度差异。")
+                    self.answer = "\n".join(filter(None, [comparison, *(r["answer"] for r in refs)]))
+                elif self.offline and refs:
                     self.answer = refs[-1]["answer"]
                 else:
                     text, rejected, matched_ids = checked_reply_detail(
                         action.answer, refs, action.refs,
                         user_messages=[m["question"] for m in h.messages] + [h.question],
                     )
+                    if rejected and refs:
+                        self.stage(new_id(), "runtime", "核验正文", "ok", "已剔除未核实内容，保留核验结果")
                     if not rejected:
                         self.answer = text
                     elif self.boundary and not refs and action.answer.strip() and not has_empirical_claim(action.answer):
@@ -648,7 +935,7 @@ class Turn:
                         if h.event and h.event.get("result_id") in action.refs and not h.cards:
                             verified = h.event["summary"] + " ".join(h.event["limitations"][:1])
                         else:
-                            verified = "\n".join(o["answer"] for o in refs if o.get("answer"))
+                            verified = _verified_summaries(refs)
                         self.answer = "\n".join([verified, *[n for n in notes if n not in verified]]).strip()
                     elif not h.cards:
                         if h.event and h.event.get("result_id") in action.refs:
@@ -656,8 +943,7 @@ class Turn:
                         if not self.answer:
                             self.unmet.append("缺少支持该结论的可核验结果。")
                 self.answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", self.answer)
-                if action.pending_offer and valid_offer(action.pending_offer.model_dump()):
-                    h.pending_offer = action.pending_offer.model_dump()
+                # Follow-up actions only originate from host-verified evidence.
                 if h.focus in action.refs:
                     h.select_event(h.focus, self.answer, action.focus_fact)
                 return
@@ -677,7 +963,9 @@ class Turn:
                 h.focus = min(accepted, key=lambda k: self.order[k])
             if self.clarify or self.offline or len(h.cards) == before:
                 return
-            if action.return_direct and len(action.calls) == 1 and len(h.cards) == 1 and not self.unmet and not self.transient_cards:
+            if (not self.goals and len(action.calls) == 1 and len(h.cards) == 1
+                    and not self.unmet and not self.transient_cards
+                    and (action.return_direct or not self.owner.decide)):
                 op = action.calls[0]
                 only_card = next(iter(h.cards.values()))
                 benign_limits = {
@@ -685,27 +973,54 @@ class Turn:
                     "模型未参与本项解读，使用已校验的规则/算子模板。",
                 }
                 real_limits = [x for x in (only_card.get("limitations") or []) if x not in benign_limits]
+                facts = only_card["facts"]
+                simple = not any(x in h.question for x in ("？还", "以及", "分析", "原因", "为什么", "并", "、",
+                                                         "对比", "解释", "如果", "若", "不一致", "有差异", "再按", "否则", "和", "还要"))
+                if (simple and only_card.get("status") == "ok" and not self.owner.decide
+                        and (facts.get("mode") == "current" or
+                             (facts.get("forecast_context") and facts.get("primary_metric") == "predicted_kw") or
+                             (facts.get("complete_day") and "曲线" in h.question and not slots.top_n))
+                        and len(metrics(h.question)) == 1 and not any(
+                            x in h.question for x in ("同期","相比","走势","建议","风险","如何","变化","异常"))):
+                    # A fully verified point or series already has a summary.
+                    # Preserve all sample limits when returning it.
+                    self.answer = "\n".join([only_card["answer"], *real_limits])
+                    return
                 if (
                     op.tool == "query_data"
                     and len(op.arguments.get("requirements", [])) <= 1
                     and only_card.get("status") == "ok"
                     and only_card.get("query_method") in ("semantic", "template", "tool_lookup")
                     and not real_limits
-                    and not re.search(r"如果|若|不一致|有差异|再按|否则|并且.*复算", h.question)
+                    and (only_card["facts"].get("single_value") is not None or action.return_direct)
+                    and simple
                 ):
                     return
         self.unmet.append("本轮决策额度已用完。")
 
     def finish(self, stop=None):
         h = self.history
-        # If an early pre-execution INVALID_TASK retry was later resolved in the same turn,
-        # drop its stale unmet strings (keep outputs immutable to match streamed result events).
-        if self.query_succeeded and self.model_answered_clean and self.transient_cards:
-            stale = {msg for msgs in self.transient_cards.values() for msg in msgs}
-            self.unmet = [x for x in self.unmet if x not in stale]
-        cards = list(h.cards.values())
+        # Preserve failed attempts on the timeline; only unresolved failures belong in final cards.
+        resolved = {rid for rid, (key, _) in self.transient_cards.items() if key in self.completed_queries}
+        unresolved = {m for rid, (_, gaps) in self.transient_cards.items() if rid not in resolved for m in gaps}
+        stale = {m for rid in resolved for m in self.transient_cards[rid][1]} - unresolved
+        self.unmet = [x for x in self.unmet if x not in stale]
+        cards = [c for rid, c in h.cards.items() if rid not in resolved]
         valid = [c for c in cards if c["status"] in ("ok","partial")]
-        if self.clarify and (h.rounds >= 2 or cards):
+        if self.goals and (cards or (self.answer and not self.clarify and not self.boundary)):
+            facts, missing = audit(self.goals, cards)
+            self.unmet.extend(f"尚未核实{label}" for label in missing)
+            if facts:
+                self.answer = complete_reply(self.answer, facts)
+        for c in valid:
+            if c["facts"].get("shortfall") and self.answer and "不足" not in self.answer:
+                n = (c.get("table") or {}).get("row_count", 0)
+                self.answer += f"\n该范围只有 {n} 项符合条件，不足 {n + c['facts']['shortfall']} 项。"
+        if not valid and any(c["status"] == "out_of_range" for c in cards):
+            self.answer = ""
+        # A host-owned permission question remains resumable even after another
+        # independent lookup has produced a valid observation.
+        if self.clarify and (h.rounds >= 2 or (cards and h.pending_city is None)):
             self.unmet.append(self.clarify.question)
             self.clarify = None
         if stop:
@@ -723,7 +1038,7 @@ class Turn:
             status = "partial" if self.unmet or self.boundary or any(c["status"]=="partial" for c in cards) else "answered"
         elif stop or any(c["status"] in ("timeout","unavailable","unverified") for c in cards):
             status = "failed"
-        elif cards and all(c["status"] == "empty" for c in cards) and not self.boundary:
+        elif cards and all(c["status"] == "empty" for c in cards) and not self.boundary and not self.unmet:
             status = "answered"
         elif cards or self.unmet or self.boundary or not self.answer:
             status = "boundary"
@@ -732,6 +1047,11 @@ class Turn:
         lines = [self.answer] if self.answer else [c["answer"] for c in (valid or cards)]
         lines.extend(x for x in self.unmet if x not in lines and not (self.answer and x in self.answer))
         answer = "\n".join(dict.fromkeys(filter(None, lines))) or "当前无法核实该问题。"
+        if valid and not self.clarify:
+            if len(valid) == 1 and valid[0]["facts"].get("single_value") is not None and self.answer:
+                if not has_empirical_claim(self.answer):
+                    answer = answer.replace(self.answer, valid[0]["answer"], 1)
+            answer = _disclose_measurement_basis(answer, valid)
         if self.offline:
             answer += "\n" + FALLBACK_NOTICE
         primary = (valid or cards or [{}])[0].get("result_id")

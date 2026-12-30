@@ -245,11 +245,13 @@ it('links risk, grid, rolling comparison, thresholds and acknowledgements across
       date,
       target_slot: 74,
       horizon: 2,
+      experiment: 'rolling',
     });
     expect(getData).toHaveBeenCalledWith('/forecast/series', {
       date,
       scope: 'grid',
       id: grid.grid_id,
+      experiment: 'rolling',
     });
     await open('overview');
     await vi.waitFor(() => expect(read('.readings')).toContain('+5'));
@@ -266,7 +268,7 @@ it('links risk, grid, rolling comparison, thresholds and acknowledgements across
     percent.dispatchEvent(new Event('input'));
     root.querySelector('form.rules, .rules form')!.dispatchEvent(new Event('submit', { cancelable: true }));
     await vi.waitFor(() => expect(read('.rules')).toContain('85%'));
-    expect(getData).toHaveBeenCalledWith('/forecast/rules/F-OVERLOAD', { date, slot: 72 }, 'PUT', {
+    expect(getData).toHaveBeenCalledWith('/forecast/rules/F-OVERLOAD', { date, slot: 72, experiment: 'rolling' }, 'PUT', {
       threshold: 0.85,
       enabled: true,
     });
@@ -277,11 +279,13 @@ it('links risk, grid, rolling comparison, thresholds and acknowledgements across
       expect(getData).toHaveBeenCalledWith('/forecast/overview', {
         date: '2026-09-06',
         slot: 96,
+        scope: 'grid', id: grid.grid_id, experiment: 'rolling',
       }),
     );
     expect(getData).toHaveBeenCalledWith('/forecast/alerts', {
       date,
       from_slot: 1,
+      scope: 'grid', id: grid.grid_id, experiment: 'rolling',
       target_slot: 1,
       horizon: 4,
       state: 'open',
@@ -299,6 +303,36 @@ it('links risk, grid, rolling comparison, thresholds and acknowledgements across
     await nextTick();
     expect(root.querySelector('.missing-filter')?.getAttribute('aria-pressed')).toBe('true');
     expect(read('.map h2')).toContain('预测负荷热力图');
+  } finally {
+    app.unmount();
+    root.remove();
+  }
+});
+
+it.each(['batch', 'experiment', 'placeholder'])('F8 clears the previous series on %s mismatch', async (mismatch) => {
+  getData.mockReset().mockImplementation(async (path, params) => {
+    const wrong = path === '/forecast/series' && params.experiment === 'rolling';
+    const meta = {
+      mode:'real', status:'ok',
+      experiment: wrong && mismatch === 'experiment' ? 'blind' : params.experiment,
+      batch_id: wrong && mismatch === 'batch' ? 'old-run' : 'current-run',
+      placeholder: wrong && mismatch === 'placeholder',
+    };
+    const data = path.endsWith('/overview') ? {model_name:'forecast',metrics:{wape:0.2},warnings:[]}
+      : path.endsWith('/series') ? {points:[{slot:73,actual_kw:10,predicted_kw:11}]}
+      : {rules:[],items:[],total:0};
+    return {meta,data};
+  });
+  const app = createApp(ForecastPage);
+  const root = document.createElement('div');
+  document.body.append(root);
+  app.mount(root);
+  try {
+    await vi.waitFor(() => expect(root.querySelector('.readings')).not.toBeNull());
+    root.querySelector<HTMLButtonElement>('.mode button:nth-child(2)')!.click();
+    await vi.waitFor(() => expect(root.querySelector('.current-values')?.textContent).toContain('不符'));
+    expect(root.querySelector('.readings')).toBeNull();
+    expect(root.querySelectorAll('.breakdown tbody tr')).toHaveLength(0);
   } finally {
     app.unmount();
     root.remove();

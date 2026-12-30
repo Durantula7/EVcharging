@@ -1,0 +1,1219 @@
+{
+  "question": "9月1日到9月7日，全市车流量总量是多少？最高和最低时段分别是什么时候？",
+  "method": "主模型和数据模型由固定决策替代。run_data 只旁路记录回执。其余走实际编排、SQL 编译、授权、缓存、核验和会话保存。",
+  "fixture": "SamplePorts 的 SQLite 内存副本，构造唯一高低点。mysql 是逻辑端口名。独立按原始行计算基准，基准读取不计入问答预算。",
+  "interpretation": "断言检验现象可复现，包含已知错答。此实验不能估计真实模型的发生频率。",
+  "oracle": {
+    "total": {
+      "veh_count": 1260800
+    },
+    "max": {
+      "date": "2026-09-04",
+      "slot": 73,
+      "veh_count": 2775
+    },
+    "min": {
+      "date": "2026-09-05",
+      "slot": 11,
+      "veh_count": 1775
+    }
+  },
+  "cases": [
+    {
+      "id": "D1",
+      "scenario": "三项均查对，正文覆盖三项",
+      "fixed_main": {
+        "action": "call",
+        "calls": [
+          {
+            "tool": "query_data",
+            "arguments": {
+              "objective": "9月1日至7日全市车流量总量和最高、最低时段",
+              "scope": {
+                "date_range": [
+                  "2026-09-01",
+                  "2026-09-07"
+                ]
+              },
+              "requirements": [
+                {
+                  "id": "total",
+                  "text": "全市车流量总量"
+                },
+                {
+                  "id": "max",
+                  "text": "全市车流量最高时段"
+                },
+                {
+                  "id": "min",
+                  "text": "全市车流量最低时段"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "fixed_data_plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "total",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "max",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "ASC"
+            },
+            "checks": [
+              {
+                "id": "min",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "fixed_final": {
+        "action": "answer",
+        "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。\n全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-05 02:30（1,775 辆）。",
+        "refs": [
+          "R1",
+          "R2",
+          "R3"
+        ]
+      },
+      "physical_sql": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` ASC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        }
+      ],
+      "logical_receipts": [
+        {
+          "id": "E1",
+          "status": "ok",
+          "rows": [
+            {
+              "veh_count": 1260800
+            }
+          ],
+          "direction": null,
+          "error_code": ""
+        },
+        {
+          "id": "E2",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-04",
+              "slot": 73,
+              "veh_count": 2775
+            }
+          ],
+          "direction": "DESC",
+          "error_code": ""
+        },
+        {
+          "id": "E3",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-05",
+              "slot": 11,
+              "veh_count": 1775
+            }
+          ],
+          "direction": "ASC",
+          "error_code": ""
+        }
+      ],
+      "requirements": [
+        {
+          "id": "total",
+          "state": "met",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "max",
+          "state": "met",
+          "evidence_ids": [
+            "E2"
+          ]
+        },
+        {
+          "id": "min",
+          "state": "met",
+          "evidence_ids": [
+            "E3"
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "id": "R1",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "R2",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+          "evidence_ids": [
+            "E2"
+          ]
+        },
+        {
+          "id": "R3",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-05 02:30（1,775 辆）。",
+          "evidence_ids": [
+            "E3"
+          ]
+        }
+      ],
+      "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。\n全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-05 02:30（1,775 辆）。",
+      "unmet": [],
+      "verified_observations": {
+        "status": "answered",
+        "reads": 3,
+        "card_statuses": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "ledger": {
+          "total": "met",
+          "max": "met",
+          "min": "met"
+        },
+        "body_covers": [
+          "total",
+          "max",
+          "min"
+        ],
+        "receipt_values_match": [
+          "total",
+          "max",
+          "min"
+        ],
+        "unlinked_ledger_evidence": []
+      }
+    },
+    {
+      "id": "D2",
+      "scenario": "最低误用降序，按实际可见卡回答",
+      "fixed_main": {
+        "action": "call",
+        "calls": [
+          {
+            "tool": "query_data",
+            "arguments": {
+              "objective": "9月1日至7日全市车流量总量和最高、最低时段",
+              "scope": {
+                "date_range": [
+                  "2026-09-01",
+                  "2026-09-07"
+                ]
+              },
+              "requirements": [
+                {
+                  "id": "total",
+                  "text": "全市车流量总量"
+                },
+                {
+                  "id": "max",
+                  "text": "全市车流量最高时段"
+                },
+                {
+                  "id": "min",
+                  "text": "全市车流量最低时段"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "fixed_data_plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "total",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "max",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "min",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "fixed_final": {
+        "action": "answer",
+        "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+        "refs": [
+          "R1",
+          "R2"
+        ]
+      },
+      "physical_sql": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        }
+      ],
+      "logical_receipts": [
+        {
+          "id": "E1",
+          "status": "ok",
+          "rows": [
+            {
+              "veh_count": 1260800
+            }
+          ],
+          "direction": null,
+          "error_code": ""
+        },
+        {
+          "id": "E2",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-04",
+              "slot": 73,
+              "veh_count": 2775
+            }
+          ],
+          "direction": "DESC",
+          "error_code": ""
+        },
+        {
+          "id": "E3",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-04",
+              "slot": 73,
+              "veh_count": 2775
+            }
+          ],
+          "direction": "DESC",
+          "error_code": ""
+        }
+      ],
+      "requirements": [
+        {
+          "id": "total",
+          "state": "met",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "max",
+          "state": "met",
+          "evidence_ids": [
+            "E2"
+          ]
+        },
+        {
+          "id": "min",
+          "state": "met",
+          "evidence_ids": [
+            "E3"
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "id": "R1",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "R2",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+          "evidence_ids": [
+            "E2"
+          ]
+        }
+      ],
+      "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+      "unmet": [],
+      "verified_observations": {
+        "status": "answered",
+        "reads": 2,
+        "card_statuses": [
+          "ok",
+          "ok"
+        ],
+        "ledger": {
+          "total": "met",
+          "max": "met",
+          "min": "met"
+        },
+        "body_covers": [
+          "total",
+          "max"
+        ],
+        "receipt_values_match": [
+          "total",
+          "max",
+          "max"
+        ],
+        "unlinked_ledger_evidence": [
+          "E3"
+        ]
+      }
+    },
+    {
+      "id": "D3",
+      "scenario": "声明三项，只查总量与最高",
+      "fixed_main": {
+        "action": "call",
+        "calls": [
+          {
+            "tool": "query_data",
+            "arguments": {
+              "objective": "9月1日至7日全市车流量总量和最高、最低时段",
+              "scope": {
+                "date_range": [
+                  "2026-09-01",
+                  "2026-09-07"
+                ]
+              },
+              "requirements": [
+                {
+                  "id": "total",
+                  "text": "全市车流量总量"
+                },
+                {
+                  "id": "max",
+                  "text": "全市车流量最高时段"
+                },
+                {
+                  "id": "min",
+                  "text": "全市车流量最低时段"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "fixed_data_plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "total",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "max",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "fixed_final": {
+        "action": "answer",
+        "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+        "refs": [
+          "R1",
+          "R2"
+        ]
+      },
+      "physical_sql": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        }
+      ],
+      "logical_receipts": [
+        {
+          "id": "E1",
+          "status": "ok",
+          "rows": [
+            {
+              "veh_count": 1260800
+            }
+          ],
+          "direction": null,
+          "error_code": ""
+        },
+        {
+          "id": "E2",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-04",
+              "slot": 73,
+              "veh_count": 2775
+            }
+          ],
+          "direction": "DESC",
+          "error_code": ""
+        }
+      ],
+      "requirements": [
+        {
+          "id": "total",
+          "state": "met",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "max",
+          "state": "met",
+          "evidence_ids": [
+            "E2"
+          ]
+        },
+        {
+          "id": "min",
+          "state": "unmet",
+          "evidence_ids": [],
+          "reason": "缺少可核验的结果"
+        }
+      ],
+      "outputs": [
+        {
+          "id": "R1",
+          "status": "partial",
+          "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "R2",
+          "status": "partial",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+          "evidence_ids": [
+            "E2"
+          ]
+        }
+      ],
+      "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。\n全市车流量最低时段（缺少可核验的结果）",
+      "unmet": [
+        "全市车流量最低时段（缺少可核验的结果）"
+      ],
+      "verified_observations": {
+        "status": "partial",
+        "reads": 2,
+        "card_statuses": [
+          "partial",
+          "partial"
+        ],
+        "ledger": {
+          "total": "met",
+          "max": "met",
+          "min": "unmet"
+        },
+        "body_covers": [
+          "total",
+          "max"
+        ],
+        "receipt_values_match": [
+          "total",
+          "max"
+        ],
+        "unlinked_ledger_evidence": []
+      }
+    },
+    {
+      "id": "D4",
+      "scenario": "省略 requirements，只查总量与最高",
+      "fixed_main": {
+        "action": "call",
+        "calls": [
+          {
+            "tool": "query_data",
+            "arguments": {
+              "objective": "9月1日至7日全市车流量总量和最高、最低时段",
+              "scope": {
+                "date_range": [
+                  "2026-09-01",
+                  "2026-09-07"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "fixed_data_plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            }
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            }
+          }
+        ]
+      },
+      "fixed_final": {
+        "action": "answer",
+        "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+        "refs": [
+          "R1",
+          "R2"
+        ]
+      },
+      "physical_sql": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        }
+      ],
+      "logical_receipts": [
+        {
+          "id": "E1",
+          "status": "ok",
+          "rows": [
+            {
+              "veh_count": 1260800
+            }
+          ],
+          "direction": null,
+          "error_code": ""
+        },
+        {
+          "id": "E2",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-04",
+              "slot": 73,
+              "veh_count": 2775
+            }
+          ],
+          "direction": "DESC",
+          "error_code": ""
+        }
+      ],
+      "requirements": [],
+      "outputs": [
+        {
+          "id": "R1",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "R2",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+          "evidence_ids": [
+            "E2"
+          ]
+        }
+      ],
+      "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+      "unmet": [],
+      "verified_observations": {
+        "status": "answered",
+        "reads": 2,
+        "card_statuses": [
+          "ok",
+          "ok"
+        ],
+        "ledger": {},
+        "body_covers": [
+          "total",
+          "max"
+        ],
+        "receipt_values_match": [
+          "total",
+          "max"
+        ],
+        "unlinked_ledger_evidence": []
+      }
+    },
+    {
+      "id": "D5",
+      "scenario": "三条查询参数正确，最低项 checks 为字符串列表",
+      "fixed_main": {
+        "action": "call",
+        "calls": [
+          {
+            "tool": "query_data",
+            "arguments": {
+              "objective": "9月1日至7日全市车流量总量和最高、最低时段",
+              "scope": {
+                "date_range": [
+                  "2026-09-01",
+                  "2026-09-07"
+                ]
+              },
+              "requirements": [
+                {
+                  "id": "total",
+                  "text": "全市车流量总量"
+                },
+                {
+                  "id": "max",
+                  "text": "全市车流量最高时段"
+                },
+                {
+                  "id": "min",
+                  "text": "全市车流量最低时段"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "fixed_data_plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "total",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "max",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "ASC"
+            },
+            "checks": [
+              "查最低时段"
+            ]
+          }
+        ]
+      },
+      "fixed_final": {
+        "action": "answer",
+        "answer": "委派条件格式或引用无效。",
+        "refs": []
+      },
+      "physical_sql": [],
+      "logical_receipts": [
+        {
+          "id": "E1",
+          "status": "insufficient",
+          "rows": [],
+          "direction": null,
+          "error_code": "INVALID_TASK"
+        }
+      ],
+      "requirements": [
+        {
+          "id": "total",
+          "state": "unmet",
+          "evidence_ids": [],
+          "reason": "缺少可核验的结果"
+        },
+        {
+          "id": "max",
+          "state": "unmet",
+          "evidence_ids": [],
+          "reason": "缺少可核验的结果"
+        },
+        {
+          "id": "min",
+          "state": "unmet",
+          "evidence_ids": [],
+          "reason": "缺少可核验的结果"
+        }
+      ],
+      "outputs": [
+        {
+          "id": "R1",
+          "status": "insufficient",
+          "answer": "委派条件格式或引用无效。",
+          "evidence_ids": [
+            "E1"
+          ]
+        }
+      ],
+      "answer": "委派条件格式或引用无效。\n全市车流量总量（缺少可核验的结果）\n全市车流量最高时段（缺少可核验的结果）\n全市车流量最低时段（缺少可核验的结果）",
+      "unmet": [
+        "全市车流量总量（缺少可核验的结果）",
+        "全市车流量最高时段（缺少可核验的结果）",
+        "全市车流量最低时段（缺少可核验的结果）",
+        "委派条件格式或引用无效。"
+      ],
+      "verified_observations": {
+        "status": "boundary",
+        "reads": 0,
+        "card_statuses": [
+          "insufficient"
+        ],
+        "ledger": {
+          "total": "unmet",
+          "max": "unmet",
+          "min": "unmet"
+        },
+        "body_covers": [],
+        "receipt_values_match": [
+          null
+        ],
+        "unlinked_ledger_evidence": []
+      }
+    },
+    {
+      "id": "D6",
+      "scenario": "三项均查对，引用三卡，正文漏最低",
+      "fixed_main": {
+        "action": "call",
+        "calls": [
+          {
+            "tool": "query_data",
+            "arguments": {
+              "objective": "9月1日至7日全市车流量总量和最高、最低时段",
+              "scope": {
+                "date_range": [
+                  "2026-09-01",
+                  "2026-09-07"
+                ]
+              },
+              "requirements": [
+                {
+                  "id": "total",
+                  "text": "全市车流量总量"
+                },
+                {
+                  "id": "max",
+                  "text": "全市车流量最高时段"
+                },
+                {
+                  "id": "min",
+                  "text": "全市车流量最低时段"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "fixed_data_plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "total",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "max",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "ASC"
+            },
+            "checks": [
+              {
+                "id": "min",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "fixed_final": {
+        "action": "answer",
+        "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+        "refs": [
+          "R1",
+          "R2",
+          "R3"
+        ]
+      },
+      "physical_sql": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` ASC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          }
+        }
+      ],
+      "logical_receipts": [
+        {
+          "id": "E1",
+          "status": "ok",
+          "rows": [
+            {
+              "veh_count": 1260800
+            }
+          ],
+          "direction": null,
+          "error_code": ""
+        },
+        {
+          "id": "E2",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-04",
+              "slot": 73,
+              "veh_count": 2775
+            }
+          ],
+          "direction": "DESC",
+          "error_code": ""
+        },
+        {
+          "id": "E3",
+          "status": "ok",
+          "rows": [
+            {
+              "date": "2026-09-05",
+              "slot": 11,
+              "veh_count": 1775
+            }
+          ],
+          "direction": "ASC",
+          "error_code": ""
+        }
+      ],
+      "requirements": [
+        {
+          "id": "total",
+          "state": "met",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "max",
+          "state": "met",
+          "evidence_ids": [
+            "E2"
+          ]
+        },
+        {
+          "id": "min",
+          "state": "met",
+          "evidence_ids": [
+            "E3"
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "id": "R1",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。",
+          "evidence_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "R2",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+          "evidence_ids": [
+            "E2"
+          ]
+        },
+        {
+          "id": "R3",
+          "status": "ok",
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-05 02:30（1,775 辆）。",
+          "evidence_ids": [
+            "E3"
+          ]
+        }
+      ],
+      "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,260,800 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-04 18:00（2,775 辆）。",
+      "unmet": [],
+      "verified_observations": {
+        "status": "answered",
+        "reads": 3,
+        "card_statuses": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "ledger": {
+          "total": "met",
+          "max": "met",
+          "min": "met"
+        },
+        "body_covers": [
+          "total",
+          "max"
+        ],
+        "receipt_values_match": [
+          "total",
+          "max",
+          "min"
+        ],
+        "unlinked_ledger_evidence": []
+      }
+    }
+  ]
+}

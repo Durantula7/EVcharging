@@ -17,8 +17,8 @@ from app.agents.analysis.registry import BaseAnalysisOperator
 
 DEFAULT_HIGH_GAP_THRESHOLD = 60.0
 ZERO_PILE_DEGENERACY_CAVEAT = (
-    "口径说明（无桩网格公式退化修正）：旧版缺口公式以充电车辆(chg)计需求项时，23,110 个无桩网格因 "
-    "chg=0、supply=0、pressure=0 全部退化为常数 25.0 分；现行修正公式改用总车流(veh_avg)衡量需求"
+    "旧版缺口公式以充电车辆(chg)计需求项时，无桩网格因 "
+    "chg=0、supply=0、pressure=0 退化为常数 25.0 分。现行修正公式改用总车流(veh_avg)衡量需求"
     "（gap_score = 0.45*D + 0.25*(100-S) + 0.30*P，无桩网格压力项 load_ratio 无定义取 0），"
     "扩容候选侧重高车流无桩/少桩网格，而闲置桩候选严格限定有桩（pile_count > 0）且日负载率有效网格。"
 )
@@ -261,7 +261,8 @@ class SupplyGapOperator(BaseAnalysisOperator):
             "top_district": top1["district"] if top1 else None,
             "top_street": top1["street"] if top1 else None,
             "candidate_count": len(ranked_gaps),
-            "total_gap_grids": len(normalized_gaps),
+            "total_gap_grids": len(normalized_gaps),  # v2: returned sample, not the full city.
+            "gap_count_scope": "仅本次返回的网格，不能推断全市总数",
             "high_gap_threshold": threshold,
             "high_gap_count": high_gap_count,
             "top_n": effective_top_n,

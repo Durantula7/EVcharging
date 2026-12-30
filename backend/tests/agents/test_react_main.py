@@ -250,6 +250,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     }
     out = verify_and_build_output({"role": "query", "task_id": "t1"}, finding=None, relevant_evidence={"ev1": ev_range_energy})
     assert out["map_spec"] == {
+        "scope": "district", "experiment": None,
         "page": "history", "date": "2026-09-07", "date_range": ["2026-09-01", "2026-09-07"],
         "slot": 0, "metric": "energy_kwh", "mode": "grid", "focus": "浦东新区", "street": None, "grid_id": None,
     }
@@ -305,6 +306,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     }
     out_yp_slot = verify_and_build_output({"role": "query", "task_id": "t3y"}, finding=None, relevant_evidence={"ev3y": ev_yp_slot})
     assert out_yp_slot["map_spec"] == {
+        "scope": "district", "experiment": None,
         "page": "history", "date": "2026-09-07", "date_range": None, "slot": 73,
         "metric": "charge_load_kw", "mode": "grid", "focus": "杨浦区", "street": None, "grid_id": None,
     }
@@ -325,7 +327,10 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     out_days = verify_and_build_output({"role": "query", "task_id": "t4", "question": "哪天充电量最高"}, finding=None, relevant_evidence={"ev4": ev_days})
     assert out_days["facts"]["extreme_date"] == "2026-09-02"
     assert out_days["link"]["date"] == "2026-09-02"
-    assert out_days["map_spec"]["date"] == "2026-09-02" and out_days["map_spec"]["date_range"] is None
+    assert out_days["map_spec"] is None  # H3: temporal result alone is not a map
+    ev_days["scope"] = {"street": "长海路街道"}
+    geo = verify_and_build_output({"task_id":"t4","question":"哪天充电量最高"}, finding=None, relevant_evidence={"ev4": ev_days})
+    assert geo["map_spec"]["date"] == "2026-09-02" and geo["map_spec"]["date_range"] is None
 
     # 5. Multi-day (date, slot) single-row & multi-row ranking -> maps exact extreme (date, slot)
     ev_ds1 = {
@@ -341,7 +346,9 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     assert out_ds1["chart"]["rows"][0]["label"] == "2026-09-07 18:00"
     assert out_ds1["facts"]["complete_day"] is False and out_ds1["facts"]["slot_count"] == 1
     assert out_ds1["link"]["date"] == "2026-09-07" and out_ds1["link"]["slot"] == 73
-    assert out_ds1["map_spec"]["date"] == "2026-09-07" and out_ds1["map_spec"]["slot"] == 73
+    assert out_ds1["map_spec"] is None
+    geo = verify_and_build_output({"task_id":"t5"}, finding=None, relevant_evidence={"ev5": {**ev_ds1,"scope":{"grid_id":"125_120"}}})
+    assert geo["map_spec"]["date"] == "2026-09-07" and geo["map_spec"]["slot"] == 73
 
     ev_ds3 = {**ev_ds1, "semantic": {"query_spec": {**ev_ds1["semantic"]["query_spec"], "top_n": 2}},
               "rows": [{"date": "2026-09-07", "slot": 73, "charge_load_kw": 204550.6},

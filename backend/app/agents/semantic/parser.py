@@ -13,6 +13,7 @@ from app.agents.semantic.dsl import (
     MeasureFilterSpec,
     OrderSpec,
     QuerySpec,
+    threshold_scope,
 )
 from app.agents.semantic.metrics import METRIC_REGISTRY
 
@@ -344,7 +345,11 @@ def parse_rule_based(
             date=slots.data_date or default_date,
             slot=slots.slot,
             count_of="grid_id" if is_grid_count else slots.count_of,
+            threshold_scope=threshold_scope(q),
         )
+        if slots.date_range:
+            spec.date = None
+            spec.filters.append(FilterSpec(field="date", op="BETWEEN", value=slots.date_range))
         return spec, 0.93
 
     # 4. Ranking intent (TopN districts/streets/dates/slots)

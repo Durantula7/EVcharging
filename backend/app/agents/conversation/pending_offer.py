@@ -77,6 +77,10 @@ def build_common_grid_offer(
     }
     if scope:
         args["scope"] = scope
+    if conditions.get("metric") in ("charge_load_kw", "energy_kwh", "veh_count", "charging_veh_count"):
+        args["metric"] = conditions["metric"]
+    if conditions.get("source"):
+        args["source"] = conditions["source"]
     if isinstance(facts.get("days"), int) and 1 <= facts["days"] <= 6:
         args["baseline_days"] = facts["days"]
     return PendingOffer(

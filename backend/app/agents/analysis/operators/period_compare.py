@@ -257,7 +257,7 @@ class PeriodCompareOperator(BaseAnalysisOperator):
             if anchor_val is None or not math.isclose(daily[-1][metric], anchor_val, abs_tol=0.01):
                 raise ValueError("目标日同期汇总与已完成窗口的实测值或覆盖网格数不一致，无法可靠比较。")
             if has_counts:
-                a_obs = safe_int(anchor.get("observed_count"))
+                a_obs = safe_int((latest.get("coverage") or {}).get("observed_count", anchor.get("observed_count")))
                 a_gcnt = safe_int(anchor.get("grid_count"))
                 if (a_obs is not None and daily[-1]["observed_count"] != a_obs) or (
                     a_gcnt is not None and daily[-1]["grid_count"] != a_gcnt

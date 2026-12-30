@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import type { ChartSpec, MapSpec, ResultViewData, ResultTable } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
+import type { MapSelection } from '@/stores/dashboard';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartViewConfig } from '../charting/transform';
 import DataTable from './DataTable.vue';
@@ -36,7 +37,7 @@ const emit = defineEmits<{
   (e: 'update:activeTab', tab: EvidenceTab): void;
   (e: 'toggleFavorite'): void;
   (e: 'jumpDashboard'): void;
-  (e: 'clearMapOverride'): void;
+  (e: 'regionChange', region: MapSelection): void;
 }>();
 
 const TAB_ORDER = computed<EvidenceTab[]>(() =>
@@ -162,10 +163,15 @@ function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
       <div v-if="shownTab === 'map' && mapSpec" class="lazy-map-shell tab-panel-enter">
         <div v-if="mapFocusSummary" class="map-override-bar">
           <Icon name="pin" :size="13" />
-          <span>已按图表选点联动：{{ mapFocusSummary }}</span>
+          <span>当前定位 · {{ mapFocusSummary }}</span>
         </div>
         <div class="map-frame">
-          <QuestionMap :map-spec="mapSpec" @clear-map-override="emit('clearMapOverride')" />
+          <QuestionMap
+            :map-spec="mapSpec"
+            :batch-id="visualTurn?.result.facts?.forecast_context?.batch_id"
+            :run-id="visualTurn?.result.facts?.data_freshness?.run_id"
+            @region-change="emit('regionChange', $event)"
+          />
         </div>
       </div>
 

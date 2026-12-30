@@ -194,6 +194,7 @@ export function applyViewTransform(
   let workingColumns = [...columns];
   let workingRows = table.rows.map((r) => ({ ...r }));
   let activeMeasureCols: TableColumn[] = [];
+  let pairedComparison = false;
 
   if (colorCol && xCol && yCol && colorCol.key !== xCol.key && colorCol.key !== yCol.key) {
     const pivoted = pivotByColor(table, xCol, yCol, colorCol);
@@ -203,7 +204,14 @@ export function applyViewTransform(
   } else {
     // Check if there are multiple measure columns in a wide table (e.g. actual_kw + baseline_kw)
     const userForcedY = Boolean(view?.encoding?.y);
-    if (!userForcedY && !spec.encoding?.y && measureCols.length > 1) {
+    const actual = measureCols.find(c => c.key === 'actual_kw');
+    const paired = measureCols.find(c => c.key === 'paired_predicted_kw')
+      ?? measureCols.find(c => c.key === 'predicted_kw');
+    if (!userForcedY && xCol?.key === 'slot' && actual && paired) {
+      // The forecast total includes unobserved grids. It belongs in the table only.
+      activeMeasureCols = [{ ...actual, label: '实际负荷' }, { ...paired, label: '预测负荷' }];
+      pairedComparison = true;
+    } else if (!userForcedY && !spec.encoding?.y && measureCols.length > 1) {
       activeMeasureCols = measureCols;
     } else if (yCol) {
       activeMeasureCols = [yCol];
@@ -243,11 +251,16 @@ export function applyViewTransform(
     ? workingRows.map((r) => formatCategory(r[xCol.key], xCol, r, includeDateInSlotLabel))
     : workingRows.map((_, i) => String(i + 1));
 
+  // Gaps belong to the paired curves. Keep the source values in the detail table.
+  const seriesRows = pairedComparison
+    ? workingRows.map(row => row.valid_count === 0 || row.paired_count === 0 ||
+        activeMeasureCols.some(col => toFiniteNumber(row[col.key]) === null) ? null : row)
+    : workingRows;
   const series: TransformedSeries[] = activeMeasureCols.map((mCol) => ({
     name: mCol.label || mCol.key,
     field: mCol.key,
     unit: mCol.unit || effectiveUnit,
-    values: workingRows.map((r) => toFiniteNumber(r[mCol.key])),
+    values: seriesRows.map((r) => toFiniteNumber(r?.[mCol.key])),
   }));
 
   return {

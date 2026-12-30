@@ -68,7 +68,9 @@ def route_query(spec: QuerySpec) -> RouteDecision:
         )
 
     if "missing_rate" in all_metrics:
-        if has_slot or has_district or has_street or has_grid:
+        # ads_quality mixes unrelated audits and outage-only metrics. A general
+        # missing-rate query always uses the actual power observation flags.
+        if "metric_key" not in filter_fields:
             return RouteDecision(
                 table="dws_panel",
                 join_table="dim_grid" if (has_district or has_street) else None,
@@ -81,7 +83,7 @@ def route_query(spec: QuerySpec) -> RouteDecision:
             table="ads_quality",
             grain="quality",
             requires_date=not has_date_group and not has_date_filter,
-            aggregated=is_multi_date_filter,
+            aggregated=True,
         )
 
     if "peak_load_kw" in all_metrics and (has_slot or has_district or has_street or has_grid):
@@ -122,7 +124,9 @@ def route_query(spec: QuerySpec) -> RouteDecision:
         )
 
     # 2. 15-minute slot grain -> dws_panel (joined with dim_grid for district/street)
-    if has_slot or "charge_load_kw" in all_metrics or "veh_count" in all_metrics or "charging_veh_count" in all_metrics:
+    if (has_slot or spec.threshold_scope == "any_slot"
+            or bool(all_metrics & {"charge_load_kw", "veh_count", "charging_veh_count",
+                                   "avg_veh_count", "avg_charging_veh_count"})):
         if has_district or has_street:
             return RouteDecision(
                 table="dws_panel",
@@ -190,7 +194,7 @@ def route_query(spec: QuerySpec) -> RouteDecision:
         )
 
     # 4. Grid daily grain -> ads_grid_heatmap
-    if has_grid or bool(all_metrics & {"avg_veh_count", "avg_charging_veh_count"}):
+    if has_grid or "piled_grid_count" in all_metrics or "grid_count" in all_metrics:
         return RouteDecision(
             table="ads_grid_heatmap",
             join_table="dim_grid" if (has_district or has_street) else None,

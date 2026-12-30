@@ -132,9 +132,10 @@ function normalizeFaultLabel(label: string): string {
 }
 
 function inferDateFromData(table: ResultTable, spec: ChartSpec, explicitDate?: string): string {
+  const dates = new Set(table.rows.map(row => row.date ?? row.data_date).filter(Boolean));
+  if (dates.size > 1) return '';
+  if (dates.size) return String([...dates][0]);
   if (explicitDate) return explicitDate;
-  const rowDate = table.rows[0]?.date ?? table.rows[0]?.data_date;
-  if (typeof rowDate === 'string' && rowDate) return rowDate;
   if (spec.title?.includes('2026-09-07') || spec.title?.includes('9月7日') || spec.title?.includes('09-07')) {
     return FAULT_WINDOW_RANGE.date;
   }
@@ -317,7 +318,7 @@ export function buildEChartsOption({
   view,
   date,
 }: BuildEChartsOptionInput): ChartEChartsOption {
-  const mark = view?.mark ?? resolveDefaultMark(table, spec);
+  const mark = resolveDefaultMark(table, spec, view?.mark);
   const transformed = applyViewTransform(table, spec, view);
 
   if (mark === 'kpi' || mark === 'table' || transformed.rows.length === 0) {
@@ -328,8 +329,10 @@ export function buildEChartsOption({
     };
   }
 
-  const effectiveDate = inferDateFromData(table, spec, date);
-  const showFault = view?.fault !== false;
+  const pivotDate = transformed.colorField === 'date';
+  const faultIndex = pivotDate ? transformed.series.findIndex(s => s.field === FAULT_WINDOW_RANGE.date) : 0;
+  const effectiveDate = pivotDate ? transformed.series[faultIndex]?.field : inferDateFromData(table, spec, date);
+  const showFault = view?.fault !== false && effectiveDate === FAULT_WINDOW_RANGE.date;
   const markArea = showFault
     ? buildFaultMarkArea(
         spec.highlights ?? [],
@@ -585,7 +588,7 @@ export function buildEChartsOption({
           borderRadius: [6, 6, 0, 0],
         },
         data,
-        ...(sIdx === 0 && markArea ? { markArea } : {}),
+        ...(sIdx === faultIndex && markArea ? { markArea } : {}),
       };
       return barOpts;
     }
@@ -631,7 +634,7 @@ export function buildEChartsOption({
       },
       ...(areaStyle ? { areaStyle } : {}),
       data,
-      ...(sIdx === 0 && markArea ? { markArea } : {}),
+      ...(sIdx === faultIndex && markArea ? { markArea } : {}),
       ...(peakMarkPoint ? { markPoint: peakMarkPoint } : {}),
       ...(reference && sIdx === primarySeriesIdx ? {
         markLine: {

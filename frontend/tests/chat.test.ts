@@ -531,7 +531,8 @@ describe('聊天状态与历史', () => {
     await store.ask('昨天的呢');
     store.open('turn-1');
     await store.ask('那前天呢');
-    expect(sent[2]).toEqual({contract_version:2, session_id:store.session, message:'那前天呢', context:{}});
+    expect(sent[2]).toEqual({contract_version:2, client_turn_id:expect.stringMatching(/^[a-zA-Z0-9_-]{8,80}$/),
+      session_id:store.session, message:'那前天呢', context:{}});
     store.referenceResult('turn-1','risk');
     store.selectOutput('turn-1','daily');
     expect(store.focusTitle).toBe('预测风险');
@@ -588,6 +589,7 @@ describe('聊天状态与历史', () => {
     await store.resume(choice);
     expect(store.order).toEqual(['paused']);
     expect(store.pause).toBeNull();
+    expect(sent[0]).not.toHaveProperty('client_turn_id');
     expect(sent[0].resume).toEqual({turn_id:'paused',...('choiceId' in choice ? {choice_id:'district'} : {text:'杨浦区'})});
   });
 

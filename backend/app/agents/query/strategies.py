@@ -28,6 +28,7 @@ from app.agents.query.conditions import (
 from app.agents.query.errors import display_error
 from app.agents.query.sql import bind_generated_sql
 from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
+from app.agents.runtime.execution import sql_timeout
 from app.agents.semantic.catalog import TABLE_CATALOG
 from app.agents.semantic.compiler import compile_queryspec
 from app.agents.semantic.dsl import QuerySpec
@@ -427,7 +428,7 @@ def _clean_slots_for_sql_bind(slots_dict: dict[str, Any]) -> dict[str, Any]:
         if v is not None
         and v != []
         and k in ("district", "street", "grid_id", "data_date", "slot", "top_n", "direction", "group_by",
-                  "metric", "threshold", "op", "compare_districts", "date_range", "slot_window")
+                  "metric", "threshold", "op", "count_of", "threshold_scope", "compare_districts", "date_range", "slot_window")
     }
 
 
@@ -504,6 +505,8 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
         slots.date_range = (VALID_DATE_MIN, VALID_DATE_MAX)
         extra["date_range"] = list(slots.date_range)
     slots_dict = _slots_to_dict(slots)
+    if extra.get("threshold_scope"):
+        slots_dict["threshold_scope"] = extra["threshold_scope"]
     if extra.get("direction"):
         slots_dict["direction"] = extra["direction"]
     scope = {k: slots_dict[k] for k in ("district", "street", "grid_id") if slots_dict[k]}
@@ -678,6 +681,9 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             return _finish_error("指定来源不支持预测。", code="INVALID_TASK")
         fc_query = str(extra.get("query") or "published").strip().lower()
         horizon = extra.get("horizon", 1)
+        experiment = str(extra.get("experiment") or "rolling").lower()
+        if experiment not in ("rolling", "blind"):
+            return _finish_error("未知预测模式。", code="INVALID_TASK", expected_source="forecast")
         if fc_query == "published":
             origin_slot = _safe_slot_int(window_ref.get("slot"))
             if window_ref.get("date") and origin_slot is not None:
@@ -735,6 +741,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
 
             fc_params: dict[str, Any] = {
                 "query": "published",
+                "experiment": experiment,
                 **scope,
                 "date": day,
                 "from_slot": first_slot,
@@ -742,12 +749,12 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             }
             if fc_window.get("issued_before"):
                 fc_params["issued_before"] = fc_window["issued_before"]
+            fc_window["experiment"] = experiment
             goal = "forecast"
         else:
             day = str(extra.get("date") or slots.data_date or VALID_DATE_MAX)[:10]
-            experiment = "blind" if str(extra.get("experiment") or "").lower() == "blind" else "rolling"
             fc_params = {"query": fc_query, **scope, "date": day}
-            if fc_query in ("series", "overview"):
+            if fc_query != "rules":
                 fc_params["experiment"] = experiment
             if fc_query == "alerts":
                 first_slot = _safe_slot_int(extra.get("from_slot")) or _safe_slot_int(extra.get("slot")) or slots.slot or 73
@@ -766,7 +773,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                 "target_date": day,
                 "target_slots": list(range(first, last + 1)) if fc_query in ("alerts", "grid") else [],
             }
-            if fc_query in ("series", "overview"):
+            if fc_query != "rules":
                 fc_window["experiment"] = experiment
             if fc_query != "rules" and (day != VALID_DATE_MAX or not 1 <= first <= last <= 96):
                 return _finish_error(
@@ -1053,8 +1060,17 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                     semantic["correction"] = "业务目录中没有车道维度，已按街镇统计"
                 if slots.date_range and not metric:
                     semantic["correction"] = "未指定指标，本次按日充电量比较"
-                if slots.date_range and rule_spec.measure_filters and rule_spec.intent == "filter":
-                    semantic["correction"] = "区间内按每日阈值筛选并去重统计网格"
+                if rule_spec.measure_filters and rule_spec.intent == "filter":
+                    confirmed["threshold_scope"] = rule_spec.threshold_scope
+                    if slots.date_range or rule_spec.threshold_scope != "row":
+                        semantic["correction"] = {
+                            "all_days": "仅统计每天均有有效观测且每天达标的网格",
+                            "cumulative": "先按网格汇总区间累计值，再按阈值筛选并计数",
+                            "any_slot": "区间内按每个时段筛选并去重统计网格",
+                        }.get(rule_spec.threshold_scope, "区间内按每日阈值筛选并去重统计网格")
+                if slots.date_range and lead_metric in ("pile_count", "piled_grid_count", "capacity_kw") and "date" not in rule_spec.group_by:
+                    semantic["snapshot_date"] = slots.date_range[-1]
+                    semantic["correction"] = f"资产按{slots.date_range[-1]}期末快照统计，同一资产只计一次。"
                 semantic["query_spec"] = confirmed
 
                 return {
@@ -1137,17 +1153,14 @@ async def _execute_tool_with_budget(
     settings = _resolve_settings(configurable)
     eff_params = dict(params)
     engine = str(eff_params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
-    if tool_name == "hive_query" and engine == "hive":
-        budget_cap = max(1.0, min(60.0, float(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
-    else:
-        budget_cap = 10.0
+    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s", 10)) if tool_name == "hive_query" else 10.0
     remaining = _remaining_seconds(configurable, default_budget=budget_cap)
     if remaining <= 0:
         return {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。", "elapsed_ms": 0.0}
 
     budget = min(budget_cap, remaining)
     if tool_name == "hive_query":
-        eff_params["timeout_s"] = max(1, min(int(budget_cap), int(math.ceil(budget))))
+        eff_params["timeout_s"] = budget
 
     started = time.perf_counter()
     try:
@@ -1280,7 +1293,7 @@ async def _generate_and_execute_model_sql(
             "tool_result": {"rows": [], "status": "rejected", "error": reason},
         }
 
-    display_sql = guard.rewritten_sql
+    display_sql = _inline_sql_params(bound_sql, bindings) if verified.get("include_ties") else guard.rewritten_sql
 
 
     exec_params = {
@@ -1326,9 +1339,15 @@ async def _generate_and_execute_model_sql(
     sem_summary["certified"] = False
     if verified.get("group_by"):
         sem_summary["group_by"] = verified["group_by"]
+        # The binder has checked outer ORDER BY, direction, LIMIT and no OFFSET.
+        # Preserve the requested list size without certifying a top-one extremum.
+        if clean_slots.get("top_n") and res_status == "ok":
+            sem_summary["requested_top_n"] = clean_slots["top_n"]
     if verified.get("aggregates"):
         sem_summary["aggregates"] = verified["aggregates"]
-    if (ranking := verified.get("ranked_by")) and res_status == "ok" and len(rows) == 1:
+    if verified.get("include_ties"):
+        sem_summary["include_ties"] = True
+    if (ranking := verified.get("ranked_by")) and res_status == "ok" and rows:
         if rows[0].get(ranking["field"]) is not None:
             sem_summary["ranked_by"] = ranking
 
@@ -1586,20 +1605,33 @@ def _validate_realtime_completed(
             raise ValueError("最新窗口缺少有效的 kW 实测值。")
         eff_unit = "kW"
 
-    obs = row.get("observed_count")
     grid_cnt = row.get("grid_count")
+    if metric in ("veh_count", "charging_veh_count"):
+        key = "observed_vehicle_count" if metric == "veh_count" else "observed_charging_count"
+        obs = row.get(key)
+        if obs is None and grid_cnt is not None and row.get("missing_vehicle_count") is not None:
+            obs = int(grid_cnt) - int(row["missing_vehicle_count"])
+    else:
+        obs = row.get("observed_count")
     if obs is None or grid_cnt is None or not (0 < int(obs) <= int(grid_cnt)):
         raise ValueError("无法确认已观测的网格数量。")
 
-    stale = bool(row.get("stale", False))
+    stream_state = row.get("stream_state") or ("stale" if row.get("stale") else "running")
+    if stream_state == "waiting":
+        raise ValueError("等待本次运行的首个完整窗口。")
+    stale = stream_state == "stale"
     if stale:
         limitations.append("实时统计已过期（stale），仅显示最后一次观测。")
 
+    window_kind = "fixed_window" if window.get("requested_slot") else "latest_completed"
     window.clear()
     window.update(
         {
             "date": day,
             "slot": slot,
+            "window_kind": window_kind,
+            "stream_state": stream_state,
+            "run_id": row.get("run_id"),
             "window_start": expected_start.isoformat(),
             "window_end": expected_end.isoformat(),
             "timezone": "Asia/Shanghai",
@@ -1611,7 +1643,7 @@ def _validate_realtime_completed(
         {
             "grid_count": int(grid_cnt),
             "observed_count": int(obs),
-            "missing_count": row.get("missing_count", int(grid_cnt) - int(obs)),
+            "missing_count": int(grid_cnt) - int(obs),
         }
     )
     return [row], eff_unit
@@ -1702,6 +1734,13 @@ def _validate_published_forecast(
         raise ValueError("预测缺少可核实的模型或批次，或混入多个发布批次。")
 
     model, issued, batch = next(iter(batches))
+    experiment = window.get("experiment") or "rolling"
+    if any(r.get("experiment", experiment) != experiment or r.get("placeholder") for r in sanitized):
+        raise ValueError("预测记录的实验模式与请求不符，或含占位预测。")
+    if ((model == "lightgbm_day_ahead" and experiment != "blind")
+            or (model == "lightgbm_rolling" and experiment != "rolling")):
+        raise ValueError("预测模型与所选实验不符。")
+    window.update(experiment=experiment, model_name=model, batch_id=batch, issued_at=issued)
     target_list = list(window.get("target_slots") or [])
     if any(r.get("horizon") != target_list.index(r["target_slot"]) + 1 for r in sanitized):
         raise ValueError("发布步长与请求的预测范围不匹配。")
@@ -1795,6 +1834,30 @@ def _validate_street_curve(
     return filled
 
 
+def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, limitations: list) -> None:
+    """Move compiler-owned counts into the receipt, out of user metric columns."""
+    dates = window.get("date_range") or [window.get("date")] * 2
+    days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days + 1 if all(dates) else 1
+    first, last = window.get("slot_window") or (1, 96)
+    span = 1 if window.get("slot") else last - first + 1
+    ties = [int(row.pop("_ties")) for row in rows if "_ties" in row]
+    if ties:
+        coverage["tie_count"] = ties[0]
+        if ties[0] > 1:
+            limitations.append(f"首位有 {ties[0]} 个时段并列，按日期和时段先后展示。")
+    for key, expected, label in (("windows", days * span, "时段"), ("days", days, "日期")):
+        field = "_observed_" + key
+        values = [int(row.pop(field)) for row in rows if field in row]
+        if not values:
+            continue
+        if max(values) > expected or min(values) < 0:
+            raise ValueError("查询覆盖数量超过了所选日期或时段范围。")
+        coverage["observed_" + key] = min(values)
+        coverage["expected_" + key] = expected
+        if min(values) < expected:
+            raise ValueError(f"仅有 {min(values)}/{expected} 个有效{label}，无法核实完整区间的统计结果。")
+
+
 def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 4: Unified coverage inspection & standardized EvidenceRecord construction."""
     task = _as_dict(state.get("task"))
@@ -1825,6 +1888,9 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         limitations.append("模型 SQL 经 1 次自动修复后通过安全护栏与执行校验。")
 
     coverage: dict[str, Any] = {"rows": len(rows)}
+    if res.get("stream_state"):
+        window.update(stream_state=res["stream_state"], run_id=res.get("run_id"),
+                      stale=res["stream_state"] == "stale")
     error = str(state.get("error") or res.get("error") or "")
     error_code = str(state.get("error_code") or "")
 
@@ -1852,11 +1918,27 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
             # 1. Truncation check (<= 500 rows)
             if res.get("truncated") or len(rows) > 500:
                 raise ValueError("数据被截断或达到 500 行上限，不能用前 500 行推断总体，请缩小范围后重试。")
+            if semantic_summary.get("query_spec"):
+                rows = [dict(row) for row in rows]
+                _record_aggregate_coverage(rows, window, coverage, limitations)
+            if semantic_summary.get("include_ties"):
+                rows = [dict(row) for row in rows]
+                totals = {int(row.pop("_ties", 0)) for row in rows}
+                if totals != {len(rows)}:
+                    raise ValueError("并列年份超出返回上限或记录不完整，无法核实完整结果。")
+                coverage["tie_count"] = len(rows)
+                if len(rows) > 1:
+                    limitations.append(f"共有 {len(rows)} 个建设年份并列，按年份先后展示。")
 
             # 2. All-NULL single-row aggregate cleanup (never treat NULL as 0)
-            if strategy in ("semantic", "model_sql", "fallback") and all(
-                all(v is None for v in row.values()) for row in rows
+            point = semantic_summary.get("query_spec") or {}
+            missing_point = (point.get("slot") is not None and point.get("intent") == "aggregate"
+                             and len(rows) == 1 and metric in rows[0] and rows[0][metric] is None)
+            if strategy in ("semantic", "model_sql", "fallback") and (
+                missing_point or all(all(v is None for v in row.values()) for row in rows)
             ):
+                if missing_point and strategy == "semantic" and certified:
+                    coverage["missing_point"] = True
                 rows = []
                 status = "empty"
                 limitations.append("该范围没有有效测量值，未按零计算。")
@@ -1991,17 +2073,57 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                 elif goal.startswith("forecast_"):
                     if res.get("placeholder") or res.get("baseline_note"):
                         limitations.append(str(res.get("baseline_note") or "占位预测/基线结果，不作为正式预警依据。"))
-                    if goal == "forecast_series" and rows:
+                    if goal in ("forecast_series", "forecast_overview") and rows:
                         r0 = rows[0]
                         model_name = r0.get("model_name") or res.get("model_name")
                         exp_mode = r0.get("experiment") or window.get("experiment") or "rolling"
+                        if (exp_mode != window.get("experiment", exp_mode)
+                                or (model_name == "lightgbm_day_ahead" and exp_mode != "blind")
+                                or (model_name == "lightgbm_rolling" and exp_mode != "rolling")
+                                or any(r.get("experiment", exp_mode) != exp_mode
+                                       or r.get("model_name", model_name) != model_name
+                                       or r.get("batch_id") != r0.get("batch_id") for r in rows)):
+                            raise ValueError("预测实验、模型或批次与请求不一致。")
+                        window.update(experiment=exp_mode, model_name=model_name, batch_id=r0.get("batch_id"))
+                        if goal == "forecast_series":
+                            expected = [window["slot"]] if window.get("slot") else list(range(1, 97))
+                            seen = [r.get("slot") for r in rows]
+                            if (any(s not in expected for s in seen) or seen != sorted(set(seen))
+                                    or any(str(r.get("date") or window["date"])[:10] != window["date"] for r in rows)):
+                                raise ValueError("预测时段超出指定范围或存在重复。")
+                            if seen != expected:
+                                coverage["missing_slots"] = sorted(set(expected) - set(seen))
+                                limitations.append(f"仅取得 {len(seen)}/{len(expected)} 个预测时段，缺少的时段未计为零。")
+                            window["target_slots"] = seen
+                            for r in rows:
+                                if r.get("valid_count") is not None and r.get("expected_count") is not None:
+                                    if not 0 <= r["valid_count"] <= r["expected_count"]:
+                                        raise ValueError("预测配对网格数超出该范围的网格总数。")
+                                    if r["valid_count"] == 0 and (r.get("actual_kw") is not None
+                                                                 or r.get("error_kw") is not None):
+                                        raise ValueError("没有配对网格，不能计算实测偏差。")
+                                    if r["valid_count"] and r.get("paired_predicted_kw") is not None and (
+                                            r["paired_predicted_kw"] != r.get("predicted_kw")):
+                                        raise ValueError("配对预测与全量预测口径不一致。")
                         if model_name:
                             coverage["model_name"] = str(model_name)
                         coverage["experiment"] = str(exp_mode)
                         vc, ec = r0.get("valid_count"), r0.get("expected_count")
-                        if isinstance(vc, int) and isinstance(ec, int) and ec > 0:
+                        if len(rows) > 1 and all(type(r.get("valid_count")) is int
+                                                 and type(r.get("expected_count")) is int for r in rows):
+                            paired = sum(r["valid_count"] for r in rows)
+                            total = sum(r["expected_count"] for r in rows)
+                            coverage.update(aggregation="paired_grid_slots", valid_count=paired,
+                                            expected_count=total)
+                            if paired < total:
+                                limitations.append(f"逐窗合计 {paired:,}/{total:,} 个配对网格时段，误差仅按有效配对计算。")
+                        if len(rows) == 1 and isinstance(vc, int) and isinstance(ec, int) and ec > 0:
                             coverage["valid_count"] = vc
                             coverage["expected_count"] = ec
+                            coverage.update(aggregation="paired_grids" if vc else "forecast_only",
+                                            paired_grids=vc, expected_grids=ec,
+                                            paired_kw=r0.get("paired_predicted_kw") if vc else None,
+                                            full_total_kw=r0.get("forecast_total_kw"))
                             if vc < ec:
                                 tot = r0.get("forecast_total_kw")
                                 tot_note = f"（全网格预测合计 {tot:,.2f} kW）" if isinstance(tot, (int, float)) else ""
@@ -2036,7 +2158,8 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
     if status == "empty" and not error:
         error = {
             "forecast": "目标时段尚未发布预测，无法判断过载或排队风险。",
-            "latest": "没有已完成的实时窗口，未推测时段。",
+            "latest": ("指定实时窗口尚未到达或没有有效记录，未改查历史。"
+                       if window.get("requested_slot") else "等待数据，尚无已完成的实时窗口。"),
             "history": "历史同期没有返回观测记录。",
             "details": "没有可复核的网格明细。",
         }.get(goal, "该范围没有返回记录。")
@@ -2177,14 +2300,25 @@ def _build_diagnostic_query(
         params = {"p1": base_start, "p2": base_end, "p3": slot_from, "p4": slot_to}
         metric, unit, tables = "baseline_load_kw", "kW", ["dws_panel"]
     elif explicit_goal == "fault_slots":
+        # Only the published incident has a matching all-grid numerator.
+        audit = ""
+        params = {"p1": target_date, "p2": slot_from, "p3": slot_to}
+        tables = ["dws_panel", "dim_grid"]
+        if target_date == "2026-09-07" and (slot_from, slot_to) == (69, 80):
+            audit = (
+                ", (SELECT numerator FROM ads_quality WHERE date = :p1 AND metric_key = :p4) AS full_missing_count"
+                ", (SELECT denominator FROM ads_quality WHERE date = :p1 AND metric_key = :p4) AS full_positions"
+            )
+            params["p4"] = "outage_missing_rate_all_observed"
+            tables.append("ads_quality")
         sql = (
             "SELECT slot, SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN 0 ELSE 1 END) "
-            "AS missing_power_count, COUNT(*) AS total_grid_slots "
+            "AS missing_power_count, COUNT(*) AS total_grid_slots, "
+            f"(SELECT COUNT(*) FROM dim_grid) AS full_grid_count{audit} "
             "FROM dws_panel WHERE date = :p1 AND slot BETWEEN :p2 AND :p3 "
             "GROUP BY slot ORDER BY slot ASC LIMIT 100"
         )
-        params = {"p1": target_date, "p2": slot_from, "p3": slot_to}
-        metric, unit, tables = "missing_power_count", "条", ["dws_panel"]
+        metric, unit = "missing_power_count", "条"
     elif explicit_goal == "fault_districts":
         sql = (
             "SELECT g.district AS district, "

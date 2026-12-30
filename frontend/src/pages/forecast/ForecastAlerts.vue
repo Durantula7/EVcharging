@@ -12,6 +12,8 @@ const props = defineProps<{
   blind?: boolean;
   version: number;
   grid: string;
+  region: { scope: string; id?: string };
+  batch?: string | null;
   target?: number;
 }>();
 const emit = defineEmits<{ locate: [item: ForecastAlert] }>();
@@ -37,10 +39,11 @@ const {
       horizon: 4,
       limit: 200,
       state: state.value,
-      ...(props.blind ? { experiment: 'blind' } : {}),
+      experiment: props.blind ? 'blind' : 'rolling',
+      ...props.region,
     },
   };
-});
+}, undefined, () => props.batch);
 watch(() => props.version, retry);
 watch([() => props.fromSlot, state], () => (failure.value = ''));
 async function acknowledge(item: ForecastAlert) {
@@ -66,7 +69,7 @@ async function acknowledge(item: ForecastAlert) {
   <section class="panel alerts">
     <div class="row alerts-head">
       <h2>
-        全市告警 {{ target ? timeLabel(target) : '' }}
+        {{ region.id || '全市' }}告警 {{ target ? timeLabel(target) : '' }}
         <small v-if="data"
           >{{ format(data.total) }} 条{{
             data.items.length < data.total ? ' · 显示前 ' + data.items.length + ' 条' : ''

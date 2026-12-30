@@ -18,12 +18,19 @@
 依赖：写 Kafka 需 confluent-kafka 或 kafka-python；--dry-run 不需要。
 """
 import argparse, csv, json, os, sys, time
+from hashlib import sha256
+import uuid
 from datetime import datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=8))
 PILE_TYPES = ["v2g_30", "v2g_60", "v2g_120", "v2g_inf", "ac", "dc_30", "dc_60", "dc_120",
               "dc_250", "dc_480", "dc_1k", "dc_inf"]
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def key_digest(keys):
+    """Compare source-side keys before filling missing grids in the serving table."""
+    return sha256("\n".join(sorted(keys)).encode("utf-8")).hexdigest()
 
 
 def sentinel_payload(stream, sentinel_ts):
@@ -215,7 +222,9 @@ def main():
                 except Exception:
                     pass
                 return [0]
-            def flush(): prod.flush(30)
+            def flush():
+                if prod.flush(30):
+                    raise RuntimeError("Kafka 消息未全部发送，停止发布回放完成信号")
         else:
             from kafka import KafkaProducer
             prod = KafkaProducer(bootstrap_servers=a.bootstrap, acks=1, compression_type="gzip", linger_ms=20)
@@ -240,16 +249,19 @@ def main():
     max_window_end_ms = 0
     t0 = time.time()
     hb_last = [0.0]
-    hb_enabled = (not a.no_heartbeat) and bool(a.heartbeat_topic) and a.heartbeat_interval > 0
+    hb_enabled = ((not a.no_heartbeat) and bool(a.heartbeat_topic) and a.heartbeat_interval > 0
+                  and bool({"power", "vehicle"} & only))
+    run_id = f"{int(t0 * 1000)}-{uuid.uuid4().hex}" if hb_enabled else None
     pile_mult = 1 if compressed else ticks
 
-    def send_heartbeat():
+    def send_heartbeat(signal="heartbeat"):
         """Send a heartbeat if due; safe to call inside tick sends and wall-clock waits."""
         if a.dry_run or not hb_enabled:
             return
         now_hb = time.time()
-        if now_hb - hb_last[0] >= a.heartbeat_interval:
-            hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(now_hb * 1000)).encode("utf-8")
+        if signal != "heartbeat" or now_hb - hb_last[0] >= a.heartbeat_interval:
+            hb_payload = json.dumps(dict(event_ts=int(now_hb * 1000), type=signal, run_id=run_id,
+                                         last_end_ms=max_window_end_ms, window_count=len(set(slots))*len(set(dts)))).encode("utf-8")
             send(a.heartbeat_topic, "heartbeat", hb_payload)
             hb_last[0] = now_hb
 
@@ -262,6 +274,9 @@ def main():
             send_heartbeat()
             sleep_drain(min(0.1, rem))
 
+    if not a.dry_run and hb_enabled:
+        send_heartbeat("started")
+        flush()
     for dt in dts:
         day = datetime.strptime(dt, "%Y%m%d").replace(tzinfo=TZ)
         if slots:
@@ -355,6 +370,15 @@ def main():
             n_t = ticks if not a.dry_run else min(ticks, a.max_ticks)
             if not a.dry_run and a.limit_ticks > 0:
                 n_t = min(n_t, a.limit_ticks)
+            if hb_enabled and not a.dry_run:
+                pile_keys = (g + "/" + json.loads("{" + suffix)["pile_type"] for g, suffix in il)
+                expected = dict(
+                    type="manifest", run_id=run_id, window_start=start.replace(tzinfo=None).isoformat(),
+                    power=key_digest(g for g, _ in pl), vehicle=key_digest(g for g, _ in vl),
+                    pile=key_digest(pile_keys), ticks=ticks,
+                    pile_event_ts=int(start.timestamp() * 1000) + (pile_mult - 1) * event_interval * 1000,
+                )
+                send(a.heartbeat_topic, "heartbeat", json.dumps(expected).encode("utf-8"))
             total["vehicle"] += len(vl) * ticks
             total["power"] += len(pl) * ticks
             total["pile"] += len(il) * pile_mult
@@ -364,6 +388,8 @@ def main():
             for k in range(n_t):
                 ts = int((start + timedelta(seconds=k * event_interval)).timestamp() * 1000)
                 pre = '{"event_ts":%d,' % ts
+                if run_id:
+                    pre += '"run_id":"%s",' % run_id
                 for sname, lst, topic in (("vehicle", vl, a.topic_vehicle), ("power", pl, a.topic_power), ("pile", il, a.topic_pile)):
                     if compressed and sname == "pile" and k > 0:
                         # Pile side is a last-value-per-window snapshot in the consumer: once per slot is enough.
@@ -417,12 +443,8 @@ def main():
             sentinels = broadcast_sentinels(
                 send_part, flush, topic_partitions, sentinel_topics, sentinel_ts, a.sentinel_grace_ms
             )
-        if hb_enabled:
-            try:
-                hb_payload = ('{"event_ts":%d,"type":"heartbeat"}' % int(time.time() * 1000)).encode("utf-8")
-                send(a.heartbeat_topic, "heartbeat", hb_payload)
-            except Exception:
-                pass
+        flush()
+        send_heartbeat("finished")
         flush()
         print("DONE sent=%d sentinels=%d elapsed=%.1fs" % (sent, sentinels, time.time() - t0))
 

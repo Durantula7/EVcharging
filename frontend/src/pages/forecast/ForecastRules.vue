@@ -5,10 +5,10 @@ import SkeletonBlock from '@/components/ui/SkeletonBlock.vue';
 import StateView from '@/components/ui/StateView.vue';
 import { useForecast, type Rule } from './forecast';
 
-const props = defineProps<{ issue: { date: string; slot: number } }>();
+const props = defineProps<{ issue: { date: string; slot: number; experiment: string } }>();
 const emit = defineEmits<{ changed: [] }>();
 const { data, pending, error, retry } = useForecast<{ rules: Rule[] }>(() => ({
-  path: 'rules',
+  path: 'rules', params: { experiment: props.issue.experiment },
 }));
 const active = ref('');
 const enabled = ref(true);

@@ -102,26 +102,28 @@ class Reader:
 
     async def anchor(self, metric: str) -> Record:
         scope = self.request.scope
-        previous = self.reference("latest", date=scope.date, slot=scope.slot)
+        latest = getattr(self.request, "window_mode", "auto") == "latest"
+        previous = None if latest else self.reference("latest", date=scope.date, slot=scope.slot)
         if previous:
             return previous
-        if self.refs:
+        if self.refs and not latest:
             raise ValueError("所引用结果未包含符合要求的完整起报窗口，未取用新窗口。")
         self.engine("latest")
         cache = self.cfg.setdefault("window_cache", {})
-        latest = getattr(self.request, "window_mode", "auto") == "latest"
         requested = None if latest else scope.slot
-        key = (self.cfg["turn_id"], tuple(sorted(self.scope.items())), metric, scope.date, requested)
+        day = None if latest else scope.date
+        key = (self.cfg["turn_id"], tuple(sorted(self.scope.items())), metric, day, requested)
         # Concurrent calls await the same task. Failed reads are never reusable evidence.
         if key not in cache:
             cache[key] = asyncio.create_task(self.read(
-                "latest", query="completed", metric=metric, date=scope.date, slot=requested,
+                "latest", query="completed", metric=metric, date=day, slot=requested,
             ))
         pending = cache[key]
         try:
             ev = await pending
             if ev.get("status") == "ok":
-                if scope.slot and ev["window"].get("slot") != scope.slot:
+                if ((scope.slot and ev["window"].get("slot") != scope.slot)
+                        or (scope.date and ev["window"].get("date") != scope.date)):
                     from app.agents.analysis.operators._common import slot_to_time_label
                     actual_slot = ev["window"].get("slot")
                     actual_txt = (

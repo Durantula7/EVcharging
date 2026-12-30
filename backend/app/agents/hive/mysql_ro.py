@@ -13,7 +13,7 @@ import math
 import re
 import socket
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -26,7 +26,9 @@ from sqlglot import exp
 
 from app.agents.guard import validate_sql_ast
 from app.agents.hive.warehouse import hive_sql, read_hive
+from app.agents.runtime.execution import sql_timeout
 from app.agents.settings import AgentSettings, get_agent_settings
+from app.services.realtime.stream import STATE_SQL, StreamCursor
 from app.data_sources.hbase_repo import HBaseRepository
 from app.data_sources.mysql_repo import (
     FORECAST_MISSING_TABLE_NOTE,
@@ -170,22 +172,6 @@ def _extract_tables_label(sql: str) -> str:
     return ", ".join(f"cpw_app.{name}" for name in seen)
 
 
-def _compute_stale(updated_at_val: Any, threshold_sec: int) -> bool:
-    if updated_at_val is None:
-        return True
-    try:
-        if isinstance(updated_at_val, datetime):
-            dt = updated_at_val
-        else:
-            dt = datetime.fromisoformat(str(updated_at_val).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=SHANGHAI_TZ)
-        age_sec = (datetime.now(SHANGHAI_TZ) - dt).total_seconds()
-        return age_sec > float(threshold_sec)
-    except Exception:
-        return True
-
-
 class AgentPorts:
     """Concrete read-only `DataSourcePorts` implementation for Role C Agents."""
 
@@ -208,15 +194,11 @@ class AgentPorts:
         sql: str,
         params: Mapping[str, Any] | Sequence[Any] = (),
         *,
-        timeout_s: int = 10,
+        timeout_s: float = 10,
     ) -> tuple[list[dict[str, Any]], float]:
         t0 = time.perf_counter()
         bound_sql, bound_params = _bind_sql_params(sql, params)
-        effective_timeout = max(1, int(timeout_s))
-        max_exec_ms = min(
-            effective_timeout * 1000,
-            max(100, int(self.settings.mysql_max_execution_time_ms)),
-        )
+        effective_timeout = sql_timeout("mysql", self.settings, timeout_s)
         conn = None
         try:
             conn = pymysql.connect(
@@ -225,7 +207,7 @@ class AgentPorts:
                 user=self.settings.mysql_ro_user,
                 password=self.settings.mysql_ro_password,
                 database=self.settings.mysql_database,
-                connect_timeout=max(1, int(self.settings.mysql_connect_timeout_sec)),
+                connect_timeout=min(effective_timeout, max(1, int(self.settings.mysql_connect_timeout_sec))),
                 read_timeout=effective_timeout,
                 write_timeout=effective_timeout,
                 charset="utf8mb4",
@@ -234,7 +216,13 @@ class AgentPorts:
             )
             with conn.cursor() as cur:
                 cur.execute("SET SESSION TRANSACTION READ ONLY")
+                remaining_ms = int(1000 * (effective_timeout - (time.perf_counter() - t0)))
+                if remaining_ms <= 0:
+                    raise TimeoutError()
+                max_exec_ms = min(remaining_ms, max(1, int(self.settings.mysql_max_execution_time_ms)))
                 cur.execute(f"SET SESSION MAX_EXECUTION_TIME = {max_exec_ms}")
+                if time.perf_counter() - t0 >= effective_timeout:
+                    raise TimeoutError()
                 cur.execute(bound_sql, bound_params if bound_params else None)
                 raw = cur.fetchall()
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -278,25 +266,38 @@ class AgentPorts:
                 except Exception:
                     pass
 
+    async def _sql_worker(self, deadline: float, execute: Callable, on_start: Callable | None):
+        """Count at the driver boundary, after both the semaphore and worker queues."""
+        def run():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            if on_start:
+                left = min(left, on_start())
+            return execute(left)
+
+        async with asyncio.timeout_at(deadline), self._get_semaphore():
+            return await asyncio.to_thread(run)
+
     async def _run_guarded_sql(
         self,
         sql: str,
         params: Mapping[str, Any] | Sequence[Any] = (),
         *,
-        timeout_s: int = 10,
+        timeout_s: float = 10,
         limit: int = 500,
+        _on_start: Callable | None = None,
     ) -> tuple[list[dict[str, Any]], float, str]:
+        deadline = time.monotonic() + sql_timeout("mysql", self.settings, timeout_s)
         guard = validate_sql_ast(sql, max_limit=limit)
         if not guard.allowed or not guard.rewritten_sql:
             raise PermissionError(guard.reason or "SQL 未通过只读 AST 安全护栏校验")
-        sem = self._get_semaphore()
-        async with sem:
-            rows, elapsed_ms = await asyncio.to_thread(
-                self._execute_ro_sync,
-                guard.rewritten_sql,
-                params,
-                timeout_s=timeout_s,
+        try:
+            rows, elapsed_ms = await self._sql_worker(
+                deadline, lambda left: self._execute_ro_sync(guard.rewritten_sql, params, timeout_s=left), _on_start
             )
+        except TimeoutError as exc:
+            raise DataSourceTimeoutError("MySQL 查询执行超时") from exc
         return rows, elapsed_ms, guard.rewritten_sql
 
     async def select(
@@ -305,21 +306,21 @@ class AgentPorts:
         sql: str,
         params: Mapping[str, Any] | Sequence[Any] = (),
         *,
-        timeout_s: int = 10,
+        timeout_s: float = 10,
         limit: int = 500,
+        _on_start: Callable | None = None,
     ) -> PortQueryResult:
         limit = min(500, max(1, int(limit)))
         if engine == "hive":
-            hive_cap = max(1, min(60, int(getattr(self.settings, "hive_query_timeout_sec", 30) or 30)))
-            timeout_s = min(hive_cap, max(1, int(timeout_s)))
+            deadline = time.monotonic() + sql_timeout("hive", self.settings, timeout_s)
             if not self.settings.hive_enabled:
                 raise DataSourceUnavailableError("Hive 集群未配置或不可用（要求 hive 时不静默回退 MySQL）")
             try:
                 rendered = hive_sql(sql, params, limit)
                 bound, values = _bind_sql_params(rendered, params)
-                async with self._get_semaphore():
-                    rows, elapsed = await asyncio.wait_for(
-                        asyncio.to_thread(read_hive, self.settings, bound, values, timeout_s, limit), timeout_s)
+                rows, elapsed = await self._sql_worker(
+                    deadline, lambda left: read_hive(self.settings, bound, values, left, limit), _on_start
+                )
             except TimeoutError as exc:
                 raise DataSourceTimeoutError("Hive 查询执行超时") from exc
             except PermissionError:
@@ -333,7 +334,6 @@ class AgentPorts:
             return PortQueryResult(rows=_normalize_rows(rows[:limit]), engine="hive", sql=rendered,
                                    source="HiveServer2 " + _extract_tables_label(sql), data_time=None,
                                    mode="real", elapsed_ms=elapsed, truncated=len(rows) > limit)
-        timeout_s = min(10, max(1, int(timeout_s)))
         if engine not in ("hive", "mysql"):
             raise ValueError(f"Unsupported SQL engine: {engine}")
 
@@ -342,6 +342,7 @@ class AgentPorts:
             params,
             timeout_s=timeout_s,
             limit=limit,
+            _on_start=_on_start,
         )
         return PortQueryResult(
             rows=rows,
@@ -442,9 +443,41 @@ class AgentPorts:
                 elapsed_ms=elapsed_ms,
             )
 
+        # This constant is service-owned metadata. Never expose rt_stream_state
+        # to model SQL or extend the user-query table whitelist.
+        deadline = time.monotonic() + sql_timeout("mysql", self.settings, 10)
+        async def read_cursor():
+            try:
+                signals, elapsed = await self._sql_worker(
+                    deadline, lambda left: self._execute_ro_sync(STATE_SQL, (), timeout_s=left), None)
+            except TimeoutError as exc:
+                raise DataSourceTimeoutError("读取实时运行状态超时") from exc
+            return StreamCursor.read(signals), elapsed
+
+        cursor, meta_ms = await read_cursor()
+        async def read_current(sql, params, limit):
+            rows, elapsed, _ = await self._run_guarded_sql(
+                sql, params, limit=limit, timeout_s=max(0.01, deadline - time.monotonic()))
+            if cursor.run_id:
+                after, guard_ms = await read_cursor()
+                if after.run_id != cursor.run_id:
+                    raise DataSourceUnavailableError("回放在查询期间已重启，未返回上一轮数据。")
+                elapsed += guard_ms
+            return rows, elapsed
+
+        selected = cursor.select(flt.get("date"), flt.get("slot"))
+        now = datetime.now(SHANGHAI_TZ).replace(tzinfo=None)
+        conn = cursor.connection(now, self.settings.realtime_stale_threshold_sec, selected)
+        stamp = dict(stream_state=conn["state"], run_id=conn["run_id"])
+        if cursor.run_id and not selected:
+            return PortQueryResult(rows=[], source="cpw_app.rt_alert" if kind == "alerts" else "cpw_app.rt_grid_15min",
+                                   data_time=None, mode="replay", elapsed_ms=meta_ms, **stamp)
         if kind == "alerts":
             clauses: list[str] = []
             params: dict[str, Any] = {}
+            if cursor.run_id:
+                clauses.append("a.window_start = :active_window")
+                params["active_window"] = selected
             idx = 1
             for col_expr, key in (
                 ("d.district", "district"),
@@ -475,19 +508,27 @@ class AgentPorts:
                 f"{where_sql}"
                 f"ORDER BY a.window_start DESC, a.level ASC, a.alert_id ASC LIMIT {lim}"
             )
-            rows, elapsed_ms, _ = await self._run_guarded_sql(sql, params, limit=lim)
+            rows, elapsed_ms = await read_current(sql, params, lim)
+            for row in rows:
+                row.update(stamp, stale=conn["state"] == "stale")
             data_time = str(rows[0]["window_start"]) if rows and rows[0].get("window_start") else None
             return PortQueryResult(
                 rows=rows,
                 source="cpw_app.rt_alert",
                 data_time=data_time,
-                mode="real",
-                elapsed_ms=elapsed_ms,
+                mode="replay",
+                elapsed_ms=elapsed_ms + meta_ms,
+                **stamp,
             )
 
         # rt_grid_15min holds finalized windows only. Never read the provisional partial table here.
         clauses = []
         params = {}
+        if cursor.run_id:
+            windows = sorted(cursor.final)[-96:] if kind == "timeseries" else [selected]
+            active = {f"active_{i}": value for i, value in enumerate(windows)}
+            clauses.append("rt.window_start IN (" + ", ".join(":" + k for k in active) + ")")
+            params.update(active)
         idx = 1
         for col_expr, key in (
             ("d.district", "district"),
@@ -518,8 +559,10 @@ class AgentPorts:
             "rt.window_start, rt.window_end, "
             "SUM(CASE WHEN rt.missing_power = 0 THEN rt.charge_load_kw END) AS charge_load_kw, "
             "SUM(CASE WHEN rt.missing_power = 0 AND rt.charge_load_kw IS NOT NULL THEN 1 ELSE 0 END) AS observed_count, "
-            "SUM(rt.veh_count) AS veh_count, "
-            "SUM(rt.charging_veh_count) AS charging_veh_count, "
+            "SUM(CASE WHEN rt.missing_vehicle = 0 THEN rt.veh_count END) AS veh_count, "
+            "SUM(CASE WHEN rt.missing_vehicle = 0 THEN rt.charging_veh_count END) AS charging_veh_count, "
+            "COUNT(CASE WHEN rt.missing_vehicle = 0 THEN rt.veh_count END) AS observed_vehicle_count, "
+            "COUNT(CASE WHEN rt.missing_vehicle = 0 THEN rt.charging_veh_count END) AS observed_charging_count, "
             "SUM(rt.online_pile_count) AS online_pile_count, "
             "SUM(rt.missing_power) AS missing_power_count, "
             "SUM(rt.missing_vehicle) AS missing_vehicle_count, "
@@ -531,7 +574,7 @@ class AgentPorts:
             "GROUP BY rt.window_start, rt.window_end "
             f"ORDER BY rt.window_start {order_dir} LIMIT {lim}"
         )
-        rows, elapsed_ms, _ = await self._run_guarded_sql(sql, params, limit=lim)
+        rows, elapsed_ms = await read_current(sql, params, lim)
         if kind == "timeseries":
             rows.reverse()
         for row in rows:
@@ -544,29 +587,29 @@ class AgentPorts:
                     if row.get(k):
                         dt = datetime.fromisoformat(str(row[k]))
                         row[k] = (dt if dt.tzinfo else dt.replace(tzinfo=SHANGHAI_TZ)).isoformat()
-            row["stale"] = _compute_stale(
-                row.get("updated_at"), self.settings.realtime_stale_threshold_sec
-            )
+            row.update(stamp, stale=conn["state"] == "stale")
         data_time = str(rows[-1]["window_start"]) if rows and rows[-1].get("window_start") else None
         return PortQueryResult(
             rows=rows,
             source="cpw_app.rt_grid_15min",
             data_time=data_time,
             mode="replay",
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=elapsed_ms + meta_ms,
+            **stamp,
         )
 
     @staticmethod
     def _published_cells(flt):
-        """Use P4 rolling predictions, including its per-horizon columns and current enabled rules."""
-        from app.services.forecast.service import DATE, ForecastQuery
+        """Use the P4 experiment's published columns and current enabled rules."""
+        from app.services.forecast.service import DATE, ROLLING, ForecastQuery
 
         day = flt["date"]
         start, length = int(flt["from_slot"]), int(flt["horizon"])
         if day != DATE or not 1 <= start <= 96 or not 1 <= length <= 4 or start + length > 97:
             return []
         scope = {k: flt[k] for k in ("district", "street", "grid_id") if flt.get(k)}
-        with ForecastQuery() as query:
+        experiment = flt.get("experiment", "rolling")
+        with ForecastQuery(experiment=experiment) as query:
             # publish.rows stores the one-step issue time for each slot. P4 cells derives
             # the other steps from that rolling origin, so check the stored time independently.
             summary = query.db.fetch_one(
@@ -580,8 +623,11 @@ class AgentPorts:
                 return []
             if summary["invalid_issuance"]:
                 raise DataSourceUnavailableError("预测发布表的起算时间或步长与目标时段不一致")
+            # One physical row carries both experiments. Its model_name and issued_at
+            # describe the rolling columns, while blind_kw/blind_cars are day-ahead.
+            storage_model = ROLLING if experiment == "blind" else query.model
             if (summary["slots"] != length or summary["placeholder"] or summary["models"] != 1 or
-                    summary["model"] != query.model or query.metrics.get("placeholder") or not query.metrics.get("batch_id")):
+                    summary["model"] != storage_model or query.metrics.get("placeholder") or not query.metrics.get("batch_id")):
                 raise DataSourceUnavailableError("预测批次不完整、混入占位值或与已发布模型不一致")
             batch = query.metrics["batch_id"]
             rows = []
@@ -589,7 +635,7 @@ class AgentPorts:
                 for cell in query.cells(day, start + step - 1, step):
                     if any(cell.get(key) != value for key, value in scope.items()):
                         continue
-                    rows.append(dict(cell, batch_id=batch))
+                    rows.append(dict(cell, batch_id=batch, experiment=experiment))
                     if len(rows) > 500:
                         return rows
             # Reject a batch switch between threshold, profile and prediction reads.
@@ -607,6 +653,8 @@ class AgentPorts:
     ) -> PortQueryResult:
         """Use the same point-in-time predictions and risk rules as the forecast page."""
         flt = dict(filters or {})
+        if flt.get("experiment", "rolling") not in ("rolling", "blind"):
+            raise ValueError("未知预测实验。")
         target_date = str(flt.get("date") or "2026-09-07")
         flt["date"] = target_date
         started = time.perf_counter()

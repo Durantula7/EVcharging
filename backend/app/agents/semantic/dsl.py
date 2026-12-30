@@ -12,6 +12,20 @@ from app.agents.semantic.metrics import METRIC_REGISTRY
 IntentType = Literal["aggregate", "ranking", "filter", "time", "compare", "navigate"]
 FilterOp = Literal["=", "!=", ">", ">=", "<", "<=", "IN", "BETWEEN"]
 MeasureOp = Literal["=", "!=", ">", ">=", "<", "<=", "BETWEEN"]
+ThresholdScope = Literal["row", "any_slot", "any_day", "all_days", "cumulative"]
+
+
+def threshold_scope(text: str) -> ThresholdScope:
+    """The date interval alone does not determine where a threshold applies."""
+    if re.search(r"任[一意何]?(?:个)?(?:时段|窗口)|某一?时段|单个?时段", text):
+        return "any_slot"
+    if re.search(r"任[一意何]?(?:一)?[天日]|某一?[天日]|至少一[天日]|单[天日]", text):
+        return "any_day"
+    if re.search(r"每[天日]|每一[天日]|各[天日]|[天日](?:都|均)(?:大于|小于|超过|高于|低于|满足|达标)", text):
+        return "all_days"
+    if re.search(r"累计|累积|总计|合计|总量|全天|总充电量|[总之求]和|相加|加(?:在一[起块]|起来)", text):
+        return "cumulative"
+    return "row"
 
 ALLOWED_FILTER_FIELDS: frozenset[str] = frozenset(
     {
@@ -103,6 +117,7 @@ class QuerySpec(BaseModel):
     group_by: list[str] = Field(default_factory=list)
     filters: list[FilterSpec] = Field(default_factory=list)
     measure_filters: list[MeasureFilterSpec] = Field(default_factory=list)
+    threshold_scope: ThresholdScope = "row"
     date: str | None = None
     slot: int | None = None
     order: OrderSpec | None = None

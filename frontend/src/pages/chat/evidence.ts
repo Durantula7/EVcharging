@@ -1,15 +1,40 @@
-import { timeLabel, type ChatOutput, type ChatTraceStep, type Evidence } from '@/api/models';
+import { timeLabel, type ChatOutput, type ChatTraceStep, type Evidence, type ResultViewData } from '@/api/models';
 
 export const sourceModes: Record<string, string> = {
   mock: '样例', replay: '业务回放', placeholder: '占位预测', real: '实际数据源',
 };
 
+export function provenanceBadge(result?: ResultViewData | null, mode?: string, expected?: string) {
+  const modes = mode ? [mode] : [
+    ...(result?.sources ?? []).map(s => s.mode),
+    ...(result?.evidence ?? []).map(s => s.mode),
+  ];
+  const freshness = result?.facts?.data_freshness;
+  // A combined answer may have historical and live reads. Each receipt keeps
+  // its own provenance even when the card headline summarizes a different one.
+  const channel = expected === 'forecast' || expected === 'realtime' ? expected :
+    expected && ['mysql', 'hive', 'hbase'].includes(expected) ? 'history' : undefined;
+  if (channel && channel !== freshness?.channel) {
+    return [mode && sourceModes[mode], {history:'历史离线数据',realtime:'实时统计',forecast:'预测数据'}[channel]]
+      .filter(Boolean).join(' · ');
+  }
+  const experiment = result?.facts?.forecast_context?.experiment ?? result?.facts?.model_experiment;
+  const model = experiment === 'blind' ? '盲测' : experiment === 'rolling' ? '滚动' : '';
+  const tags = modes.filter(m => !freshness || m === 'mock' || m === 'placeholder')
+    .map(m => sourceModes[m] ?? '来源未知');
+  if (freshness) {
+    const label = freshness.badge || {history: '历史数据', realtime: '实时统计', forecast: '预测'}[freshness.channel];
+    if (label) tags.push(label);
+    if (freshness.channel === 'forecast' && !model) tags.push('模式未知');
+  }
+  if (!freshness && !model && result?.link?.page === 'forecast') tags.push('预测模式未知');
+  if (model && !tags.some(t => t.includes(model))) tags.push(model);
+  if (result?.facts?.data_fallback?.kind === 'forecast_baseline') tags.push('预测降级');
+  return [...new Set(tags)].join(' · ');
+}
+
 export function dataNotice(outputs: ChatOutput[] = []) {
-  const modes = new Set(outputs.flatMap(output => [
-    ...(output.sources ?? []).map(source => source.mode),
-    ...(output.evidence ?? []).map(evidence => evidence.mode),
-  ]));
-  return [...modes].filter(mode => mode !== 'real').map(mode => sourceModes[mode] ?? mode).join('、');
+  return [...new Set(outputs.map(result => provenanceBadge(result)).filter(Boolean))].join('、');
 }
 
 export const engineNames: Record<string, string> = {
@@ -19,7 +44,9 @@ export const engineNames: Record<string, string> = {
 const labels: Record<string, string> = {
   district: '行政区', street: '街道', grid_id: '网格', date: '日期', data_date: '业务日期',
   slot: '时段', days: '天数', horizon: '预测步长', rows: '来源行数', start_date: '起始日', end_date: '截止日',
+  valid_count: '有效配对数', expected_count: '应测数', paired_kw: '配对预测负荷', full_total_kw: '全量预测负荷',
   grid_count: '范围网格', observed_count: '有效网格', missing_count: '缺测网格', observed_by_day: '每日有效网格',
+  experiment: '预测模式', run_id: '运行编号', stream_state: '运行状态',
   model: '模型', model_name: '模型', issued_at: '发布时间', batch_id: '发布批次', issued_before: '发布截止',
   origin_slot: '起算时段', origin_date: '起算日期', target_slots: '目标时段', target_date: '目标日期',
   window_start: '窗口开始', window_end: '窗口结束', timezone: '时区', completed: '窗口已完成', stale: '数据已过期',
@@ -28,6 +55,7 @@ const labels: Record<string, string> = {
 
 function valueText(key: string, value: unknown): string {
   if (value == null) return '未知';
+  if (key === 'experiment') return value === 'blind' ? '整日盲测' : value === 'rolling' ? '滚动预测' : '未知';
   if (typeof value === 'boolean') return value ? '是' : '否';
   if (Array.isArray(value)) {
     return value.length ? value.map(item => valueText(key === 'target_slots' ? 'slot' : '', item)).join('、') : '无';
@@ -68,6 +96,7 @@ export function readDescription(trace: ChatTraceStep) {
       (key ? ' · ' + key : '');
   }
   if (trace.tool === 'realtime_stats' && p.query === 'completed') return '读取指定范围内最近一个已完成的 15 分钟窗口，排除未结束的窗口。';
-  if (trace.tool === 'forecast_lookup' && p.query === 'published') return '按起算窗口读取已发布的滚动预测，核对模型批次、容量和过载规则。';
+  if (trace.tool === 'forecast_lookup' && p.query === 'published') return '读取已发布的' +
+    (p.experiment === 'blind' ? '盲测' : p.experiment === 'rolling' ? '滚动' : '') + '预测，核对模型批次、容量和过载规则。';
   return trace.summary;
 }

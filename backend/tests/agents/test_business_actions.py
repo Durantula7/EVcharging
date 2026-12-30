@@ -71,7 +71,7 @@ def test_closed_actions_reject_unregistered_fields_and_bounds_before_read(cfg):
 def test_joint_window_and_follow_up_use_exactly_the_required_reads(cfg):
     async def joint():
         args = dict(objective="长海路比较和预测", scope=SCOPE)
-        return await asyncio.gather(run_business(LOAD, args, cfg), run_business(RISK, args, cfg))
+        return await asyncio.gather(run_business(LOAD, dict(args, sample_policy="daily"), cfg), run_business(RISK, args, cfg))
     (daily,), (risk,) = asyncio.run(joint())
     assert sorted(ports(cfg)) == ["forecast", "hive", "realtime"]
     assert daily["evidence"]["latest"] == risk["evidence"]["latest"]
@@ -140,7 +140,7 @@ def test_different_sets_with_equal_counts_require_a_union_proof(cfg):
 
 
 def test_daily_only_and_requested_fixed_slot_respect_source_exclusions(cfg):
-    daily, = call(cfg, LOAD, scope={**SCOPE, "date": DAY, "slot": 79}, source={"exclude": ["hive"]})
+    daily, = call(cfg, LOAD, scope={**SCOPE, "date": DAY, "slot": 79}, source={"exclude": ["hive"]}, sample_policy="daily")
     assert card(daily)["facts"]["change_pct"] == -4.04
     assert ports(cfg) == ["mysql"]
     assert card(call(cfg, LOAD, scope=SCOPE, source={"required": "hive"})[0])["status"] != "ok"
@@ -154,6 +154,72 @@ def test_latest_window_and_requested_time_must_both_hold(cfg):
     part, = call(cfg, LOAD, scope={**SCOPE, "date": DAY, "slot": 73}, window_mode="latest")
     assert "指定时段不符" in card(part)["answer"]
     assert ports(cfg) == ["realtime"]
+
+
+def test_explicit_latest_cannot_reuse_reference_history_or_old_window(cfg):
+    old, = call(cfg, LOAD, sample_policy="daily", scope={**SCOPE, "date": DAY, "slot": 73})
+    assert ports(cfg) == ["hive"]
+    cfg.update(turn_id="fresh", window_cache={})
+    latest, = call(cfg, LOAD, window_mode="latest", original_question="最新负荷比前五天同期怎样？",
+                   resolved_refs=list(old["evidence"].values()))
+    assert ports(cfg) == ["hive", "realtime", "hive"]
+    assert latest["finding"]["status"] == "ok"
+    assert {ev["window"]["slot"] for ev in latest["evidence"].values()} == {79}
+    assert latest["finding"]["facts"]["change_pct"] == -4.04
+
+
+def test_latest_only_has_no_hidden_baseline_and_fixed_vehicle_reads_realtime(cfg):
+    latest, = call(cfg, LOAD, scope=SCOPE, window_mode="latest")
+    assert latest["finding"]["facts"]["current_value"] == 4728.1
+    assert latest["evidence"]["latest"]["window"]["stream_state"] == "running"
+    fixed, = call(cfg, LOAD, scope={"date": DAY, "slot": 73}, window_mode="fixed", metric="veh_count")
+    assert ports(cfg) == ["realtime", "realtime"]
+    evidence = fixed["evidence"]["latest"]
+    assert evidence["window"]["stream_state"] == "review"
+    assert evidence["window"]["slot"] == 73 and evidence["unit"] == "辆"
+    assert evidence["window"]["window_kind"] == "fixed_window"
+    row, = fixed["finding"]["rows"]
+    assert row["veh_count"] == sum(range(10, 61))
+    assert row["charge_load_kw"] > 0 and row["missing_vehicle_count"] == 0
+
+
+@pytest.mark.parametrize("experiment", ["rolling", "blind"])
+def test_fixed_forecast_targets_are_not_realtime_origins(cfg, experiment):
+    scope = {**SCOPE, "date": DAY, "slot": 79}
+    series, = call(cfg, RISK, scope=scope, method="series", experiment=experiment)
+    ev = series["evidence"]["forecast_series"]
+    row, = ev["rows"]
+    assert ev["window"]["experiment"] == experiment and ev["window"]["target_slots"] == [79]
+    assert ev["coverage"]["paired_grids"] == 37 and ev["coverage"]["expected_grids"] == 40
+    assert ev["coverage"]["full_total_kw"] > ev["coverage"]["paired_kw"] == row["predicted_kw"]
+    assert row["error_kw"] == pytest.approx(row["predicted_kw"] - 4728.1)
+    risk, = call(cfg, RISK, scope=scope, method="risk", experiment=experiment)
+    assert ports(cfg) == ["forecast", "forecast"]
+    assert risk["finding"]["status"] == "ok"
+    assert len(risk["finding"]["rows"]) == 40
+    assert risk["finding"]["facts"]["model_experiment"] == experiment
+    assert risk["finding"]["facts"]["target_slots"] == [79]
+    assert cfg["ports"].calls[-1]["filters"]["from_slot"] == 79
+    assert cfg["ports"].calls[-1]["filters"]["experiment"] == experiment
+
+
+def test_explicit_final_forecast_slot_is_valid_without_a_realtime_read(cfg):
+    result, = call(cfg, RISK, scope={**SCOPE, "slot": 96}, method="risk", experiment="blind")
+    assert result["finding"]["facts"]["target_slots"] == [96]
+    bad, = call(cfg, RISK, scope={**SCOPE, "slot": 96}, method="risk", experiment="blind", horizon=2)
+    assert bad["finding"]["status"] == "out_of_range" and ports(cfg) == ["forecast"]
+
+
+def test_origin_means_next_slot_and_whole_day_coverage_sums_every_slot(cfg):
+    result, = call(cfg, RISK, scope={**SCOPE, "slot": 73}, slot_role="origin")
+    assert result["finding"]["facts"]["target_slots"] == [74]
+    assert ports(cfg) == ["realtime", "forecast"]
+    curve, = call(cfg, RISK, scope=SCOPE, method="series", experiment="blind")
+    ev = curve["evidence"]["forecast_series"]
+    assert len(ev["rows"]) == 96
+    assert ev["coverage"]["valid_count"] == 40 * 96 - 3
+    assert ev["coverage"]["expected_count"] == 40 * 96
+    assert ev["coverage"]["aggregation"] == "paired_grid_slots"
 
 
 @pytest.mark.parametrize("scenario", ["pending", "stale", "midnight"])
@@ -177,7 +243,7 @@ def test_risk_actual_batch_and_horizon_missing_queue_is_unknown(cfg):
 
 
 def test_large_results_do_not_turn_a_truncated_sample_into_a_total(cfg):
-    daily, = call(cfg, LOAD, scope=SCOPE)
+    daily, = call(cfg, LOAD, scope=SCOPE, sample_policy="daily")
     evidence = deepcopy(daily["evidence"])
     for row in [*evidence["history"]["rows"], evidence["latest"]["rows"][0]]:
         row.update(grid_count=100, record_count=100)

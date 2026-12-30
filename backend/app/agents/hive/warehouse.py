@@ -1,6 +1,7 @@
 """HiveServer2 read path for the cpw_app views provisioned by 07_cpw_app_views.sql."""
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -43,7 +44,7 @@ def _connect(settings, timeout_s):
         float(getattr(settings, "hive_connect_timeout_sec", 5) or 5),
     )
     sock = TSocket.TSocket(settings.hive_host, settings.hive_port)
-    sock.setTimeout(int(max(1.0, connect_timeout) * 1000))
+    sock.setTimeout(max(1, int(connect_timeout * 1000)))
     transport = TTransport.TBufferedTransport(sock)
     if settings.hive_auth != "NOSASL":
         import thrift_sasl
@@ -55,11 +56,11 @@ def _connect(settings, timeout_s):
                                             password=settings.hive_ro_password or "x"), "PLAIN", sock)
     try:
         conn = hive.Connection(thrift_transport=transport, username=settings.hive_ro_user, database="cpw_app",
-                               configuration={"hive.query.timeout.seconds": str(int(timeout_s)),
+                               configuration={"hive.query.timeout.seconds": str(max(1, math.ceil(timeout_s))),
                                               "hive.resultset.use.unique.column.names": "false"})
         # After handshake succeeds, widen socket timeout to the query budget so HiveServer2 SQL compilation/poll
         # does not trip the shorter connect timeout.
-        sock.setTimeout(int(max(1.0, float(timeout_s)) * 1000))
+        sock.setTimeout(max(1, int(timeout_s * 1000)))
         return conn
     except Exception:
         transport.close()
@@ -74,6 +75,8 @@ def read_hive(settings, sql, bound_params, timeout_s, limit):
     connection = _connect(settings, timeout_s)
     cursor = None
     try:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         cursor = connection.cursor()
         cursor.execute(sql, bound_params or None, async_=True)
         codes = ttypes.TOperationState
@@ -87,11 +90,15 @@ def read_hive(settings, sql, bound_params, timeout_s, limit):
                 raise TimeoutError
             if status not in (codes.INITIALIZED_STATE, codes.RUNNING_STATE, codes.PENDING_STATE):
                 raise RuntimeError("HiveServer2 未能完成查询")
-            time.sleep(.04)
+            time.sleep(max(0, min(.04, deadline - time.monotonic())))
         columns = [d[0].split(".")[-1].lower() for d in cursor.description]
         if len(columns) != len(set(columns)):
             raise ValueError("Hive 查询存在同名结果列，请指定唯一别名")
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchmany(limit + 1)]
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         return rows, round((time.monotonic() - started) * 1000, 2)
     except TimeoutError:
         if cursor:

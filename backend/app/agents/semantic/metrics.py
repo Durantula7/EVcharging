@@ -8,8 +8,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+# Spatial additivity (MetricDef.additive) does not authorize summing repeated
+# snapshots or kW readings over time. Count metrics here denote visits.
+SNAPSHOT_METRICS = frozenset({"pile_count", "capacity_kw", "piled_grid_count"})
+TIME_ADDITIVE = frozenset({"veh_count", "charging_veh_count", "energy_kwh"})
+
 PANEL_MISSING_COUNT = "SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN 0 ELSE 1 END)"
 _PANEL_MISSING_RATE = PANEL_MISSING_COUNT + " * 1.0 / NULLIF(COUNT(*), 0)"
+_PANEL_LOAD_RATIO = (
+    "SUM(CASE WHEN missing_power = 0 THEN charge_load_kw END)"
+    " / NULLIF(SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN capacity_kw END), 0)"
+)
 
 
 @dataclass(frozen=True)
@@ -134,14 +143,14 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
             "ads_kpi": "energy_kwh",
             "ads_district_supply": "energy_kwh",
             "ads_street_daily": "energy_kwh",
-            "ads_grid_heatmap": "energy_kwh",
+            "ads_grid_heatmap": "CASE WHEN valid_slots > 0 THEN energy_kwh END",
             "dws_panel": "SUM(charge_load_kw) * 0.25",
         },
         agg_table_exprs={
             "ads_kpi": "SUM(energy_kwh)",
             "ads_district_supply": "SUM(energy_kwh)",
             "ads_street_daily": "SUM(energy_kwh)",
-            "ads_grid_heatmap": "SUM(energy_kwh)",
+            "ads_grid_heatmap": "SUM(CASE WHEN valid_slots > 0 THEN energy_kwh END)",
             "dws_panel": "SUM(charge_load_kw) * 0.25",
         },
     ),
@@ -169,19 +178,19 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         unit="kW",
         additive=False,
         ratio_display=False,
-        formula="energy_kwh / 24.0",
+        formula="SUM(energy_kwh) / (24 × 有效日期数)",
         table_exprs={
-            "ads_grid_heatmap": "avg_charge_load_kw",
+            "ads_grid_heatmap": "CASE WHEN valid_slots > 0 THEN avg_charge_load_kw END",
             "ads_kpi": "energy_kwh / 24.0",
             "ads_district_supply": "energy_kwh / 24.0",
             "ads_street_daily": "energy_kwh / 24.0",
             "dws_panel": "AVG(charge_load_kw)",
         },
         agg_table_exprs={
-            "ads_grid_heatmap": "SUM(avg_charge_load_kw)",
-            "ads_kpi": "SUM(energy_kwh) / 24.0",
-            "ads_district_supply": "SUM(energy_kwh) / 24.0",
-            "ads_street_daily": "SUM(energy_kwh) / 24.0",
+            "ads_grid_heatmap": "SUM(CASE WHEN valid_slots > 0 THEN avg_charge_load_kw END)"
+                                " / NULLIF(COUNT(DISTINCT CASE WHEN valid_slots > 0 THEN date END), 0)",
+            **{table: "SUM(energy_kwh) / NULLIF(24.0 * COUNT(DISTINCT CASE WHEN energy_kwh IS NOT NULL THEN date END), 0)"
+               for table in ("ads_kpi", "ads_district_supply", "ads_street_daily")},
             "dws_panel": "AVG(charge_load_kw)",
         },
     ),
@@ -194,11 +203,11 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         formula="MAX(slot_total_charge_load_kw)",
         table_exprs={
             "ads_kpi": "peak_load_kw",
-            "dws_panel": "MAX(charge_load_kw)",
+            "dws_panel": "SUM(charge_load_kw)",
         },
         agg_table_exprs={
             "ads_kpi": "MAX(peak_load_kw)",
-            "dws_panel": "MAX(charge_load_kw)",
+            "dws_panel": "SUM(charge_load_kw)",
         },
     ),
     "load_ratio": MetricDef(
@@ -212,15 +221,16 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
             "ads_kpi": "load_ratio",
             "ads_district_supply": "load_ratio",
             "ads_street_daily": "load_ratio",
-            "ads_grid_heatmap": "load_ratio",
-            "dws_panel": "SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
+            "ads_grid_heatmap": "CASE WHEN valid_slots > 0 THEN load_ratio END",
+            "dws_panel": _PANEL_LOAD_RATIO,
         },
         agg_table_exprs={
             "ads_kpi": "SUM(energy_kwh) / 24.0 / NULLIF(SUM(capacity_kw), 0)",
             "ads_district_supply": "SUM(energy_kwh) / 24.0 / NULLIF(SUM(capacity_kw), 0)",
             "ads_street_daily": "SUM(energy_kwh) / 24.0 / NULLIF(SUM(capacity_kw), 0)",
-            "ads_grid_heatmap": "SUM(avg_charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
-            "dws_panel": "SUM(charge_load_kw) / NULLIF(SUM(capacity_kw), 0)",
+            "ads_grid_heatmap": "SUM(CASE WHEN valid_slots > 0 AND capacity_kw > 0 THEN avg_charge_load_kw END)"
+                               " / NULLIF(SUM(CASE WHEN valid_slots > 0 AND capacity_kw > 0 THEN capacity_kw END), 0)",
+            "dws_panel": _PANEL_LOAD_RATIO,
         },
     ),
     "veh_count": MetricDef(
@@ -245,7 +255,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         unit="辆",
         additive=False,
         ratio_display=False,
-        formula="AVG(veh_count)",
+        formula="AVG(每个有效时段的车流合计)",
         table_exprs={
             "ads_grid_heatmap": "avg_veh_count",
             "dws_panel": "AVG(veh_count)",
@@ -279,7 +289,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         unit="辆",
         additive=False,
         ratio_display=False,
-        formula="AVG(charging_veh_count)",
+        formula="AVG(每个有效时段的充电车合计)",
         table_exprs={
             "ads_grid_heatmap": "avg_charging_veh_count",
             "dws_panel": "AVG(charging_veh_count)",
@@ -329,7 +339,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
             "dws_panel": _PANEL_MISSING_RATE,
         },
         agg_table_exprs={
-            "ads_quality": "SUM(numerator) / NULLIF(SUM(denominator), 0)",
+            "ads_quality": "1.0 * SUM(numerator) / NULLIF(SUM(denominator), 0)",
             "dws_panel": _PANEL_MISSING_RATE,
         },
     ),
@@ -382,6 +392,7 @@ def get_metric_sql_expr(key: str, table: str, *, aggregated: bool = False) -> st
 
 __all__ = [
     "METRIC_REGISTRY",
+    "TIME_ADDITIVE",
     "MetricDef",
     "REQUIRED_METRIC_KEYS",
     "metric_capabilities",

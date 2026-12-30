@@ -25,6 +25,7 @@ from sqlglot import exp
 from app.agents.chart import sanitize_rows, sanitize_value
 from app.agents.guard import validate_sql_ast
 from app.agents.lexicon import hour_to_slot
+from app.agents.runtime.execution import sql_timeout
 from app.agents.settings import get_agent_settings
 from app.data_sources.mysql_repo import (
     FORECAST_MISSING_TABLE_NOTE,
@@ -217,7 +218,7 @@ class HiveQueryTool(BaseAgentTool):
             "sql": {"type": "string"},
             "params": {"type": ["array", "object"]},
             "engine": {"type": "string", "enum": ["mysql", "hive"]},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 60},
+            "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
             "method": {"type": "string", "enum": ["template", "semantic", "model_sql"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
@@ -241,10 +242,7 @@ class HiveQueryTool(BaseAgentTool):
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
         settings = self._settings()
-        hive_cap = max(1, min(60, int(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
-        max_timeout = hive_cap if engine == "hive" else 10
-        default_timeout = hive_cap if engine == "hive" else 10
-        timeout_s = max(1, min(max_timeout, int(params.get("timeout_s") or default_timeout)))
+        timeout_s = sql_timeout(engine, settings, params.get("timeout_s", 10))
         limit = max(1, min(500, int(params.get("limit") or 500)))
         raw_params = params.get("params")
 
@@ -692,8 +690,8 @@ class RealtimeStatsTool(BaseAgentTool):
         updated_at = None
         date_val = None
         slot_val = None
-        stale = False
-        connected = True
+        stale = res.get("stream_state") == "stale"
+        connected = res.get("stream_state") not in ("waiting", "stale")
 
         if rows:
             ref = rows[-1] if query == "timeseries" else rows[0]
@@ -723,6 +721,8 @@ class RealtimeStatsTool(BaseAgentTool):
             "slot": slot_val,
             "updated_at": updated_at,
             "stale": stale,
+            "stream_state": res.get("stream_state"),
+            "run_id": res.get("run_id"),
             "connected": connected,
             "truncated": bool(res.get("truncated") or len(rows) > 500),
             "source": str(res.get("source") or "cpw_app.rt_grid_15min"),

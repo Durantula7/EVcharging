@@ -9,7 +9,7 @@ import {
   type TableColumn,
 } from '@/api/models';
 import { humanizeClockText } from '../charting/clockFormat';
-import { isRatioUnit } from '../charting/compat';
+import { isRatioUnit, resolvePrimaryMeasure } from '../charting/compat';
 import { normalizeSpec } from '../charting/spec';
 
 const props = withDefaults(
@@ -74,15 +74,13 @@ const totalRows = computed(() =>
   Math.max(effectiveTable.value.row_count || 0, effectiveTable.value.rows.length),
 );
 
-const measureCols = computed(() =>
-  effectiveTable.value.columns.filter((c) => c.role === 'measure'),
-);
+const primaryMeasure = computed(() => resolvePrimaryMeasure(effectiveTable.value, effectiveSpec.value));
 
 const isSingleValue = computed(
   () =>
     totalRows.value === 1 &&
     effectiveTable.value.rows.length === 1 &&
-    measureCols.value.length === 1,
+    Boolean(primaryMeasure.value),
 );
 
 const visibleRows = computed(() => effectiveTable.value.rows.slice(0, props.maxRows));
@@ -143,7 +141,7 @@ function formatMeasureValue(val: unknown, unit = ''): { valueText: string; unitT
 function formatCell(val: unknown, col: TableColumn): string {
   if (val === null || val === undefined || val === '') return '—';
   if (col.key === 'slot' && typeof val === 'number' && Number.isFinite(val)) {
-    return timeLabel(val);
+    return val ? `${timeLabel(val)}（第 ${val} 段）` : '全天';
   }
   if (typeof val === 'number' && Number.isFinite(val)) {
     if (col.role === 'measure') {
@@ -163,14 +161,13 @@ function cellTitle(val: unknown, col: TableColumn): string | undefined {
 
 function headerUnit(col: TableColumn): string {
   const u = col.unit?.trim() || '';
-  if (!u || isRatioUnit(u) || isPercentDirectUnit(u)) return '';
-  return u;
+  return isRatioUnit(u) || isPercentDirectUnit(u) ? '%' : u;
 }
 
 const singleKpi = computed(() => {
   if (!isSingleValue.value) return null;
   const row = effectiveTable.value.rows[0];
-  const measure = measureCols.value[0];
+  const measure = primaryMeasure.value;
   if (!row || !measure) return null;
 
   const unit = measure.unit || effectiveSpec.value?.unit || '';
@@ -230,7 +227,7 @@ function onPickOutput(outputId: string) {
       </button>
     </div>
 
-    <!-- Single-value crisp KPI value strip (1 row, 1 measure) -->
+    <!-- The primary value and its context share the same verified row. -->
     <div
       v-if="singleKpi"
       class="inline-kpi-strip"
@@ -248,7 +245,7 @@ function onPickOutput(outputId: string) {
 
     <!-- Compact Top-5 inline data table -->
     <div
-      v-else-if="visibleRows.length"
+      v-if="visibleRows.length && (!singleKpi || visibleColumns.length > 1)"
       class="inline-table-box"
       data-testid="inline-compact-table"
     >

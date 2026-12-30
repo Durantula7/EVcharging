@@ -8,6 +8,7 @@ Both `sql` and `display_sql` are verified by `validate_sql_ast()`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import sqlglot
@@ -17,7 +18,7 @@ from app.agents.guard import validate_sql_ast
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS
 from app.agents.semantic.dsl import FilterSpec, MeasureFilterSpec, QuerySpec
-from app.agents.semantic.metrics import METRIC_REGISTRY, PANEL_MISSING_COUNT, get_metric_sql_expr
+from app.agents.semantic.metrics import METRIC_REGISTRY, SNAPSHOT_METRICS, TIME_ADDITIVE, PANEL_MISSING_COUNT, get_metric_sql_expr
 from app.agents.semantic.router import RouteDecision, route_query
 
 
@@ -94,6 +95,65 @@ def _inline_placeholders(select_ast: exp.Select, params: dict[str, Any]) -> exp.
     return cloned
 
 
+def _required_days(filters: list[FilterSpec]) -> int:
+    for f in filters:
+        if f.field != "date":
+            continue
+        if f.op == "BETWEEN":
+            start, end = map(date.fromisoformat, f.value)
+            return (end - start).days + 1
+        if f.op == "IN":
+            return len(set(f.value))
+        if f.op != "=":
+            raise ValueError("每天达标必须指定有界日期区间。")
+    return 1
+
+
+def _count_eligible_grids(
+    query: exp.Select, groups: list[exp.Column], scope: str, spec: QuerySpec, bind: Any,
+) -> exp.Select:
+    """Test all measures together at their agreed grain, then count distinct grids."""
+    query.set("expressions", groups)
+    query.set("group", exp.Group(expressions=[g.copy() for g in groups]))
+    keys = [exp.column(g.name, table="eligible") for g in groups if g.name not in ("grid_id", "date", "slot")]
+    if scope == "all_days":
+        # Only days with data AND a matching threshold are present. A missing
+        # day therefore cannot be interpreted as a successful comparison.
+        by_grid = [exp.column(g.name, table="passed") for g in groups if g.name != "date"]
+        query = (exp.select(*by_grid).from_(query.subquery("passed")).group_by(*by_grid)
+                 .having(exp.Count(this=exp.Distinct(expressions=[exp.column("date", table="passed")]))
+                         .eq(bind(_required_days(spec.filters)))))
+    count = exp.Count(this=exp.Distinct(expressions=[exp.column("grid_id", table="eligible")]))
+    outer = exp.select(*keys, exp.alias_(count, "grid_count")).from_(query.subquery("eligible"))
+    return outer.group_by(*keys) if keys else outer
+
+
+def _reduce_windows(
+    query: exp.Select, metric: str, groups: list[str], by: list[exp.Column], *, ranked: bool,
+) -> exp.Select:
+    """The inner row is a region's date/slot total, never an individual grid."""
+    dimensions = list(dict.fromkeys([*groups, "date", "slot"]))
+    value = query.expressions[-1].copy()
+    query.set("expressions", [*by, value])
+    query.set("group", exp.Group(expressions=[c.copy() for c in by]))
+    col = exp.column(metric, table="w")
+    if ranked or (metric == "peak_load_kw" and not groups):
+        fields = groups if ranked else dimensions
+        outer = exp.select(
+            *[exp.column(g, table="w") for g in fields], col,
+            exp.alias_(exp.Window(this=exp.Count(this=exp.Star()), partition_by=[col.copy()]), "_ties"),
+            exp.alias_(exp.Window(this=exp.Count(this=exp.Star())), "_observed_windows"),
+        ).from_(query.subquery("w")).where(col.is_(exp.Null()).not_())
+        if not ranked:
+            outer = outer.order_by(col.desc(), exp.column("date").asc(), exp.column("slot").asc()).limit(1)
+        return outer
+    op = exp.Max if metric == "peak_load_kw" else exp.Avg if metric.startswith("avg_") else exp.Sum
+    keys = [exp.column(g, table="w") for g in groups]
+    outer = exp.select(*keys, exp.alias_(op(this=col), metric),
+                       exp.alias_(exp.Count(this=col.copy()), "_observed_windows")).from_(query.subquery("w"))
+    return outer.group_by(*keys) if keys else outer
+
+
 def compile_queryspec(
     spec: QuerySpec,
     *,
@@ -141,12 +201,49 @@ def compile_queryspec(
     else:
         cmp_col = None
 
+    # A fixed place at a fixed instant is one observation with identifying
+    # dimensions. Project the actual keys without turning an unscoped KPI
+    # into a time series or registering extra requested grouping dimensions.
+    if primary == "dws_panel" and spec.date and spec.slot and not spec.count_of and not spec.measure_filters:
+        fixed = {f.field for f in spec.filters if f.op == "="}
+        places = [g for g in ("district", "street", "grid_id") if g in fixed]
+        if fixed & {"street", "district"} and set(group_cols) <= set(places) and spec.intent in ("aggregate", "time"):
+            group_cols = ["date", "slot", *places]
+
+    # Assets are snapshots. A range selects the closing date, not the maximum
+    # value seen over the period (which would ignore retirements).
+    snapshot = set(eff_metrics) <= SNAPSHOT_METRICS and "date" not in group_cols
+    filters = list(spec.filters)
+    if snapshot:
+        filters = [FilterSpec(field="date", value=max(f.value))
+                   if f.field == "date" and f.op in ("IN", "BETWEEN") else f for f in filters]
+        if "date" not in primary_cols:
+            filters = [f for f in filters if f.field != "date"]
+
+    # A region-wide mean vehicle count and peak both require simultaneous
+    # spatial aggregation before temporal reduction. Keep the slots in SQL.
+    metric = eff_metrics[0]
+    ranked_windows = spec.intent == "ranking" and group_cols in (["slot"], ["date", "slot"])
+    reduce_windows = (
+        primary == "dws_panel" and len(eff_metrics) == 1 and not spec.measure_filters
+        and (ranked_windows or (
+            "slot" not in group_cols and spec.slot is None and
+            (metric in {"peak_load_kw", "avg_veh_count", "avg_charging_veh_count", "avg_charge_load_kw"}
+             or (not group_cols and metric in {"veh_count", "charging_veh_count"}))
+        ))
+    )
+
     # Build SELECT projections
     projections: list[exp.Expression] = []
     for g in group_cols:
         projections.append(_col_expr(g, primary, secondary))
 
     expressions = {m: get_metric_sql_expr(m, primary, aggregated=decision.aggregated) for m in eff_metrics}
+    if primary == "dws_panel" and metric in {"avg_veh_count", "avg_charging_veh_count", "avg_charge_load_kw"}:
+        expressions[metric] = "SUM(" + metric.removeprefix("avg_") + ")"
+    if metric == "avg_charge_load_kw" and decision.aggregated and primary.startswith("ads_"):
+        valid = "valid_slots > 0" if primary == "ads_grid_heatmap" else "energy_kwh IS NOT NULL"
+        expressions["_observed_days"] = f"COUNT(DISTINCT CASE WHEN {valid} THEN date END)"
     if (primary == "dws_panel" and spec.intent == "time" and eff_metrics == ["charge_load_kw"]
             and group_cols in (["slot"], ["date", "slot"])
             and any(f.field in ("slot", "date") and f.op == "BETWEEN" for f in spec.filters)):
@@ -176,7 +273,7 @@ def compile_queryspec(
 
     # Build WHERE predicates
     where_preds: list[exp.Expression] = []
-    explicit_filter_fields = {f.field for f in spec.filters}
+    explicit_filter_fields = {f.field for f in filters}
 
     if "date" not in explicit_filter_fields and "date" in primary_cols:
         effective_date = spec.date or (default_date if decision.requires_date else None)
@@ -194,7 +291,7 @@ def compile_queryspec(
             exp.EQ(this=_col_expr("slot", primary, secondary), expression=next_param(int(spec.slot)))
         )
 
-    for flt in spec.filters:
+    for flt in filters:
         where_preds.append(_compile_filter(flt, primary, secondary, next_param))
 
     locked_order = None
@@ -215,12 +312,20 @@ def compile_queryspec(
 
     # Measure filters: WHERE when filtering rows before COUNT/direct column, HAVING when post-aggregation
     having_preds: list[exp.Expression] = []
+    scope = spec.threshold_scope
+    if (spec.count_of == "grid_id" and scope == "row" and primary == "dws_panel"
+            and spec.slot is None and any(f.metric in TIME_ADDITIVE
+                                          for f in spec.measure_filters)):
+        scope = "any_day"
     for mf in spec.measure_filters:
         is_direct_col = mf.metric in primary_cols
         use_where = (
             is_direct_col
+            and (scope in ("row", "any_slot") or (scope == "any_day" and primary == "ads_grid_heatmap"))
             and (not decision.aggregated or spec.count_of == "grid_id" or primary == "dim_grid_pile_profile")
         )
+        if primary == "ads_grid_heatmap" and mf.metric in {"energy_kwh", "avg_charge_load_kw", "load_ratio"}:
+            where_preds.append(_col_expr("valid_slots", primary, secondary) > 0)
         if use_where:
             where_preds.append(
                 _compile_measure_expr(
@@ -247,22 +352,19 @@ def compile_queryspec(
         select_ast = select_ast.having(hpred, copy=False)
 
     if spec.count_of == "grid_id" and having_preds:
-        # Apply aggregate thresholds per grid before counting passing groups.
-        grid = _col_expr("grid_id", primary, secondary)
-        if not group_cols:
-            select_ast.set("expressions", [grid])
-            grouped = select_ast.group_by(grid).subquery("eligible")
-            select_ast = exp.select(exp.alias_(exp.Count(this=exp.Star()), "grid_count")).from_(grouped)
-        else:
-            grp_exprs = [_col_expr(g, primary, secondary) for g in group_cols]
-            select_ast.set("expressions", [*grp_exprs, grid])
-            grouped = select_ast.group_by(*grp_exprs, grid).subquery("eligible")
-            outer_cols = [exp.column(g, table="eligible") for g in group_cols]
-            select_ast = (
-                exp.select(*outer_cols, exp.alias_(exp.Count(this=exp.Star()), "grid_count"))
-                .from_(grouped)
-                .group_by(*outer_cols)
-            )
+        keys = [*group_cols, "grid_id"]
+        if scope in ("any_day", "all_days", "any_slot"):
+            keys.append("date")
+        if scope == "any_slot":
+            keys.append("slot")
+        select_ast = _count_eligible_grids(
+            select_ast, [_col_expr(g, primary, secondary) for g in dict.fromkeys(keys)], scope, spec, next_param,
+        )
+    if reduce_windows:
+        keys = dict.fromkeys([*group_cols, "date", "slot"])
+        select_ast = _reduce_windows(
+            select_ast, metric, group_cols, [_col_expr(g, primary, secondary) for g in keys], ranked=ranked_windows,
+        )
 
     if locked_order is not None:
         select_ast = select_ast.order_by(locked_order, copy=False)
@@ -279,6 +381,9 @@ def compile_queryspec(
             nulls_first=not is_desc,
         )
         select_ast = select_ast.order_by(ordered_node, copy=False)
+        if ranked_windows:
+            for g in group_cols:
+                select_ast = select_ast.order_by(exp.column(g).asc(), copy=False)
         if group_cols == ["date", "slot"] and order_field == "date":
             select_ast = select_ast.order_by(_col_expr("slot", primary, secondary).asc(), copy=False)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -71,6 +72,8 @@ def _wrap(
             data_time=data_time or (connection or {}).get("last_update") or shanghai_now_iso(),
             placeholder=False,
             stale=stale,
+            stream_state=state if connection else None,
+            run_id=(connection or {}).get("run_id"),
         ),
         data=data,
     )
@@ -81,9 +84,20 @@ def _is_final_window(data: dict[str, Any]) -> bool:
     return isinstance(window, dict) and window.get("phase") == "final"
 
 
-def _fresh_connection() -> dict[str, Any]:
-    """Always read the live heartbeat state fresh; cached data never carries stale flags."""
-    return _run(lambda: RealtimeService().get_connection_state())[0]
+def _cached_view(key: str) -> dict[str, Any] | None:
+    cached = app_cache.get(key) if key else None
+    if cached is None:
+        return None
+    if "live_state" in cached.get("connection", {}):
+        selected = datetime.fromisoformat(cached["window"]["start"]).replace(tzinfo=None)
+        conn = _run(lambda: RealtimeService().get_connection_state(selected))[0]
+    else:
+        conn = _run(lambda: RealtimeService().get_connection_state())[0]
+    # Only legacy immutable snapshots are cacheable. A replay may rewrite the
+    # same date and slot, including a late vehicle-side or pile-side update.
+    if conn.get("run_id") or conn["state"] == "waiting":
+        return None
+    return {**cached, "connection": conn}
 
 
 @router.get("/overview")
@@ -102,17 +116,12 @@ def get_realtime_overview(
         if use_cache
         else ""
     )
-    cached = app_cache.get(cache_key) if use_cache else None
-    if cached is not None:
-        data = dict(cached)
-        conn = _fresh_connection()
-        data["connection"] = conn
-    else:
+    data = _cached_view(cache_key)
+    if data is None:
         data = _run(lambda: RealtimeService().get_overview(date, slot, scope, id))
-        if use_cache and _is_final_window(data):
+        if use_cache and _is_final_window(data) and not data["connection"].get("run_id"):
             app_cache.set(cache_key, data, get_settings().cache_ttl_realtime_sec)
-        conn = data.get("connection")
-    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=data.get("connection"))
 
 
 @router.get("/heatmap")
@@ -141,17 +150,12 @@ def get_realtime_heatmap(
         if use_cache
         else ""
     )
-    cached = app_cache.get(cache_key) if use_cache else None
-    if cached is not None:
-        data = dict(cached)
-        conn = _fresh_connection()
-        data["connection"] = conn
-    else:
+    data = _cached_view(cache_key)
+    if data is None:
         data = _run(lambda: RealtimeService().get_heatmap(date, slot, metric, mode, zoom, bbox, limit))
-        if use_cache and _is_final_window(data):
+        if use_cache and _is_final_window(data) and not data["connection"].get("run_id"):
             app_cache.set(cache_key, data, get_settings().cache_ttl_realtime_sec)
-        conn = data.get("connection")
-    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
+    return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=data.get("connection"))
 
 
 @router.get("/timeseries")
@@ -164,7 +168,7 @@ def get_realtime_timeseries(
 ) -> ApiResponse[Any]:
     svc = RealtimeService()
     data = _run(lambda: svc.get_timeseries(metric, limit, scope, id))
-    conn, _ = _run(svc.get_connection_state)
+    conn = data["connection"]
     return _wrap(request, data, "kafka-flink.rt_grid_15min", connection=conn)
 
 
@@ -180,7 +184,7 @@ def get_realtime_alerts(
 ) -> ApiResponse[Any]:
     svc = RealtimeService()
     data = _run(lambda: svc.get_alerts(date, slot, scope, id, state, limit))
-    conn, _ = _run(svc.get_connection_state)
+    conn = data["connection"]
     return _wrap(request, data, "kafka-flink.rt_alert", connection=conn)
 
 

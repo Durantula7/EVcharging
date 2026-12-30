@@ -45,7 +45,8 @@ _DATE_RANGE_RE = re.compile(
 )
 
 _SLOT_RANGE_RE = re.compile(
-    r"slot\s*(\d{1,2})\s*[-~～–—至到]\s*(\d{1,2})",
+    r"(?:slot\s*|第\s*(?=\d{1,2}\s*[-~～–—至到]\s*\d{1,2}\s*(?:个?时)?段))"
+    r"(\d{1,2})\s*[-~～–—至到]\s*(\d{1,2})(?!\d)",
     re.IGNORECASE,
 )
 _HHMM_RANGE_RE = re.compile(
@@ -66,7 +67,8 @@ _TOP_N_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[%％]")
 _SPOKEN_PERCENT_RE = re.compile(r"百分之\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十零百]+(?:点[零一二三四五六七八九]+)?)")
-_SINGLE_TOP_RE = re.compile(r"(?:哪一天|哪天|哪个区|哪个街道|哪一网格|哪个网格).*(?:最高|最多|最大|最低|最少)")
+_SINGLE_ENTITY = ("哪一天", "哪天", "哪个区", "哪个街道", "哪一网格", "哪个网格")
+_EXTREME = ("最高", "最多", "最大", "最低", "最少")
 _COUNT_QUESTION_RE = re.compile(r"(?:有多少|多少个|多少根|几个|几根|数量|总数|共有多少)")
 
 
@@ -157,6 +159,7 @@ def _extract_date(question: str) -> tuple[str | None, str | None]:
 
 def _extract_time_slots(question: str) -> tuple[int | None, tuple[int, int] | None, bool]:
     """Return `(slot, slot_window, time_explicit)`."""
+    question = re.sub(r"(?<=\d)时(?!段|间|钟|区|序)", "点", question)
     # 1. Explicit slot range: slot 69-80
     m_sr = _SLOT_RANGE_RE.search(question)
     if m_sr:
@@ -244,7 +247,7 @@ def _extract_top_n(question: str) -> int | None:
             parsed = parse_chinese_or_arabic_int(m.group(1))
             if parsed is not None and parsed > 0:
                 return min(MAX_TOP_N, parsed)
-    if _SINGLE_TOP_RE.search(question):
+    if any(noun in question for noun in _SINGLE_ENTITY) and any(op in question for op in _EXTREME):
         return 1
     return None
 
@@ -280,8 +283,23 @@ def _extract_op_and_threshold(question: str) -> tuple[str | None, float | None]:
         m_num = re.match(r"\s*(\d+(?:\.\d+)?)(?!\s*(?:月|日|号|点|:|：|-))", tail)
         if m_num:
             return detected_op, float(m_num.group(1))
+        # Follow-ups can state the new cutoff separately from its comparison.
+        cutoffs = re.findall(r"(?:阈值|门槛)\s*(?:改为|改成|调整为|设为|为|是)\s*(\d+(?:\.\d+)?)", question)
+        if len(cutoffs) == 1:
+            return detected_op, float(cutoffs[0])
 
     return detected_op, None
+
+
+def coordinated_grid_ids(text: str) -> tuple[str, ...]:
+    """Only adjacent grid names share a predicate. Never combine separate clauses."""
+    matches = list(_GRID_ID_RE.finditer(text))
+    if len(matches) < 2 or not all(
+        re.fullmatch(r"\s*(?:以及|[和与及、，,])\s*(?:网格\s*)?", text[a.end():b.start()])
+        for a, b in zip(matches, matches[1:])
+    ):
+        return ()
+    return tuple(dict.fromkeys(m.group(1) for m in matches))
 
 
 def extract_slots(

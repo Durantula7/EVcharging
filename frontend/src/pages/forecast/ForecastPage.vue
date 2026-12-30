@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onActivated, onDeactivated } from 'vue';
 import { useRoute } from 'vue-router';
+import { regionParams } from '@/stores/dashboard';
 import { request } from '@/api/request';
 import { timeLabel, type Heat, type Grid } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
@@ -29,10 +30,14 @@ const route = useRoute();
 const experiment = '2026-09-07';
 const date = ref(experiment);
 const first = ref(73);
+const daily = ref(false);
 const active = ref(0);
 const seek = ref<number>();
 const district = ref('');
 const grid = ref('');
+const street = ref('');
+const region = computed(() => regionParams(district.value, street.value, grid.value));
+const area = computed(() => street.value || district.value);
 const search = ref('');
 const searchError = ref('');
 const revision = ref(0);
@@ -67,7 +72,7 @@ const breakdown = ref<InstanceType<typeof Breakdown>>();
 const evaluation = ref<InstanceType<typeof Evaluation>>();
 const onlyMissing = ref(false);
 const blind = ref(true);
-const modelParams = computed(() => (blind.value ? { experiment: 'blind' } : {}));
+const modelParams = computed(() => ({ experiment: blind.value ? 'blind' : 'rolling' }));
 function compareMode(frozen: boolean) {
   const chosen = selectedSlot.value;
   blind.value = frozen;
@@ -90,16 +95,23 @@ onDeactivated(() => {
 watch(
   () => route.fullPath,
   () => {
-    if (route.name !== 'forecast' && route.path !== '/forecast') return;
+    if (route.name !== 'forecast' && route.path !== '/forecast') {
+      lastSyncedPath = '';
+      return;
+    }
     if (route.fullPath === lastSyncedPath) return;
     lastSyncedPath = route.fullPath;
+    if (!Object.keys(route.query).length) return;
+    layer.value = 'load';
+    onlyMissing.value = false;
     const requestedView = String(route.query.view ?? '');
     view.value = Object.hasOwn(views, requestedView) ? (requestedView as View) : 'overview';
     const slot = Number(route.query.slot);
     blind.value =
       route.query.experiment === 'blind' ||
-      (route.query.experiment !== 'rolling' && route.query.source !== 'mock' && !slot);
-    first.value = Number.isInteger(slot) && slot >= 1 && slot <= 96 ? slot : 73;
+      (route.query.experiment !== 'rolling' && route.query.source !== 'mock' && route.query.slot == null);
+    daily.value = slot === 0;
+    first.value = daily.value ? 1 : Number.isInteger(slot) && slot >= 1 && slot <= 96 ? slot : 73;
     active.value = 0;
     seek.value = undefined;
     const requested = String(route.query.date || '');
@@ -109,6 +121,7 @@ watch(
         : experiment;
     district.value = String(route.query.focus || '');
     grid.value = String(route.query.grid || '');
+    street.value = String(route.query.street || '');
     search.value = grid.value;
     searchError.value = '';
   },
@@ -125,7 +138,7 @@ const {
 } = useForecast<Summary>(
   () => ({
     path: 'overview',
-    params: { ...issue.value, ...modelParams.value },
+    params: { ...issue.value, ...modelParams.value, ...region.value },
   }),
   pageActive,
 );
@@ -137,9 +150,9 @@ const preview = computed(
 );
 
 const {
-  data: curve,
+  data: receivedCurve,
   pending: curvePending,
-  error: seriesError,
+  error: curveError,
   retry: reloadCurve,
   meta: seriesMeta,
 } = useForecast<Series>(
@@ -147,13 +160,22 @@ const {
     path: 'series',
     params: {
       date: date.value,
-      scope: grid.value ? 'grid' : 'city',
-      id: grid.value || undefined,
+      ...region.value,
       ...modelParams.value,
     },
   }),
   pageActive,
 );
+
+const batch = () => meta.value?.batch_id;
+const mixedBatch = computed(() => {
+  if (!receivedCurve.value || !summary.value) return false;
+  const curvePreview = !!(seriesMeta.value?.placeholder || seriesMeta.value?.mode === 'mock' || receivedCurve.value.placeholder);
+  return curvePreview !== preview.value || (batch() ?? null) !== (seriesMeta.value?.batch_id ?? null);
+});
+const seriesError = computed(() => mixedBatch.value ? '预测批次与总览不符，请重新加载。' : curveError.value);
+const curve = computed(() => mixedBatch.value || summaryError.value || (preview.value && region.value.id)
+  ? null : receivedCurve.value);
 
 const selectedSlot = computed(
   () => seek.value ?? (target.value?.target_date === date.value ? target.value.target_slot : first.value),
@@ -201,6 +223,7 @@ const {
         }
       : undefined,
   pageActive,
+  batch,
 );
 
 const mapped = computed(() => (heat.value ? heatLayer(heat.value, layer.value) : null));
@@ -225,11 +248,9 @@ const selected = computed(() =>
 watch(selected, (pt) => {
   if (pt && !pt.prediction_only) onlyMissing.value = false;
 });
-const shownCount = computed(() =>
-  district.value
-    ? filtered.value?.points.filter((p) => p.district === district.value).length
-    : filtered.value?.points.length,
-);
+const shownCount = computed(() => filtered.value?.points.filter(p =>
+  (!district.value || p.district === district.value) && (!street.value || p.street === street.value),
+).length);
 
 const {
   data: detail,
@@ -244,6 +265,7 @@ const {
         }
       : undefined,
   pageActive,
+  batch,
 );
 
 const stamp = computed(() => {
@@ -267,9 +289,11 @@ function selectGrid(item: Grid) {
   searchError.value = '';
   search.value = grid.value = item.grid_id;
   district.value = item.district;
+  street.value = item.street;
 }
 function focus(name = '') {
   grid.value = '';
+  street.value = '';
   search.value = '';
   searchError.value = '';
   district.value = name === district.value ? '' : name;
@@ -327,6 +351,7 @@ async function exportCombinedChart() {
     points: curve.value.points,
     date: date.value,
     grid: grid.value,
+    area: area.value,
     blind: blind.value,
   });
 }
@@ -423,8 +448,8 @@ async function exportCombinedChart() {
         <div class="panel controls row">
           <div class="scope">
             <Icon name="pin" :size="19" />
-            <strong>{{ grid ? '网格 ' + grid : '上海全市' }}</strong>
-            <button type="button" class="link" v-if="grid" @click="focus()">返回全市</button>
+            <strong>{{ grid ? '网格 ' + grid : district + street || '上海全市' }}</strong>
+            <button type="button" class="link" v-if="region.id" @click="focus()">返回全市</button>
             <form v-if="!preview" class="search" @submit.prevent="findGrid">
               <input
                 type="search"
@@ -441,7 +466,7 @@ async function exportCombinedChart() {
           </div>
 
           <div class="time">
-            <small>{{ date }}</small><b>{{ timeLabel(selectedSlot) }}</b>
+            <small>{{ date }}{{ daily ? ' · 全天序列' : '' }}</small><b>{{ timeLabel(selectedSlot) }}</b>
           </div>
 
           <div class="scrub">
@@ -481,6 +506,8 @@ async function exportCombinedChart() {
           v-if="view === 'overview'"
           :date="date"
           :first="first"
+          :region="region"
+          :batch="batch()"
           :grid="grid"
           :blind="blind"
           :preview="preview"
@@ -514,6 +541,7 @@ async function exportCombinedChart() {
           v-else-if="view === 'map'"
           :grid="grid"
           :district="district"
+          :street="street"
           :blind="blind"
           :preview="preview"
           :active="active"
@@ -546,6 +574,7 @@ async function exportCombinedChart() {
         />
 
         <ForecastChartView
+          :area="area"
           v-else
           :view="view"
           :grid="grid"
@@ -590,7 +619,7 @@ async function exportCombinedChart() {
     <Evaluation ref="evaluation" :summary="summary" :blind="blind" />
     <Breakdown
       ref="breakdown"
-      :grid="grid"
+      :grid="grid || area"
       :date="date"
       :points="curve?.points || []"
       :model="curve?.model_name ?? ''"

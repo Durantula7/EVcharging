@@ -10,6 +10,7 @@ export type DatumClickPayload = {
   district?: string;
   street?: string;
   slot?: number;
+  date?: string;
 };
 
 const props = withDefaults(
@@ -44,7 +45,7 @@ function formatSeriesCell(val: number | null | undefined, unit: string): string 
 }
 
 function handleChartClick(params: unknown) {
-  const p = params as { data?: { rawRow?: Record<string, unknown> }; dataIndex?: number };
+  const p = params as { data?: { rawRow?: Record<string, unknown> }; dataIndex?: number; seriesName?: string };
   const rawRow =
     p?.data?.rawRow ??
     (typeof p?.dataIndex === 'number' ? transformed.value.rows[p.dataIndex] : undefined);
@@ -67,8 +68,10 @@ function handleChartClick(params: unknown) {
     district = rawRow.label;
   }
 
-  if (grid_id || district || street || slot !== undefined) {
-    const payload: DatumClickPayload = { grid_id, district, street };
+  const day = transformed.value.colorField === 'date' ? p.seriesName : rawRow.date;
+  const date = typeof day === 'string' && /^\d{4}-\d\d-\d\d$/.test(day) ? day : undefined;
+  if (grid_id || district || street || slot !== undefined || date) {
+    const payload: DatumClickPayload = { grid_id, district, street, date };
     if (slot !== undefined) payload.slot = slot;
     emit('datum-click', payload);
   }

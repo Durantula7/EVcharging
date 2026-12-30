@@ -12,9 +12,11 @@
 --   7. charge_ratio = chg_veh / veh（车侧输出；veh=0 时 NULL），网侧行为 NULL
 -- ============================================================================
 SET 'table.local-time-zone' = 'Asia/Shanghai';
+SET 'pipeline.name' = 'cpw_window_run_v2';
 
 CREATE TABLE cpw_vehicle_10s (
   event_ts       BIGINT,
+  run_id         STRING,
   grid_id        STRING,
   vehicle_type   STRING,
   num_vehicle    DOUBLE,
@@ -36,12 +38,13 @@ CREATE TABLE cpw_vehicle_10s (
 
 -- Sentinel/control rows only advance the source watermark; they never enter window aggregation.
 CREATE TEMPORARY VIEW cpw_vehicle_events AS
-SELECT event_ts, grid_id, vehicle_type, num_vehicle, num_vehicle_c, avg_soc, rowtime
+SELECT event_ts, run_id, grid_id, vehicle_type, num_vehicle, num_vehicle_c, avg_soc, rowtime
 FROM cpw_vehicle_10s
 WHERE is_control IS NULL OR is_control = FALSE;
 
 CREATE TABLE cpw_power_10s (
   event_ts       BIGINT,
+  run_id         STRING,
   grid_id        STRING,
   charge_load    DOUBLE,
   station_load   DOUBLE,
@@ -61,12 +64,14 @@ CREATE TABLE cpw_power_10s (
 );
 
 CREATE TEMPORARY VIEW cpw_power_events AS
-SELECT event_ts, grid_id, charge_load, station_load, pv_gen, rowtime
+SELECT event_ts, run_id, grid_id, charge_load, station_load, pv_gen, rowtime
 FROM cpw_power_10s
 WHERE is_control IS NULL OR is_control = FALSE;
 
 CREATE TABLE cpw_window_agg_sink (
   side          STRING,
+  run_id        STRING,
+  tick_count    BIGINT,
   window_start  TIMESTAMP_LTZ(3),
   window_end    TIMESTAMP_LTZ(3),
   grid_id       STRING,
@@ -87,6 +92,7 @@ CREATE TABLE cpw_window_agg_sink (
 -- partial rows go to cpw-window-partial (phase=provisional, no final missing judgment).
 CREATE TABLE cpw_window_partial_sink (
   side          STRING,
+  run_id        STRING,
   window_start  TIMESTAMP_LTZ(3),
   window_end    TIMESTAMP_LTZ(3),
   grid_id       STRING,
@@ -107,6 +113,8 @@ BEGIN STATEMENT SET;
 INSERT INTO cpw_window_agg_sink
 SELECT
   'power' AS side,
+  run_id,
+  COUNT(*) AS tick_count,
   window_start,
   window_end,
   grid_id,
@@ -115,11 +123,13 @@ SELECT
   CAST(NULL AS DOUBLE) AS chg_veh,
   CAST(NULL AS DOUBLE) AS charge_ratio
 FROM TABLE(TUMBLE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
-GROUP BY window_start, window_end, grid_id;
+GROUP BY window_start, window_end, grid_id, run_id;
 
 INSERT INTO cpw_window_agg_sink
 SELECT
   'vehicle' AS side,
+  run_id,
+  COUNT(*) AS tick_count,
   window_start,
   window_end,
   grid_id,
@@ -129,12 +139,13 @@ SELECT
   CASE WHEN SUM(num_vehicle) > 0 THEN SUM(num_vehicle_c) / SUM(num_vehicle)
        ELSE CAST(NULL AS DOUBLE) END AS charge_ratio
 FROM TABLE(TUMBLE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
-GROUP BY window_start, window_end, grid_id;
+GROUP BY window_start, window_end, grid_id, run_id;
 
 -- ---- Provisional partial aggregates (v1.2 §6.2): step=30s, max window=15min ----
 INSERT INTO cpw_window_partial_sink
 SELECT
   'power' AS side,
+  run_id,
   window_start,
   window_end,
   grid_id,
@@ -144,11 +155,12 @@ SELECT
   CAST(NULL AS DOUBLE) AS charge_ratio
 FROM TABLE(CUMULATE(TABLE cpw_power_events, DESCRIPTOR(rowtime), INTERVAL '30' SECOND, INTERVAL '15' MINUTE))
 WHERE window_end < window_start + INTERVAL '15' MINUTE
-GROUP BY window_start, window_end, grid_id;
+GROUP BY window_start, window_end, grid_id, run_id;
 
 INSERT INTO cpw_window_partial_sink
 SELECT
   'vehicle' AS side,
+  run_id,
   window_start,
   window_end,
   grid_id,
@@ -159,5 +171,5 @@ SELECT
        ELSE CAST(NULL AS DOUBLE) END AS charge_ratio
 FROM TABLE(CUMULATE(TABLE cpw_vehicle_events, DESCRIPTOR(rowtime), INTERVAL '30' SECOND, INTERVAL '15' MINUTE))
 WHERE window_end < window_start + INTERVAL '15' MINUTE
-GROUP BY window_start, window_end, grid_id;
+GROUP BY window_start, window_end, grid_id, run_id;
 END;

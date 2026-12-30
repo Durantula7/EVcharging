@@ -4,6 +4,7 @@ from datetime import date, timedelta
 
 from app.agents.data_agent import local_conditions
 from app.agents.lexicon import VALID_DATE_MAX
+from app.agents.semantic.synonyms import parse_chinese_or_arabic_int
 from app.agents.runtime.execution import Scope
 
 
@@ -36,6 +37,23 @@ def shortcut(history, no_reads):
     if re.search(r"建成年份|总额定功率|外部数据", q):
         return dict(action="boundary", answer="模型不可用，当前快捷查询无法完整回答该问题，未执行查询。")
     slots = local_conditions(q)
+    prior = history.index.get(focus, {}).get("tool") if focus else None
+    follow = q.startswith(("换", "改", "那", "昨天", "前一天", "全市呢", "现在", "再看"))
+    if follow and previous and (not slots.get("metric") or prior=="compare_realtime_load"):
+        for key in ("date","slot","district","street","grid_id"):
+            if key in previous:
+                slots.setdefault(key,previous[key])
+        if "全市" in q or (slots.get("district") and slots["district"] != previous.get("district")):
+            for key in ("street","grid_id"):
+                if slots.get(key) == previous.get(key):
+                    slots.pop(key,None)
+            if "全市" in q:
+                slots.pop("district",None)
+        if "昨天" in q or "前一天" in q:
+            slots["date"] = (date.fromisoformat(previous.get("date") or VALID_DATE_MAX)-timedelta(days=1)).isoformat()
+        if "最新" in q:
+            slots.pop("slot",None)
+            slots.pop("date",None)
     scope = {k:v for k,v in slots.items() if k in Scope.model_fields}
     if slots.get("compare_districts"):
         scope.pop("district", None)
@@ -53,43 +71,72 @@ def shortcut(history, no_reads):
     calls = []
 
     def add(name, **kwargs):
+        if name == "analyze_forecast_risk" and scope.get("slot") and ("起报" in q or "之后" in q):
+            kwargs["slot_role"] = "origin"
         calls.append(dict(tool=name, arguments=dict(objective=q, scope=scope, **kwargs)))
 
     exp = "blind" if re.search(r"整日盲测|盲测|日前预测|前一日盲测", q) else "rolling"
-    if re.search(r"WAPE|MAE|RMSE|预测精度|预测误差",q,re.I):
+    if follow and prior == "analyze_forecast_risk":
+        if "滚动" not in q and "盲测" not in q:
+            exp = previous.get("experiment","rolling")
+        add("analyze_forecast_risk",method=previous.get("method","series"),experiment=exp)
+        return dict(action="call", calls=calls), {}
+    if re.search(r"WAPE|MAE|RMSE|预测精度",q,re.I):
         add("analyze_forecast_risk", method="overview", experiment=exp)
         return dict(action="call", calls=calls), {}
     if "预测" in q and re.search("阈值|规则",q):
         scope = {}
         add("analyze_forecast_risk", method="rules")
         return dict(action="call", calls=calls), {}
-    if "预测" in q and re.search("实际|实测|序列|曲线|盲测|整日盲测|负荷是多少",q):
+    if ("预测" in q or "盲测" in q) and any(token in q for token in ("过载","排队","风险")):
+        add("analyze_forecast_risk",method="risk",experiment=exp, horizon=4 if re.search("未来[四4]个?(?:窗|时段)",q) else 1)
+        return dict(action="call", calls=calls), {}
+    if "预测" in q and (slots.get("metric") == "charge_load_kw"
+                       or re.search("实际|实测|序列|曲线|盲测|误差", q)):
         add("analyze_forecast_risk", method="series", experiment=exp)
+        return dict(action="call", calls=calls), {}
+    diagnosis = (any(word in q for word in ("故障窗口", "故障时段", "为何异常", "为什么异常", "负荷异常"))
+                 or (slots.get("metric") == "charge_load_kw" and scope.get("slot_window")
+                     and any(word in q for word in ("为何", "为什么", "原因"))
+                     and any(word in q for word in ("偏低", "偏高", "异常"))))
+    if diagnosis and scope.get("slot_window"):
+        add("diagnose_fault_window")
         return dict(action="call", calls=calls), {}
     fixed = re.search("共同网格|六天都有|共同样本", q)
     if fixed and not focus and not scope.get("slot"):
         return dict(action="boundary", answer="没有可复用的窗口，请先查询指定地区和日期。")
-    if fixed or re.search("同期|同一时段|前五天|前5天|最新.*负荷|实时.*负荷|与历史差", q):
+    compares = prior == "compare_realtime_load" and follow
+    baseline = re.search(r"前([一二三四五六1-6])天", q)
+    live_read = any(x in q for x in ("最新","实时")) and (
+        slots.get("metric") in ("charge_load_kw","energy_kwh","veh_count","charging_veh_count")
+        or not any(x in q for x in ("风险","预测","过载")))
+    if fixed or compares or baseline or live_read or re.search("同期|同一时段|与历史差", q):
         refs = [dict(result_id=focus, use="window")] if focus and fixed else []
         if fixed and re.search("不同|不一致|有差异", q):
             policy = "common_if_different"
         elif fixed:
             policy = "common"
         else:
-            policy = "daily" if re.search("同期|同一时段|前五天|前5天|汇总|与历史差", q) else "current"
-        add("compare_realtime_load", sample_policy=policy, references=refs,
+            policy = ("daily" if baseline or re.search("同期|同一时段|汇总|与历史差", q)
+                      else previous.get("sample_policy","current") if compares else "current")
+        metric = slots.get("metric") or (previous.get("metric") if compares or fixed else None) or "charge_load_kw"
+        days = parse_chinese_or_arabic_int(baseline[1]) if baseline else previous.get("baseline_days",5)
+        add("compare_realtime_load", sample_policy=policy, references=refs, metric=metric,
+            baseline_days=days if compares or fixed or baseline else 5,
             window_mode="latest" if "最新" in q else "auto")
     if re.search("风险|预测|会不会过载|可能过载", q):
         add("analyze_forecast_risk", horizon=4 if re.search("未来[四4]个?时段",q) else 1)
-    if not calls and re.search("故障窗口|故障时段|为何异常|为什么异常|负荷异常", q):
+    if not calls and diagnosis:
         add("diagnose_fault_window")
     if not calls and re.search("供需缺口|扩容|闲置", q) and not re.search("街道|街镇|行政区",q):
         add("analyze_supply_gap", method="idle" if "闲置" in q else "gap", top_n=slots.get("top_n") or 10)
     context = {}
     if not calls:
         refs = []
-        if previous and (re.match(r"^(?:换成|改成|全市呢|它们|昨天呢|重新排名)", q)):
+        if previous and (follow or q.startswith(("它们","重新排名"))) and not slots.get("metric"):
             context = dict(previous)
+            if "昨天" in q or "前一天" in q:
+                context.pop("date_range", None)
             if "昨天" in q:
                 scope["date"] = (date.fromisoformat(previous.get("date") or VALID_DATE_MAX)-timedelta(days=1)).isoformat()
             if "全市" in q or "district" in scope:

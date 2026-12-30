@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from functools import wraps
+from typing import Any
 
 from fastapi import HTTPException
 
@@ -19,7 +20,7 @@ from app.config import get_settings
 from app.data_sources.mysql_repo import MySQLRepository
 from app.schemas.common import SHANGHAI_TZ
 
-StreamStatus = Literal["running", "stale", "waiting"]
+from .stream import STATE_SQL, StreamCursor, StreamStatus, classify_stream_status, finish_marker
 
 REALTIME_METRICS: dict[str, dict[str, str]] = {
     "charge_load_kw": {"unit": "kW", "label": "充电负荷"},
@@ -29,13 +30,6 @@ REALTIME_METRICS: dict[str, dict[str, str]] = {
     "online_pile_count": {"unit": "根", "label": "在线桩数"},
 }
 RULE_ORDER = ("R-OVERLOAD", "R-CITY-PEAK", "R-MISSING", "R-UTIL-LOW")
-
-
-def classify_stream_status(age_sec: float | None, stale_threshold_sec: float = 8.0) -> StreamStatus:
-    """Unified stale semantic: <=8s running, >8s stale, None waiting."""
-    if age_sec is None:
-        return "waiting"
-    return "running" if age_sec <= stale_threshold_sec else "stale"
 
 
 def _local_now() -> datetime:
@@ -126,6 +120,17 @@ def _percentile(values: list[float], q: float) -> float:
     return float(arr[lo] + (arr[hi] - arr[lo]) * (pos - lo))
 
 
+def _read_snapshot(method):
+    """Read run markers, data and alerts on the same InnoDB snapshot."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        if not isinstance(self.repo, MySQLRepository) or self.repo.in_transaction:
+            return method(self, *args, **kwargs)
+        with self.repo.transaction() as tx:
+            return method(RealtimeService(tx), *args, **kwargs)
+    return wrapped
+
+
 class RealtimeService:
     """Realtime read/write service shared by FastAPI routes and the Kafka consumer."""
 
@@ -145,44 +150,52 @@ class RealtimeService:
                 print(f"[realtime] alert sink failed: {type(exc).__name__}: {exc}", flush=True)
 
     # ---------------------------------------------------------------- state
-    def _stream_last_update(self) -> datetime | None:
-        row = self.repo.fetch_one(
-            "SELECT MAX(last_update) AS lu FROM rt_stream_state"
-            " WHERE state_key IN ('window_agg','heartbeat')"
-        ) or {}
-        return row.get("lu")
+    def cursor(self) -> StreamCursor:
+        return StreamCursor.read(self.repo.fetch_all(STATE_SQL))
 
-    def _connection(self) -> tuple[dict[str, Any], str]:
-        last = self._stream_last_update()
-        if last is None:
-            return (
-                {"state": "waiting", "last_update": None, "stale_seconds": None, "message": "等待实时数据"},
-                "waiting",
-            )
-        age = max(0.0, (_local_now() - last).total_seconds())
-        state = classify_stream_status(age, self.settings.realtime_stale_threshold_sec)
-        message = "流处理正常" if state == "running" else f"数据流超过 {self.settings.realtime_stale_threshold_sec} 秒未更新，保留最后值并灰显"
-        return (
-            {
-                "state": state,
-                "last_update": _iso(last),
-                "stale_seconds": round(age, 1),
-                "message": message,
-            },
-            state,
-        )
+    def _connection(self, selected: datetime | None = None) -> tuple[dict[str, Any], str]:
+        conn = self.cursor().connection(_local_now(), self.settings.realtime_stale_threshold_sec, selected, partial=True)
+        return conn, conn["state"]
 
-    def get_connection_state(self) -> tuple[dict[str, Any], str]:
+    def get_connection_state(self, selected: datetime | None = None) -> tuple[dict[str, Any], str]:
         """Public accessor for the stream heartbeat state (same data as overview.connection)."""
-        return self._connection()
+        return self._connection(selected)
 
-    def touch_heartbeat(self, detail: str = "heartbeat") -> None:
-        now = _local_now()
+    def touch_heartbeat(self, detail: str = "heartbeat", *, run_id=None, event_ts=None, last_end_ms=None,
+                        window_count=None) -> None:
+        now = datetime.fromtimestamp(event_ts / 1000, SHANGHAI_TZ).replace(tzinfo=None) if event_ts else _local_now()
+        if detail == "finished" and run_id and last_end_ms:
+            detail = finish_marker(last_end_ms, window_count)
         self.repo.execute(
             "INSERT INTO rt_stream_state (state_key,state_value,last_update,detail) VALUES ('heartbeat',%s,%s,%s)"
-            " ON DUPLICATE KEY UPDATE state_value=VALUES(state_value), last_update=VALUES(last_update), detail=VALUES(detail)",
-            ("alive", now, detail[:255]),
+            " ON DUPLICATE KEY UPDATE state_value=IF(last_update>VALUES(last_update),state_value,VALUES(state_value)),"
+            " detail=IF(last_update>VALUES(last_update),detail,VALUES(detail)),"
+            " last_update=GREATEST(COALESCE(last_update,VALUES(last_update)),VALUES(last_update))",
+            (run_id or "alive", now, detail[:255]),
         )
+
+    def _mark(self, kind, start, run_id):
+        if run_id:
+            self.repo.execute(
+                "INSERT INTO rt_stream_state (state_key,state_value,last_update) VALUES (%s,%s,%s)"
+                " ON DUPLICATE KEY UPDATE state_value=VALUES(state_value), last_update=VALUES(last_update)",
+                (kind + "/" + start.isoformat(), run_id, _local_now()),
+            )
+
+    def _view(self, date, slot):
+        cursor = self.cursor()
+        if cursor.run_id:
+            if slot and not date:
+                raise HTTPException(status_code=422, detail="指定 slot 时必须同时提供 date")
+            ws = cursor.select(date, slot, partial=True)
+            we = ws + timedelta(minutes=15) if ws else None
+            phase = "provisional" if ws in cursor.partial else "final"
+        else:
+            ws, we, exists = self._resolve_window(date, slot, allow_missing=True, include_partial=True)
+            ws = ws if exists else None
+            phase = self._window_phase(ws) if ws else None
+        conn = cursor.connection(_local_now(), self.settings.realtime_stale_threshold_sec, ws, partial=True)
+        return conn, ws, we, phase or "final"
 
     def _window_phase(self, ws: datetime) -> str | None:
         """Return 'final' if completed window exists, else 'provisional' if partial exists."""
@@ -244,11 +257,11 @@ class RealtimeService:
         return f" AND {alias}.{col}=%s", [id]
 
     # ---------------------------------------------------------------- overview
+    @_read_snapshot
     def get_overview(self, date: str | None = None, slot: int | None = None, scope: str = "city", id: str | None = None) -> dict[str, Any]:
-        conn, state = self._connection()
-        ws, we, exists = self._resolve_window(date, slot, allow_missing=True, include_partial=True)
+        conn, ws, we, phase = self._view(date, slot)
         empty_metric = lambda k: {"value": None, "unit": REALTIME_METRICS[k]["unit"], "quality": "missing"}
-        if ws is None or not exists:
+        if ws is None:
             return {
                 "date": date,
                 "window": None,
@@ -257,7 +270,6 @@ class RealtimeService:
                 "comparison": [],
                 "comparison_note": None,
             }
-        phase = self._window_phase(ws) or "final"
         provisional = phase == "provisional"
         table = "rt_grid_15min_partial" if provisional else "rt_grid_15min"
         miss_power_expr = "0" if provisional else "SUM(r.missing_power)"
@@ -269,8 +281,10 @@ class RealtimeService:
             f" SUM(r.charge_load_kw) AS charge_load_kw, COUNT(r.veh_count) AS n_veh, {miss_veh_expr} AS miss_veh,"
             " SUM(r.veh_count) AS veh_count, COUNT(r.charging_veh_count) AS n_chg,"
             " SUM(r.charging_veh_count) AS charging_veh_count, COUNT(r.online_pile_count) AS n_online,"
-            " SUM(r.online_pile_count) AS online_pile_count"
-            f" FROM {table} r{scope_join}"
+            " SUM(r.online_pile_count) AS online_pile_count,"
+            " SUM(r.charge_load_kw) / NULLIF(SUM(CASE WHEN r.charge_load_kw IS NOT NULL"
+            " THEN c.cap ELSE 0 END), 0) AS load_ratio"
+            f" FROM {table} r{scope_join} LEFT JOIN {self._capacity_subquery()} ON c.grid_id=r.grid_id"
             f" WHERE r.window_start=%s{scope_sql}",
             (ws, *scope_params),
         ) or {}
@@ -318,6 +332,8 @@ class RealtimeService:
         metrics = {
             "charge_load_kw": {"value": _num(row.get("charge_load_kw")) if p_q != "missing" else None,
                                "unit": "kW", "quality": p_q},
+            "load_ratio": {"value": _num(row.get("load_ratio")), "unit": "ratio",
+                           "quality": p_q if row.get("load_ratio") is not None else "missing"},
             "veh_count": {"value": _num(row.get("veh_count")) if v_q != "missing" else None,
                           "unit": "辆", "quality": v_q},
             "charging_veh_count": {"value": _num(row.get("charging_veh_count")) if c_q != "missing" else None,
@@ -413,6 +429,7 @@ class RealtimeService:
             return _num(r["charge_load_kw"]) / cap, "ok"
         return None, "missing"
 
+    @_read_snapshot
     def get_heatmap(
         self, date: str | None = None, slot: int | None = None, metric: str = "charge_load_kw",
         mode: str = "grid", zoom: float | None = None, bbox: str | None = None, limit: int = 28110,
@@ -420,9 +437,8 @@ class RealtimeService:
         if metric not in REALTIME_METRICS:
             raise HTTPException(status_code=422, detail=f"metric 非法；允许：{', '.join(REALTIME_METRICS)}")
         unit = REALTIME_METRICS[metric]["unit"]
-        conn, state = self._connection()
-        ws, we, exists = self._resolve_window(date, slot, allow_missing=True, include_partial=True)
-        if ws is None or not exists:
+        conn, ws, we, phase = self._view(date, slot)
+        if ws is None:
             return {
                 "date": date, "slot": slot, "metric": metric, "unit": unit, "mode": mode,
                 "aggregation": "grid_center" if mode == "grid" else "district",
@@ -430,7 +446,6 @@ class RealtimeService:
                 "points": [], "returned_count": 0, "total_count": 0,
                 "window": None, "connection": conn,
             }
-        phase = self._window_phase(ws) or "final"
         provisional = phase == "provisional"
         rows = self._window_grid_rows(
             ws, partial=provisional, need_capacity=(metric == "load_ratio")
@@ -504,6 +519,7 @@ class RealtimeService:
         }
 
     # ---------------------------------------------------------------- timeseries
+    @_read_snapshot
     def get_timeseries(self, metric: str = "charge_load_kw", limit: int = 12, scope: str = "city", id: str | None = None) -> dict[str, Any]:
         if metric not in REALTIME_METRICS:
             raise HTTPException(status_code=422, detail=f"metric 非法；允许：{', '.join(REALTIME_METRICS)}")
@@ -511,12 +527,17 @@ class RealtimeService:
         if scope not in ("city", "district", "street", "grid"):
             raise HTTPException(status_code=422, detail="scope 非法")
         scope_sql, scope_params = self._scope_filter(scope, id, "g")
-        win_rows = self.repo.fetch_all(
-            "SELECT DISTINCT window_start FROM rt_grid_15min ORDER BY window_start DESC LIMIT %s", (int(limit),)
-        )
-        windows = sorted([r["window_start"] for r in win_rows])
+        cursor = self.cursor()
+        conn = cursor.connection(_local_now(), self.settings.realtime_stale_threshold_sec, partial=True)
+        if cursor.run_id:
+            windows = sorted(cursor.final)[-int(limit):]
+        else:
+            win_rows = self.repo.fetch_all(
+                "SELECT DISTINCT window_start FROM rt_grid_15min ORDER BY window_start DESC LIMIT %s", (int(limit),)
+            )
+            windows = sorted([r["window_start"] for r in win_rows])
         if not windows:
-            return {"metric": metric, "unit": unit, "scope": scope, "scope_id": id, "points": []}
+            return {"metric": metric, "unit": unit, "scope": scope, "scope_id": id, "points": [], "connection": conn}
 
         is_vehicle = metric in ("veh_count", "charging_veh_count")
         if metric == "load_ratio":
@@ -575,7 +596,7 @@ class RealtimeService:
                 "start": _iso(ws), "end": _iso(we), "slot": _slot_from_dt(ws),
                 "phase": "final", "value": val, "quality": quality,
             })
-        return {"metric": metric, "unit": unit, "scope": scope, "scope_id": id, "points": points}
+        return {"metric": metric, "unit": unit, "scope": scope, "scope_id": id, "points": points, "connection": conn}
 
     # ---------------------------------------------------------------- alerts
     def _format_alert(self, r: dict[str, Any]) -> dict[str, Any]:
@@ -590,29 +611,20 @@ class RealtimeService:
             **({"acknowledged_by": r.get("acknowledged_by")} if r.get("acknowledged_by") else {}),
         }
 
+    @_read_snapshot
     def get_alerts(
         self, date: str | None = None, slot: int | None = None, scope: str = "city",
         id: str | None = None, state: str = "all", limit: int = 50,
     ) -> dict[str, Any]:
         if slot is not None and not date:
             raise HTTPException(status_code=422, detail="指定 slot 时必须同时提供 date")
-        where: list[str] = []
-        params: list[Any] = []
-        if date and slot is not None:
-            ws = datetime.fromisoformat(date) + timedelta(minutes=15 * (slot - 1))
-            where.append("window_start=%s")
-            params.append(ws)
-        elif date:
-            row = self.repo.fetch_one("SELECT MAX(window_start) AS ws FROM rt_grid_15min WHERE DATE(window_start)=%s", (date,))
-            if not row or row.get("ws") is None:
-                return {"items": [], "total": 0}
-            where.append("window_start=%s")
-            params.append(row["ws"])
-        else:
-            row = self.repo.fetch_one("SELECT MAX(window_start) AS ws FROM rt_grid_15min")
-            if row and row.get("ws") is not None:
-                where.append("window_start=%s")
-                params.append(row["ws"])
+        # A provisional dashboard must never display the previous window's alerts.
+        conn, ws, we, phase = self._view(date, slot)
+        window = dict(start=_iso(ws), end=_iso(we), slot=_slot_from_dt(ws), phase=phase) if ws else None
+        if not ws or phase == "provisional":
+            return {"items": [], "total": 0, "connection": conn, "window": window}
+        where = ["window_start=%s"]
+        params: list[Any] = [ws]
         if scope != "city":
             if not id:
                 raise HTTPException(status_code=422, detail="scope 非 city 时必须提供 id")
@@ -629,7 +641,8 @@ class RealtimeService:
             " ORDER BY created_at DESC, FIELD(level,'p0','p1','p2'), alert_id ASC LIMIT %s",
             (*params, int(limit)),
         )
-        return {"items": [self._format_alert(r) for r in rows], "total": int(total_row.get("n") or 0)}
+        return {"items": [self._format_alert(r) for r in rows], "total": int(total_row.get("n") or 0),
+                "connection": conn, "window": window}
 
     def ack_alert(self, alert_id: str, acknowledged_by: str) -> dict[str, Any]:
         row = self.repo.fetch_one("SELECT * FROM rt_alert WHERE alert_id=%s", (alert_id,))
@@ -689,7 +702,12 @@ class RealtimeService:
             "UPDATE rt_rule_config SET threshold=%s, enabled=%s, updated_at=%s WHERE rule_id=%s",
             (threshold, 1 if new_enabled else 0, now, normalized),
         )
-        ws, we, exists = self._resolve_window(date, slot, allow_missing=True)
+        cursor = self.cursor()
+        if cursor.run_id:
+            ws = cursor.select(date, slot)
+            we, exists = (ws + timedelta(minutes=15), True) if ws else (None, False)
+        else:
+            ws, we, exists = self._resolve_window(date, slot, allow_missing=True)
         changed = threshold != old_threshold or new_enabled != old_enabled
         if changed:
             self._emit_events([{
@@ -712,7 +730,25 @@ class RealtimeService:
         return self._format_rule(row)
 
     # ---------------------------------------------------------------- window processing / alerts
-    def process_window_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def publish_window(self, start, end, rows, piles, run_id):
+        """Atomically make verified final rows, pile counts and alerts visible."""
+        events = []
+        with self.repo.transaction() as tx:
+            writer = RealtimeService(tx, alert_sink=events.extend)
+            if run_id:
+                active = tx.fetch_one("SELECT state_value FROM rt_stream_state WHERE state_key='heartbeat' FOR UPDATE")
+                if not active or active["state_value"] != run_id:
+                    raise RuntimeError("回放运行编号已变化，停止发布旧窗口。")
+                if start in writer.cursor().final:
+                    return {"skipped": "already_published"}
+            if piles:
+                writer.process_pile_rows(start, end, piles, run_id=run_id)
+            stats = writer.process_window_rows(start, end, rows, run_id=run_id)
+        self._emit_events(events)
+        return stats
+
+    def process_window_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]],
+                            *, run_id: str | None = None) -> dict[str, Any]:
         """Upsert one completed 15-min window (5,000 piled-grid skeleton) and recompute alerts."""
         piled = self.repo.fetch_all(
             "SELECT grid_id FROM dim_grid_pile_profile GROUP BY grid_id HAVING SUM(pile_count) > 0 ORDER BY grid_id"
@@ -725,10 +761,12 @@ class RealtimeService:
         # final rows for this window so one side batch never wipes the other side.
         power_map: dict[str, float] = {}
         veh_map: dict[str, tuple[float, float]] = {}
+        cursor = self.cursor() if run_id else None
+        merge = not cursor or window_start in cursor.final
         for r in self.repo.fetch_all(
             "SELECT grid_id, charge_load_kw, veh_count, charging_veh_count, missing_power, missing_vehicle"
             " FROM rt_grid_15min WHERE window_start=%s", (window_start,)
-        ):
+        ) if merge else ():
             if int(r.get("missing_power") or 0) == 0 and r.get("charge_load_kw") is not None:
                 power_map[r["grid_id"]] = float(r["charge_load_kw"])
             if int(r.get("missing_vehicle") or 0) == 0 and r.get("veh_count") is not None:
@@ -757,12 +795,12 @@ class RealtimeService:
             for r in self.repo.fetch_all(
                 "SELECT grid_id, pile_total FROM rt_pile_15min WHERE window_start=%s", (window_start,)
             )
-        }
+        } if not cursor or window_start in cursor.pile else {}
         for r in self.repo.fetch_all(
             "SELECT grid_id, online_pile_count FROM rt_grid_15min"
             " WHERE window_start=%s AND online_pile_count IS NOT NULL",
             (window_start,),
-        ):
+        ) if merge else ():
             pile_map.setdefault(r["grid_id"], int(r["online_pile_count"]))
         out_rows: list[tuple[Any, ...]] = []
         for gid in piled_ids:
@@ -796,13 +834,15 @@ class RealtimeService:
         # window is now final: provisional snapshot for this window is no longer needed
         self.repo.execute("DELETE FROM rt_grid_15min_partial WHERE window_start=%s", (window_start,))
         alert_stats = self.recompute_alerts(window_start)
+        self._mark("final", window_start, run_id)
         return {
             "window_start": _iso(window_start), "window_end": _iso(window_end),
             "grids": len(piled_ids), "power_rows": len(power_map), "vehicle_rows": len(veh_map),
             "pile_grids": len(pile_map), "alerts": alert_stats,
         }
 
-    def process_partial_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def process_partial_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]],
+                             *, run_id: str | None = None) -> dict[str, Any]:
         """Merge CUMULATE partial snapshots into rt_grid_15min_partial (provisional, open window).
 
         Rows are cumulative per (grid_id, side) from Flink CUMULATE; this method merges them
@@ -810,7 +850,8 @@ class RealtimeService:
         Final alerts/missing judgments are NOT computed here.
         """
         # A completed (final) window must never be overwritten/duplicated by late partial messages.
-        if self.repo.fetch_one(
+        cursor = self.cursor() if run_id else None
+        if (not cursor or window_start in cursor.final) and self.repo.fetch_one(
             "SELECT 1 AS x FROM rt_grid_15min WHERE window_start=%s LIMIT 1", (window_start,)
         ):
             self.repo.execute("DELETE FROM rt_grid_15min_partial WHERE window_start=%s", (window_start,))
@@ -822,7 +863,7 @@ class RealtimeService:
         for r in self.repo.fetch_all(
             "SELECT grid_id, charge_load_kw, veh_count, charging_veh_count, online_pile_count"
             " FROM rt_grid_15min_partial WHERE window_start=%s", (window_start,)
-        ):
+        ) if not cursor or window_start in cursor.partial else ():
             merged[r["grid_id"]] = {
                 "charge_load_kw": r["charge_load_kw"], "veh_count": r["veh_count"],
                 "charging_veh_count": r["charging_veh_count"], "online_pile_count": r["online_pile_count"],
@@ -861,12 +902,14 @@ class RealtimeService:
             "veh_count,charging_veh_count,online_pile_count,updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
             out_rows, chunk_size=2000,
         )
+        self._mark("partial", window_start, run_id)
         return {
             "window_start": _iso(window_start), "window_end": _iso(window_end),
             "partial_grids": len(merged), "rows": len(rows), "touched": len(touched),
         }
 
-    def process_pile_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def process_pile_rows(self, window_start: datetime, window_end: datetime, rows: list[dict[str, Any]],
+                          *, run_id: str | None = None) -> dict[str, Any]:
         """Upsert pile-side online counts from cpw-pile messages (last value per grid/pile_type)."""
         latest: dict[tuple[str, str], int] = {}
         for m in rows:
@@ -892,6 +935,7 @@ class RealtimeService:
             " VALUES (%s,%s,%s,%s,%s)",
             out_rows, chunk_size=2000,
         )
+        self._mark("pile", window_start, run_id)
         # If the window was already materialized by process_window_rows / process_partial_rows, update in place.
         # Single JOIN update against rt_pile_15min (no per-grid roundtrips): looping 4k+ UPDATEs took
         # ~25-30s per live pile tick and starved heartbeat processing (>8s -> false stale).

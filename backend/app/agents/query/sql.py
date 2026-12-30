@@ -7,6 +7,15 @@ import sqlglot
 from sqlglot import exp
 
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
+from app.agents.guard import validate_sql_ast
+from app.agents.semantic.dsl import threshold_scope
+
+_STATIC_GROUPS = {"建成年份": "build_year", "建设年份": "build_year", "运营商": "operator", "v2g": "v2g_capable"}
+
+
+def static_dimensions(text: str) -> frozenset[str]:
+    return frozenset(column for term, column in _STATIC_GROUPS.items() if term in text.lower())
+
 
 _OPERATORS = {exp.GT: ">", exp.GTE: ">=", exp.LT: "<", exp.LTE: "<=", exp.EQ: "=", exp.NEQ: "!="}
 _COLUMNS = {
@@ -16,6 +25,9 @@ _COLUMNS = {
     "energy_kwh": {"energy_kwh", "charge_load_kw"},
     "load_ratio": {"load_ratio", "capacity_kw", "energy_kwh", "charge_load_kw", "avg_charge_load_kw"},
     "pile_count": {"pile_id", "pile_count"},
+    "veh_count": {"veh_count"},
+    "charging_veh_count": {"charging_veh_count"},
+    "grid_count": {"grid_id"},
 }
 _DATE_GROUP_CUES = ("哪天", "哪一天", "每天", "每日", "各天", "分日", "按天", "按日", "按日期", "多天", "连续", "历史", "趋势")
 
@@ -54,15 +66,56 @@ def _collect_projected_with_sources(tree: exp.Select) -> set[str]:
     return projected
 
 
+def _verified_threshold(tree, terms, slots, question):
+    """Bind to a real input of the comparison, not its label or an unrelated SELECT."""
+    metric = slots.get("metric")
+    relevant = _COLUMNS.get(metric, {metric}) if metric else set()
+    cumulative = (slots.get("threshold_scope") or threshold_scope(question)) == "cumulative"
+    for term in terms:
+        if (_OPERATORS.get(type(term)) != slots.get("op") or not isinstance(term.expression, exp.Literal)
+                or not term.expression.is_number or not math.isclose(float(term.expression.this), slots["threshold"])):
+            continue
+        block = term.find_ancestor(exp.Select)
+        left = term.this.unnest()
+        having = term.find_ancestor(exp.Having)
+        if having and isinstance(left, exp.Column) and not left.table:
+            aliases = [item.unalias() for item in block.expressions if item.alias and item.alias.lower() == left.name.lower()]
+            if len(aliases) == 1:
+                left = aliases[0]
+        if relevant and not relevant.intersection(_fields(left)):
+            continue
+        if cumulative:
+            group = block.args.get("group")
+            if not having or not isinstance(left, exp.Sum) or not isinstance(left.this, exp.Column):
+                continue
+            if metric == "energy_kwh" and left.this.name.lower() != "energy_kwh":
+                continue
+            if slots.get("count_of") == "grid_id" or tree.find(exp.Count):
+                if (not group or _fields(group) != {"grid_id", *slots.get("group_by", [])}
+                        or not any(isinstance(i.unalias(), exp.Count) for i in tree.expressions)
+                        or block is tree or block.args.get("limit")):
+                    continue
+        return
+    raise ValueError("模型查询遗漏或修改了已确认的阈值条件或聚合顺序")
+
+
 def _validate_intent(tree, terms, slots, question):
     # Restrict the projection and numeric condition as well as the table allowlist.
     metric = slots.get("metric")
     projected = _collect_projected_with_sources(tree)
-    if metric in _COLUMNS and not projected & _COLUMNS[metric]:
+    if slots.get("threshold") is not None:
+        _verified_threshold(tree, terms, slots, question)
+        if slots.get("count_of") == "grid_id" and tree.args.get("group") and "grid_id" in _fields(tree.args["group"]):
+            raise ValueError("网格计数不能在输出层按被计数的网格分组")
+    # A grid count may use the metric only in the inner HAVING. The outer
+    # projection contains the count, not the metric that makes grids eligible.
+    filtered_count = slots.get("threshold") is not None and any(
+        isinstance(item.unalias(), exp.Count) for item in tree.expressions
+    )
+    if metric in _COLUMNS and not filtered_count and not projected & _COLUMNS[metric]:
         if not (metric == "pile_count" and tree.find(exp.Count)):
             raise ValueError("模型查询未返回指定指标所需的列")
-    for name, column in (("建成年份", "build_year"), ("建设年份", "build_year"), ("运营商", "operator"),
-                         ("v2g", "v2g_capable")):
+    for name, column in _STATIC_GROUPS.items():
         if name in question.lower() and column not in _fields(tree):
             raise ValueError(f"模型查询未包含{name}条件或分组")
     group = tree.args.get("group")
@@ -71,12 +124,15 @@ def _validate_intent(tree, terms, slots, question):
                 or any(not isinstance(key, exp.Column) for key in group.expressions)
                 or _fields(group) != set(requested) or not set(requested) <= projected):
             raise ValueError("模型查询遗漏或修改了已确认的分组")
-    if any(k in question for k in ("总额定功率", "额定总功率")):
+    yearly = "build_year" in static_dimensions(question)
+    if any(k in question for k in ("总额定功率", "额定总功率")) or (
+        yearly and ("额定功率" in question or metric == "capacity_kw")
+    ):
         totals = [item for item in tree.expressions if isinstance(item.unalias(), exp.Sum)
                   and isinstance(item.unalias().this, exp.Column) and item.unalias().this.name.lower() == "rated_power_kw"]
         if not totals:
             raise ValueError("总额定功率必须按充电桩额定功率求和")
-        if any(k in question for k in ("建成年份", "建设年份")) and (
+        if yearly and (
             not group or "build_year" not in _fields(group) or "build_year" not in projected
         ):
             raise ValueError("总额定功率未按建成年份汇总")
@@ -91,13 +147,6 @@ def _validate_intent(tree, terms, slots, question):
                 not descending and any(k in question for k in ("最大", "最高"))
             ):
                 raise ValueError("总额定功率的排序方向与原问不符")
-    if slots.get("threshold") is not None:
-        relevant = _COLUMNS.get(metric, {metric}) if metric else set()
-        if not any(_OPERATORS.get(type(term)) == slots.get("op") and
-                   isinstance(term.expression, exp.Literal) and term.expression.is_number and
-                   math.isclose(float(term.expression.this), slots["threshold"]) and
-                   (not relevant or relevant & _fields(term.this)) for term in terms):
-            raise ValueError("模型查询遗漏或修改了已确认的阈值条件")
     if slots.get("top_n") is not None:
         limit = tree.args.get("limit")
         order = tree.args.get("order")
@@ -155,6 +204,27 @@ def _group_extremum(tree: exp.Select) -> dict | None:
     ):
         return None
     return {"field": aggregate.alias, "direction": "DESC" if ordered.args.get("desc") else "ASC", "limit": 1}
+
+
+def _include_tied_years(tree: exp.Select, ranking: dict) -> exp.Select:
+    """Expand a verified top-one sum to all tied construction years, bounded by 20."""
+    field = ranking["field"]
+    aggregate = next(item.unalias().copy() for item in tree.expressions if item.alias == field)
+    tree.set("order", None)
+    tree.set("limit", None)
+    order = aggregate.desc() if ranking["direction"] == "DESC" else aggregate.asc()
+    rank = exp.Window(this=exp.Anonymous(this="DENSE_RANK"), order=exp.Order(expressions=[order]))
+    source = tree.select(exp.alias_(rank, "_year_rank")).subquery("years")
+    wrapped = (
+        exp.select(exp.column("build_year", table="years"), exp.column(field, table="years", quoted=True),
+                   exp.alias_(exp.Window(this=exp.Count(this=exp.Star())), "_ties"))
+        .from_(source).where(exp.column("_year_rank", table="years").eq(1))
+        .order_by(exp.column("build_year", table="years").asc()).limit(20)
+    )
+    checked = validate_sql_ast(wrapped.sql(dialect="mysql"))
+    if not checked.allowed:
+        raise ValueError("无法安全核验并列建设年份。")
+    return wrapped
 
 
 def bind_generated_sql(sql, slots, question="", *, metadata=None):
@@ -295,4 +365,7 @@ def bind_generated_sql(sql, slots, question="", *, metadata=None):
         if aggregates and set(keys) == set(group.expressions) and len(keys) == len(group.expressions):
             metadata["group_by"] = [v.name for v in keys]
             metadata["aggregates"] = aggregates
+    if metadata is not None and metadata.get("ranked_by") and metadata.get("group_by") == ["build_year"]:
+        tree = _include_tied_years(tree, metadata["ranked_by"])
+        metadata["include_ties"] = True
     return tree.sql(dialect="mysql"), params

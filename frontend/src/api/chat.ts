@@ -373,9 +373,12 @@ export async function deleteChatSession(sessionId: string): Promise<boolean> {
     throw new Error(await parseErrorMessage(resp, fullPath));
   }
   const payload = (await resp.json().catch(() => null)) as {
-    data?: { deleted?: boolean };
+    data?: { deleted?: boolean; session_id?: string };
   } | null;
-  return Boolean(payload?.data?.deleted ?? true);
+  if (!payload?.data?.deleted || (payload.data.session_id && payload.data.session_id !== sessionId)) {
+    throw new Error('未收到当前会话的删除确认，请刷新后重试。');
+  }
+  return true;
 }
 
 export async function patchChatTurn(

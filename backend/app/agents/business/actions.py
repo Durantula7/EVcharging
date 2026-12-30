@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import date, timedelta
 
 from pydantic import ValidationError
@@ -66,9 +67,11 @@ async def _compare(req: LoadComparison, reader: Reader) -> list[Record]:
     evidence = {}
     cfg = reader.cfg
     scope, metric, policy = req.scope, req.metric, req.sample_policy
+    if "sample_policy" not in req.model_fields_set and ("baseline_days" in req.model_fields_set or req.check_coverage):
+        policy = "daily"
     if scope.slot_window or scope.date_range:
         raise ValueError("同期比较以单一时段为准，跨段请先查询曲线。")
-    if req.window_mode == "fixed" and (policy == "current" or not scope.slot and not reader.refs):
+    if req.window_mode == "fixed" and not scope.slot and not reader.refs:
         raise ValueError("固定窗口需要指定历史时段或复用已有同窗结果。")
     if policy == "current":
         try:
@@ -83,7 +86,8 @@ async def _compare(req: LoadComparison, reader: Reader) -> list[Record]:
             }
             return [_result(cfg, "multi_compare", {"latest": err_ev}, error=str(exc), status="out_of_range", mode="current", metric=metric)]
         return [_result(cfg, "multi_compare", {"latest": latest}, mode="current", metric=metric)]
-    previous = reader.reference("history", date=scope.date, slot=scope.slot)
+    fresh = req.window_mode == "latest"
+    previous = None if fresh else reader.reference("history", date=scope.date, slot=scope.slot)
     if previous and "baseline_days" not in req.model_fields_set:
         days = len(previous["rows"]) - 1
     else:
@@ -96,7 +100,7 @@ async def _compare(req: LoadComparison, reader: Reader) -> list[Record]:
         window = previous["window"]
         if latest := reader.reference("latest", date=window.get("date"), slot=window.get("slot")):
             evidence["latest"] = latest
-    elif scope.slot and not reader.refs and req.window_mode != "latest":
+    elif scope.slot and not fresh and (req.window_mode == "fixed" or not reader.refs):
         window = {"date": scope.date or VALID_DATE_MAX, "slot": scope.slot}
     else:
         latest = evidence["latest"] = await reader.anchor(metric)
@@ -118,7 +122,7 @@ async def _compare(req: LoadComparison, reader: Reader) -> list[Record]:
         return [daily, _result(cfg, op, {**evidence, **extra}, error=text, common_only=True, **args)]
 
     anchor = {"date": window["date"], "slot": window["slot"]}
-    details = reader.reference("details", **anchor)
+    details = None if fresh else reader.reference("details", **anchor)
     if details and (details.get("metric") != metric
                     or len({row["date"] for row in details["rows"]}) != days + 1):
         details = None
@@ -126,7 +130,7 @@ async def _compare(req: LoadComparison, reader: Reader) -> list[Record]:
         same = daily["finding"]["facts"]["same_keys"]
         if same is None and req.check_coverage and not details:
             try:
-                proof = reader.reference("coverage", **anchor) or await reader.coverage_proof(previous, days)
+                proof = (None if fresh else reader.reference("coverage", **anchor)) or await reader.coverage_proof(previous, days)
             except (PermissionError, RuntimeError, ValueError, TimeoutError):
                 return missing("无法核实有效网格集合，未读取网格明细。")
             verified = _result(cfg, op, {**evidence, "coverage": proof}, **args, common_only=False)
@@ -163,10 +167,8 @@ async def _risk(req: ForecastRisk, reader: Reader) -> list[Record]:
         raise ValueError("请给出单一起报窗口和未来 1 至 4 段的跨度。")
     if req.scope.date and req.scope.date != VALID_DATE_MAX:
         raise OutsideCoverage(f"当前预测批次仅覆盖 {VALID_DATE_MAX}。")
-    if req.method == "risk" and req.experiment == "blind":
-        raise ValueError("实时风险预判仅支持已发布的滚动预测（rolling），整日盲测（blind）请使用 method=series 或 overview。")
     if req.method != "risk":
-        if reader.refs or req.horizon != 1 or req.risk_type != "both":
+        if reader.refs or req.horizon != 1 or req.risk_type != "both" or req.slot_role == "origin":
             raise ValueError("静态预测查询不接受起报引用、未来跨度或风险筛选。")
         if req.method != "series" and (reader.scope or req.scope.slot):
             raise ValueError("评估指标与规则当前只提供全市数据。")
@@ -187,12 +189,24 @@ async def _risk(req: ForecastRisk, reader: Reader) -> list[Record]:
         }
         task = dict(role="query", task_id=ev.get("task_id") or reader.next_id(), title=title[req.method], goal=goal)
         return [dict(task=task, finding=None, evidence={goal: ev})]
+    op = "forecast_risk"
+    params = {"horizon": req.horizon, "risk_type": req.risk_type, "experiment": req.experiment}
+    if req.scope.slot and req.slot_role == "target":
+        if reader.refs:
+            raise ValueError("请在指定目标时段与引用起报窗口之间选择一种。")
+        if req.scope.slot + req.horizon - 1 > 96:
+            raise OutsideCoverage("目标时段与未来跨度超过本批次预测覆盖范围。")
+        forecast = await reader.read(
+            "forecast", query="published", date=req.scope.date or VALID_DATE_MAX,
+            from_slot=req.scope.slot, horizon=req.horizon, experiment=req.experiment,
+        )
+        return [_result(reader.cfg, op, {"forecast": forecast}, **params)]
+    if req.experiment == "blind":
+        raise ValueError("整日盲测风险需要指定目标时段，无法从实时窗口起报。")
     if req.scope.slot and req.scope.slot + req.horizon > 96:
         raise OutsideCoverage("起报时段与未来跨度超过本批次预测覆盖范围。")
-    op = "forecast_risk"
     ev = {"latest": await reader.anchor("charge_load_kw")}
     cfg, latest = reader.cfg, ev["latest"]
-    params = {"horizon": req.horizon, "risk_type": req.risk_type}
     if latest["status"] != "ok":
         return [_result(cfg, op, ev, **params)]
     window = latest["window"]
@@ -203,7 +217,8 @@ async def _risk(req: ForecastRisk, reader: Reader) -> list[Record]:
         return [_result(cfg, op, ev, error="预测覆盖无法核实或超过 500 行，请缩小范围或预测跨度。", **params)]
     forecast = reader.reference("forecast", origin_date=window["date"], origin_slot=window["slot"],
                                 horizon=req.horizon)
-    ev["forecast"] = forecast or await reader.read("forecast", window=window, query="published", horizon=req.horizon)
+    ev["forecast"] = forecast or await reader.read("forecast", window=window, query="published",
+                                                   horizon=req.horizon, experiment=req.experiment)
     return [_result(cfg, op, ev, **params)]
 
 
@@ -276,7 +291,14 @@ async def run_business(name: str, args: Record, cfg: Record) -> list[Record]:
         raise ValueError("未登记的业务工具。")
     trusted = {"original_question", "context", "resolved_refs"}
     try:
-        request = MODELS[name].model_validate({k: v for k, v in args.items() if k not in trusted})
+        inputs = {k: v for k, v in args.items() if k not in trusted}
+        if name == "compare_realtime_load" and "sample_policy" not in inputs:
+            # Older tool calls omitted the comparison policy. Only an explicit comparison
+            # in the host-provided question authorizes the extra historical read.
+            question = str(args.get("original_question") or "")
+            if re.search(r"同期|前\s*[1-6一二两三四五六]\s*天", question):
+                inputs["sample_policy"] = "daily"
+        request = MODELS[name].model_validate(inputs)
         use = {"analyze_curve": "curve", "compare_realtime_load": "window", "analyze_forecast_risk": "window"}
         if any(ref.use != use.get(name) for ref in request.references):
             raise ValueError("引用用途与所选业务动作不匹配，请指定业务窗口或原始曲线。")

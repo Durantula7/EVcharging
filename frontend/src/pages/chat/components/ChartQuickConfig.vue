@@ -99,11 +99,9 @@ const colorCandidates = computed(() =>
 
 const showFaultToggle = computed(() => {
   if (props.activeMark === 'kpi' || props.activeMark === 'table') return false;
-  if ((props.spec.highlights?.length ?? 0) > 0) return true;
-  const inferredDate =
-    props.date ||
-    (typeof props.table.rows[0]?.date === 'string' ? (props.table.rows[0].date as string) : '');
-  return (currentX.value === 'slot' || currentX.value === 'time_label') && inferredDate === FAULT_WINDOW_RANGE.date;
+  const dates = new Set(props.table.rows.map(r => r.date ?? r.data_date).filter(Boolean));
+  const hasFaultDay = dates.size ? dates.has(FAULT_WINDOW_RANGE.date) : props.date === FAULT_WINDOW_RANGE.date;
+  return (currentX.value === 'slot' || currentX.value === 'time_label') && hasFaultDay;
 });
 
 const faultEnabled = computed(() => props.view?.fault !== false);

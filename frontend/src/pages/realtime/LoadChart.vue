@@ -1,13 +1,28 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { format } from '@/api/models';
-import type { Reading } from '@/api/live';
+import { liveMetrics, liveUnits, type LiveKey, type Reading } from '@/api/live';
 import StateView from '@/components/ui/StateView.vue';
 
-const props = defineProps<{ points: Reading[]; active?: string }>();
+const props = withDefaults(defineProps<{ points: Reading[]; active?: string; metric?: LiveKey }>(), {
+  metric: 'charge_load_kw',
+});
+const label = computed(() => liveMetrics[props.metric]);
+const unit = computed(() => liveUnits[props.metric]);
+function display(value: Reading['value']) {
+  return format(value, unit.value, unit.value === 'kW' ? 2 : 0) + (unit.value === 'ratio' ? '' : ' ' + unit.value);
+}
 const emit = defineEmits<{ pick: [point: Reading] }>();
 const hover = ref(-1);
-const max = computed(() => Math.ceil(Math.max(1, ...props.points.map((p) => p.value ?? 0)) / 30000) * 30000);
+const max = computed(() => {
+  const peak = Math.max(unit.value === 'ratio' ? 0.001 : 1, ...props.points.map(p => p.value ?? 0));
+  const step = 10 ** Math.floor(Math.log10(peak / 3));
+  return Math.ceil(peak / (3 * step)) * 3 * step;
+});
+function tick(value: number) {
+  if (unit.value === 'ratio') return +(value * 100).toFixed(2) + '%';
+  return value >= 1000 ? +(value / 1000).toFixed(1) + 'k' : +value.toFixed(1);
+}
 const line = computed(() =>
   props.points.map((p, i) => ({
     ...p,
@@ -40,7 +55,7 @@ const index = computed(() =>
       viewBox="0 0 550 180"
       width="100%"
       height="100%"
-      aria-label="近十二个窗口的充电负荷曲线"
+      :aria-label="'近十二个窗口的' + label + '曲线'"
     >
       <defs>
         <linearGradient id="wash" x1="0" x2="0" y1="0" y2="1">
@@ -57,7 +72,7 @@ const index = computed(() =>
           stroke="#dce4df"
           stroke-dasharray="4 5"
         />
-        <text x="0" :y="148 - (130 * i) / 3">{{ i ? (max * i) / 3000 + 'k' : '0' }}</text>
+        <text x="0" :y="148 - (130 * i) / 3">{{ tick(max * i / 3) }}</text>
       </g>
       <g v-for="seg in segments" :key="seg">
         <polygon
@@ -90,7 +105,7 @@ const index = computed(() =>
           fill="transparent"
           tabindex="0"
           role="button"
-          :aria-label="p.start.slice(11, 16) + '，充电负荷 ' + format(p.value) + ' kW'"
+          :aria-label="p.start.slice(11, 16) + '，' + label + ' ' + display(p.value)"
           @pointerenter="hover = i"
           @pointerleave="hover = -1"
           @focus="hover = i"
@@ -103,7 +118,7 @@ const index = computed(() =>
     </svg>
     <StateView v-else state="empty" compact message="等待窗口数据" />
     <span v-if="line[hover]" :style="{ left: Math.min(34, Math.max(0, line[hover].x / 5.5 - 30)) + '%' }"
-      >{{ line[hover].start.slice(11, 16) }} · {{ format(line[hover].value) }} kW</span
+      >{{ line[hover].start.slice(11, 16) }} · {{ label }} {{ display(line[hover].value) }}</span
     >
   </div>
 </template>

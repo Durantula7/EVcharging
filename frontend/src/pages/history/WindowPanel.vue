@@ -18,19 +18,7 @@ const props = defineProps<{
 const router = useRouter();
 const popup = ref<'rules' | 'compare' | 'alerts' | null>(null);
 const frame = computed(() => props.stream.data?.window);
-const state = computed(() =>
-  props.stream.stale
-    ? '断流'
-    : !frame.value
-      ? '等待数据'
-      : props.stream.slot
-        ? '回看'
-        : props.mock
-          ? '本地回放'
-          : props.stream.source.startsWith('回放')
-            ? '链路回放'
-            : '运行中',
-);
+const state = computed(() => props.stream.stateLabel);
 const dialogTitle = computed(() =>
   popup.value === 'alerts'
     ? '实时告警'
@@ -46,7 +34,8 @@ function locate(a: LiveAlert) {
   else
     router.push({
       path: '/realtime',
-      query: { grid: a.grid_id || undefined, focus: a.district || undefined },
+      query: { grid: a.grid_id || undefined, focus: a.district || undefined, street: a.street || undefined,
+        date: a.window_start.slice(0, 10), slot: frame.value?.slot },
     });
 }
 function editRule(rule: Rule, e: Event) {
@@ -91,7 +80,7 @@ function toggleRead() {
       />
       <div v-else class="summary">
         <div>
-          <small>当前窗口</small
+          <small>当前窗口{{ frame?.phase === 'provisional' ? ' · 未结束' : '' }}</small
           ><b>{{ frame ? frame.start.slice(11, 16) + '–' + frame.end.slice(11, 16) : '—' }}</b>
         </div>
         <div>
@@ -107,7 +96,7 @@ function toggleRead() {
         </div>
       </div>
       <div class="mini">
-        <div class="ticks"><LoadChart :points="stream.series" :active="frame?.start" @pick="stream.go" /></div>
+        <div class="ticks"><LoadChart :metric="stream.metric" :points="stream.series" :active="frame?.start" @pick="stream.go" /></div>
         <div class="events">
           <p v-for="a in stream.alerts.items.slice(0, 3)" :key="a.alert_id">
             <button type="button" class="event" @click="locate(a)" :title="a.message">
@@ -171,6 +160,7 @@ function toggleRead() {
       </template>
 
       <template v-else-if="popup === 'compare'">
+        <small v-if="frame?.phase === 'provisional'">窗口未结束，暂不计算差值。</small>
         <div class="table-wrap">
           <table>
             <thead>

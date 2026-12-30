@@ -14,6 +14,10 @@
 
 ## 三条流与消息体（10 秒节拍，event_ts 为节拍起点毫秒时间戳）
 
+开启心跳的正常回放还会在数据消息中携带同一个 `run_id`。生成器通过 `cpw-heartbeat` 发出 `started`、每窗 `manifest`、周期 `heartbeat` 和 `finished`。清单记录原始网格键、各侧节拍与桩侧末次事件时间。Flink 完整窗带 `run_id` 和 `tick_count`。消费者核对清单后，在一次事务内发布窗口和告警，再提交对应分区中已经连续完成的偏移。回放结束还需收到末窗及全部预期窗口。
+
+升级时须同步替换生成器、Flink SQL 与消费者。旧作业无法产生新版清单所需的字段。`-ResumeReplay` 保留旧作业时不会混启新版链路。需要换版时，待旧任务停止后，按下文说明启动新一轮，注意默认启动会清空实时快照。正常链路用 `--only vehicle,power,pile`。仅发桩侧、关闭心跳或限制节拍适用于单独调试。
+
 | 主题 | 来源文件（`01-数据/ods/`） | 10 秒展开规则 | 消息字段 |
 |---|---|---|---|
 | `cpw-vehicle` | `vehicle/dt=YYYYMMDD/vehicle_15min.csv` | 6 种车型合并为“全部车型”；`num_vehicle`、`num_vehicle_c` = 15 分钟合计 ÷ 90；`avg_soc` 按车辆数加权 | event_ts, grid_id, vehicle_type, num_vehicle, num_vehicle_c, avg_soc |
@@ -59,7 +63,7 @@ python gen_10s_stream.py --slots 69 --only pile --limit-ticks 1 --rate 50000 --b
 
 常用参数：`--dt`（默认 20260907；all 为 7 天）、`--slots`（默认 69；支持 69,70 / 69-72 / all）、`--interval`（默认 10）、`--only`（默认 vehicle,power；可加 pile 或 all）、`--rate`（默认 10000 条/秒，0 不限速）、`--all-grids`、`--pile-include-zero`、`--realtime`、`--limit-ticks`（实际发送时每时段节拍上限，0=全部；调试可设 1）、`--max-ticks`（dry-run 每时段展开节拍数）、`--no-sentinel`（不发结束哨兵）、`--sentinel-grace-ms`（默认 31000，哨兵 event_ts=最后窗口结束+该值）、`--dry-run`。
 
-> 实时页保持不显示“断流”：直接运行 `..\start.ps1`（默认启用完整实时链路与真实 1x 回放生成器，自动提交 Flink 作业、以 `--offset-reset latest` 启动消费者并持续发送心跳/DATA）；快速演示用 `..\start.ps1 -RealtimeSlotSeconds 10`；只启动前后端用 `..\start.ps1 -NoRealtime`。只停生成器后 8 秒页面会如实回到断流状态。
+> 新运行首窗前显示“等待数据”，最新窗口显示“实时流”，查看更早的窗口显示“回看”。运行中已收到窗口后，心跳超过 8 秒未更新才显示“断流”。正常结束且所有窗口核对完成后显示“回放已结束”。旧版无编号快照可读，但无法证明正常结束。
 
 
 ## 压缩回放（演示档）与真实节拍

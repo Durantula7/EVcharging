@@ -55,8 +55,12 @@ def _values(batch, slot, step):
     db = MySQLRepository(readonly=True)
     try:
         power, vehicles = COLUMNS[step].split(",")
-        rows = db.fetch_all(f"SELECT grid_id,{power},{vehicles},actual_kw FROM ads_forecast WHERE data_date=%s AND slot=%s",
+        rows = db.fetch_all(f"SELECT grid_id,{power},{vehicles},actual_kw,model_name,placeholder "
+                            "FROM ads_forecast WHERE data_date=%s AND slot=%s",
                             (DATE, slot))
+        # Both experiments share one grid row. Its model tag describes the rolling columns.
+        if not rows or any(r.get("placeholder") or r.get("model_name") != ROLLING for r in rows):
+            raise HTTPException(503, "预测网格缺失或混入占位数据、其他模型")
         return {r["grid_id"]: (r[power], r[vehicles], r["actual_kw"]) for r in rows}
     finally:
         db.close()
@@ -80,10 +84,25 @@ class ForecastQuery:
                                 JOIN forecast_evaluation e USING(date,model_name)
                                 WHERE m.date=%s AND m.model_name=%s""",
                                 (DATE, self.model))
-        if not row:
+        # The repository may supply a historical baseline on MySQL 1146.
+        # It is not a published forecast and has no evaluation document.
+        if not row or row.get("placeholder") or not row.get("batch_id") or not row.get("details"):
             raise HTTPException(503, "预测批次尚未生成，请执行 scripts/forecast/train.py")
-        row.update(json.loads(row.pop("details")))
+        try:
+            details = json.loads(row.pop("details"))
+            if not isinstance(details, dict):
+                raise ValueError
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(503, "预测评估数据不可用") from exc
+        row = {**details, **row}
         return row
+
+    def verify_batch(self):
+        current = self.db.fetch_one(
+            "SELECT batch_id FROM ads_forecast_metrics WHERE date=%s AND model_name=%s AND placeholder=0",
+            (DATE, self.model))
+        if not current or current.get("batch_id") != self.metrics["batch_id"]:
+            raise HTTPException(503, "预测批次发生变化，请重新查询")
 
     @cached_property
     def grids(self):
@@ -125,7 +144,7 @@ class ForecastQuery:
             raise HTTPException(404, "该范围暂无有桩网格的预测")
         if scope == "city":
             records = self.db.fetch_all(
-                """SELECT slot,actual_kw,predicted_kw,baseline_kw,forecast_total_kw,valid_count,expected_count
+                """SELECT slot,actual_kw,predicted_kw,baseline_kw,forecast_total_kw,valid_count,expected_count,placeholder
                    FROM ads_forecast_series WHERE date=%s AND model_name=%s AND slot BETWEEN %s AND %s ORDER BY slot""",
                 (date, self.model, start, end))
         else:
@@ -137,12 +156,15 @@ class ForecastQuery:
                 f"""SELECT slot,SUM(IF(valid,actual_kw,NULL)) actual_kw,SUM(IF(valid,pred,NULL)) predicted_kw,
                     IF(COUNT(IF(valid,baseline_kw,NULL))=SUM(valid),SUM(IF(valid,baseline_kw,NULL)),NULL)
                     baseline_kw,SUM(pred) forecast_total_kw,
-                    CAST(SUM(valid) AS UNSIGNED) valid_count,COUNT(*) expected_count FROM
+                    CAST(SUM(valid) AS UNSIGNED) valid_count,COUNT(*) expected_count,MAX(invalid) placeholder FROM
                     (SELECT f.slot,f.actual_kw,f.{column} pred,f.baseline_kw,
-                      f.actual_kw IS NOT NULL valid
+                      (f.placeholder OR f.model_name<>%s) invalid,
+                      (f.actual_kw IS NOT NULL AND f.{column} IS NOT NULL) valid
                      FROM ads_forecast f JOIN {dimension} d ON d.grid_id=f.grid_id
                      WHERE f.data_date=%s AND d.{SCOPES[scope]}=%s AND f.slot BETWEEN %s AND %s) paired
-                    GROUP BY slot ORDER BY slot""", (date, key, start, end))
+                    GROUP BY slot ORDER BY slot""", (ROLLING, date, key, start, end))
+        if any(row.pop("placeholder", False) for row in records):
+            raise HTTPException(503, "预测曲线混入占位数据或其他模型")
         points = [point(**row, lo=band["lo"], hi=band["hi"]) for row in records]
         return dict(date=date, scope=scope, scope_id=key, model_name=self.model, placeholder=False,
                     band_method=BAND, calibration_samples=band["samples"], points=points)
@@ -166,6 +188,7 @@ class ForecastQuery:
                        predicted_charge_load_kw=load, predicted_charging_veh_count=cars,
                        predicted_load_ratio=load / capacity if capacity and load is not None else None,
                        risk=risk, quality="missing" if risk == "missing" else "ok",
+                       overload_enabled=t.overload_enabled, queue_enabled=t.queue_enabled,
                        overload_threshold=t.overload_ratio if t.overload_enabled else None,
                        queue_threshold=t.queue_ratio if t.queue_enabled else None)
 
@@ -305,13 +328,22 @@ def agent_rows(kind, filters):
                 scope, key = name, filters[column]
                 break
         if kind == "overview":
-            return [{k: v for k, v in dict(query.metrics, date=date).items()
-                     if k not in ("batch_id", "periods", "benchmarks")}]
+            return [{k: v for k, v in dict(query.metrics, date=date, experiment=experiment).items()
+                     if k not in ("periods", "benchmarks")}]
         if kind == "series":
+            batch = query.metrics.get("batch_id")
+            if query.metrics.get("placeholder") or not batch:
+                raise ValueError("缺少已发布预测批次。")
             slot = filters.get("slot")
             start = end = int(slot) if slot is not None else None
             data = query.series(date, scope, key, start or 1, end or 96)
-            return [dict(p, model_name=query.model, experiment=experiment, placeholder=False) for p in data["points"]]
+            after = query.db.fetch_one(
+                "SELECT batch_id FROM ads_forecast_metrics WHERE date=%s AND model_name=%s AND placeholder=0",
+                (date, query.model))
+            if not after or after["batch_id"] != batch:
+                raise ValueError("预测批次发生变化，请重新查询。")
+            return [dict(p, date=date, model_name=query.model, experiment=experiment,
+                         batch_id=batch, placeholder=False) for p in data["points"]]
         start = int(filters.get("from_slot") or filters.get("slot") or 73)
         return [cell for h in range(1, int(filters.get("horizon") or 1) + 1)
                 for cell in query.cells(*target(date, start + h - 1), h, scope, key)]

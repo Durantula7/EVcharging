@@ -2,7 +2,7 @@
 import { OUTPUT_STATUS_LABELS as states } from '../resultStatus';
 import { computed } from 'vue';
 import type { ChatOutput } from '@/api/models';
-import { sourceModes } from '../evidence';
+import { provenanceBadge } from '../evidence';
 
 const props = defineProps<{
   outputs: ChatOutput[];
@@ -24,7 +24,10 @@ const methods: Record<string, string> = {
 const sources = computed(() => {
   const sources = props.selected.sources?.length ? props.selected.sources
     : props.selected.evidence?.map(item => ({name: item.actual_source, mode: item.mode})) ?? [];
-  return [...new Set(sources.map(s => [sourceModes[s.mode] ?? s.mode, s.name].join(' · ')))].join(' / ');
+  return [...new Set(sources.map(s => {
+    const evidence = props.selected.evidence?.find(e => e.actual_source === s.name);
+    return [provenanceBadge(props.selected, s.mode, evidence?.expected_source), s.name].join(' · ');
+  }))].join(' / ');
 });
 </script>
 

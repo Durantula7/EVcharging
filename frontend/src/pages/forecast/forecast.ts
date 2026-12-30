@@ -132,6 +132,7 @@ export function deviation(point?: Sample) {
 export function useForecast<T>(
   query: () => { path: string; params?: Query } | undefined,
   enabled?: Ref<boolean>,
+  batch?: () => string | null | undefined,
 ) {
   return useAsyncResource<T>(
     () => {
@@ -143,6 +144,13 @@ export function useForecast<T>(
       keepPrevious: false,
       enabled,
       validate: (response) => {
+        const experiment = query()?.params?.experiment;
+        if (experiment && response.meta.experiment && response.meta.experiment !== experiment) {
+          throw Error('返回的预测模式与当前选择不符，请重新加载。');
+        }
+        if (batch?.() && batch() !== response.meta.batch_id) {
+          throw Error('预测批次已切换，请重新加载。');
+        }
         if (response.meta.status === 'unavailable' || !response.data) {
           throw Error('当前时段未返回结果');
         }

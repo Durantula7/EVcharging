@@ -58,6 +58,7 @@ async def test_no_read_even_on_wrong_decision(message):
 
 @pytest.mark.parametrize("question,source", [
     ("不用 HBase，查全市桩数","mysql"), ("别用 HBase，用 MySQL 查全市桩数","mysql"),
+    ("不要查 Hive，查全市桩数","mysql"), ("不要查询 Hive，查全市桩数","mysql"),
     ("只用 Hive 查全市桩数","hive"), ("用 MySQL 和 Hive 查全市桩数",None),
 ])
 async def test_enforced_sources(question,source):
@@ -420,7 +421,8 @@ async def test_wave6_schema_defs_dedup_and_safe_return_direct():
     dumped = json.dumps(tools, ensure_ascii=False)
     assert '"$defs"' not in dumped and '"$ref"' not in dumped
     q_tool = next(t for t in tools if t["function"]["name"] == "query_data")
-    assert "return_direct" in q_tool["function"]["parameters"]["properties"]
+    assert {"return_direct", "requirements"}.isdisjoint(q_tool["function"]["parameters"]["properties"])
+    assert all("requirements" not in t["function"]["parameters"]["properties"] for t in tools)
     with pytest.raises(ValidationError):
         DataRequest.model_validate({"objective": "查桩数", "return_direct": True})
 
@@ -488,12 +490,13 @@ async def test_wave6_semantic_split_source_inheritance_and_model_required_strip(
 
     async def decide_excl(system, payload, purpose):
         if purpose == "data_plan":
-            return {"tool": "query_standard_metric", "arguments": {"metric": "energy_kwh", "date": "2026-09-06"}}
+            day = "2026-09-07" if "HBase" in payload["question"] else "2026-09-06"
+            return {"tool": "query_standard_metric", "arguments": {"metric": "energy_kwh", "date": day}}
         obs = payload["observations"]
         if not obs:
             seen_policy.append(payload.get("conditions", {}).get("source"))
             # Even if model tries to inject required="hive" ungrounded, it is stripped!
-            return call("query_data", "查 9 月 6 日全市充电量", source={"required": "hive"})
+            return call("query_data", payload["question"], source={"required": "hive"})
         return dict(action="answer", answer=obs[0]["answer"], refs=[obs[0]["result_id"]], unmet=[])
 
     a2 = agent(ports2, decide_excl)

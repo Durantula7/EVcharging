@@ -132,6 +132,7 @@ export type ChatUsage = {
   stages: string[];
   tokens: number;
   tokens_reported: boolean;
+  failures?: Array<{ stage: string; kind: string }>;
   tool_calls: number;
   reads: number;
 };
@@ -205,6 +206,7 @@ export type ChatTurnContext = {
 
 export type ChatTurnRequest = {
   contract_version: 2;
+  client_turn_id?: string;
   focus_ref?: ChatFocus;
   session_id: string;
   message: string;
@@ -212,7 +214,13 @@ export type ChatTurnRequest = {
   resume?: ChatResume | null;
 };
 
+export type RegionScope = 'city' | 'district' | 'street' | 'grid';
+export type Experiment = 'rolling' | 'blind';
+
 export type ChatLink = {
+  scope?: RegionScope | null;
+  experiment?: Experiment | null;
+  date_range?: [string, string] | null;
   page: Screen;
   date?: string;
   slot?: number;
@@ -223,6 +231,8 @@ export type ChatLink = {
 };
 
 export type MapSpec = {
+  scope?: RegionScope | null;
+  experiment?: Experiment | null;
   page?: Screen;
   date: string;
   date_range?: [string, string] | null;
@@ -275,7 +285,12 @@ export type ResultViewData = {
   result_id?: string;
   status?: string;
   query_method?: string;
-  facts?: Record<string, unknown>;
+  facts?: Record<string, unknown> & {
+    data_freshness?: {channel: 'history' | 'realtime' | 'forecast'; badge?: string; stream_state?: string; stale?: boolean; run_id?: string};
+    model_experiment?: Experiment;
+    forecast_context?: {experiment: Experiment; model_name?: string; batch_id?: string; scope?: RegionScope} & Record<string, unknown>;
+    data_fallback?: {kind: string; note?: string; reason?: string};
+  };
   window?: Record<string, unknown>;
   answer: string;
   link: ChatLink | null;

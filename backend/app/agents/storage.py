@@ -12,6 +12,7 @@ import math
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,12 @@ DEFAULT_DB_PATH = REPO_ROOT / "data" / "chat_history.db"
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 _SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS chat_inflight (
+    session_id TEXT PRIMARY KEY,
+    owner      TEXT NOT NULL,
+    expires    REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chat_sessions (
     session_id TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
@@ -42,6 +49,14 @@ CREATE TABLE IF NOT EXISTS chat_turns (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_requests (
+    session_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL REFERENCES chat_turns(turn_id) ON DELETE CASCADE,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(session_id, client_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_turns_session_order
@@ -222,6 +237,53 @@ class ChatHistoryStore:
                 finally:
                     self._mem_conn = None
 
+    def claim_session(self, sid: str, owner: str, ttl: float) -> bool:
+        """Short SQLite write, shared by workers. A lost worker does not lock out the user forever."""
+        with self._connect() as conn:
+            now = time.time()
+            return conn.execute(
+                """INSERT INTO chat_inflight(session_id, owner, expires) VALUES (?, ?, ?)
+                   ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner, expires=excluded.expires
+                   WHERE chat_inflight.expires <= ?""", (sid, owner, now + ttl, now)
+            ).rowcount == 1
+
+    def release_session(self, sid: str, owner: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chat_inflight WHERE session_id=? AND owner=?", (sid, owner))
+
+    def check_session(self, sid: str, owner: str) -> None:
+        """Fence a delayed writer inside the same transaction as the turn and evidence."""
+        if self._transaction is None:
+            raise RuntimeError("会话检查需要写事务")
+        count = self._transaction.execute(
+            "UPDATE chat_inflight SET owner=owner WHERE session_id=? AND owner=? AND expires>?",
+            (sid, owner, time.time()),
+        ).rowcount
+        if not count:
+            raise RuntimeError("会话写入权已过期")
+
+    def register_request(self, request, turn_id: str) -> None:
+        if request.client_turn_id and not request.resume:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO chat_requests(session_id,client_id,turn_id,payload) VALUES(?,?,?,?)",
+                    (request.session_id, request.client_turn_id, turn_id, request.model_dump_json()),
+                )
+
+    def previous_request(self, request) -> str | None:
+        if request.resume or not request.client_turn_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT turn_id,payload FROM chat_requests WHERE session_id=? AND client_id=?",
+                (request.session_id, request.client_turn_id),
+            ).fetchone()
+        if not row:
+            return None
+        if _loads_json_dict(row["payload"]) != request.model_dump(mode="json"):
+            raise ValueError("同一请求编号不能用于不同的问题或上下文。")
+        return row["turn_id"]
+
     def is_archived(self, session_id: str) -> bool:
         # Read-only projection leaves the original history intact for rollback.
         with self._connect() as conn:
@@ -354,13 +416,16 @@ class ChatHistoryStore:
         archived = bool(
             turn_rows and _loads_json_dict(turn_rows[0]["result_json"]).get("contract_version") != 2
         )
+        pause = _loads_json_dict(srow["pause_json"])
+        expires = pause.get("expires")
+        active = isinstance(expires, (float, int)) and expires > time.time() and not archived
         return {
             "session_id": str(srow["session_id"]),
             "title": str(srow["title"]),
             "created_at": str(srow["created_at"]),
             "updated_at": str(srow["updated_at"]),
             "archived": archived,
-            "pause_turn_id": None if archived else _loads_json_dict(srow["pause_json"]).get("turn_id"),
+            "pause_turn_id": pause.get("turn_id") if active else None,
             "turns": [self._row_to_turn(r) for r in turn_rows],
         }
 

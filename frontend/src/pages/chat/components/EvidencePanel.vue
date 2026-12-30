@@ -2,7 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import type { ResultViewData } from '@/api/models';
 import { isUncertifiedResult } from '../charting/highlights';
-import { engineNames, fields, readDescription, sourceModes, windowLabel } from '../evidence';
+import { engineNames, fields, readDescription, provenanceBadge, windowLabel } from '../evidence';
 
 const props = withDefaults(
   defineProps<{
@@ -191,12 +191,12 @@ onUnmounted(() => {
 
     <section v-for="e in result.evidence" :key="e.evidence_id" class="ev-card scope-evidence">
       <div class="ev-card-head">
-        <h4>{{ e.actual_source }} · {{ sourceModes[e.mode] ?? e.mode }}</h4>
+        <h4>{{ e.actual_source }} · {{ provenanceBadge(result, e.mode, e.expected_source) || '来源未知' }}</h4>
         <span>请求 {{ engineNames[e.engine ?? e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
       </div>
       <p>{{ windowLabel(e) }}</p>
       <dl>
-        <div v-for="item in fields(e.coverage)" :key="item.key">
+        <div v-for="item in fields({ ...e.window, ...e.coverage })" :key="item.key">
           <dt>{{ item.key }}</dt><dd>{{ item.value }}</dd>
         </div>
       </dl>

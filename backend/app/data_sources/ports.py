@@ -26,6 +26,8 @@ class PortQueryResult(TypedDict):
     engine: NotRequired[SqlEngine]
     sql: NotRequired[str]
     truncated: NotRequired[bool]
+    stream_state: NotRequired[str]
+    run_id: NotRequired[str | None]
 
 
 class DataSourcePorts(Protocol):

@@ -18,6 +18,7 @@ const ForecastAnalysis = defineAsyncComponent(async () => {
 defineProps<{
   view: Exclude<View, 'overview' | 'map'>;
   grid: string;
+  area: string;
   blind: boolean;
   preview: boolean;
   spatial: boolean;
@@ -64,7 +65,7 @@ const emit = defineEmits<{
       <h2>
         {{ views[view].name }}
         <small
-          >{{ globalView ? '上海全市' : grid ? '网格 ' + grid : '上海全市' }} ·
+          >{{ globalView ? '上海全市' : grid ? '网格 ' + grid : area || '上海全市' }} ·
           {{ blind && !preview ? '整日盲测' : '提前 ' + (spatial ? horizon * 15 : 15) + ' 分钟' }}
           {{ spatial ? ' · ' + timeLabel(selectedSlot) : '' }}
         </small>
@@ -164,7 +165,7 @@ const emit = defineEmits<{
         @retry="emit('reloadCurve')"
       />
       <StateView
-        v-else-if="!globalView && preview && grid"
+        v-else-if="!globalView && preview && (grid || area)"
         state="empty"
         message="演示模式仅提供全市数据"
       >

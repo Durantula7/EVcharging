@@ -19,6 +19,8 @@ defineProps<{
   date: string;
   first: number;
   grid: string;
+  region: { scope: string; id?: string };
+  batch?: string | null;
   blind: boolean;
   preview: boolean;
   revision: number;
@@ -58,7 +60,7 @@ const emit = defineEmits<{
         <h2>
           当前时段
           <small
-            >{{ grid ? '网格 ' + grid : '全市' }} ·
+            >{{ grid ? '网格 ' + grid : region.id || '全市' }} ·
             {{ blind && !preview ? '整日盲测' : '提前 15 分钟' }} · kW</small
           >
         </h2>
@@ -80,7 +82,7 @@ const emit = defineEmits<{
         @retry="emit('reloadCurve')"
       />
       <StateView
-        v-else-if="preview && grid"
+        v-else-if="preview && region.id"
         state="empty"
         message="演示模式仅提供全市数据"
         class="sec-state"
@@ -128,7 +130,7 @@ const emit = defineEmits<{
         </div>
         <div class="row notes">
           <span v-if="point.forecast_total_kw != null && !grid"
-            >全市预测总量 <b>{{ format(point.forecast_total_kw, '', 2) }} kW</b></span
+            >{{ region.id || '全市' }}预测总量 <b>{{ format(point.forecast_total_kw, '', 2) }} kW</b></span
           >
           <span v-if="point.lower_kw != null && point.upper_kw != null" :title="curve?.band_method"
             >预测区间 <b>{{ format(point.lower_kw) }} – {{ format(point.upper_kw) }} kW</b></span
@@ -204,7 +206,7 @@ const emit = defineEmits<{
       <section class="panel risk">
         <div class="row sec-head">
           <h2>
-            {{ blind && !preview ? '所选一小时风险' : '未来一小时风险' }}
+            {{ region.id || '全市' }} · {{ blind && !preview ? '所选一小时风险' : '未来一小时风险' }}
           </h2>
           <small
             >{{
@@ -248,7 +250,7 @@ const emit = defineEmits<{
           </button>
         </div>
         <StateView v-else state="empty" message="读取预警中…" />
-        <ForecastRules v-if="!preview && summary" :issue="issue" @changed="emit('rulesChanged')" />
+        <ForecastRules v-if="!preview && summary" :issue="{ ...issue, experiment: blind ? 'blind' : 'rolling' }" @changed="emit('rulesChanged')" />
         <small v-else-if="preview" class="dim">本地演示仅供查看风险分布，无法调整阈值。</small>
       </section>
       <ForecastAlerts
@@ -258,6 +260,8 @@ const emit = defineEmits<{
         :preview="preview"
         :blind="blind"
         :version="revision"
+        :region="region"
+        :batch="batch"
         :grid="grid"
         :target="target?.target_slot"
         @locate="emit('locate', $event)"

@@ -33,15 +33,20 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--date", default="2026-09-07")
     ap.add_argument("--tol-load", type=float, default=0.06)
-    ap.add_argument("--tol-veh", type=float, default=0.02)
+    ap.add_argument("--tol-veh", type=float, default=0.0001)
+    ap.add_argument("--run-id", help="仅核对指定的当前回放运行。未标记的旧快照不能用于指定运行验收")
     ap.add_argument("--grid-level", action="store_true")
     ap.add_argument("--require-complete", action="store_true", help="要求已完成窗口数等于离线窗口数（全天 96）")
     args = ap.parse_args()
 
     from app.data_sources.mysql_repo import MySQLRepository
+    from app.services.realtime.stream import STATE_SQL, StreamCursor
 
-    repo = MySQLRepository(readonly=False)
+    repo = MySQLRepository(readonly=True)
     try:
+        cursor = StreamCursor.read(repo.fetch_all(STATE_SQL))
+        if args.run_id and cursor.run_id != args.run_id:
+            raise SystemExit("当前运行编号与请求不一致，未核对其他运行。")
         rt_rows = repo.fetch_all(
             f"SELECT window_start, {SLOT_EXPR} AS slot, COUNT(*) AS n,"
             " COUNT(charge_load_kw) AS n_power, COUNT(veh_count) AS n_veh,"
@@ -64,6 +69,8 @@ def main() -> None:
         mismatches = []
         checked = 0
         for r in rt_rows:
+            if cursor.run_id and r["window_start"] not in cursor.final:
+                continue
             slot = int(r["slot"])
             o = off.get(slot)
             checked += 1
@@ -71,12 +78,14 @@ def main() -> None:
                 mismatches.append({"slot": slot, "window_start": str(r["window_start"]), "reason": "missing in dws_panel"})
                 continue
             diff = {
-                "load_kw": round(float(r["load_kw"]) - float(o["load_kw"]), 4),
-                "veh": round(float(r["veh"]) - float(o["veh"]), 4),
-                "chg": round(float(r["chg"]) - float(o["chg"]), 4),
+                "load_kw": float(r["load_kw"]) - float(o["load_kw"]),
+                "veh": float(r["veh"]) - float(o["veh"]),
+                "chg": float(r["chg"]) - float(o["chg"]),
                 "n": int(r["n"]) - int(o["n"]),
                 "mp": int(r["mp"]) - int(o["mp"]),
                 "mv": int(r["mv"]) - int(o["mv"]),
+                "power_grids": int(r["n_power"]) - int(o["n_power"]),
+                "vehicle_grids": int(r["n_veh"]) - int(o["n_veh"]),
             }
             bad = (
                 abs(diff["load_kw"]) > args.tol_load
@@ -85,17 +94,19 @@ def main() -> None:
                 or diff["n"] != 0
                 or diff["mp"] != 0
                 or diff["mv"] != 0
+                or diff["power_grids"] != 0
+                or diff["vehicle_grids"] != 0
             )
             grid_bad = None
             if args.grid_level:
                 grow = repo.fetch_one(
-                    "SELECT"
+                    "SELECT SUM(p.grid_id IS NULL) AS unexpected_grid,"
                     " SUM(CASE WHEN ABS(COALESCE(r.charge_load_kw,-999999)-COALESCE(p.charge_load_kw,-999999)) > %s THEN 1 ELSE 0 END) AS load_mismatch,"
                     " SUM(CASE WHEN ABS(COALESCE(r.veh_count,-999999)-COALESCE(p.veh_count,-999999)) > %s THEN 1 ELSE 0 END) AS veh_mismatch,"
                     " SUM(CASE WHEN ABS(COALESCE(r.charging_veh_count,-999999)-COALESCE(p.charging_veh_count,-999999)) > %s THEN 1 ELSE 0 END) AS chg_mismatch,"
                     " SUM(CASE WHEN COALESCE(r.missing_power,0) <> COALESCE(p.missing_power,0)"
                     "   OR COALESCE(r.missing_vehicle,0) <> COALESCE(p.missing_vehicle,0) THEN 1 ELSE 0 END) AS flag_bad"
-                    " FROM rt_grid_15min r JOIN dws_panel p"
+                    " FROM rt_grid_15min r LEFT JOIN dws_panel p"
                     "   ON p.date=%s AND p.slot=%s AND p.grid_id=r.grid_id"
                     " WHERE r.window_start=%s",
                     (args.tol_load, args.tol_veh, args.tol_veh, args.date, slot, r["window_start"]),
@@ -107,14 +118,18 @@ def main() -> None:
                     "slot": slot, "window_start": str(r["window_start"]), "diff": diff,
                     **({"grid_mismatch": grid_bad} if grid_bad is not None else {}),
                 })
-        complete_ok = (checked == len(off)) if args.require_complete else True
+        after = StreamCursor.read(repo.fetch_all(STATE_SQL))
+        complete_ok = checked == len(off) == 96 and cursor.finished if args.require_complete else True
         summary = {
             "date": args.date,
+            "run_id": cursor.run_id,
+            "finished": cursor.finished,
+            "run_changed": cursor.run_id != after.run_id,
             "windows_checked": checked,
             "offline_windows": len(off),
             "grid_level": bool(args.grid_level),
             "require_complete": bool(args.require_complete),
-            "ok": not mismatches and checked > 0 and complete_ok,
+            "ok": not mismatches and checked > 0 and complete_ok and cursor.run_id == after.run_id,
             "mismatches": mismatches,
         }
         print(json.dumps(summary, ensure_ascii=False, default=str))

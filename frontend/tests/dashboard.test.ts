@@ -219,6 +219,9 @@ it.skipIf(!ready)(
       await nextTick();
       await vi.waitFor(() => expect(root.querySelector('.location')?.textContent).toContain('115_137'));
       root.querySelector<HTMLButtonElement>('button[aria-label="清除定位"]')!.click();
+      // A scoped trend no longer represents the whole city after focusing a hotspot.
+      await click('.scope');
+      await vi.waitFor(() => expect(root.querySelector('.ticks svg g:nth-last-child(2) rect')).not.toBeNull());
       await click('.ticks svg g:nth-last-child(2) rect');
       await vi.waitFor(() => expect(root.textContent).toContain('196,554.6'));
       expect(router.currentRoute.value.query.slot).toBe('68');

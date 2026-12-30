@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue';
 import { format, type ChartMark, type ChartSpec, type ResultTable } from '@/api/models';
-import { getMarkCompatibility, isRatioUnit, MARK_LABELS, resolveDefaultMark } from '../charting/compat';
+import { isRatioUnit, MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { applyViewTransform, type ChartViewConfig } from '../charting/transform';
 
 const props = withDefaults(
@@ -55,12 +55,7 @@ function normalizeKind(raw?: string): ChartMark {
 
 const resolvedMark = computed<ChartMark>(() => {
   if (props.table && props.spec && props.table.rows.length > 0) {
-    if (props.view?.mark) {
-      const compat = getMarkCompatibility(props.table, props.spec);
-      const matched = compat.find((c) => c.mark === props.view?.mark);
-      if (matched?.enabled) return matched.mark;
-    }
-    return resolveDefaultMark(props.table, props.spec);
+    return resolveDefaultMark(props.table, props.spec, props.view?.mark);
   }
   if (props.view?.mark) return props.view.mark;
   if (props.spec?.mark) return props.spec.mark;

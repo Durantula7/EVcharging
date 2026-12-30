@@ -9,6 +9,16 @@ export default defineConfig(({ mode }) => {
 
   return {
     envDir: '..',
+    // On recent Node versions the built-in localStorage shadows jsdom's
+    // per-test storage. Scope the switch to Vitest workers only.
+    test: {
+      poolOptions: {
+        forks: {
+          execArgv: process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
+            ? ['--no-experimental-webstorage'] : [],
+        },
+      },
+    },
     plugins: [vue()],
     resolve: {
       alias: {

@@ -248,7 +248,15 @@ function Wait-KafkaConsumerReady([string]$Group, [int]$TimeoutSec = 20) {
                 "compose", "exec", "-T", "broker", "/opt/kafka/bin/kafka-consumer-groups.sh",
                 "--bootstrap-server", "broker:19092", "--describe", "--group", $Group
             )
-            if ($res.ExitCode -eq 0 -and $res.Output -match 'cpw-window-agg' -and $res.Output -match 'rdkafka|consumer-') { return $true }
+            # Kafka may still report stored offsets from the previous consumer.
+            # Verify all topics have an active assignment on the same consumer.
+            if ($res.ExitCode -eq 0) {
+                $assignments = [regex]::Matches($res.Output, '(?m)^\s*\S+\s+(cpw-window-agg|cpw-heartbeat|cpw-pile|cpw-window-partial)\s+(\d+)\s+\S+\s+\S+\s+\S+\s+((?:rdkafka|consumer-)\S*)')
+                $members = @($assignments | ForEach-Object { $_.Groups[3].Value } | Select-Object -Unique)
+                $aggregates = @($assignments | Where-Object { $_.Groups[1].Value -eq 'cpw-window-agg' })
+                $topics = @($assignments | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+                if ($members.Count -eq 1 -and $aggregates.Count -eq 6 -and $topics.Count -eq 4) { return $true }
+            }
             Start-Sleep -Milliseconds 700
         }
         return $false
@@ -738,7 +746,12 @@ if ($useRealtime) {
                     $realtimeReady = $false
                 }
             } else {
-                Write-Ok "续播模式：保留现有 Flink 作业 / 消费组 / rt_* 表（跳过重置）"
+                if (@($running | Where-Object { $_.name -notmatch 'cpw_window_run_v2' }).Count -gt 0) {
+                    Write-WarnMsg "检测到旧版 Flink 窗口作业，保留正在运行的进程。新生成器需要 run_id 和 tick_count，请在当前回放结束后去掉 -ResumeReplay 启动新一轮。"
+                    $realtimeReady = $false
+                } else {
+                    Write-Ok "续播模式：保留现有 Flink 作业 / 消费组 / rt_* 表（跳过重置）"
+                }
             }
         }
     }
@@ -770,19 +783,22 @@ Set-Location -LiteralPath '$RepoRoot'
         if (Wait-KafkaConsumerReady -Group $RealtimeActiveGroup -TimeoutSec 20) {
             Write-Ok "消费者已加入消费组 $RealtimeActiveGroup 并分配到分区"
         } else {
-            Write-WarnMsg "等待消费组 $RealtimeActiveGroup 分配分区超时；生成器将继续启动，若首页缺开头窗口请检查消费者窗口"
+            Write-WarnMsg "消费组 $RealtimeActiveGroup 尚未分配分区，暂不启动生成器，避免丢失首窗和运行标记。请检查消费者窗口。"
+            $realtimeReady = $false
         }
     }
     $existingGenerator = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match 'gen_10s_stream\.py' })
-    if ($existingGenerator.Count -gt 0) {
+    if (-not $realtimeReady) {
+        Write-WarnMsg "实时链路未就绪，跳过启动新生成器"
+    } elseif ($existingGenerator.Count -gt 0) {
         Write-WarnMsg "检测到已有实时回放生成器 (PID: $($existingGenerator.ProcessId -join ','))，跳过重复启动"
     } else {
         if ($RealtimeSlotSeconds -gt 0) {
-            $generatorPaceArgs = "--slot-seconds $RealtimeSlotSeconds"
+            $generatorPaceArgs = "--slot-seconds $RealtimeSlotSeconds --compact-ticks 6"
             $replayModeLabel = "压缩回放 ${RealtimeSlotSeconds}s/时段 (x$([Math]::Round(900 / $RealtimeSlotSeconds, 1)))"
         } else {
-            $generatorPaceArgs = "--realtime"
+            $generatorPaceArgs = "--realtime --interval 10"
             $replayModeLabel = "真实 1x 节拍"
         }
         $generatorCmd = @"

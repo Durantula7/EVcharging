@@ -81,7 +81,7 @@ async def test_authorized_ports_hive_timeout_cap_and_timeout_independent_dedup()
     r1 = await ports.select("hive", sql, timeout_s=30)
     r2 = await ports.select("hive", sql, timeout_s=22)
     assert r1["rows"] == r2["rows"] == [{"pile_count": 250}]
-    assert len(raw.calls) == 1 and raw.calls[0]["timeout_s"] == 30
+    assert len(raw.calls) == 1 and 0 < raw.calls[0]["timeout_s"] <= 10
     # Failure memoization also hits across shrinking timeout_s values
     raw_to = SamplePorts("hive_timeout")
     b_to = budget(hive_query_timeout_sec=30)
@@ -91,3 +91,99 @@ async def test_authorized_ports_hive_timeout_cap_and_timeout_independent_dedup()
     with pytest.raises(Exception):
         await ports_to.select("hive", sql, timeout_s=18)
     assert len(raw_to.calls) == 1
+
+
+SQL = "SELECT COUNT(*) AS pile_count FROM dim_pile_info"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["mysql", "hive"])
+@pytest.mark.parametrize("queue", ["turn", "driver"])
+async def test_expiring_in_queue_never_charges_an_unstarted_read(monkeypatch, engine, queue):
+    from app.agents.hive.mysql_ro import AgentPorts
+
+    b = budget(hive_enabled=True, chat_max_concurrency=1)
+    raw = AgentPorts(b.settings)
+    ports = AuthorizedPorts(raw, b, SourceConstraint(), "queued")
+    monkeypatch.setattr(raw, "_execute_ro_sync", lambda *a, **kw: pytest.fail("MySQL started"))
+    monkeypatch.setattr("app.agents.hive.mysql_ro.read_hive", lambda *a: pytest.fail("Hive started"))
+    sem = b.semaphore if queue == "turn" else raw._get_semaphore()
+    async with sem, asyncio.timeout(1):
+        with pytest.raises(TimeoutError):
+            await ports.select(engine, SQL, timeout_s=.04)
+    assert b.usage["reads"] == ports.attempts == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["mysql", "hive"])
+async def test_cancelled_while_queued_for_worker_cannot_start_late(monkeypatch, engine):
+    from app.agents.hive.mysql_ro import AgentPorts
+
+    b = budget(hive_enabled=True)
+    raw = AgentPorts(b.settings)
+    ports = AuthorizedPorts(raw, b, SourceConstraint(), "queued")
+    pending = asyncio.get_running_loop().create_future()
+
+    async def hold_worker(run):
+        pending.set_result(run)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "to_thread", hold_worker)
+    monkeypatch.setattr(raw, "_execute_ro_sync", lambda *a, **kw: pytest.fail("MySQL started"))
+    monkeypatch.setattr("app.agents.hive.mysql_ro.read_hive", lambda *a: pytest.fail("Hive started"))
+    async with asyncio.timeout(1):
+        task = asyncio.create_task(ports.select(engine, SQL))
+        late_start = await pending
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(TimeoutError):
+            late_start()
+    assert b.usage["reads"] == ports.attempts == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["mysql", "hive"])
+async def test_outer_timeout_memoizes_a_started_read_including_different_task_ids(engine):
+    started = asyncio.Event()
+
+    class Slow:
+        async def select(self, *args, timeout_s, **kwargs):
+            assert 0 < timeout_s <= .4
+            started.set()
+            await asyncio.sleep(2)
+
+    b = budget()
+    b.deadline = time.monotonic() + .4
+    first, second = (AuthorizedPorts(Slow(), b, SourceConstraint(), k) for k in ("a", "b"))
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(.08):
+            await first.select(engine, SQL, timeout_s=30)
+    assert started.is_set()
+    with pytest.raises(TimeoutError):
+        await second.select(engine, SQL, timeout_s=1)
+    assert b.usage["reads"] == first.attempts == 1 and second.attempts == 0
+
+
+@pytest.mark.anyio
+async def test_joiner_timeout_neither_charges_nor_cancels_the_owner():
+    gate = asyncio.Event()
+    waiting = asyncio.Event()
+
+    class Paused:
+        async def select(self, *args, **kwargs):
+            waiting.set()
+            await gate.wait()
+            return {"rows": [{"pile_count": 250}]}
+
+    b = budget()
+    first, second = (AuthorizedPorts(Paused(), b, SourceConstraint(), k) for k in ("a", "b"))
+    owner = asyncio.create_task(first.select("mysql", SQL))
+    async with asyncio.timeout(1):
+        await waiting.wait()
+        with pytest.raises(TimeoutError):
+            await second.select("mysql", SQL, timeout_s=.03)
+        gate.set()
+        original = await owner
+        assert await second.select("mysql", SQL) == original
+    assert b.usage["reads"] == first.attempts == 1 and second.attempts == 0

@@ -10,7 +10,7 @@ import {
 } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
-import { dataNotice } from '../evidence';
+import { provenanceBadge } from '../evidence';
 import { MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
@@ -40,6 +40,7 @@ const emit = defineEmits<{
 
 const manualExpanded = ref(false);
 const progress = computed(() => props.turn.result.progress);
+const runtimeNote = computed(() => progress.value.find(p => p.actor === 'runtime' && p.status === 'ok')?.title);
 const visibleOutputs = computed(() => displayOutputs(props.turn));
 const selected = computed(() => projectOutput(props.turn));
 const selectedVisual = computed(() => isVisualResult(selected.value.result));
@@ -64,7 +65,7 @@ const cardTitle = computed(() => {
 });
 
 const visualChartLabel = computed(() => {
-  const mark = selected.value.view?.mark ?? resolveDefaultMark(normalized.value.table, normalized.value.spec);
+  const mark = resolveDefaultMark(normalized.value.table, normalized.value.spec, selected.value.view?.mark);
   return MARK_LABELS[mark] || '图表预览';
 });
 
@@ -135,7 +136,8 @@ function onToggleFavorite() {
           <span class="capsule-title">执行记录</span>
           <span class="pill-sep" aria-hidden="true">·</span>
           <span class="pill-count">{{ progress.length }} 步</span>
-          <template v-if="capsuleSource">
+          <span v-if="runtimeNote" class="capsule-source pill-table" :title="runtimeNote">{{ runtimeNote }}</span>
+          <template v-else-if="capsuleSource">
             <span class="pill-sep" aria-hidden="true">·</span>
             <span
               class="capsule-source pill-table"
@@ -174,7 +176,7 @@ function onToggleFavorite() {
         </div>
 
         <p v-if="modelSummary" class="model-summary">{{ modelSummary }}</p>
-        <StageProgress :progress="progress" :model-calls="turn.result.usage?.calls" />
+        <StageProgress :progress="progress" :stages="turn.result.usage?.stages" />
       </div>
     </div>
 
@@ -202,8 +204,8 @@ function onToggleFavorite() {
           <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
           <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
             <span class="trust-dot" aria-hidden="true" />
-            <span>{{ dataNotice(turn.result.outputs) ||
-              (isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录') }}</span>
+            <span>{{ [provenanceBadge(selected.result) || '来源未知',
+              isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录'].join(' · ') }}</span>
           </span>
           <button
             type="button"

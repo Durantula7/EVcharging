@@ -22,16 +22,16 @@ type Serie = {
 };
 
 const seriesRes = useAsyncResource<Serie>(
-  () => ({ path: '/forecast/series', params: { date: props.date } }),
-  { keepPrevious: true },
+  () => ({ path: '/forecast/series', params: { date: props.date, experiment: 'rolling', scope: 'city' } }),
+  { keepPrevious: false },
 );
 
 const overviewRes = useAsyncResource<{ warnings: Card[]; placeholder: boolean }>(
   () => ({
     path: '/forecast/overview',
-    params: { date: props.date, slot: props.slot || 72 },
+    params: { date: props.date, slot: props.slot || 72, experiment: 'rolling', scope: 'city' },
   }),
-  { keepPrevious: true },
+  { keepPrevious: false },
 );
 
 const trend = computed(() => seriesRes.data.value ?? undefined);
@@ -51,10 +51,10 @@ function retryAll() {
 <template>
   <section class="panel future">
     <div class="panel-title">
-      <h2>预测与预警</h2>
-      <small>{{ demo ? '本地基线 · ' : '' }}{{ timeLabel(slot || 72) }} 发布</small>
+      <h2>全市预测与预警</h2>
+      <small>{{ demo ? '本地基线 · ' : '滚动预测 · ' }}{{ timeLabel(slot || 72) }} 发布</small>
       <RouterLink
-        :to="{ path: '/forecast', query: { date: cards[0]?.target_date, slot: cards[0]?.target_slot } }"
+        :to="{ path: '/forecast', query: { date: cards[0]?.target_date, slot: cards[0]?.target_slot, experiment: 'rolling', scope: 'city' } }"
         >查看预测 <Icon name="forward" :size="16"
       /></RouterLink>
     </div>
@@ -84,7 +84,7 @@ function retryAll() {
               : r.target_date
           "
           :class="r.risk"
-          :to="{ path: '/forecast', query: { date: r.target_date, slot: r.target_slot } }"
+          :to="{ path: '/forecast', query: { date: r.target_date, slot: r.target_slot, experiment: 'rolling', scope: 'city' } }"
         >
           <time>{{ timeLabel(r.target_slot) }}</time>
           <b><i />{{ labels[r.risk] }}</b>

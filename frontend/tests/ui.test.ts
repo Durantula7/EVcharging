@@ -17,6 +17,15 @@ import LoadChart from '@/pages/realtime/LoadChart.vue';
 import { useLive } from '@/pages/realtime/useLive';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartSpec, ResultViewData, ResultTable } from '@/api/models';
+import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
+import { provenanceBadge } from '@/pages/chat/evidence';
+import { useChatThreadStore } from '@/stores/chatThread';
+import { extractBaselineFallbackNote } from '@/pages/chat/charting/highlights';
+import { resolveDefaultMark } from '@/pages/chat/charting/compat';
+import { buildEChartsOption } from '@/pages/chat/charting/echartsOption';
+import { normalizeSpec } from '@/pages/chat/charting/spec';
+import { applyViewTransform } from '@/pages/chat/charting/transform';
+import InlineCompactTable from '@/pages/chat/components/InlineCompactTable.vue';
 import type { Reading } from '@/api/live';
 
 const mockRequest = vi.fn();
@@ -85,7 +94,110 @@ afterEach(() => {
   localStorage.clear();
 });
 
+describe('M1 verified output presentation', () => {
+  const base: ResultViewData = {answer:'', trace:[], sources:[], link:null};
+  const kw = {key:'actual_kw', role:'measure', label:'实测负荷', unit:'kW'} as const;
+  const prediction = {...kw, key:'predicted_kw', label:'预测负荷'};
+  const slot = {key:'slot', role:'time', label:'时段'} as const;
+  const date = {key:'date', role:'time', label:'日期'} as const;
+  const row = {date:'2026-09-07', slot:73, actual_kw:4777, predicted_kw:5934.15};
+  const spec: ChartSpec = {mark:'line', encoding:{x:'slot', y:'actual_kw'}};
+
+  it('G1/G2/G3 handles scalar, dimensional, ambiguous and explicitly selected KPIs with saved area views', () => {
+    for (const [columns, primary, kpi, detail] of [
+      [[kw], false, true, false],
+      [[slot, date, kw], false, true, true],
+      [[kw, prediction], false, false, true],
+      [[kw, prediction], true, true, true],
+    ] as const) {
+      const data = normalizeSpec({...base, table:{columns:[...columns], rows:[row], row_count:1}, chart_spec:primary ? spec : undefined});
+      expect(resolveDefaultMark(data.table, data.spec, 'area')).toBe(kpi ? 'kpi' : 'table');
+      const mounted = mountComp(InlineCompactTable, data);
+      expect(!!mounted.root.querySelector('.inline-kpi-strip')).toBe(kpi);
+      expect(!!mounted.root.querySelector('.inline-table-box')).toBe(detail);
+      if (columns.length === 3) {
+        expect(mounted.root.textContent).toContain('18:00（第 73 段）');
+        expect(mounted.root.textContent).toContain(row.date);
+      }
+      mounted.unmount();
+    }
+  });
+
+  it('G5 keeps baseline diagnostics and model failures distinct from forecast fallback', () => {
+    const result = {...base, answer:'已降级历史均值基线', trace:[{tool:'diagnosis', summary:'历史均值基线'}]};
+    expect(extractBaselineFallbackNote(result)).toBe('');
+    expect(extractBaselineFallbackNote({...result, facts:{data_fallback:{kind:'forecast_baseline'}}})).toContain('降级');
+    expect(provenanceBadge({...base, sources:[{name:'mock', mode:'mock'}],
+      facts:{data_freshness:{channel:'forecast',badge:'预测'}, model_experiment:'blind'}})).toBe('样例 · 预测 · 盲测');
+    expect(provenanceBadge({...base, facts:{data_freshness:{channel:'realtime',badge:'回看'}}}, 'replay')).toBe('回看');
+  });
+
+  it('F5/G4 draws only actual and paired samples over 96 slots and preserves full totals in the table', () => {
+    const rows = Array.from({length:96}, (_,i) => ({ ...row, slot:i+1, paired_predicted_kw: 5,
+      forecast_total_kw:20, valid_count:i === 1 ? 0 : 2 }));
+    const table: ResultTable = {
+      columns:[slot, kw, prediction, {...prediction, key:'paired_predicted_kw'},
+        {...prediction, key:'forecast_total_kw'}, {key:'valid_count', label:'配对网格', unit:'个', role:'measure'}],
+      rows, row_count:96,
+    };
+    const option = buildEChartsOption({table, spec});
+    const series = option.series as {data:{value:number | null}[]; connectNulls:boolean}[];
+    expect(series).toHaveLength(2);
+    expect(applyViewTransform(table, spec).series.map(s => s.name)).toEqual(['实际负荷','预测负荷']);
+    expect(series[1].data[0].value).toBe(5);
+    for (const s of series) {
+      expect(s.data).toHaveLength(96);
+      expect(s.data[1].value).toBeNull();
+      expect(s.connectNulls).toBe(false);
+    }
+    expect(applyViewTransform(table, spec).rows[1]).toEqual(rows[1]);
+    expect(rows[1].forecast_total_kw).toBe(20);
+    expect(rows[1].actual_kw).toBe(4777);
+  });
+
+  it('G6 puts the fault marker only on September 7 in a multi-day pivot, ignoring stale turn date', () => {
+    const rows = ['2026-09-06', row.date].flatMap(date => [69, 70, 80].map(slot => ({...row, date, slot})));
+    const table = {columns:[slot, date, kw], rows, row_count:rows.length};
+    const merged = buildEChartsOption({table, spec:{...spec, encoding:{...spec.encoding, color:'date'}}});
+    const series = merged.series as {markArea?:unknown}[];
+    expect(series[0].markArea).toBeUndefined();
+    expect(series[1].markArea).toBeDefined();
+    const other = buildEChartsOption({table:{...table, rows:rows.slice(0,3)}, date:row.date, spec});
+    expect(JSON.stringify(other)).not.toContain('markArea');
+  });
+
+  it('H2/REV-E1/REV-E4 keeps a range on drill-down, replaces it on a dated point and resets city filters only on explicit entry', () => {
+    const from = '2026-09-01', to = row.date;
+    const link = {page:'history' as const, date:to, date_range:[from,to] as [string,string], metric:'energy_kwh'};
+    const focused = selectedLocation(link, {district:'杨浦区', street:'长海路街道'});
+    expect(destination(focused).query).toMatchObject({scope:'street', from_date:from, to_date:to, slot:'0'});
+    const dated = selectedLocation(focused, {date:'2026-09-05', slot:79, metric:'charge_load_kw'});
+    expect(dated.date_range).toBeUndefined();
+    setActivePinia(createPinia());
+    const store = useDashboardStore();
+    store.applyQueryParams(destination(dated).query);
+    store.applyQueryParams({});
+    expect(store.focusStreet).toBe('长海路街道');
+    expect(store.slot).toBe(79);
+    store.applyQueryParams(destination({page:'history', date:to, metric:'energy_kwh'}).query);
+    expect([store.slot,store.metric,store.focusDistrict,store.focusStreet]).toEqual([0,'energy_kwh','','']);
+  });
+});
+
 describe('useAsyncResource', () => {
+  it('does not keep an empty result when A → B → A returns before B is loaded', async () => {
+    const q = ref('A');
+    mockRequest.mockResolvedValueOnce(makeEnvelope({value:1}))
+      .mockImplementationOnce(() => new Promise(() => {})).mockResolvedValueOnce(makeEnvelope({value:2}));
+    const resource = useAsyncResource<{value:number}>(() => ({path:'/history/overview',params:{id:q.value}}));
+    await vi.waitFor(() => expect(resource.data.value?.value).toBe(1));
+    q.value = 'B';
+    await nextTick();
+    q.value = 'A';
+    await vi.waitFor(() => expect(resource.data.value?.value).toBe(2));
+    expect(mockRequest).toHaveBeenCalledTimes(3);
+  });
+
   it('aborts in-flight request on source change and unmount, and suppresses AbortError', async () => {
     const signals: AbortSignal[] = [];
     let resolveFirst!: (val: unknown) => void;
@@ -611,7 +723,7 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     mounted.unmount();
   });
 
-  it('QuestionMap uses explicit mapSpec with date_range, avoids timeseries fetch, skips refetch on focus-only changes, and emits clearMapOverride', async () => {
+  it('QuestionMap uses explicit mapSpec with date_range, avoids timeseries fetch, skips refetch on focus-only changes, and publishes an explicit city reset', async () => {
     stubCanvasForMap();
     const shanghaiGeo = readFileSync('public/assets/shanghai.json', 'utf8');
     vi.stubGlobal('fetch', async (url: string) => {
@@ -655,7 +767,7 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
         focus: '杨浦区',
         street: '长海路街道',
       },
-      onClearMapOverride: cleared,
+      onRegionChange: cleared,
     });
 
     await vi.waitFor(() => {
@@ -678,7 +790,7 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     expect(resetBtn.textContent).toContain('显示全市');
     resetBtn.click();
     await nextTick();
-    expect(cleared).toHaveBeenCalledOnce();
+    expect(cleared).toHaveBeenCalledWith({district:'',street:'',grid_id:''});
     expect(mockRequest.mock.calls.filter((c) => c[0] === '/history/heatmap')).toHaveLength(1);
 
     mounted.unmount();
@@ -804,6 +916,138 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     expect(seriesCalls()).toBe(1);
 
     mounted.unmount();
+  });
+
+  it('I8 keeps the current open reading in the last 12 points and rejects alerts from older windows', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/realtime', component: {} }] });
+    await router.push('/realtime?metric=veh_count');
+    let live!: ReturnType<typeof useLive>;
+    const frame = { slot: 1, start: '2026-09-07T00:00', phase: 'provisional' };
+    const older = { slot: 96, start: '2026-09-06T23:45', phase: 'final' };
+    let alertWindow = older;
+    let value: number | null = 53;
+    const points = Array.from({ length: 12 }, (_, i) => ({
+      ...older, slot: 85 + i, start: '2026-09-06T' + (21 + Math.floor(i / 4)) + ':' + ['00','15','30','45'][i % 4], value: 100,
+    }));
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path === '/realtime/overview') return makeEnvelope({
+        window: frame, metrics: { veh_count: { value }, charge_load_kw: { value: 42 } }, connection: { state: 'running' },
+      });
+      if (path === '/realtime/timeseries') return makeEnvelope({ points });
+      if (path === '/realtime/alerts') return makeEnvelope({
+        window: alertWindow, items: alertWindow === older ? [{ window_start: older.start }] : [], total: alertWindow === older ? 1 : 0,
+      });
+      return makeEnvelope({ slot: 1, points: [] });
+    });
+    const mounted = mountComp(defineComponent({
+      setup() { live = useLive(); return () => h('div'); },
+    }), {}, [createPinia(), router]);
+    await vi.waitFor(() => expect(live.loading.value).toBe(false));
+    expect(live.series.value).toHaveLength(12);
+    expect(live.series.value.at(-1)).toEqual({ ...frame, value });
+    expect(live.alerts.value.total).toBe(0);
+    expect(live.error.value).toContain('告警');
+    alertWindow = frame;
+    value = null;
+    await live.refresh();
+    expect(live.series.value.at(-1)?.value).toBeNull();
+    expect(live.error.value).toBe('');
+    value = 57;
+    await router.push('/realtime?metric=veh_count&date=2026-09-07&slot=1');
+    await vi.waitFor(() => expect(live.series.value.at(-1)?.value).toBe(57));
+    expect(live.stateLabel.value).not.toContain('回看');
+    mounted.unmount();
+  });
+
+  it('AUTO-17 checks five states, scoped trends, restart isolation and transport errors while reviewing', async () => {
+    const router = createRouter({history:createMemoryHistory(),routes:[{path:'/realtime',component:{render:()=>null}}]});
+    await router.push('/realtime?slot=73&metric=veh_count&focus=杨浦区&street=长海路街道');
+    let live!: ReturnType<typeof useLive>;
+    let state = 'review', run = 'a', partRun = 'a';
+    let liveState: string | undefined;
+    mockRequest.mockImplementation(async (path:string) => {
+      if (state === 'network') throw Error('接口请求失败');
+      const overview = path === '/realtime/overview';
+      const data = overview ? {window:{slot:73,start:'2026-09-07T18:00'}, connection:{state, live_state:liveState, run_id:run},metrics:{}} :
+        path === '/realtime/alerts' ? {items:[{alert_id:partRun}],total:1} : {slot:73,points:[{value:1}]};
+      const envelope = makeEnvelope(data);
+      return {...envelope,meta:{...envelope.meta,mode:'replay',stream_state:state,run_id:overview ? run : partRun}};
+    });
+    const mounted = mountComp(defineComponent({setup(){live = useLive();return () => h('div')}}),{},[createPinia(),router]);
+    await vi.waitFor(() => expect(live.loading.value).toBe(false));
+    expect(live.stateLabel.value).toContain('回看');
+    const requestFor = (path:string) => mockRequest.mock.calls.find(([name]) => name === '/realtime/' + path)?.[1];
+    for (const name of ['overview','timeseries','alerts']) expect(requestFor(name)).toMatchObject({scope:'street',id:'长海路街道'});
+    expect(requestFor('timeseries').metric).toBe('veh_count');
+    expect(live.alerts.value.total).toBe(1);
+    liveState = 'stale';
+    await live.refresh();
+    expect(live.stateLabel.value).toContain('回看 · 断流');
+    expect(live.stale.value).toBe(true);
+    liveState = 'completed';
+    await live.refresh();
+    expect(live.stateLabel.value).toContain('回看 · 回放已结束');
+    expect(live.stale.value).toBe(false);
+    liveState = undefined;
+    run = 'b';
+    await live.refresh();
+    expect(live.heat.value).toBeNull();
+    expect(live.alerts.value.total).toBe(0);
+    expect(live.series.value).toHaveLength(0);
+    partRun = run = 'c';
+    await live.refresh();
+    expect(live.series.value).toHaveLength(1);
+    partRun = run = 'd';
+    await live.refresh();
+    expect(live.series.value).toHaveLength(1);
+    expect(live.error.value).toBe('');
+    for (const [next,label] of [['waiting','等待数据'],['running','实时流'],['stale','断流'],['completed','回放已结束']]) {
+      state = next;
+      await live.refresh();
+      expect(live.stateLabel.value).toContain(label);
+      expect(live.stale.value).toBe(next === 'stale');
+      if (next === 'waiting') expect(live.data.value?.window).toBeNull();
+    }
+    state = 'network';
+    await live.refresh();
+    expect(live.error.value).toContain('接口请求失败');
+    expect(live.stale.value).toBe(false);
+    expect(live.data.value).toBeUndefined();
+    mounted.unmount();
+  });
+
+  it('restores the pinned realtime request after reload without replacing the history map range', async () => {
+    const router = createRouter({history:createMemoryHistory(), routes:[{path:'/realtime',component:{render:()=>null}}]});
+    await router.push('/realtime?slot=79&date=2026-09-07&focus=杨浦区&street=长海路街道&metric=veh_count');
+    mockRequest.mockRejectedValue(new Error('接口暂不可用'));
+    const component = defineComponent({setup() { useLive(); return () => h('div'); }});
+    const pinia = createPinia();
+    const store = useDashboardStore(pinia);
+    store.applyQueryParams({focus:'浦东新区', street:'张江镇', from_date:'2026-09-01', to_date:'2026-09-07'});
+    const mounted = mountComp(component, {}, [pinia, router]);
+    store.persist();
+    expect(JSON.parse(localStorage.getItem('evcharging.ui.a1')!)).toMatchObject({
+      focusStreet:'长海路街道', slot:79, metric:'veh_count', dateRange:null,
+    });
+    mounted.unmount();
+    const next = createPinia();
+    const restored = useDashboardStore(next);
+    restored.restoreOnce();
+    expect(restored.dateRange).toEqual(['2026-09-01','2026-09-07']);
+    expect(restored.focusStreet).toBe('张江镇');
+    expect(useChatThreadStore(next).buildRequestContext()).toMatchObject({
+      page:'realtime', street:'长海路街道', district:'杨浦区', metric:'veh_count',
+    });
+    await router.push('/realtime');
+    mockRequest.mockClear();
+    const reopened = mountComp(component, {}, [next, router]);
+    const lastOverview = () => mockRequest.mock.calls.filter(([path]) => path === '/realtime/overview').at(-1)?.[1];
+    expect(lastOverview()).toEqual({scope:'street', id:'长海路街道', slot:79, date:'2026-09-07'});
+    await router.push('/realtime?scope=city&metric=charge_load_kw');
+    await nextTick();
+    expect(lastOverview()).toEqual({scope:'city', id:undefined});
+    expect(restored.liveView).toMatchObject({focusStreet:'', focusDistrict:'', slot:0});
+    reopened.unmount();
   });
 
   it('useLive URL sync does not double-trigger duplicate refresh() calls', async () => {

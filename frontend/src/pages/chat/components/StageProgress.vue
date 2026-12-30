@@ -2,12 +2,12 @@
 import { computed } from 'vue';
 import type { ChatProgress } from '@/api/models';
 
-const props = defineProps<{ progress: ChatProgress[]; question?: string; live?: boolean; modelCalls?: number }>();
+const props = defineProps<{ progress: ChatProgress[]; question?: string; live?: boolean; stages?: string[] }>();
 defineEmits<{ cancel: [] }>();
 const actor = {main: '主 Agent', data: '数据查询 Agent', tool: '工具', runtime: '系统'};
 function actorName(name: ChatProgress['actor']) {
-  if (!props.modelCalls && name === 'data') return '查询';
-  if (!props.modelCalls && name === 'main') return '对话';
+  if (name === 'data' && !props.stages?.some(s => ['data', 'data_plan', 'sql', 'sql_repair'].includes(s))) return '查询';
+  if (name === 'main' && !props.stages?.includes('main')) return '对话';
   return actor[name];
 }
 const status = {running: '进行中', ok: '完成', failed: '失败', skipped: '跳过'};

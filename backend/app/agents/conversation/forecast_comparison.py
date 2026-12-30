@@ -1,0 +1,77 @@
+"""Compare aggregate load errors only for two fully observed forecasts at one point."""
+from __future__ import annotations
+
+import math
+import re
+from decimal import Decimal
+
+
+def asks_for_accuracy_comparison(question: str) -> bool:
+    """A mode change or two values alone do not request a winner."""
+    for clause in re.split(r"[，。！？,!?\n]", question):
+        if re.search(r"不用|不要|无需|(?<!分)别|不必|不比较|不对比", clause):
+            continue
+        if re.search(r"更(?:精)?准|更接近实测|误差(?:更小|小些|相差)|(?:对比|比较).{0,8}(?:精度|准确性|误差)", clause):
+            return True
+    return False
+
+
+def requested_point_comparison(question: str, refs: list[dict]) -> bool:
+    """Leave daily scores, curves and other forecast tasks to normal verification."""
+    if len(refs) != 2:
+        return False
+    modes = set()
+    for ref in refs:
+        facts = ref.get("facts") or {}
+        context = facts.get("forecast_context") or {}
+        if facts.get("primary_metric") != "predicted_kw" or not context.get("slot"):
+            return False
+        modes.add(context.get("experiment"))
+    return modes == {"rolling", "blind"} and asks_for_accuracy_comparison(question)
+
+
+def compare_forecast_errors(evidence: list[dict]) -> str | None:
+    """Never infer equal grid sets from equal partial counts or compare unpaired totals."""
+    if len(evidence) != 2:
+        return None
+    errors = {}
+    point = None
+    for ev in evidence:
+        win, rows = ev.get("window") or {}, ev.get("rows") or []
+        mode, day, slot = win.get("experiment"), win.get("date"), win.get("slot")
+        if (ev.get("kind") != "forecast_series" or ev.get("status") != "ok"
+                or ev.get("expected_source") != "forecast" or ev.get("mode") not in ("mock", "real")
+                or ev.get("metric") != "predicted_kw" or ev.get("unit") != "kW"
+                or ev.get("placeholder") or ev.get("truncated") or ev.get("baseline_note")
+                or (ev.get("coverage") or {}).get("truncated")
+                or mode not in ("rolling", "blind") or mode in errors or len(rows) != 1
+                or not isinstance(ev.get("scope"), dict) or not day or type(slot) is not int
+                or not 1 <= slot <= 96 or win.get("target_slots") != [slot] or win.get("target_date", day) != day):
+            return None
+        row = rows[0]
+        count = row.get("valid_count")
+        actual, pred = row.get("actual_kw"), row.get("paired_predicted_kw")
+        if (row.get("placeholder") or row.get("quality") != "ok" or row.get("prediction_only_count")
+                or type(count) is not int or count <= 0 or count != row.get("expected_count")
+                or row.get("experiment", mode) != mode or row.get("slot") != slot
+                or row.get("target_slot", slot) != slot or row.get("target_date", day) != day
+                or row.get("date", day) != day or pred != row.get("predicted_kw")
+                or not all(type(x) in (float, int) and math.isfinite(x) for x in (actual, pred))):
+            return None
+        basis = (ev["mode"], ev["scope"], day, slot, count, actual)
+        if point is not None and basis != point:
+            return None
+        point = basis
+        error = Decimal(str(pred)) - Decimal(str(actual))
+        for key, value in (("error_kw", error), ("absolute_error_kw", abs(error))):
+            if key in row and (type(row[key]) not in (float, int) or
+                               not math.isclose(row[key], float(value), abs_tol=1e-8)):
+                return None
+        errors[mode] = abs(error)
+
+    blind, rolling = errors["blind"], errors["rolling"]
+    gap = abs(blind - rolling)
+    verdict = ("两种模式同样准确" if not gap else
+               "整日盲测更准" if blind < rolling else "滚动预测更准")
+    return (f"仅看该时点，{verdict}。整日盲测的绝对误差为 {blind.normalize():f} kW，"
+            f"滚动预测为 {rolling.normalize():f} kW，两者相差 {gap.normalize():f} kW。")

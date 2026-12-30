@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 import time
 import contextlib
 from collections.abc import AsyncIterator, Iterator
@@ -17,7 +16,7 @@ from app.agents.storage import get_chat_history_store
 from app.agents.runtime.execution import Access, Budget, new_id
 from app.agents.conversation.turn import Turn
 from app.data_sources.ports import DataSourcePorts
-from app.schemas.chat import ChatTurnRequest, ChatTurnResponse, ModelUsage
+from app.schemas.chat import ChatTurnData, ChatTurnRequest, ChatTurnResponse, ModelUsage
 from app.schemas.common import Meta, new_request_id
 
 logger = logging.getLogger(__name__)
@@ -43,32 +42,28 @@ class ChatTurnError(RuntimeError):
         self.retryable = retryable
 
 
-_RUNNING: set[str] = set()
-_RUNNING_LOCK = threading.Lock()
 EXPIRED_MESSAGE = "澄清上下文已过期或已完成，请重新提交原问题。"
 
 
 @contextmanager
-def exclusive_session(session_id: str, request_id: str) -> Iterator[None]:
-    """Single-process, non-blocking claim. Never hold the mutex while running a turn."""
+def exclusive_session(session_id: str, request_id: str) -> Iterator[str]:
+    """Share a short-lived reservation across workers using the same chat store."""
     sid = session_id.strip()
     if not sid:
         raise ChatTurnError(
             code="VALIDATION_ERROR", message="会话标识不能为空", request_id=request_id, status_code=422,
         )
-    with _RUNNING_LOCK:
-        if sid in _RUNNING:
-            raise ChatTurnError(
-                code="SESSION_BUSY",
-                message="这个会话正在回答另一条问题，请稍后重试。",
-                request_id=request_id, status_code=409, retryable=True,
-            )
-        _RUNNING.add(sid)
+    store = get_chat_history_store()
+    owner = new_id()
+    if not store.claim_session(sid, owner, get_agent_settings().chat_turn_timeout_sec + 30):
+        raise ChatTurnError(
+            code="SESSION_BUSY", message="这个会话正在回答另一条问题，请稍后重试。",
+            request_id=request_id, status_code=409, retryable=True,
+        )
     try:
-        yield
+        yield owner
     finally:
-        with _RUNNING_LOCK:
-            _RUNNING.discard(sid)
+        store.release_session(sid, owner)
 
 
 def valid_pause(pause: dict[str, Any], turn_id: str) -> bool:
@@ -86,6 +81,13 @@ def validate_session(request, rid):
     if store.is_archived(sid):
         raise ChatTurnError(code="SESSION_ARCHIVED", message="历史会话仅供回看，请新建对话。",
                             request_id=rid, status_code=409)
+    try:
+        existing = store.previous_request(request)
+    except ValueError as exc:
+        raise ChatTurnError(code="IDEMPOTENCY_CONFLICT", message=str(exc),
+                            request_id=rid, status_code=409) from exc
+    if existing:
+        return existing
     if request.focus_ref or request.resume:
         memory = store.get_session_memory(sid) or {}
         if request.focus_ref:
@@ -136,11 +138,18 @@ class AgentOrchestrator:
 
 
     async def stream_turn(self, request: ChatTurnRequest, request_id: str | None = None,
-                          *, _reserved=False) -> AsyncIterator[dict[str, Any]]:
+                          *, _reserved: str | None = None) -> AsyncIterator[dict[str, Any]]:
         rid = request_id or new_request_id()
         sid, tid = request.session_id, request.resume.turn_id if request.resume else new_id()
-        with nullcontext() if _reserved else exclusive_session(sid, rid):
-            validate_session(request, rid)
+        with (nullcontext(_reserved) if _reserved else exclusive_session(sid, rid)) as owner:
+            existing = validate_session(request, rid)
+            if existing:
+                row = get_chat_history_store().get_turn(sid, existing)
+                data = ChatTurnData.model_validate(row["result"])
+                ids = dict(request_id=rid, session_id=sid, turn_id=existing)
+                yield dict(type="start", contract_version=2, **ids)
+                yield dict(type="final", meta=metadata(data,rid), data=data.model_dump(mode="json"), **ids)
+                return
             queue = asyncio.Queue()
             ids = dict(request_id=rid, session_id=sid, turn_id=tid)
             budget = Budget(Access(sid, tid), self.settings, ModelUsage().model_dump(),
@@ -150,6 +159,7 @@ class AgentOrchestrator:
                 queue.put_nowait(dict(type=kind, **ids, **fields))
 
             turn = Turn(self, budget, request, emit)
+            turn.history.owner = owner
 
             async def drive():
                 token = turn_usage.set(budget.usage)
@@ -194,7 +204,7 @@ class AgentOrchestrator:
         request: ChatTurnRequest,
         request_id: str | None = None,
         *,
-        _reserved: bool = False,
+        _reserved: str | None = None,
     ) -> ChatTurnResponse:
         """Execute a single QA turn by consuming `stream_turn` (single unified code path)."""
         final_event: dict[str, Any] | None = None

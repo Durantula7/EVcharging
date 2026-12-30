@@ -649,13 +649,24 @@ def grounded_answer(
     # Forecast single-row role binding: prevent swapping predicted_kw and actual_kw
     if len(clean_rows) == 1 and isinstance(clean_rows[0], dict):
         r0 = clean_rows[0]
+        roles = clean
+        # Validate derived quantities against their own column before matching
+        # simple prediction/observation roles, including the sign of the error.
+        for key, label in (("error_kw", r"预测(?:值|负荷)?(?:减去?|[−-])实测(?:值|负荷)?"),
+                           ("forecast_total_kw", r"全量预测(?:负荷|总量)?")):
+            if isinstance(r0.get(key), (int, float)):
+                pattern = label + r"[为是约\s：:]*([+−-]?\d+(?:\.\d+)?)\s*kW(?!h)"
+                for match in re.finditer(pattern, roles):
+                    if abs(float(match[1].replace("−","-")) - float(r0[key])) > 0.0051:
+                        return False
+                roles = re.sub(pattern, "", roles)
         for fkey, flabel in (
             ("predicted_kw", r"预测(?:负荷|功率|值)?"),
             ("actual_kw", r"实测(?:负荷|功率|值)?|实际(?:负荷|功率|值)?"),
         ):
             if isinstance(r0.get(fkey), (int, float)) and not isinstance(r0.get(fkey), bool):
                 exp_v = float(r0[fkey])
-                for m in re.finditer(r"(?:" + flabel + r")[^\d。，；]{0,8}(\d+(?:\.\d+)?)\s*(kW(?!h)|MW|兆瓦|万千瓦)", clean):
+                for m in re.finditer(r"(?:" + flabel + r")[^\d。，；]{0,8}(\d+(?:\.\d+)?)\s*(kW(?!h)|MW|兆瓦|万千瓦)", roles):
                     fac = _SCALED_UNIT_SPEC.get(m.group(2), ("kW", 1.0))[1]
                     decimals = len(m.group(1).partition(".")[2]) if "." in m.group(1) else 0
                     tol = (0.505 * (10.0 ** (-decimals)) * fac) + 0.0051 if fac > 1.0 else 0.0051
@@ -1127,6 +1138,9 @@ def _superlative_ok(
             else:
                 return False, matched
         numbers = _claim_numbers(clause)
+        if (spec.get("intent") == "ranking" and entity_key in ("district", "street", "grid_id")
+                and not name_indices and not numbers and clause not in draft):
+            return False, matched
         if numbers and expected_values:
             expanded_vals = set(expected_values)
             for v in list(expected_values):
@@ -1327,12 +1341,17 @@ def checked_reply_detail(
     rejected = False
     matched_refs: set[str] = set()
     expected_outline_idx = 1
+    # A row for every time slot does not imply a reading from every grid.
+    incomplete_curve = any((o.get("facts") or {}).get("complete_coverage") is False for o in usable)
 
     for sentence, sep in _split_reply_segments(text):
         if not sentence.strip():
             if sep and kept_parts:
                 prev_s, prev_sep = kept_parts[-1]
                 kept_parts[-1] = (prev_s, prev_sep + sep)
+            continue
+        if incomplete_curve and re.search(r"(?:无|没有|不存在)缺测|(?:数据|覆盖)(?:齐全|完整)", sentence):
+            rejected = True
             continue
         if "<think>" in sentence or "</think>" in sentence:
             rejected = True
@@ -1350,7 +1369,11 @@ def checked_reply_detail(
                 if rows and ek and _piece_names(sentence, rows, ek):
                     has_entity = True
                     break
-            claim = bool(has_entity or re.search(r"\d", stripped_body))
+            # Validate names against the whole dictionary, including entities absent
+            # from the returned ranking. An unknown top label cannot prove itself.
+            claim = bool(has_entity or re.search(r"\d", stripped_body)
+                         or any(name in sentence for name in (*_DISTRICT_SHORT_TO_FULL, *STATIC_STREET_TO_DISTRICT))
+                         or any((o.get("facts") or {}).get("intent") == "ranking" for o in usable))
         measured = re.search(r"查到|实测|数据显示|本项目实际|实际(?:下降|增长|上升|为)", sentence)
         if not claim or (_HYPOTHESIS.search(sentence) and not measured):
             if list_idx is not None:

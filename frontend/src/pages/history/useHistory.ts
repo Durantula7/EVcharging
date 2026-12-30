@@ -1,5 +1,5 @@
 import { ref, reactive, watch, computed, onUnmounted, onActivated, onDeactivated, getCurrentInstance } from 'vue';
-import { useRouter, useRoute } from 'vue-router';
+import { useRouter } from 'vue-router';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useAsyncResource, type AsyncResourceRequest } from '@/composables/useAsyncResource';
 import { liveMetrics, type LiveKey } from '@/api/live';
@@ -19,8 +19,7 @@ import { useLive } from '../realtime/useLive';
 
 export function useHistory(live: boolean) {
   const s = useDashboardStore(),
-    router = useRouter(),
-    route = useRoute();
+    router = useRouter();
   const active = ref(true);
   // On the live dashboard the realtime requests go first; the offline day-level
   // baseline widgets hydrate right after the first live frame instead of competing
@@ -59,17 +58,10 @@ export function useHistory(live: boolean) {
   }
   const playing = ref(false),
     supplyKind = ref<'gap' | 'idle'>('gap');
-  const liveStreet = ref(live ? String(route.query.street || '') : '');
   const date = computed(() => (live ? stream.data?.date || stream.day : s.date));
   const slot = computed(() => (live ? stream.slot || stream.data?.window?.slot || 0 : s.slot));
   const district = computed(() => (live ? stream.district : s.focusDistrict));
-  const street = computed(() => (live ? stream.selected?.street || liveStreet.value : s.focusStreet));
-  watch(
-    () => stream.selected,
-    (g) => {
-      if (g) liveStreet.value = g.street;
-    },
-  );
+  const street = computed(() => (live ? stream.selected?.street || stream.street : s.focusStreet));
   const grid = computed(() => (live ? stream.gridId : s.selectedGridId));
   const mode = computed({
     get: () => (live ? stream.mode : s.mapMode),
@@ -116,8 +108,12 @@ export function useHistory(live: boolean) {
       ? null
       : {
           path: '/history/heatmap',
-          params: { date: date.value, slot: slot.value, metric: metric.value, mode: mode.value },
+          params: {
+            date: date.value, slot: slot.value, metric: metric.value, mode: mode.value,
+            ...(s.dateRange && !slot.value ? { from_date: s.dateRange[0], to_date: s.dateRange[1] } : {}),
+          },
         },
+    false,
   );
   const detail = resource<Detail>(
     () =>
@@ -177,14 +173,14 @@ export function useHistory(live: boolean) {
   function pickDistrict(name: string) {
     if (live) {
       stream.district = name;
-      liveStreet.value = '';
+      stream.street = '';
       clearGrid();
     } else s.pickDistrict(name);
   }
   function pickStreet(name: string, area: string) {
     if (live) {
       pickDistrict(area);
-      liveStreet.value = name;
+      stream.street = name;
     } else s.pickStreet(name, area);
   }
   function locate(g: Grid) {

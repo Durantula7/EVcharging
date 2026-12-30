@@ -130,10 +130,12 @@ function mapLegacyMark(chartType: ResultViewData['chart_type']): ChartMark {
   }
 }
 
-function defaultEncodingForTable(table: ResultTable): ChartSpec['encoding'] {
+function defaultEncodingForTable(table: ResultTable, primary?: unknown): ChartSpec['encoding'] {
   const timeCol = table.columns.find((c) => c.role === 'time');
   const dimCol = table.columns.find((c) => c.role === 'dimension');
-  const measureCol = table.columns.find((c) => c.role === 'measure');
+  const measures = table.columns.filter((c) => c.role === 'measure');
+  const measureCol = measures.find(c => c.key === primary) ??
+    (table.rows.length === 1 && measures.length > 1 ? undefined : measures[0]);
   return {
     x: timeCol?.key ?? dimCol?.key ?? null,
     y: measureCol?.key ?? null,
@@ -159,7 +161,7 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
     };
 
     if (result.chart_spec) {
-      const defaults = defaultEncodingForTable(table);
+      const defaults = defaultEncodingForTable(table, result.facts?.primary_metric);
       const specUnit =
         result.chart_spec.unit ||
         columns.find((c) => c.key === result.chart_spec?.encoding?.y)?.unit ||
@@ -169,7 +171,8 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
         mark: result.chart_spec.mark || mapLegacyMark(result.chart_type),
         encoding: {
           x: result.chart_spec.encoding?.x !== undefined ? result.chart_spec.encoding.x : defaults.x,
-          y: result.chart_spec.encoding?.y !== undefined ? result.chart_spec.encoding.y : defaults.y,
+          y: table.rows.length === 1 || result.chart_spec.encoding?.y === undefined
+            ? result.chart_spec.encoding?.y ?? defaults.y : result.chart_spec.encoding.y,
           color:
             result.chart_spec.encoding?.color !== undefined ? result.chart_spec.encoding.color : defaults.color,
         },
@@ -183,7 +186,7 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
       return { table, spec };
     }
 
-    const defaults = defaultEncodingForTable(table);
+    const defaults = defaultEncodingForTable(table, result.facts?.primary_metric);
     const measureUnit = columns.find((c) => c.role === 'measure')?.unit || fallbackUnit;
     return {
       table,
@@ -268,7 +271,7 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
       row_count: rawRows.length,
       truncated: false,
     };
-    const defaults = defaultEncodingForTable(table);
+    const defaults = defaultEncodingForTable(table, result.facts?.primary_metric);
     return {
       table,
       spec: {
@@ -300,7 +303,7 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
       row_count: rawRows.length,
       truncated: false,
     };
-    const defaults = defaultEncodingForTable(table);
+    const defaults = defaultEncodingForTable(table, result.facts?.primary_metric);
     return {
       table,
       spec: {
@@ -325,7 +328,7 @@ export function normalizeSpec(result: ResultViewData): NormalizedChartData {
     row_count: rawRows.length,
     truncated: false,
   };
-  const defaults = defaultEncodingForTable(table);
+  const defaults = defaultEncodingForTable(table, result.facts?.primary_metric);
   return {
     table,
     spec: {

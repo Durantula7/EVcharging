@@ -2,14 +2,15 @@
 -- 10 秒实时流 → 15 分钟滚动窗口聚合（Flink SQL 1.20 参考写法，按实际集群修改连接参数）
 --   cpw-power   : 每 10 秒一条功率采样（恒定值 = 该 15 分钟平均功率）
 --                 → 窗口 AVG(charge_load) = 15 分钟平均功率（kW），与离线 charge_load 一致
---   cpw-vehicle : 每 10 秒一条车流（15 分钟车流量均分到 180 个节拍）
+--   cpw-vehicle : 每 10 秒一条车流（15 分钟车流量均分到 90 个节拍）
 --                 → 窗口 SUM(num_vehicle) / SUM(num_vehicle_c) = 15 分钟车流合计，与离线一致
 -- ============================================================================
 SET 'table.local-time-zone' = 'Asia/Shanghai';
-SET 'table.exec.source.idle-timeout' = '5 s';
 
 CREATE TABLE cpw_vehicle_10s (
   event_ts       BIGINT,
+  run_id         STRING,
+  is_control     BOOLEAN,
   grid_id        STRING,
   vehicle_type   STRING,
   num_vehicle    DOUBLE,
@@ -27,6 +28,8 @@ CREATE TABLE cpw_vehicle_10s (
 
 CREATE TABLE cpw_power_10s (
   event_ts       BIGINT,
+  run_id         STRING,
+  is_control     BOOLEAN,
   grid_id        STRING,
   charge_load    DOUBLE,
   station_load   DOUBLE,
@@ -41,8 +44,18 @@ CREATE TABLE cpw_power_10s (
   'format' = 'json', 'json.ignore-parse-errors' = 'true'
 );
 
--- 窗口聚合结果（示例用 print；接入 MySQL 时将 connector 改为 jdbc 并指向 rt_grid_15min）
+-- 仅用于本机 print 排查。Kafka 落库运行使用 ../infra/flink/window.sql 或 window-compressed.sql。
+CREATE TEMPORARY VIEW power_events AS
+SELECT run_id, grid_id, charge_load, rowtime FROM cpw_power_10s
+WHERE is_control IS NULL OR is_control = FALSE;
+CREATE TEMPORARY VIEW vehicle_events AS
+SELECT run_id, grid_id, num_vehicle, num_vehicle_c, rowtime FROM cpw_vehicle_10s
+WHERE is_control IS NULL OR is_control = FALSE;
+
 CREATE TABLE rt_grid_window_print (
+  side          STRING,
+  run_id        STRING,
+  tick_count    BIGINT,
   window_start  TIMESTAMP_LTZ(3),
   window_end    TIMESTAMP_LTZ(3),
   grid_id       STRING,
@@ -52,15 +65,12 @@ CREATE TABLE rt_grid_window_print (
 ) WITH ('connector' = 'print');
 
 INSERT INTO rt_grid_window_print
-SELECT p.window_start, p.window_end, p.grid_id, p.charge_load, v.veh, v.chg_veh
-FROM (
-  SELECT window_start, window_end, grid_id, AVG(charge_load) AS charge_load
-  FROM TABLE(TUMBLE(TABLE cpw_power_10s, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
-  GROUP BY window_start, window_end, grid_id
-) p
-JOIN (
-  SELECT window_start, window_end, grid_id,
-         SUM(num_vehicle) AS veh, SUM(num_vehicle_c) AS chg_veh
-  FROM TABLE(TUMBLE(TABLE cpw_vehicle_10s, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
-  GROUP BY window_start, window_end, grid_id
-) v ON p.grid_id = v.grid_id AND p.window_start = v.window_start;
+SELECT 'power', run_id, COUNT(*), window_start, window_end, grid_id,
+       AVG(charge_load), CAST(NULL AS DOUBLE), CAST(NULL AS DOUBLE)
+FROM TABLE(TUMBLE(TABLE power_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
+GROUP BY window_start, window_end, grid_id, run_id
+UNION ALL
+SELECT 'vehicle', run_id, COUNT(*), window_start, window_end, grid_id,
+       CAST(NULL AS DOUBLE), SUM(num_vehicle), SUM(num_vehicle_c)
+FROM TABLE(TUMBLE(TABLE vehicle_events, DESCRIPTOR(rowtime), INTERVAL '15' MINUTE))
+GROUP BY window_start, window_end, grid_id, run_id;

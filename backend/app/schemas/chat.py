@@ -52,6 +52,7 @@ class FocusRef(Input):
 
 class ChatTurnRequest(Input):
     contract_version: Literal[2]
+    client_turn_id: str | None = Field(None, pattern=r"^[a-zA-Z0-9_-]{8,80}$")
     session_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=500)
     context: ChatTurnContext | None = None
@@ -171,7 +172,13 @@ class TraceStep(BaseModel):
     sql: str | None = None
 
 
-class ChatLink(BaseModel):
+class ChatLocation(BaseModel):
+    scope: Literal["city", "district", "street", "grid"] | None = None
+    experiment: Literal["rolling", "blind"] | None = None
+    date_range: list[str] | None = None
+
+
+class ChatLink(ChatLocation):
     page: LinkTargetPage
     date: str | None = None
     focus: str | None = None
@@ -181,10 +188,9 @@ class ChatLink(BaseModel):
     metric: str | None = None
 
 
-class MapSpec(BaseModel):
+class MapSpec(ChatLocation):
     page: LinkTargetPage = "history"
     date: str
-    date_range: list[str] | None = None
     slot: int = 0
     metric: str
     mode: Literal["grid", "district"] = "grid"
@@ -242,6 +248,7 @@ class ModelUsage(BaseModel):
     stages: list[str] = Field(default_factory=list)
     tokens: int = 0
     tokens_reported: bool = True
+    failures: list[dict[str, str]] = Field(default_factory=list)
     tool_calls: int = 0
     reads: int = 0
 

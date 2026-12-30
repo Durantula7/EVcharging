@@ -40,6 +40,10 @@ class Meta(BaseModel):
     data_time: str | None = Field(default_factory=shanghai_now_iso)
     generated_at: str = Field(default_factory=shanghai_now_iso)
     stale: bool = False
+    stream_state: Literal["waiting", "running", "review", "stale", "completed"] | None = None
+    run_id: str | None = None
+    batch_id: str | None = None
+    experiment: Literal["rolling", "blind"] | None = None
     placeholder: bool = False
 
 

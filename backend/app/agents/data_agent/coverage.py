@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import Field, TypeAdapter, model_validator
 
 from app.agents.lexicon import extract_slots
+from app.agents.conversation.delivery import DIRECTION, operations
 from app.agents.runtime.execution import ClosedInput, Requirement
 from app.agents.semantic.metrics import METRIC_REGISTRY, get_metric
 
@@ -187,10 +188,20 @@ def _infer_checks_when_omitted(items: list[dict], ev: dict) -> list[Check]:
 def attach_coverage(items: list[dict], receipts: list[dict]) -> None:
     """One delegation can use several reads. Only attach a positive claim after checking its evidence."""
     explicit_per_receipt = [ev.pop("_checks", []) for ev in receipts]
-    has_explicit = any(bool(checks) for checks in explicit_per_receipt)
+    claimed = {check.id for checks in explicit_per_receipt for check in checks}
+    unbound = [i for i in items if i["id"] not in claimed]
     outcomes = {}
+    targets = {i["id"]: operations(i["text"]) for i in items}
     for ev, checks in zip(receipts, explicit_per_receipt, strict=True):
-        effective = checks if has_explicit else _infer_checks_when_omitted(items, ev)
+        effective = list(checks)
+        if not checks:
+            for candidate in _infer_checks_when_omitted(unbound, ev):
+                spec = (ev.get("semantic") or {}).get("query_spec") or {}
+                if spec.get("intent") == "ranking" and any(
+                    op in DIRECTION and DIRECTION[op] != spec.get("direction") for op in targets[candidate.id]
+                ):
+                    continue
+                effective.append(candidate)
         # Count distinct requirement IDs sharing the exact same (kind, field) on this single receipt.
         shared_ids: dict[tuple[str, str | None], set[str]] = {}
         for c in effective:
@@ -198,6 +209,15 @@ def attach_coverage(items: list[dict], receipts: list[dict]) -> None:
         rows_count = len(ev.get("rows") or [])
         for check in effective:
             state, reason = _evaluate(check, ev)
+            spec = (ev.get("semantic") or {}).get("query_spec") or {}
+            if state == "met" and (ev.get("truncated") or ev.get("coverage", {}).get("truncated")):
+                state, reason = "partial", "返回数据已截断"
+            if state == "met" and spec.get("intent") == "ranking":
+                for op in targets.get(check.id, ()):
+                    if op in DIRECTION and DIRECTION[op] != spec.get("direction"):
+                        state, reason = "unmet", "实际排序方向与该项要求不一致"
+                    if op == "sum" and len(targets[check.id]) == 1:
+                        state, reason = "unmet", "排名不能证明区间合计"
             if state == "met" and check.kind in ("metric", "ranking", "extrema", "grouped"):
                 need = len(shared_ids[(check.kind, check.field)])
                 if need > 1 and rows_count < need:

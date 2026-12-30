@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { format, type Card, type ChatLink, type Overview } from '@/api/models';
+import { format, type Card, type Overview } from '@/api/models';
 import { useAsyncResource } from '@/composables/useAsyncResource';
 import { useDismissible } from '@/composables/useDismissible';
 import {
@@ -11,7 +11,7 @@ import {
   useChatThreadStore,
   type TurnNode,
 } from '@/stores/chatThread';
-import { destination, useDashboardStore } from '@/stores/dashboard';
+import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
 import StateView from '@/components/ui/StateView.vue';
 import { humanizeClockText } from './charting/clockFormat';
@@ -345,7 +345,7 @@ function openFavoriteTurn(turnId: string) {
 
 async function askQuestion(text: string) {
   const q = text.trim();
-  if (!q || chatThread.pending || chatThread.pause || chatThread.archived) return;
+  if (!q || chatThread.pending || chatThread.pause || chatThread.archived || chatThread.deleting.has(chatThread.session)) return;
   mapOverride.value = null;
   closeOverlays();
   const originalDraft = draft.value;
@@ -388,39 +388,13 @@ function onToggleFavorite(turnId: string) {
 }
 
 function onChartPointSelect(payload: DatumClickPayload) {
-  mapOverride.value = {
-    district: payload.district,
-    focus: payload.district,
-    street: payload.street,
-    grid_id: payload.grid_id,
-    slot: payload.slot,
-  };
+  mapOverride.value = payload;
 }
 
 function onJumpDashboard(turn: WorkbenchTurn) {
-  const baseLink = turn.result.link;
-  const ov = mapOverride.value;
-  const hasSpatialOverride = Boolean(ov?.district || ov?.focus || ov?.street || ov?.grid_id);
-  const targetLink: ChatLink = {
-    page: ov?.page ?? baseLink?.page ?? store.lastPage ?? 'history',
-    date: ov?.date ?? baseLink?.date ?? turn.date ?? chatThread.date,
-    slot: ov?.slot !== undefined ? ov.slot : baseLink?.slot,
-    focus: ov?.focus ?? ov?.district ?? baseLink?.focus,
-    street:
-      ov?.street !== undefined
-        ? ov.street
-        : ov?.district || ov?.focus
-          ? undefined
-          : baseLink?.street,
-    grid_id:
-      ov?.grid_id !== undefined
-        ? ov.grid_id
-        : hasSpatialOverride
-          ? undefined
-          : baseLink?.grid_id,
-    metric: ov?.metric ?? baseLink?.metric,
-  };
-  void router.push(destination(targetLink));
+  if (!turn.result.link) return;
+  const target = selectedLocation(turn.result.link, mapOverride.value);
+  void router.push(destination({ ...target, date: target.date ?? turn.date ?? chatThread.date }));
 }
 
 function handleKey(e: KeyboardEvent) {
@@ -532,7 +506,7 @@ watch(
                   <button
                     type="button"
                     class="session-pick"
-                    :disabled="!!chatThread.pending"
+                    :disabled="!!chatThread.pending || chatThread.deleting.has(s.id)"
                     @click="onSwitchSession(s.id)"
                   >
                     <span class="session-pick-title">{{ s.title }}</span>
@@ -543,7 +517,7 @@ watch(
                   <button
                     type="button"
                     class="session-del"
-                    :disabled="!!chatThread.pending"
+                    :disabled="!!chatThread.pending || chatThread.deleting.has(s.id)"
                     aria-label="删除会话"
                     title="删除此会话"
                     @click.stop="onDeleteSession(s.id)"
@@ -900,7 +874,6 @@ watch(
           @toggle-favorite="onToggleFavorite"
           @jump-dashboard="onJumpDashboard"
           @chart-point-select="onChartPointSelect"
-          @clear-map-override="mapOverride = null"
           @retry-overview="retryOverview"
         />
       </section>

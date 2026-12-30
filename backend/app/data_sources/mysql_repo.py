@@ -221,12 +221,40 @@ class MySQLRepository:
         self.settings = settings or get_settings()
         self.readonly = readonly
         self.last_error: str | None = None
+        self._transaction_connection = None
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._transaction_connection is not None
+
+    @contextmanager
+    def transaction(self) -> Iterator[MySQLRepository]:
+        """Yield a private repository bound to one pooled transaction."""
+        if self._transaction_connection is not None:
+            raise RuntimeError("Nested repository transactions are not supported")
+        with self._connect() as conn:
+            bound = MySQLRepository(self.settings, readonly=self.readonly)
+            bound._transaction_connection = conn
+            conn.begin()
+            try:
+                yield bound
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                bound._transaction_connection = None
 
     def _new_conn(self, *, use_root: bool = False) -> Any:
         return _open_connection(self.settings, self.readonly, use_root=use_root)
 
     @contextmanager
     def _connect(self, *, use_root: bool = False, autocommit: bool = True) -> Iterator[Any]:
+        if self._transaction_connection is not None:
+            if use_root:
+                raise ValueError("Cannot change credentials inside a transaction")
+            yield self._transaction_connection
+            return
         if use_root:
             conn = self._new_conn(use_root=True)
             try:

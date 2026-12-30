@@ -60,7 +60,7 @@ function toggleFull() {
     <div class="utilities">
       <label v-if="route.name === 'history'" class="date">
         <Icon name="calendar" :size="17" />
-        <select v-model="store.date" aria-label="历史日期">
+        <select v-model="store.date" aria-label="历史日期" @change="store.dateRange = null">
           <option v-for="i in 7" :key="i">{{ '2026-09-0' + (8 - i) }}</option>
         </select>
       </label>

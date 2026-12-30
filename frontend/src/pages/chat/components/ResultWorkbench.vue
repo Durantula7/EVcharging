@@ -15,6 +15,8 @@ import {
 } from '@/api/models';
 import Icon from '@/components/layout/Icon.vue';
 import { useDismissible } from '@/composables/useDismissible';
+import { selectedLocation, type MapSelection } from '@/stores/dashboard';
+import { provenanceBadge } from '../evidence';
 import { humanizeClockText } from '../charting/clockFormat';
 import { getMarkCompatibility, resolveDefaultMark } from '../charting/compat';
 import { exportChartPng, exportTableCsv } from '../charting/export';
@@ -43,16 +45,7 @@ export type WorkbenchTurn = {
   view?: ChartViewConfig;
 };
 
-export type MapOverridePayload = {
-  page?: Screen;
-  date?: string;
-  district?: string;
-  focus?: string;
-  street?: string;
-  grid_id?: string;
-  slot?: number;
-  metric?: string;
-};
+export type MapOverridePayload = MapSelection;
 
 const OVERVIEW_KEYS: ReadonlyArray<readonly [string, string]> = [
   ['grid_count', '网格总数'],
@@ -98,7 +91,6 @@ const emit = defineEmits<{
   (e: 'jumpDashboard', turn: WorkbenchTurn): void;
   (e: 'chartPointSelect', payload: DatumClickPayload): void;
   (e: 'retryOverview'): void;
-  (e: 'clearMapOverride'): void;
 }>();
 
 const canvasRef = ref<InstanceType<typeof ChartCanvas> | null>(null);
@@ -138,41 +130,23 @@ const hasPendingVisual = computed(() => props.visualTurn?.id === 'stream');
 const showWelcome = computed(() => !props.visualTurn);
 const activeResult = computed(() => props.visualTurn?.result ?? null);
 
-const effectiveDate = computed(() => props.visualTurn?.date || props.date || '2026-09-07');
+const effectiveDate = computed(() => {
+  const result = activeResult.value;
+  const day = result?.window?.target_date ?? result?.window?.date ?? result?.link?.date;
+  return typeof day === 'string' ? day : props.visualTurn?.date || props.date || '';
+});
 
 const activeMapSpec = computed<MapSpec | null>(() => {
   const base = hasPendingVisual.value ? null : activeResult.value?.map_spec ?? null;
   if (!base || !base.metric || !base.date) return null;
+  if (base.page === 'forecast' && (!base.experiment || !base.slot)) return null;
   const normalizedSpec: MapSpec = {
     ...base,
     page: base.page ?? 'history',
     slot: base.slot ?? 0,
     mode: base.mode ?? 'grid',
   };
-  const ov = props.mapOverride;
-  if (!ov) return normalizedSpec;
-  const hasSpatialOverride = Boolean(ov.district || ov.focus || ov.street || ov.grid_id);
-  return {
-    page: ov.page ?? normalizedSpec.page,
-    date: ov.date ?? normalizedSpec.date,
-    ...(normalizedSpec.date_range ? { date_range: normalizedSpec.date_range } : {}),
-    slot: ov.slot !== undefined ? ov.slot : normalizedSpec.slot,
-    metric: ov.metric ?? normalizedSpec.metric,
-    mode: normalizedSpec.mode,
-    focus: ov.focus ?? ov.district ?? normalizedSpec.focus ?? null,
-    street:
-      ov.street !== undefined
-        ? ov.street
-        : ov.district || ov.focus
-          ? null
-          : normalizedSpec.street ?? null,
-    grid_id:
-      ov.grid_id !== undefined
-        ? ov.grid_id
-        : hasSpatialOverride
-          ? null
-          : normalizedSpec.grid_id ?? null,
-  };
+  return selectedLocation(normalizedSpec, props.mapOverride);
 });
 
 const effectiveView = computed<ChartViewConfig | undefined>(() =>
@@ -206,13 +180,7 @@ const markCompatMap = computed(
   () => new Map(markCompatList.value.map((item) => [item.mark, item])),
 );
 
-const activeMark = computed<ChartMark>(() => {
-  if (effectiveView.value?.mark) {
-    const matched = markCompatMap.value.get(effectiveView.value.mark);
-    if (matched?.enabled) return matched.mark;
-  }
-  return resolveDefaultMark(table.value, spec.value);
-});
+const activeMark = computed<ChartMark>(() => resolveDefaultMark(table.value, spec.value, effectiveView.value?.mark));
 
 const initialTab = (): EvidenceTab => {
   const output = props.visualTurn?.result;
@@ -324,7 +292,7 @@ const conclusionText = computed(() => humanizeClockText(activeResult.value?.answ
 
 const showBaselineNoteDetail = computed(() => {
   if (!baselineFallbackNote.value || hasPendingVisual.value) return false;
-  return !conclusionText.value.includes('均值基线');
+  return !conclusionText.value.includes(baselineFallbackNote.value);
 });
 
 const canExportPng = computed(
@@ -366,6 +334,8 @@ const mapFocusSummary = computed(() => {
   if (ov.focus || ov.district) parts.push(ov.focus || ov.district || '');
   if (ov.street) parts.push(ov.street);
   if (ov.grid_id) parts.push(`网格 ${ov.grid_id}`);
+  if (ov.district === '' && !ov.grid_id && !ov.street) parts.push('全市');
+  if (ov.date) parts.push(ov.date);
   if (ov.slot !== undefined) parts.push(timeLabel(ov.slot));
   return parts.filter(Boolean).join(' · ');
 });
@@ -376,7 +346,7 @@ const evidenceFooterText = computed(() => {
   const firstSource = res.sources?.[0];
   const rawTable = res.semantic?.tables?.[0] || firstSource?.name || '';
   const primaryTable = rawTable.replace(/^cpw_app\./, '');
-  const resolvedMode = firstSource?.mode || '';
+  const resolvedMode = provenanceBadge(res) || '来源未知';
   const rowCount = table.value.row_count || table.value.rows.length;
   const parts = [primaryTable, resolvedMode, rowCount > 0 ? `${rowCount} 行` : ''].filter(Boolean);
   return parts.join(' · ');
@@ -501,7 +471,7 @@ function onJumpDashboard() {
                   :class="isUncertified ? 'badge-amber' : 'badge-teal'"
                 >
                   <span class="badge-dot" aria-hidden="true" />
-                  {{ isUncertified ? 'AI 生成 SQL' : activeResult?.semantic?.certified ? '认证口径' : '查询记录' }}
+                  {{ provenanceBadge(activeResult) || '来源未知' }} · {{ isUncertified ? 'AI 生成 SQL' : activeResult?.semantic?.certified ? '认证口径' : '查询记录' }}
                 </span>
                 <span
                   v-if="baselineFallbackNote && !hasPendingVisual"
@@ -764,7 +734,7 @@ function onJumpDashboard() {
           :mock-enabled="mockEnabled"
           @toggle-favorite="onToggleFavorite"
           @jump-dashboard="onJumpDashboard"
-          @clear-map-override="emit('clearMapOverride')"
+          @region-change="onChartPointSelect({ date: mapOverride?.date, slot: mapOverride?.slot, ...$event })"
         />
       </div>
     </div>

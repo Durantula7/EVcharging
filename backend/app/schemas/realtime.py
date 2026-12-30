@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 WindowPhase = Literal["provisional", "final"]
-ConnectionState = Literal["running", "stale", "waiting"]
+ConnectionState = Literal["running", "stale", "waiting", "review", "completed"]
 AlertState = Literal["open", "acknowledged"]
 
 
@@ -20,6 +20,8 @@ class RealtimeWindow(BaseModel):
 
 class RealtimeConnection(BaseModel):
     state: ConnectionState
+    live_state: Literal["waiting", "running", "stale", "completed"] | None = None
+    run_id: str | None = None
     last_update: str | None = None
     stale_seconds: float | None = None
     message: str = ""

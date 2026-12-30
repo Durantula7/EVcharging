@@ -189,7 +189,7 @@ class MultiCompareOperator(BaseAnalysisOperator):
         win = dict(ev.get("window") or {})
         date_val = row.get("date") or win.get("date")
         slot_val = safe_int(row.get("slot") if row.get("slot") is not None else win.get("slot"))
-        obs_cnt = safe_int(row.get("observed_count", (ev.get("coverage") or {}).get("observed_count")))
+        obs_cnt = safe_int((ev.get("coverage") or {}).get("observed_count", row.get("observed_count")))
         grid_cnt = safe_int(row.get("grid_count", (ev.get("coverage") or {}).get("grid_count")))
 
         out_row: dict[str, Any] = {}
@@ -207,6 +207,10 @@ class MultiCompareOperator(BaseAnalysisOperator):
             out_row["observed_count"] = obs_cnt
         if grid_cnt is not None:
             out_row["grid_count"] = grid_cnt
+        for key in ("charge_load_kw", "veh_count", "charging_veh_count", "online_pile_count",
+                    "observed_count", "observed_vehicle_count", "missing_power_count", "missing_vehicle_count", "stale"):
+            if key in row and key != metric:
+                out_row[key] = row[key]
 
         limitations: list[str] = []
         if obs_cnt is not None and grid_cnt is not None and obs_cnt < grid_cnt:
@@ -218,6 +222,7 @@ class MultiCompareOperator(BaseAnalysisOperator):
 
         facts: dict[str, Any] = {
             "mode": "current",
+            **{k: win[k] for k in ("stream_state", "run_id", "stale", "window_kind") if k in win},
             "metric": metric,
             "unit": unit,
             "current_value": round(val, 4),

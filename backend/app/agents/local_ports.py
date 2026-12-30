@@ -199,6 +199,7 @@ class SamplePorts:
         suffix, values = self._scope(filters)
         scope = {k: filters[k] for k in ("district", "street", "grid_id") if filters.get(k)}
         slot = 96 if self.scenario == "midnight" else 79
+        latest = slot
         if filters.get("slot") is not None:
             if not 1 <= int(filters["slot"]) <= slot:
                 return self._result("realtime.rt_grid_15min", [])
@@ -209,15 +210,19 @@ class SamplePorts:
         elif kind != "alerts":
             for k in range(max(1, slot - (3 if kind == "timeseries" else 0)), slot + 1):
                 row = self._rows("""SELECT sum(charge_load_kw) charge_load_kw, count(*) grid_count,
-                    count(charge_load_kw) observed_count, sum(missing_power) missing_count
+                    count(charge_load_kw) observed_count, sum(missing_power) missing_count,
+                    sum(missing_power) missing_power_count, sum(missing_vehicle) missing_vehicle_count,
+                    count(veh_count) observed_vehicle_count, count(charging_veh_count) observed_charging_count,
+                    sum(veh_count) veh_count, sum(charging_veh_count) charging_veh_count
                     FROM dws_panel JOIN dim_grid USING(grid_id) WHERE date=? AND slot=?""" + suffix,
                                  (DAY, k, *values))[0]
                 if not row["grid_count"]:
                     continue
                 start = datetime.fromisoformat(DAY + "T00:00:00+08:00") + timedelta(minutes=15 * (k - 1))
                 end = (start + timedelta(minutes=15)).isoformat()
+                state = "review" if k < latest else ("stale" if self.scenario == "stale" else "running")
                 rows.append(dict(row, date=DAY, slot=k, window_start=start.isoformat(), window_end=end,
-                                 updated_at=end, stale=self.scenario == "stale", unit="kW",
+                                 updated_at=end, stale=state == "stale", unit="kW", stream_state=state, run_id="sample",
                                  completed=self.scenario != "pending", **scope))
         return self._result("realtime.rt_grid_15min", rows)
 
@@ -238,15 +243,30 @@ class SamplePorts:
             rows = []
         else:
             dims = "grid_id,district,street," if kind != "series" else ""
+            blind = filters.get("experiment") == "blind"
+            pred = "(slot*7 + veh_count*3)%170 + 20" if not blind else "(slot*5 + veh_count*2)%160 + 21"
             rows = self._rows(f"""SELECT date, slot, {dims} sum(capacity_kw) capacity_kw,
-                sum(charge_load_kw) actual_kw, sum((slot*7 + veh_count*3)%170 + 20) predicted_charge_load_kw
+                sum(charge_load_kw) actual_kw, sum({pred}) predicted_charge_load_kw,
+                count(charge_load_kw) valid_count, count(*) expected_count,
+                sum(CASE WHEN charge_load_kw IS NOT NULL THEN {pred} END) paired_predicted_kw
                 FROM dws_panel JOIN dim_grid USING(grid_id) WHERE date=? AND slot BETWEEN ? AND ?"""
                 + suffix + f" GROUP BY {dims}slot ORDER BY slot", (date, slot, slot + length - 1, *values))
+            issue = datetime.fromisoformat(date + "T00:00:00+08:00") + timedelta(minutes=0 if blind else (slot - 2) * 15)
             for row in rows:
                 if self.scenario == "overload" or row["slot"] == 82:
                     row["predicted_charge_load_kw"] = row["capacity_kw"] * .95
+                    row["paired_predicted_kw"] = row["predicted_charge_load_kw"]
+                if kind == "series":
+                    from app.services.forecast.evaluation import point
+                    row.update(point(row["slot"], row["actual_kw"], row["paired_predicted_kw"], None,
+                                     row["predicted_charge_load_kw"], row["valid_count"], row["expected_count"], 0, 0))
+                    row["predicted_charge_load_kw"] = row["predicted_kw"]
+                else:
+                    for key in ("valid_count", "expected_count", "paired_predicted_kw"):
+                        row.pop(key)
                 row.update(target_date=date, target_slot=row["slot"], horizon=row["slot"] - slot + 1,
-                           model_name="sample", batch_id="sample-20260907", issued_at="2026-09-07T19:30:00+08:00",
+                           model_name="sample_blind" if blind else "sample", experiment="blind" if blind else "rolling",
+                           batch_id="sample-20260907", issued_at=issue.isoformat(), placeholder=False,
                            overload_threshold=.9,
                            predicted_kw=row["predicted_charge_load_kw"])
         return self._result("forecast.ads_forecast", rows, date)

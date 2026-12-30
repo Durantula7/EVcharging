@@ -2,7 +2,7 @@ import { format, timeLabel } from '@/api/models';
 import type { Sample } from './forecast';
 import { chartData, errorColor, signed } from './visuals';
 
-type ChartInfo = { points: Sample[]; date: string; grid: string; blind: boolean };
+type ChartInfo = { points: Sample[]; date: string; grid: string; area?: string; blind: boolean };
 
 // Draw from the same hourly means and quarter-hour errors as the interactive chart.
 export function paintChart(ctx: CanvasRenderingContext2D, info: ChartInfo) {
@@ -44,7 +44,7 @@ export function paintChart(ctx: CanvasRenderingContext2D, info: ChartInfo) {
   ctx.scale(ctx.canvas.width / w, ctx.canvas.height / h);
   box(0, 0, w, h, '#fffefa');
   box(0, 0, w, 9, teal);
-  label((info.grid ? '网格 ' + info.grid : '上海市') + '充电负荷预测与实测', 64, 67, 40, ink, true);
+  label((info.grid ? '网格 ' + info.grid : info.area || '上海市') + '充电负荷预测与实测', 64, 67, 40, ink, true);
   label(
     info.date + '　 /　' + (info.blind ? '整日盲测' : '提前 15 分钟滚动预测') + '　 /　LightGBM',
     66,
@@ -142,7 +142,7 @@ export function downloadChart(info: ChartInfo) {
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
     link.download =
-      [info.date, info.grid || '全市', info.blind ? '整日盲测' : '滚动预测', '负荷对比'].join('-') + '.png';
+      [info.date, info.grid || info.area || '全市', info.blind ? '整日盲测' : '滚动预测', '负荷对比'].join('-') + '.png';
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 2000);
   }, 'image/png');

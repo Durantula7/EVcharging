@@ -65,13 +65,13 @@ export function isAdditiveUnit(unit?: string | null, key?: string | null): boole
   return true;
 }
 
-function resolvePrimaryMeasure(table: ResultTable, spec: ChartSpec): TableColumn | undefined {
+export function resolvePrimaryMeasure(table: ResultTable, spec?: ChartSpec | null): TableColumn | undefined {
   const measureCols = table.columns.filter((c) => c.role === 'measure');
-  if (spec.encoding?.y) {
+  if (spec?.encoding?.y) {
     const matched = measureCols.find((c) => c.key === spec.encoding.y);
     if (matched) return matched;
   }
-  return measureCols[0];
+  return measureCols.length === 1 ? measureCols[0] : undefined;
 }
 
 function hasTimeAxis(table: ResultTable, spec: ChartSpec): boolean {
@@ -83,7 +83,7 @@ function hasTimeAxis(table: ResultTable, spec: ChartSpec): boolean {
   // Slot rankings are ordered by the metric, not by time: keep the requested
   // horizontal bar instead of letting the time-axis branch force a line/area chart.
   if (spec.mark === 'bar_horizontal') return false;
-  if (xCol.key === 'slot') {
+  if (xCol.key === 'slot' && spec.encoding?.color !== 'date') {
     const slots = table.rows
       .map((row) => Number(row.slot))
       .filter((value) => Number.isFinite(value));
@@ -143,20 +143,20 @@ export function getMarkCompatibility(table: ResultTable, spec: ChartSpec): MarkC
     }));
   }
 
-  // Case 1: Single row + 1 measure (including a single top-1 slot result)
-  if (rowCount === 1 && measureCount === 1) {
+  // Multiple values need an explicit primary metric before we can pick a KPI.
+  if (rowCount === 1) {
     return ALL_MARKS.map((mark) => {
-      const enabled = mark === 'kpi' || mark === 'table';
+      const enabled = mark === 'table' || (mark === 'kpi' && Boolean(primaryMeasure));
       let reason: string | undefined;
       if (!enabled) {
-        reason = '仅有一行单一指标，适合使用指标卡或数据表';
+        reason = primaryMeasure ? '单行结果只支持指标卡和数据表' : '单行多指标未指定主值，请查看数据表';
       }
       return {
         mark,
         label: MARK_LABELS[mark],
         enabled,
         reason,
-        isDefault: mark === 'kpi',
+        isDefault: mark === (primaryMeasure ? 'kpi' : 'table'),
       };
     });
   }
@@ -237,8 +237,10 @@ export function getMarkCompatibility(table: ResultTable, spec: ChartSpec): MarkC
   });
 }
 
-export function resolveDefaultMark(table: ResultTable, spec: ChartSpec): ChartMark {
+export function resolveDefaultMark(table: ResultTable, spec: ChartSpec, saved?: ChartMark): ChartMark {
   const compat = getMarkCompatibility(table, spec);
+  if (saved && compat.some(item => item.enabled && item.mark === saved)) return saved;
+  if (table.rows.length === 1) return compat.find(item => item.isDefault)?.mark ?? 'table';
   const requested = compat.find((item) => item.mark === spec.mark);
   if (requested?.enabled) {
     return requested.mark;

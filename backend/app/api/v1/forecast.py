@@ -18,6 +18,9 @@ def get_query(request: Request, experiment: Literal["rolling", "blind"] = "rolli
         experiment = "blind" if request.path_params["alert_id"].split(".")[1:2] == ["1"] else "rolling"
     try:
         with ForecastQuery(experiment, write=request.method in ("POST", "PUT")) as query:
+            if request.method == "GET" and not request.url.path.endswith("/rules"):
+                # Pin before even the first series/calibration read.
+                _ = query.metrics
             yield query
     except (pymysql.MySQLError, OSError) as exc:
         raise HTTPException(503, "预测数据不可用，请检查 MySQL 并运行 scripts/forecast/train.py") from exc
@@ -26,8 +29,12 @@ def get_query(request: Request, experiment: Literal["rolling", "blind"] = "rolli
 Service = Annotated[ForecastQuery, Depends(get_query)]
 
 
-def response(data, table="ads_forecast", stamp=None, partial=False):
-    return {"meta": Meta(source="cpw_app." + table, data_time=stamp, status="partial" if partial else "ok"),
+def response(data, table="ads_forecast", stamp=None, partial=False, service=None):
+    if service is not None:
+        service.verify_batch()
+    return {"meta": Meta(source="cpw_app." + table, data_time=stamp, status="partial" if partial else "ok",
+                         batch_id=service.metrics.get("batch_id") if service else None,
+                         experiment=("blind" if service.blind else "rolling") if service else None),
             "data": data}
 
 
@@ -37,7 +44,7 @@ def get_forecast_overview(service: Service, date: Date, slot: Slot = 72,
     data = service.overview(str(date), slot, scope, id)
     stamp = instant(DATE, 1) if service.blind else instant(str(date), slot)
     return response(data, "ads_forecast_metrics", stamp.isoformat(),
-                    any(w["quality"] != "ok" for w in data["warnings"]))
+                    any(w["quality"] != "ok" for w in data["warnings"]), service)
 
 
 @router.get("/series")
@@ -45,7 +52,7 @@ def get_forecast_series(service: Service, date: Date, scope: ScopeType = "city",
                         from_slot: Slot = 1, to_slot: Slot = 96):
     data = service.series(str(date), scope, id, from_slot, to_slot)
     return response(data, "ads_forecast_series" if scope == "city" else "ads_forecast",
-                    instant(str(date), to_slot).isoformat(), any(p["quality"] != "ok" for p in data["points"]))
+                    instant(str(date), to_slot).isoformat(), any(p["quality"] != "ok" for p in data["points"]), service)
 
 
 @router.get("/heatmap")
@@ -54,7 +61,7 @@ def get_forecast_heatmap(service: Service, date: Date, target_slot: Slot, horizo
                          zoom: float | None = Query(default=None, gt=0), bbox: str | None = None,
                          limit: int = Query(default=28110, ge=1, le=28110)):
     result = service.heatmap(str(date), target_slot, horizon, metric, mode, bbox, limit)
-    return response(result, stamp=instant(str(date), target_slot).isoformat())
+    return response(result, stamp=instant(str(date), target_slot).isoformat(), service=service)
 
 
 @router.get("/grid/{grid_id}")
@@ -62,7 +69,7 @@ def get_forecast_grid_detail(service: Service, grid_id: str, date: Date, target_
     row = next(service.cells(str(date), target_slot, horizon, "grid", grid_id), None)
     if not row:
         raise HTTPException(404, "该日期或网格无预测结果")
-    return response(row, stamp=row["issued_at"])
+    return response(row, stamp=row["issued_at"], service=service)
 
 
 @router.get("/alerts")
@@ -72,7 +79,7 @@ def get_forecast_alerts(service: Service, date: Date, from_slot: Slot = 73, hori
                         target_slot: int | None = Query(default=None, ge=1, le=96),
                         limit: int = Query(default=50, ge=1, le=200)):
     data = service.alerts(str(date), from_slot, horizon, scope, id, state, limit, target_slot)
-    return response(data, stamp=instant(str(date), from_slot).isoformat())
+    return response(data, stamp=instant(str(date), from_slot).isoformat(), service=service)
 
 
 @router.post("/alerts/{alert_id}/ack")

@@ -148,22 +148,11 @@ useDismissible({
 
 const outage = computed(() => date.value === '2026-09-07');
 const frame = computed(() => stream.data?.window);
-const urlDate = computed(
-  () => date.value + '　' + (slot.value ? timeLabel(slot.value) : props.live ? '等待窗口' : '全天快照'),
-);
-const state = computed(() =>
-  stream.stale
-    ? '断流'
-    : !frame.value
-      ? '等待数据'
-      : stream.slot
-        ? '窗口回看'
-        : s.mockEnabled
-          ? '本地回放'
-          : stream.source.startsWith('回放')
-            ? '链路回放'
-            : '运行中',
-);
+const mapDate = computed(() => {
+  const shown = heat.value?.slot ?? slot.value;
+  return (heat.value?.date || date.value) + '　' + (shown ? timeLabel(shown) : props.live ? '等待窗口' : '全天快照');
+});
+const state = computed(() => stream.stateLabel);
 const liveActualKeys = ['charge_load_kw', 'online_pile_count', 'charging_veh_count', 'veh_count', 'alert_count'];
 function isKpiPending(key: string) {
   if (props.live && liveActualKeys.includes(key)) {
@@ -176,7 +165,7 @@ function stat(key: string, label: string, icon: string, extra: string, formula =
     props.live && liveActualKeys.includes(key)
       ? stream.data?.metrics[key]
       : undefined;
-  const daily = kpis.value[key] as Card | undefined;
+  const daily = (props.live && liveActualKeys.includes(key) ? undefined : kpis.value[key]) as Card | undefined;
   // Live page mixes realtime KPIs with whole-day offline KPI cards: label the latter explicitly
   // so an early replay window (e.g. 00:15) never looks like it already produced a full day.
   const offline = props.live && !actual && ['energy_kwh', 'load_ratio'].includes(key);
@@ -241,7 +230,7 @@ const cards = computed(() => {
   return [
     stat(
       'charge_load_kw',
-      '全市充电负荷',
+      (grid.value || street.value || district.value || '全市') + '充电负荷',
       'realtime',
       frame.value ? timeLabel(frame.value.slot) + ' – ' + frame.value.end.slice(11, 16) : '等待窗口',
       '各网格窗口平均功率求和',
@@ -521,7 +510,7 @@ function commit() {
             @grid="locate"
           />
           <div class="map-info">
-            <i />{{ urlDate }} · {{ live ? state : source }}{{ heatPending ? ' · 更新中' : '' }}
+            <i />{{ !live && s.dateRange ? s.dateRange.join(' 至 ') + ' · 区间地图' : mapDate }} · {{ live ? state : source }}{{ heatPending ? ' · 更新中' : '' }}
           </div>
           <section class="detail location" v-if="grid">
             <div class="row">
@@ -545,6 +534,7 @@ function commit() {
                 {{ gridData.unit === 'ratio' ? '' : gridData.unit }}</b
               >
             </div>
+            <small v-if="!live && s.dateRange">{{ date }} 当日明细</small>
             <div v-for="v in detail?.metrics" :key="v.key" class="row">
               <span>{{ v.label }}</span><b
                 >{{ format(v.value, v.unit) }} {{ v.unit === 'ratio' ? '' : v.unit }}</b
@@ -686,6 +676,7 @@ function commit() {
       </button>
       <button type="button" v-if="!live" :class="{ active: !slot }" @click="setSlot(0)">全天</button>
       <time>{{ date }}</time>
+      <button v-if="!live && s.dateRange" type="button" @click="setSlot(0)">退出区间地图</button>
       <input
         type="range"
         @pointerdown="playing = false"

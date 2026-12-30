@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 def classify_llm_error(exc: BaseException) -> str:
+    if getattr(exc, "status_code", None) == 402:
+        return "payment_required"
     detail = f"{type(exc).__name__}: {exc}".lower()
     if "timeout" in detail:
         return "timeout"
@@ -322,7 +324,7 @@ def last_json_probe() -> LLMCapability | None:
 
 def _json_options(client: LLMClient) -> dict[str, Any]:
     # Apply the same fast JSON mode to the cold capability probe and the actual decision.
-    if client.model.startswith("deepseek-v4"):
+    if client.model.startswith("deepseek-v4") or client.model == "deepseek-flash":
         return {"extra_body": {"thinking": {"type": "disabled"}}}
     return {}
 

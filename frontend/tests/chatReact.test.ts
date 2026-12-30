@@ -85,6 +85,87 @@ describe('P2 observations and request boundaries', () => {
     expect(projectOutput(store.activeTurn!).result.trace.map((t) => t.task_id)).toEqual(['read1', 'read2']);
   });
 
+  it('replaces streamed cards with the final list and keeps failed attempts in progress only', async () => {
+    const { store, writer, done } = openStream();
+    const stale = { ...item, output: { ...outputs[0], status:'insufficient', answer:'已失效' } };
+    writer.enqueue(encode([first, stale, {...item, output: outputs[1]}, item]));
+    await vi.waitFor(() => expect(store.pending?.outputs).toHaveLength(2));
+    store.selectOutput('stream', outputs[1].result_id);
+    const data = {
+      ...last.data, outputs:[outputs[0]], progress:[{...progress[1], status:'failed'}, progress[2]],
+    };
+    writer.enqueue(encode([{...last, data}]));
+    writer.close();
+    await done;
+    store.syncModeStorage();
+    expect(store.activeTurn?.result).toEqual(data);
+    expect(store.activeTurn?.view?.selectedOutputId).toBe(outputs[0].result_id);
+    store.referenceResult(ids.turn_id, outputs[1].result_id);
+    expect(store.focus).toBeNull();
+  });
+
+  it.each(['button', 'draft'])('rechecks a disconnected turn after a busy lease via %s', async via => {
+    const { store, writer, done } = openStream();
+    writer.enqueue(encode([first, item]));
+    writer.close();
+    expect(await done).toBeNull();
+    const session = {
+      session_id: ids.session_id, title: '前一轮', created_at: '', updated_at: '',
+      turns: [{...ids, turn_index:1, question:req.message, status:last.data.status, result:last.data}],
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(null, {status:404}))
+      .mockResolvedValueOnce(Response.json({error:{code:'SESSION_BUSY',message:'会话正在写入'}}, {status:409}))
+      .mockResolvedValueOnce(Response.json({data:{session}}));
+    vi.stubGlobal('fetch', fetcher);
+    expect(await store.retryFailed()).toBeNull();
+    expect(store.error).toContain('SESSION_BUSY');
+    const answer = via === 'draft' ? await store.ask(req.message) : await store.retryFailed();
+    expect(answer).toEqual(last.data);
+    expect(fetcher.mock.calls.map(([,init]) => init.method)).toEqual(['GET', 'POST', 'GET']);
+    expect(store.activeTurn?.interrupted).toBeFalsy();
+    expect(store.sessionTurns).toHaveLength(1);
+  });
+
+  it('keeps the payload and client ID across header loss and draft retries, then rotates on success', async () => {
+    const store = useChatThreadStore();
+    store.session = req.session_id;
+    const fetcher = vi.fn()
+      .mockRejectedValueOnce(new Error('断开'))
+      .mockResolvedValueOnce(Response.json({error:{code:'SESSION_BUSY',message:'前一轮仍在执行'}}, {status:409}))
+      .mockResolvedValueOnce(new Response(encode([first, last]), {headers:streamHeaders}))
+      .mockResolvedValueOnce(Response.json({...last, data:{...last.data, turn_id:'turn-2'}}));
+    vi.stubGlobal('fetch', fetcher);
+    await store.ask(req.message);
+    useDashboardStore().focusDistrict = '浦东新区';
+    await store.retryFailed();
+    expect(await store.ask(req.message)).toEqual(last.data);
+    await store.ask(req.message);
+    const sent = fetcher.mock.calls.map(([,init]) => JSON.parse(init.body));
+    expect(sent[0].client_turn_id).toMatch(/^[a-zA-Z0-9_-]{8,80}$/);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[2]).toEqual(sent[0]);
+    expect(sent[3].client_turn_id).not.toBe(sent[0].client_turn_id);
+    expect(store.sessionTurns).toHaveLength(2);
+  });
+
+  it('does not offer a conflicting idempotency key for retry', async () => {
+    const store = useChatThreadStore();
+    store.session = req.session_id;
+    const conflict = {code:'IDEMPOTENCY_CONFLICT', message:'请求标识冲突'};
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({error:conflict}, {status:409}))
+      .mockResolvedValueOnce(Response.json(last));
+    vi.stubGlobal('fetch', fetcher);
+    await store.ask(req.message);
+    expect(store.error).toContain(conflict.message);
+    expect(await store.retryFailed()).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await store.ask(req.message);
+    const sent = fetcher.mock.calls.map(([,init]) => JSON.parse(init.body));
+    expect(sent[1].client_turn_id).not.toBe(sent[0].client_turn_id);
+  });
+
   it.each(['stop', 'disconnect'])(
     'retains verified outputs after %s without presenting a draft',
     async (how) => {
@@ -144,6 +225,60 @@ describe('P2 observations and request boundaries', () => {
     );
     await expect(streamChatTurn(req)).rejects.toThrow(/标识/);
     await expect(streamChatTurn(req)).rejects.toThrow(/标识/);
+  });
+
+  it.each(['resume', 'cancel'])('REV-F1 clears an expired %s and ignores stale rehydration', async how => {
+    const store = useChatThreadStore();
+    const clarify = {question:'哪个区？', options:[], reason:'请选择范围'};
+    const detail = {
+      session_id: req.session_id, title:'测试', created_at:'', updated_at:'',
+      turns:[{ ...ids, turn_index:1, favorite:false, question:req.message, date:'2026-09-07',
+        created_at:'', updated_at:'', status:'clarify', result:{...last.data, status:'clarify', clarify, outputs:[]} }],
+    };
+    store.applyPersistedSession(detail, {activate:true});
+    expect(store.pause?.turnId).toBe(ids.turn_id);
+    vi.stubGlobal('fetch', vi.fn(async (path, init) => {
+      if (init.method === 'POST' || init.method === 'PATCH') {
+        return Response.json({error:{code:'PAUSE_EXPIRED',message:'确认已过期'}}, {status:409});
+      }
+      return Response.json({data: path.includes('?limit=') ? {sessions:[detail]} : {session:detail}});
+    }));
+    if (how === 'resume') await store.resume({text:'杨浦区'});
+    else await store.cancelPause();
+    await vi.waitFor(() => expect(store.hydrating).toBe(false));
+    expect(store.pending).toBeNull();
+    expect(store.pause).toBeNull();
+    store.syncModeStorage();
+    store.applyPersistedSession(detail, {activate:true});
+    expect(store.pause).toBeNull();
+    expect(store.activeTurn?.view?.dismissed).toBe(true);
+  });
+
+  it.each([
+    ['a', 'b', false], ['b', 'a', false], ['a', 'b', true], ['b', 'a', true],
+  ] as const)('REV-F3 reconciles deletes %s then %s, failure=%s', async (first, second, fail) => {
+    const store = useChatThreadStore();
+    const session = (id: string) => ({
+      session_id:id, title:id, created_at:'', updated_at:'',
+      turns:[{session_id:id, turn_id:id, turn_index:1, favorite:false, question:id, date:'2026-09-07',
+        created_at:'', updated_at:'', status:'answered', result:{...last.data, session_id:id, turn_id:id}}],
+    });
+    for (const id of ['a','b','c']) store.applyPersistedSession(session(id), {activate:true});
+    const releases = new Map<string,(response:Response)=>void>();
+    const fetcher = vi.fn((path:string) => new Promise<Response>(resolve => releases.set(path.split('/').pop()!,resolve)));
+    vi.stubGlobal('fetch', fetcher);
+    const done = Promise.all([store.deleteSession('a'), store.deleteSession('b'), store.deleteSession('a')]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    for (const id of [first, second]) {
+      releases.get(id)!(Response.json({data:{deleted:true,session_id:id}}, {status:fail && id==='b' ? 500 : 200}));
+      await vi.waitFor(() => expect(store.deleting.has(id)).toBe(false));
+    }
+    await done;
+    store.applyPersistedSession(session('a'), {activate:true});
+    expect(store.session).toBe('c');
+    expect(store.order).toEqual(fail ? ['b','c'] : ['c']);
+    store.syncModeStorage();
+    expect(store.order).toEqual(fail ? ['b','c'] : ['c']);
   });
 
   it('retains a resume draft when SQLite could not save the confirmed turn', async () => {

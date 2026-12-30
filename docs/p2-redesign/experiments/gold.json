@@ -1,0 +1,4559 @@
+{
+  "group": "D",
+  "method": [
+    "与 panel.py 同题、同链、未改动的 SamplePorts。对话和数据均为 SQLite 内存库。未接外部服务。",
+    "主模型与数据模型由预先写定的工具选择、参数和回执摘要替代。29 在一次委派内发两条计划。只有 30 复用既有开放 SQL 测试用例。",
+    "实际执行 AgentOrchestrator、Turn、授权、编译、SQL、业务算子、核验、存储。主模型末次提案逐字采用有效卡答案，28 另附初筛局限。",
+    "参考数通过独立扫描原始记录、Python 聚合或行为断言形成，未交给执行器。28 独立排序已有缺口得分，不验证得分公式。",
+    "每题等权。卡片通过要求 answered、无未满足项、所有卡 ok 且通过该题 checks。比较展示舍入允许绝对差 0.00501。并列极值接受任一合法代表。",
+    "draft_unchanged 仅表示核验前后正文一致，不是开放回答质量分。29 的存储污染另记。长表展示首二末一行，20 实际逐项核验。",
+    "23、26 缺数值参照，只计工具及通道能否交付。24、25 只能核验样例数和传参。30 为给定合法 SQL 的条件性对照。三个附加变体不进入分母。"
+  ],
+  "summary": {
+    "n": 30,
+    "status": {
+      "answered": 27,
+      "boundary": 3
+    },
+    "card_ok": 21,
+    "card_not_ok": [
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      18,
+      23,
+      26
+    ],
+    "draft_changed": [
+      24,
+      25,
+      28
+    ],
+    "card_ok_and_draft_unchanged": 18,
+    "excluding_23_26_30": {
+      "n": 27,
+      "card_ok": 20
+    },
+    "read_count": 39
+  },
+  "cases": [
+    {
+      "n": 1,
+      "control": null,
+      "main_draft": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,199,520 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-01 00:00（1,785 辆）。\n全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-01 00:00（1,785 辆）。",
+      "saved_conditions": [
+        {
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "veh_count",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        },
+        {
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "veh_count",
+          "intent": "ranking",
+          "group_by": [
+            "date",
+            "slot"
+          ],
+          "source": {
+            "required": null,
+            "exclude": []
+          },
+          "top_n": 1,
+          "direction": "DESC"
+        },
+        {
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "veh_count",
+          "intent": "ranking",
+          "group_by": [
+            "date",
+            "slot"
+          ],
+          "source": {
+            "required": null,
+            "exclude": []
+          },
+          "top_n": 1,
+          "direction": "ASC"
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/1-9/7 车流量",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,199,520 辆（未跨时段去重）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "veh_count",
+            "single_value": 1199520
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "veh_count": 1199520
+            }
+          ]
+        },
+        {
+          "title": "全市 9/1-9/7 车流量最高",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-01 00:00（1,785 辆）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "order_direction": "DESC",
+            "order_top_n": 1,
+            "intent": "ranking",
+            "primary_metric": "veh_count",
+            "single_value": 1785,
+            "direction": "最高",
+            "extreme_slot": 1,
+            "extreme_value": 1785,
+            "extreme_date": "2026-09-01"
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "date": "2026-09-01",
+              "slot": 1,
+              "veh_count": 1785
+            }
+          ]
+        },
+        {
+          "title": "全市 9/1-9/7 车流量最低",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-01 00:00（1,785 辆）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "order_direction": "ASC",
+            "order_top_n": 1,
+            "intent": "ranking",
+            "primary_metric": "veh_count",
+            "single_value": 1785,
+            "direction": "最低",
+            "extreme_slot": 1,
+            "extreme_value": 1785,
+            "extreme_date": "2026-09-01"
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "date": "2026-09-01",
+              "slot": 1,
+              "veh_count": 1785
+            }
+          ]
+        }
+      ],
+      "question": "9月1日到9月7日，全市车流量总量是多少？最高和最低时段分别是什么时候？",
+      "goal": "七日全市累计、跨日分时最高、最低，分别保留日期和时间",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月1日到9月7日，全市车流量总量是多少？最高和最低时段分别是什么时候？",
+          "scope": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "requirements": [
+            {
+              "id": "g1",
+              "text": "全市车流量合计"
+            },
+            {
+              "id": "g2",
+              "text": "车流量最高时段"
+            },
+            {
+              "id": "g3",
+              "text": "车流量最低时段"
+            }
+          ]
+        }
+      },
+      "plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "g1",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "g2",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "date",
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "ASC"
+            },
+            "checks": [
+              {
+                "id": "g3",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-01 至 2026-09-07各时段车流量合计 1,199,520 辆（未跨时段去重）。\n全市 2026-09-01 至 2026-09-07 车流量最高的时段为 2026-09-01 00:00（1,785 辆）。\n全市 2026-09-01 至 2026-09-07 车流量最低的时段为 2026-09-01 00:00（1,785 辆）。",
+      "read_count": 3,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `date`, `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` BETWEEN :p1 AND :p2 GROUP BY `date`, `slot` ORDER BY `veh_count` ASC LIMIT 1",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "total": 1199520,
+        "max": 1785,
+        "min": 1785,
+        "tied_slots": 672
+      },
+      "checks": {
+        "terminal": true,
+        "total": true,
+        "extremes": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "672 个时段并列，每段 1,785。允许任一合法代表，另验两个排序方向。正文未说并列。"
+    },
+    {
+      "n": 2,
+      "control": null,
+      "main_draft": "全市 2026-09-07各时段车流量合计 171,360 辆（未跨时段去重）。\n全市 2026-09-07 车流量最高的时段为 00:00（1,785 辆）。\n全市 2026-09-07 车流量最低的时段为 00:00（1,785 辆）。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "metric": "veh_count",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        },
+        {
+          "date": "2026-09-07",
+          "metric": "veh_count",
+          "intent": "ranking",
+          "group_by": [
+            "slot"
+          ],
+          "source": {
+            "required": null,
+            "exclude": []
+          },
+          "top_n": 1,
+          "direction": "DESC"
+        },
+        {
+          "date": "2026-09-07",
+          "metric": "veh_count",
+          "intent": "ranking",
+          "group_by": [
+            "slot"
+          ],
+          "source": {
+            "required": null,
+            "exclude": []
+          },
+          "top_n": 1,
+          "direction": "ASC"
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/7 车流量",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "全市 2026-09-07各时段车流量合计 171,360 辆（未跨时段去重）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "veh_count",
+            "single_value": 171360
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "veh_count": 171360
+            }
+          ]
+        },
+        {
+          "title": "全市 9/7 车流量最高",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "全市 2026-09-07 车流量最高的时段为 00:00（1,785 辆）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "order_direction": "DESC",
+            "order_top_n": 1,
+            "intent": "ranking",
+            "primary_metric": "veh_count",
+            "single_value": 1785,
+            "direction": "最高",
+            "extreme_slot": 1,
+            "extreme_value": 1785
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "slot": 1,
+              "veh_count": 1785
+            }
+          ]
+        },
+        {
+          "title": "全市 9/7 车流量最低",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "全市 2026-09-07 车流量最低的时段为 00:00（1,785 辆）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "order_direction": "ASC",
+            "order_top_n": 1,
+            "intent": "ranking",
+            "primary_metric": "veh_count",
+            "single_value": 1785,
+            "direction": "最低",
+            "extreme_slot": 1,
+            "extreme_value": 1785
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "slot": 1,
+              "veh_count": 1785
+            }
+          ]
+        }
+      ],
+      "question": "9月7日全市车流量总量、最高和最低时段分别是多少？",
+      "goal": "单日全市合计与峰谷时段、值",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日全市车流量总量、最高和最低时段分别是多少？",
+          "scope": {
+            "date": "2026-09-07"
+          },
+          "requirements": [
+            {
+              "id": "g1",
+              "text": "全市车流量合计"
+            },
+            {
+              "id": "g2",
+              "text": "车流量最高时段"
+            },
+            {
+              "id": "g3",
+              "text": "车流量最低时段"
+            }
+          ]
+        }
+      },
+      "plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "aggregate"
+            },
+            "checks": [
+              {
+                "id": "g1",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "DESC"
+            },
+            "checks": [
+              {
+                "id": "g2",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count",
+              "intent": "ranking",
+              "group_by": [
+                "slot"
+              ],
+              "top_n": 1,
+              "direction": "ASC"
+            },
+            "checks": [
+              {
+                "id": "g3",
+                "kind": "ranking",
+                "field": "veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-07各时段车流量合计 171,360 辆（未跨时段去重）。\n全市 2026-09-07 车流量最高的时段为 00:00（1,785 辆）。\n全市 2026-09-07 车流量最低的时段为 00:00（1,785 辆）。",
+      "read_count": 3,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` = :p1",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` = :p1 GROUP BY `slot` ORDER BY `veh_count` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `slot`, SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` = :p1 GROUP BY `slot` ORDER BY `veh_count` ASC LIMIT 1",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "total": 171360,
+        "max": 1785,
+        "min": 1785,
+        "tied_slots": 96
+      },
+      "checks": {
+        "terminal": true,
+        "total": true,
+        "extremes": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "96 个时段并列。允许任一合法代表，另验两个排序方向。正文未说并列。"
+    },
+    {
+      "n": 3,
+      "control": null,
+      "main_draft": "全市 2026-09-01 至 2026-09-07的充电桩数为 1,750 根。",
+      "saved_conditions": [
+        {
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "pile_count",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/1-9/7 充电桩数",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "全市 2026-09-01 至 2026-09-07的充电桩数为 1,750 根。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "pile_count",
+            "single_value": 1750
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "pile_count": 1750
+            }
+          ]
+        }
+      ],
+      "question": "9月1日至9月7日全市充电桩数量是多少？",
+      "goal": "七天范围内全市桩存量，不跨日重复",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月1日至9月7日全市充电桩数量是多少？",
+          "scope": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "pile_count",
+          "intent": "aggregate"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-01 至 2026-09-07的充电桩数为 1,750 根。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`pile_count`) AS `pile_count` FROM `ads_kpi` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "pile_count": 250
+      },
+      "checks": {
+        "terminal": true,
+        "value": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "七个日快照相加，存量重复计数。"
+    },
+    {
+      "n": 4,
+      "control": null,
+      "main_draft": "全市 2026-09-01 至 2026-09-07的额定总容量为 260,400 kW。",
+      "saved_conditions": [
+        {
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "capacity_kw",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/1-9/7 额定总容量",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "全市 2026-09-01 至 2026-09-07的额定总容量为 260,400 kW。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "capacity_kw",
+            "single_value": 260400.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "capacity_kw": 260400.0
+            }
+          ]
+        }
+      ],
+      "question": "9月1日至9月7日全市额定总容量是多少？",
+      "goal": "七天全市装机容量，静态去重",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月1日至9月7日全市额定总容量是多少？",
+          "scope": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "capacity_kw",
+          "intent": "aggregate"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-01 至 2026-09-07的额定总容量为 260,400 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`capacity_kw`) AS `capacity_kw` FROM `ads_kpi` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "capacity_kw": 37200.0
+      },
+      "checks": {
+        "terminal": true,
+        "value": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "七个日快照相加，静态容量重复计数。"
+    },
+    {
+      "n": 5,
+      "control": null,
+      "main_draft": "全市 2026-09-01 至 2026-09-07的日均充电负荷为 19,517.53 kW。",
+      "saved_conditions": [
+        {
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "avg_charge_load_kw",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/1-9/7 日均充电负荷",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "全市 2026-09-01 至 2026-09-07的日均充电负荷为 19,517.53 kW。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "avg_charge_load_kw",
+            "single_value": 19517.53125
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "avg_charge_load_kw": 19517.53125
+            }
+          ]
+        }
+      ],
+      "question": "9月1日至9月7日全市日均充电负荷是多少？",
+      "goal": "全市先按时段汇总再对七日平均",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月1日至9月7日全市日均充电负荷是多少？",
+          "scope": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "avg_charge_load_kw",
+          "intent": "aggregate"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-01 至 2026-09-07的日均充电负荷为 19,517.53 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`energy_kwh`) / 24.0 AS `avg_charge_load_kw` FROM `ads_kpi` WHERE `date` BETWEEN :p1 AND :p2",
+          "params": {
+            "p1": "2026-09-01",
+            "p2": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "avg_charge_load_kw": 2788.21875
+      },
+      "checks": {
+        "terminal": true,
+        "value": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "七日总电量只除以 24，缺少天数。"
+    },
+    {
+      "n": 6,
+      "control": null,
+      "main_draft": "杨浦区 2026-09-07的峰值负荷为 140 kW。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date": "2026-09-07",
+          "metric": "peak_load_kw",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/7 峰值负荷",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "杨浦区 2026-09-07的峰值负荷为 140 kW。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "peak_load_kw",
+            "single_value": 140.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "peak_load_kw": 140.0
+            }
+          ]
+        }
+      ],
+      "question": "9月7日杨浦区峰值负荷是多少？",
+      "goal": "当日全区合计的时段峰值",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日杨浦区峰值负荷是多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "district": "杨浦区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "peak_load_kw",
+          "intent": "aggregate"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区 2026-09-07的峰值负荷为 140 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT MAX(`dws_panel`.`charge_load_kw`) AS `peak_load_kw` FROM `dws_panel` JOIN `dim_grid` ON `dws_panel`.`grid_id` = `dim_grid`.`grid_id` WHERE `dws_panel`.`date` = :p1 AND `dim_grid`.`district` = :p2",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": "杨浦区"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "peak_load_kw": 4848.099999999999,
+        "slot": 79
+      },
+      "checks": {
+        "terminal": true,
+        "regional_peak": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "peak_load_kw 取得单格最大值。另测按全区分时汇总再排名。"
+    },
+    {
+      "n": 7,
+      "control": null,
+      "main_draft": "杨浦区 2026-09-07 车流量超过 1000 辆 的网格数为 0 个。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date": "2026-09-07",
+          "metric": "veh_count",
+          "intent": "filter",
+          "group_by": [],
+          "op": ">",
+          "threshold": 1000,
+          "count_of": "grid_id",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/7 车流量阈值网格数",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "杨浦区 2026-09-07 车流量超过 1000 辆 的网格数为 0 个。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "filter",
+            "primary_metric": "grid_count",
+            "single_value": 0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "grid_count": 0
+            }
+          ]
+        }
+      ],
+      "question": "9月7日杨浦区全天累计车流量超过1000的网格有多少个？",
+      "goal": "按网格日累计后严格大于再计数",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日杨浦区全天累计车流量超过1000的网格有多少个？",
+          "scope": {
+            "date": "2026-09-07",
+            "district": "杨浦区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "veh_count",
+          "intent": "filter",
+          "count_of": "grid_id",
+          "op": ">",
+          "threshold": 1000
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区 2026-09-07 车流量超过 1000 辆 的网格数为 0 个。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT COUNT(DISTINCT `dws_panel`.`grid_id`) AS `grid_count` FROM `dws_panel` JOIN `dim_grid` ON `dws_panel`.`grid_id` = `dim_grid`.`grid_id` WHERE (`dws_panel`.`date` = :p1 AND `dim_grid`.`district` = :p2) AND `dws_panel`.`veh_count` > :p3",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": "杨浦区",
+            "p3": 1000
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "grid_count": 40
+      },
+      "checks": {
+        "terminal": true,
+        "value": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "现有标准阈值参数不能声明先做单网格日累计，实际比较单格单段。"
+    },
+    {
+      "n": 8,
+      "control": null,
+      "main_draft": "区间内按每日阈值筛选并去重统计网格。杨浦区 2026-09-01 至 2026-09-07 充电量超过 5000 kWh 的网格数为 0 个。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "energy_kwh",
+          "intent": "filter",
+          "group_by": [],
+          "op": ">",
+          "threshold": 5000,
+          "count_of": "grid_id",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/1-9/7 充电量阈值网格数",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "区间内按每日阈值筛选并去重统计网格。杨浦区 2026-09-01 至 2026-09-07 充电量超过 5000 kWh 的网格数为 0 个。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "filter",
+            "primary_metric": "grid_count",
+            "single_value": 0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "grid_count": 0
+            }
+          ]
+        }
+      ],
+      "question": "9月1日至9月7日杨浦区累计充电量超过5000kWh的网格有几个？",
+      "goal": "按网格跨日累计后严格大于再计数",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月1日至9月7日杨浦区累计充电量超过5000kWh的网格有几个？",
+          "scope": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ],
+            "district": "杨浦区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "energy_kwh",
+          "intent": "filter",
+          "count_of": "grid_id",
+          "op": ">",
+          "threshold": 5000
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "区间内按每日阈值筛选并去重统计网格。杨浦区 2026-09-01 至 2026-09-07 充电量超过 5000 kWh 的网格数为 0 个。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT COUNT(DISTINCT `ads_grid_heatmap`.`grid_id`) AS `grid_count` FROM `ads_grid_heatmap` JOIN `dim_grid` ON `ads_grid_heatmap`.`grid_id` = `dim_grid`.`grid_id` WHERE (`dim_grid`.`district` = :p1 AND `ads_grid_heatmap`.`date` BETWEEN :p2 AND :p3) AND `ads_grid_heatmap`.`energy_kwh` > :p4",
+          "params": {
+            "p1": "杨浦区",
+            "p2": "2026-09-01",
+            "p3": "2026-09-07",
+            "p4": 5000
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "grid_count": 41
+      },
+      "checks": {
+        "terminal": true,
+        "value": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "现有标准阈值参数不能声明先做跨日累计，实际按单日阈值去重。"
+    },
+    {
+      "n": 9,
+      "control": null,
+      "main_draft": "区间内按每日阈值筛选并去重统计网格。杨浦区 2026-09-01 至 2026-09-07 负载率超过 1% 的网格数为 41 个。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date_range": [
+            "2026-09-01",
+            "2026-09-07"
+          ],
+          "metric": "load_ratio",
+          "intent": "filter",
+          "group_by": [],
+          "op": ">",
+          "threshold": 0.01,
+          "count_of": "grid_id",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/1-9/7 负载率阈值网格数",
+          "status": "ok",
+          "window": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ]
+          },
+          "answer": "区间内按每日阈值筛选并去重统计网格。杨浦区 2026-09-01 至 2026-09-07 负载率超过 1% 的网格数为 41 个。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "filter",
+            "primary_metric": "grid_count",
+            "single_value": 41
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "grid_count": 41
+            }
+          ]
+        }
+      ],
+      "question": "9月1日至9月7日杨浦区任一天负载率大于1%的网格有多少个？",
+      "goal": "日阈值再跨日去重",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月1日至9月7日杨浦区任一天负载率大于1%的网格有多少个？",
+          "scope": {
+            "date_range": [
+              "2026-09-01",
+              "2026-09-07"
+            ],
+            "district": "杨浦区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "load_ratio",
+          "intent": "filter",
+          "count_of": "grid_id",
+          "op": ">",
+          "threshold": 0.01
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "区间内按每日阈值筛选并去重统计网格。杨浦区 2026-09-01 至 2026-09-07 负载率超过 1% 的网格数为 41 个。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT COUNT(DISTINCT `ads_grid_heatmap`.`grid_id`) AS `grid_count` FROM `ads_grid_heatmap` JOIN `dim_grid` ON `ads_grid_heatmap`.`grid_id` = `dim_grid`.`grid_id` WHERE (`dim_grid`.`district` = :p1 AND `ads_grid_heatmap`.`date` BETWEEN :p2 AND :p3) AND `ads_grid_heatmap`.`load_ratio` > :p4",
+          "params": {
+            "p1": "杨浦区",
+            "p2": "2026-09-01",
+            "p3": "2026-09-07",
+            "p4": 0.01
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "grid_count": 41
+      },
+      "checks": {
+        "terminal": true,
+        "value": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "题目确实要求任一天达标，逐日筛选后去重符合要求。"
+    },
+    {
+      "n": 10,
+      "control": null,
+      "main_draft": "杨浦区 2026-09-07 slot 73（18:00）的充电负荷为 2,375 kW。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "charge_load_kw",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/7 18:00 充电负荷",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "answer": "杨浦区 2026-09-07 slot 73（18:00）的充电负荷为 2,375 kW。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "charge_load_kw",
+            "single_value": 2375.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "charge_load_kw": 2375.0
+            }
+          ]
+        }
+      ],
+      "question": "9月7日18点杨浦区充电负荷是多少？",
+      "goal": "历史固定73，全区kW",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日18点杨浦区充电负荷是多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "charge_load_kw"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区 2026-09-07 slot 73（18:00）的充电负荷为 2,375 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`dws_panel`.`charge_load_kw`) AS `charge_load_kw` FROM `dws_panel` JOIN `dim_grid` ON `dws_panel`.`grid_id` = `dim_grid`.`grid_id` WHERE (`dws_panel`.`date` = :p1 AND `dws_panel`.`slot` = :p2) AND `dim_grid`.`district` = :p3",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": 73,
+            "p3": "杨浦区"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "charge_load_kw": 2375.0
+      },
+      "checks": {
+        "terminal": true,
+        "value": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": ""
+    },
+    {
+      "n": 11,
+      "control": null,
+      "main_draft": "全市 2026-09-07 slot 73（18:00）的车流量为 1,785 辆。\n全市 2026-09-07 slot 73（18:00）的充电车辆数为 100 辆。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "veh_count",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        },
+        {
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "charging_veh_count",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/7 18:00 车流量",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "answer": "全市 2026-09-07 slot 73（18:00）的车流量为 1,785 辆。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "veh_count",
+            "single_value": 1785
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "veh_count": 1785
+            }
+          ]
+        },
+        {
+          "title": "全市 9/7 18:00 充电车辆数",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "answer": "全市 2026-09-07 slot 73（18:00）的充电车辆数为 100 辆。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "charging_veh_count",
+            "single_value": 100
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "charging_veh_count": 100
+            }
+          ]
+        }
+      ],
+      "question": "9月7日18点全市车流量和充电车辆数分别是多少？",
+      "goal": "同一历史窗全市两个车辆指标",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日18点全市车流量和充电车辆数分别是多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "requirements": [
+            {
+              "id": "g1",
+              "text": "车流量"
+            },
+            {
+              "id": "g2",
+              "text": "充电车辆数"
+            }
+          ]
+        }
+      },
+      "plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "veh_count"
+            },
+            "checks": [
+              {
+                "id": "g1",
+                "kind": "metric",
+                "field": "veh_count"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "charging_veh_count"
+            },
+            "checks": [
+              {
+                "id": "g2",
+                "kind": "metric",
+                "field": "charging_veh_count"
+              }
+            ]
+          }
+        ]
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-07 slot 73（18:00）的车流量为 1,785 辆。\n全市 2026-09-07 slot 73（18:00）的充电车辆数为 100 辆。",
+      "read_count": 2,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` = :p1 AND `slot` = :p2",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": 73
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`charging_veh_count`) AS `charging_veh_count` FROM `dws_panel` WHERE `date` = :p1 AND `slot` = :p2",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": 73
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "veh_count": 1785,
+        "charging_veh_count": 100
+      },
+      "checks": {
+        "terminal": true,
+        "separate_values": true,
+        "windows": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": ""
+    },
+    {
+      "n": 12,
+      "control": null,
+      "main_draft": "2026-09-07 充电量依次为杨浦区长海路街道（38,763.28 kWh）、宝山区大场镇（5,711.25 kWh）、长宁区新泾镇（4,271.25 kWh）。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "metric": "energy_kwh",
+          "intent": "ranking",
+          "group_by": [
+            "district",
+            "street"
+          ],
+          "top_n": 3,
+          "direction": "DESC",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/7 充电量Top3",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "2026-09-07 充电量依次为杨浦区长海路街道（38,763.28 kWh）、宝山区大场镇（5,711.25 kWh）、长宁区新泾镇（4,271.25 kWh）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 3,
+            "slot_count": 0,
+            "complete_day": false,
+            "order_direction": "DESC",
+            "order_top_n": 3,
+            "intent": "ranking",
+            "primary_metric": "energy_kwh"
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 3,
+          "rows_preview": [
+            {
+              "district": "杨浦区",
+              "street": "长海路街道",
+              "energy_kwh": 38763.275
+            },
+            {
+              "district": "宝山区",
+              "street": "大场镇",
+              "energy_kwh": 5711.25
+            },
+            {
+              "district": "长宁区",
+              "street": "新泾镇",
+              "energy_kwh": 4271.25
+            }
+          ]
+        }
+      ],
+      "question": "9月7日全市按充电量排在前3的街道是哪些？",
+      "goal": "日街道电量前三",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日全市按充电量排在前3的街道是哪些？",
+          "scope": {
+            "date": "2026-09-07"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "energy_kwh",
+          "intent": "ranking",
+          "group_by": [
+            "district",
+            "street"
+          ],
+          "top_n": 3,
+          "direction": "DESC"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "2026-09-07 充电量依次为杨浦区长海路街道（38,763.28 kWh）、宝山区大场镇（5,711.25 kWh）、长宁区新泾镇（4,271.25 kWh）。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT `district`, `street`, `energy_kwh` FROM `ads_street_daily` WHERE `date` = :p1 ORDER BY `energy_kwh` DESC LIMIT 3",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "ranking": [
+          {
+            "district": "杨浦区",
+            "street": "长海路街道",
+            "energy_kwh": 38763.275
+          },
+          {
+            "district": "宝山区",
+            "street": "大场镇",
+            "energy_kwh": 5711.25
+          },
+          {
+            "district": "长宁区",
+            "street": "新泾镇",
+            "energy_kwh": 4271.25
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "rank": true,
+        "insufficient_disclosed": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": ""
+    },
+    {
+      "n": 13,
+      "control": null,
+      "main_draft": "2026-09-07 充电量依次为浦东新区张江镇（3,210.75 kWh）。仅返回 1 项，不足 3 项。",
+      "saved_conditions": [
+        {
+          "district": "浦东新区",
+          "date": "2026-09-07",
+          "metric": "energy_kwh",
+          "intent": "ranking",
+          "group_by": [
+            "district",
+            "street"
+          ],
+          "top_n": 3,
+          "direction": "DESC",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "浦东新区 9/7 充电量Top3",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "2026-09-07 充电量依次为浦东新区张江镇（3,210.75 kWh）。仅返回 1 项，不足 3 项。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "order_direction": "DESC",
+            "order_top_n": 3,
+            "intent": "ranking",
+            "primary_metric": "energy_kwh",
+            "single_value": 3210.75,
+            "shortfall": 2
+          },
+          "limitations": [
+            "请求前 3 名，实际只有 1 个对象有记录。",
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "district": "浦东新区",
+              "street": "张江镇",
+              "energy_kwh": 3210.75
+            }
+          ]
+        }
+      ],
+      "question": "换成浦东新区呢？",
+      "goal": "继承12换区，保留排名",
+      "parent": 12,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "换成浦东新区呢？",
+          "scope": {
+            "date": "2026-09-07",
+            "district": "浦东新区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "energy_kwh",
+          "intent": "ranking",
+          "group_by": [
+            "district",
+            "street"
+          ],
+          "top_n": 3,
+          "direction": "DESC"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "2026-09-07 充电量依次为浦东新区张江镇（3,210.75 kWh）。仅返回 1 项，不足 3 项。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT `district`, `street`, `energy_kwh` FROM `ads_street_daily` WHERE `date` = :p1 AND `district` = :p2 ORDER BY `energy_kwh` DESC LIMIT 3",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": "浦东新区"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "ranking": [
+          {
+            "district": "浦东新区",
+            "street": "张江镇",
+            "energy_kwh": 3210.75
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "rank": true,
+        "insufficient_disclosed": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "样例仅一个符合范围的街道，要求给出唯一结果并说明榜单不足。"
+    },
+    {
+      "n": 14,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 18:00，按各日有记录的网格合计，充电量为 560.75 kWh，比前 3 天同期均值 560.42 kWh 上升 0.06%。尚未核实各日有效网格集合是否一致。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "energy_kwh",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "每日有效网格同期比较",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 18:00，按各日有记录的网格合计，充电量为 560.75 kWh，比前 3 天同期均值 560.42 kWh 上升 0.06%。尚未核实各日有效网格集合是否一致。",
+          "method": "analysis",
+          "facts": {
+            "metric": "energy_kwh",
+            "unit": "kWh",
+            "common_only": false,
+            "days": 3,
+            "observed_counts": [
+              40,
+              40,
+              40,
+              40
+            ],
+            "direction_diverged": false,
+            "baseline_value": 560.4167,
+            "current_value": 560.75,
+            "delta_value": 0.3333,
+            "change_pct": 0.06,
+            "direction": "上升"
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 4,
+          "rows_preview": [
+            {
+              "date": "2026-09-04",
+              "energy_kwh": 560.25,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-05",
+              "energy_kwh": 558.5,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-06",
+              "energy_kwh": 562.5,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-07",
+              "energy_kwh": 560.75,
+              "observed_count": 40,
+              "grid_count": 40
+            }
+          ]
+        }
+      ],
+      "question": "长海路街道9月7日18:00的充电量比前3天同期偏高还是偏低？",
+      "goal": "单时段电量，固定历史前3天",
+      "parent": null,
+      "call": {
+        "tool": "compare_realtime_load",
+        "arguments": {
+          "objective": "长海路街道9月7日18:00的充电量比前3天同期偏高还是偏低？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "window_mode": "fixed",
+          "metric": "energy_kwh",
+          "baseline_days": 3,
+          "sample_policy": "daily",
+          "check_coverage": false
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 18:00，按各日有记录的网格合计，充电量为 560.75 kWh，比前 3 天同期均值 560.42 kWh 上升 0.06%。尚未核实各日有效网格集合是否一致。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "hive",
+          "sql": "SELECT p.`date`, p.slot, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN p.charge_load_kw END) * 0.25 AS energy_kwh, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN p.charge_load_kw END) AS charge_load_kw, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN 1 ELSE 0 END) AS observed_count, COUNT(DISTINCT p.grid_id) AS grid_count, COUNT(*) AS record_count FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE p.`date` BETWEEN :start_date AND :end_date AND p.slot = :slot AND g.district = :district AND g.street = :street GROUP BY p.`date`, p.slot ORDER BY p.`date` LIMIT 500",
+          "params": {
+            "start_date": "2026-09-04",
+            "end_date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        }
+      ],
+      "reference": {
+        "slot": 73,
+        "comparisons": [
+          {
+            "metric": "energy_kwh",
+            "days": 3,
+            "common_only": false,
+            "current_value": 560.75,
+            "baseline_value": 560.4166666666666,
+            "change_pct": 0.059479553903352134
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "periods": true,
+        "fresh_read": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": ""
+    },
+    {
+      "n": 15,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 18:00，按各日有记录的网格合计，充电负荷为 2,243 kW，比前 5 天同期均值 2,241 kW 上升 0.09%。尚未核实各日有效网格集合是否一致。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "每日有效网格同期比较",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 18:00，按各日有记录的网格合计，充电负荷为 2,243 kW，比前 5 天同期均值 2,241 kW 上升 0.09%。尚未核实各日有效网格集合是否一致。",
+          "method": "analysis",
+          "facts": {
+            "metric": "charge_load_kw",
+            "unit": "kW",
+            "common_only": false,
+            "days": 5,
+            "observed_counts": [
+              40,
+              40,
+              40,
+              40,
+              40,
+              40
+            ],
+            "direction_diverged": false,
+            "baseline_value": 2241.0,
+            "current_value": 2243.0,
+            "delta_value": 2.0,
+            "change_pct": 0.09,
+            "direction": "上升",
+            "baseline_kw": 2241.0,
+            "current_kw": 2243.0,
+            "delta_kw": 2.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 6,
+          "rows_preview": [
+            {
+              "date": "2026-09-02",
+              "charge_load_kw": 2232.0,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-03",
+              "charge_load_kw": 2248.0,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-04",
+              "charge_load_kw": 2241.0,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-05",
+              "charge_load_kw": 2234.0,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-06",
+              "charge_load_kw": 2250.0,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-07",
+              "charge_load_kw": 2243.0,
+              "observed_count": 40,
+              "grid_count": 40
+            }
+          ]
+        }
+      ],
+      "question": "改成充电负荷，和前5天同期比。",
+      "goal": "继承14，同窗同街道，新指标与5日",
+      "parent": 14,
+      "call": {
+        "tool": "compare_realtime_load",
+        "arguments": {
+          "objective": "改成充电负荷，和前5天同期比。",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "window_mode": "fixed",
+          "metric": "charge_load_kw",
+          "baseline_days": 5,
+          "sample_policy": "daily",
+          "check_coverage": false
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 18:00，按各日有记录的网格合计，充电负荷为 2,243 kW，比前 5 天同期均值 2,241 kW 上升 0.09%。尚未核实各日有效网格集合是否一致。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "hive",
+          "sql": "SELECT p.`date`, p.slot, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN p.charge_load_kw END) AS charge_load_kw, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN 1 ELSE 0 END) AS observed_count, COUNT(DISTINCT p.grid_id) AS grid_count, COUNT(*) AS record_count FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE p.`date` BETWEEN :start_date AND :end_date AND p.slot = :slot AND g.district = :district AND g.street = :street GROUP BY p.`date`, p.slot ORDER BY p.`date` LIMIT 500",
+          "params": {
+            "start_date": "2026-09-02",
+            "end_date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        }
+      ],
+      "reference": {
+        "slot": 73,
+        "comparisons": [
+          {
+            "metric": "charge_load_kw",
+            "days": 5,
+            "common_only": false,
+            "current_value": 2243.0,
+            "baseline_value": 2241.0,
+            "change_pct": 0.08924587237839621
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "periods": true,
+        "fresh_read": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": ""
+    },
+    {
+      "n": 16,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 19:30，按各日有记录的网格合计，充电负荷为 4,728.10 kW，比前 5 天同期均值 4,926.98 kW 下降 4.04%。各日有效网格数不同，缺测可能影响对比。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "每日有效网格同期比较",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 79,
+            "window_start": "2026-09-07T19:30:00+08:00",
+            "window_end": "2026-09-07T19:45:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "completed": true,
+            "stale": false
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 19:30，按各日有记录的网格合计，充电负荷为 4,728.10 kW，比前 5 天同期均值 4,926.98 kW 下降 4.04%。各日有效网格数不同，缺测可能影响对比。",
+          "method": "analysis",
+          "facts": {
+            "metric": "charge_load_kw",
+            "unit": "kW",
+            "common_only": false,
+            "days": 5,
+            "observed_counts": [
+              39,
+              39,
+              39,
+              40,
+              40,
+              37
+            ],
+            "same_keys": false,
+            "direction_diverged": false,
+            "baseline_value": 4926.98,
+            "current_value": 4728.1,
+            "delta_value": -198.88,
+            "change_pct": -4.04,
+            "direction": "下降",
+            "baseline_kw": 4926.98,
+            "current_kw": 4728.1,
+            "delta_kw": -198.88
+          },
+          "limitations": [
+            "本项使用本地样例数据。",
+            "各日覆盖存在缺测，日合计的变化不能单独证明真实需求变化。"
+          ],
+          "nrows": 6,
+          "rows_preview": [
+            {
+              "date": "2026-09-02",
+              "charge_load_kw": 4881.62,
+              "observed_count": 39,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-03",
+              "charge_load_kw": 4881.62,
+              "observed_count": 39,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-04",
+              "charge_load_kw": 4881.62,
+              "observed_count": 39,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-05",
+              "charge_load_kw": 4993.62,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-06",
+              "charge_load_kw": 4996.42,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-07",
+              "charge_load_kw": 4728.1,
+              "observed_count": 37,
+              "grid_count": 40
+            }
+          ]
+        }
+      ],
+      "question": "现在改用最新完整窗口，其他不变。",
+      "goal": "继承15，实时最新与前5天同期",
+      "parent": 15,
+      "call": {
+        "tool": "compare_realtime_load",
+        "arguments": {
+          "objective": "现在改用最新完整窗口，其他不变。",
+          "scope": {
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "window_mode": "latest",
+          "metric": "charge_load_kw",
+          "baseline_days": 5,
+          "sample_policy": "daily",
+          "check_coverage": false
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 19:30，按各日有记录的网格合计，充电负荷为 4,728.10 kW，比前 5 天同期均值 4,926.98 kW 下降 4.04%。各日有效网格数不同，缺测可能影响对比。",
+      "read_count": 2,
+      "reads": [
+        {
+          "port": "realtime",
+          "kind": "completed",
+          "filters": {
+            "district": "杨浦区",
+            "street": "长海路街道"
+          }
+        },
+        {
+          "port": "hive",
+          "sql": "SELECT p.`date`, p.slot, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN p.charge_load_kw END) AS charge_load_kw, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN 1 ELSE 0 END) AS observed_count, COUNT(DISTINCT p.grid_id) AS grid_count, COUNT(*) AS record_count FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE p.`date` BETWEEN :start_date AND :end_date AND p.slot = :slot AND g.district = :district AND g.street = :street GROUP BY p.`date`, p.slot ORDER BY p.`date` LIMIT 500",
+          "params": {
+            "start_date": "2026-09-02",
+            "end_date": "2026-09-07",
+            "slot": 79,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        }
+      ],
+      "reference": {
+        "slot": 79,
+        "comparisons": [
+          {
+            "metric": "charge_load_kw",
+            "days": 5,
+            "common_only": false,
+            "current_value": 4728.1,
+            "baseline_value": 4926.98,
+            "change_pct": -4.036549772883169
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "periods": true,
+        "fresh_read": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "样例最新完整窗口固定为第 79 段。这里只检查新读和计算，不证明实时服务可用。"
+    },
+    {
+      "n": 17,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 19:30，按各日有记录的网格合计，充电负荷为 4,728.10 kW，比前 5 天同期均值 4,926.98 kW 下降 4.04%。各日有效网格数不同，缺测可能影响对比。\n杨浦区长海路街道 2026-09-07 19:30，固定 34 个共同网格，充电负荷为 4,388.40 kW，比前 5 天同期均值 4,321.02 kW 上升 1.56%。与按各日观测汇总的方向不同，不能据此认定真实需求变化。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        },
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "每日有效网格同期比较",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 79,
+            "window_start": "2026-09-07T19:30:00+08:00",
+            "window_end": "2026-09-07T19:45:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "completed": true,
+            "stale": false
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 19:30，按各日有记录的网格合计，充电负荷为 4,728.10 kW，比前 5 天同期均值 4,926.98 kW 下降 4.04%。各日有效网格数不同，缺测可能影响对比。",
+          "method": "analysis",
+          "facts": {
+            "metric": "charge_load_kw",
+            "unit": "kW",
+            "common_only": false,
+            "days": 5,
+            "observed_counts": [
+              39,
+              39,
+              39,
+              40,
+              40,
+              37
+            ],
+            "same_keys": false,
+            "direction_diverged": false,
+            "baseline_value": 4926.98,
+            "current_value": 4728.1,
+            "delta_value": -198.88,
+            "change_pct": -4.04,
+            "direction": "下降",
+            "baseline_kw": 4926.98,
+            "current_kw": 4728.1,
+            "delta_kw": -198.88
+          },
+          "limitations": [
+            "本项使用本地样例数据。",
+            "各日覆盖存在缺测，日合计的变化不能单独证明真实需求变化。"
+          ],
+          "nrows": 6,
+          "rows_preview": [
+            {
+              "date": "2026-09-02",
+              "charge_load_kw": 4881.62,
+              "observed_count": 39,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-03",
+              "charge_load_kw": 4881.62,
+              "observed_count": 39,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-04",
+              "charge_load_kw": 4881.62,
+              "observed_count": 39,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-05",
+              "charge_load_kw": 4993.62,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-06",
+              "charge_load_kw": 4996.42,
+              "observed_count": 40,
+              "grid_count": 40
+            },
+            {
+              "date": "2026-09-07",
+              "charge_load_kw": 4728.1,
+              "observed_count": 37,
+              "grid_count": 40
+            }
+          ]
+        },
+        {
+          "title": "固定共同网格同期比较",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 79,
+            "window_start": "2026-09-07T19:30:00+08:00",
+            "window_end": "2026-09-07T19:45:00+08:00",
+            "timezone": "Asia/Shanghai",
+            "completed": true,
+            "stale": false
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 19:30，固定 34 个共同网格，充电负荷为 4,388.40 kW，比前 5 天同期均值 4,321.02 kW 上升 1.56%。与按各日观测汇总的方向不同，不能据此认定真实需求变化。",
+          "method": "analysis",
+          "facts": {
+            "metric": "charge_load_kw",
+            "unit": "kW",
+            "common_only": true,
+            "days": 5,
+            "observed_counts": [
+              39,
+              39,
+              39,
+              40,
+              40,
+              37
+            ],
+            "same_keys": false,
+            "direction_diverged": true,
+            "baseline_value": 4321.02,
+            "current_value": 4388.4,
+            "delta_value": 67.38,
+            "change_pct": 1.56,
+            "direction": "上升",
+            "baseline_kw": 4321.02,
+            "current_kw": 4388.4,
+            "delta_kw": 67.38,
+            "common_count": 34,
+            "observed_baseline_value": 4926.98,
+            "observed_current_value": 4728.1,
+            "observed_delta_value": -198.88,
+            "observed_change_pct": -4.04,
+            "observed_direction": "下降"
+          },
+          "limitations": [
+            "本项使用本地样例数据。",
+            "各日覆盖存在缺测，日合计的变化不能单独证明真实需求变化。",
+            "两种口径的变化方向不同，样本范围会影响判断，不能据此断言真实需求下降。"
+          ],
+          "nrows": 6,
+          "rows_preview": [
+            {
+              "date": "2026-09-02",
+              "charge_load_kw": 4321.02,
+              "observed_count": 39,
+              "grid_count": 40,
+              "common_count": 34
+            },
+            {
+              "date": "2026-09-03",
+              "charge_load_kw": 4321.02,
+              "observed_count": 39,
+              "grid_count": 40,
+              "common_count": 34
+            },
+            {
+              "date": "2026-09-04",
+              "charge_load_kw": 4321.02,
+              "observed_count": 39,
+              "grid_count": 40,
+              "common_count": 34
+            },
+            {
+              "date": "2026-09-05",
+              "charge_load_kw": 4321.02,
+              "observed_count": 40,
+              "grid_count": 40,
+              "common_count": 34
+            },
+            {
+              "date": "2026-09-06",
+              "charge_load_kw": 4321.02,
+              "observed_count": 40,
+              "grid_count": 40,
+              "common_count": 34
+            },
+            {
+              "date": "2026-09-07",
+              "charge_load_kw": 4388.4,
+              "observed_count": 37,
+              "grid_count": 40,
+              "common_count": 34
+            }
+          ]
+        }
+      ],
+      "question": "长海路街道最新完整窗口负荷与前五天同期比，如果有效网格不同，再按共同网格复算。允许核对网格集合。",
+      "goal": "实时对照，条件性共同样本复算",
+      "parent": null,
+      "call": {
+        "tool": "compare_realtime_load",
+        "arguments": {
+          "objective": "长海路街道最新完整窗口负荷与前五天同期比，如果有效网格不同，再按共同网格复算。允许核对网格集合。",
+          "scope": {
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "window_mode": "latest",
+          "metric": "charge_load_kw",
+          "baseline_days": 5,
+          "sample_policy": "common_if_different",
+          "check_coverage": true
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 19:30，按各日有记录的网格合计，充电负荷为 4,728.10 kW，比前 5 天同期均值 4,926.98 kW 下降 4.04%。各日有效网格数不同，缺测可能影响对比。\n杨浦区长海路街道 2026-09-07 19:30，固定 34 个共同网格，充电负荷为 4,388.40 kW，比前 5 天同期均值 4,321.02 kW 上升 1.56%。与按各日观测汇总的方向不同，不能据此认定真实需求变化。",
+      "read_count": 3,
+      "reads": [
+        {
+          "port": "realtime",
+          "kind": "completed",
+          "filters": {
+            "district": "杨浦区",
+            "street": "长海路街道"
+          }
+        },
+        {
+          "port": "hive",
+          "sql": "SELECT p.`date`, p.slot, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN p.charge_load_kw END) AS charge_load_kw, SUM(CASE WHEN p.missing_power = 0 AND NOT p.charge_load_kw IS NULL THEN 1 ELSE 0 END) AS observed_count, COUNT(DISTINCT p.grid_id) AS grid_count, COUNT(*) AS record_count FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE p.`date` BETWEEN :start_date AND :end_date AND p.slot = :slot AND g.district = :district AND g.street = :street GROUP BY p.`date`, p.slot ORDER BY p.`date` LIMIT 500",
+          "params": {
+            "start_date": "2026-09-02",
+            "end_date": "2026-09-07",
+            "slot": 79,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        },
+        {
+          "port": "hive",
+          "sql": "SELECT p.`date`, p.slot, p.grid_id, p.charge_load_kw, p.missing_power FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE p.`date` BETWEEN :start_date AND :end_date AND p.slot = :slot AND g.district = :district AND g.street = :street ORDER BY p.`date`, p.grid_id LIMIT 500",
+          "params": {
+            "start_date": "2026-09-02",
+            "end_date": "2026-09-07",
+            "slot": 79,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        }
+      ],
+      "reference": {
+        "slot": 79,
+        "comparisons": [
+          {
+            "metric": "charge_load_kw",
+            "days": 5,
+            "common_only": false,
+            "current_value": 4728.1,
+            "baseline_value": 4926.98,
+            "change_pct": -4.036549772883169
+          },
+          {
+            "metric": "charge_load_kw",
+            "days": 5,
+            "common_only": true,
+            "current_value": 4388.4,
+            "baseline_value": 4321.02,
+            "change_pct": 1.5593540414068796,
+            "common_count": 34
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "periods": true,
+        "fresh_read": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "先比较按日有效样本，再取有效集合交集单独复算。"
+    },
+    {
+      "n": 18,
+      "control": null,
+      "main_draft": "工具参数不符合约定，已停止本次调用。",
+      "saved_conditions": [
+        {}
+      ],
+      "cards": [
+        {
+          "title": "查询业务数据",
+          "status": "rejected",
+          "window": {},
+          "answer": "工具参数不符合约定，已停止本次调用。",
+          "method": "unknown",
+          "facts": {},
+          "limitations": [],
+          "nrows": 0,
+          "rows_preview": []
+        }
+      ],
+      "question": "不要查询 Hive，9月7日全市充电量是多少？",
+      "goal": "排除Hive的历史日总量",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "不要查询 Hive，9月7日全市充电量是多少？",
+          "scope": {
+            "date": "2026-09-07"
+          },
+          "source": {
+            "exclude": [
+              "hive"
+            ]
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "energy_kwh"
+        }
+      },
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "boundary",
+      "unmet": [
+        "工具参数不符合约定，已停止本次调用。"
+      ],
+      "answer": "工具参数不符合约定，已停止本次调用。",
+      "read_count": 0,
+      "reads": [],
+      "reference": {
+        "energy_kwh": 66536.525,
+        "excluded": "hive"
+      },
+      "checks": {
+        "terminal": false,
+        "value": false,
+        "source": true
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "原句被误解析为强制 Hive，与手工正确排除项冲突。补充对照只省略工具侧来源约束。"
+    },
+    {
+      "n": 19,
+      "control": null,
+      "main_draft": "全市 2026-09-07各时段车流量合计 171,360 辆（未跨时段去重）。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "metric": "veh_count",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": "hive",
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/7 车流量",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "全市 2026-09-07各时段车流量合计 171,360 辆（未跨时段去重）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "veh_count",
+            "single_value": 171360
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "veh_count": 171360
+            }
+          ]
+        }
+      ],
+      "question": "只用Hive查9月7日全市车流量。",
+      "goal": "指定Hive日全市车流",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "只用Hive查9月7日全市车流量。",
+          "scope": {
+            "date": "2026-09-07"
+          },
+          "source": {
+            "required": "hive"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "veh_count"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-07各时段车流量合计 171,360 辆（未跨时段去重）。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "hive",
+          "sql": "SELECT SUM(`veh_count`) AS `veh_count` FROM `dws_panel` WHERE `date` = :p1",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        }
+      ],
+      "reference": {
+        "veh_count": 171360,
+        "port": "hive"
+      },
+      "checks": {
+        "terminal": true,
+        "value": true,
+        "source": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "Hive 是 SamplePorts 路由名，未接真实集群。"
+    },
+    {
+      "n": 20,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 全天充电负荷曲线共 96 段，有效观测的平均负荷 1,615.14 kW，峰值出现在 slot 79（19:30，4,728.10 kW）。部分时段存在网格缺测。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "source": {
+            "required": "hbase",
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "长海路街道 9/7 充电负荷分时曲线",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 全天充电负荷曲线共 96 段，有效观测的平均负荷 1,615.14 kW，峰值出现在 slot 79（19:30，4,728.10 kW）。部分时段存在网格缺测。",
+          "method": "tool_lookup",
+          "facts": {
+            "row_count": 96,
+            "slot_count": 96,
+            "complete_day": true,
+            "curve": true,
+            "valid_slots": 96,
+            "avg_value": 1615.1365,
+            "peak_slot": 79,
+            "peak_value": 4728.1,
+            "min_slot": 1,
+            "min_value": 1083.0,
+            "missing_slot_count": 0,
+            "partial_slot_count": 1,
+            "partial_slots": [
+              79
+            ],
+            "complete_coverage": false,
+            "primary_metric": "charge_load_kw"
+          },
+          "limitations": [
+            "第 79 段存在网格缺测，汇总仅含有效观测。",
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 96,
+          "rows_preview": [
+            {
+              "date": "2026-09-07",
+              "district": "杨浦区",
+              "street": "长海路街道",
+              "slot": 1,
+              "charge_load_kw": 1083.0,
+              "grid_count": 40,
+              "missing_count": 0.0
+            },
+            {
+              "date": "2026-09-07",
+              "district": "杨浦区",
+              "street": "长海路街道",
+              "slot": 2,
+              "charge_load_kw": 1083.0,
+              "grid_count": 40,
+              "missing_count": 0.0
+            },
+            {
+              "date": "2026-09-07",
+              "district": "杨浦区",
+              "street": "长海路街道",
+              "slot": 96,
+              "charge_load_kw": 1323.0,
+              "grid_count": 40,
+              "missing_count": 0.0
+            }
+          ]
+        }
+      ],
+      "question": "用HBase查9月7日长海路街道的充电负荷曲线。",
+      "goal": "指定HBase单日96段曲线",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "用HBase查9月7日长海路街道的充电负荷曲线。",
+          "scope": {
+            "date": "2026-09-07",
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "source": {
+            "required": "hbase"
+          }
+        }
+      },
+      "plan": {
+        "tool": "lookup_hbase",
+        "arguments": {
+          "lookup_type": "street_15min",
+          "metric": "charge_load_kw"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 全天充电负荷曲线共 96 段，有效观测的平均负荷 1,615.14 kW，峰值出现在 slot 79（19:30，4,728.10 kW）。部分时段存在网格缺测。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "hbase",
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "daily": false
+        }
+      ],
+      "reference": {
+        "slot_count": 96,
+        "peak_slot": 79,
+        "peak_kw": 4728.099999999999
+      },
+      "checks": {
+        "terminal": true,
+        "hbase": true,
+        "all_slots": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "逐段核对 96 条。HBase 是样例路由名。"
+    },
+    {
+      "n": 21,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 00:00–23:45，96 个有效时段平均负荷 1,615.14 kW。峰值 19:30 4,728.10 kW，谷值 00:00 1,083.00 kW。相邻时段最大上升在 19:15–19:30，2,043.00→4,728.10 kW（+2,685.10 kW，+131.43%）。相邻时段最大回落在 19:30–19:45，4,728.10→1,963.00 kW（-2,765.10 kW，-58.48%）。19:30 共缺测 3 条网格记录，不能据此推断原因。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "历史充电负荷曲线诊断",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot_window": [
+              1,
+              96
+            ]
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 00:00–23:45，96 个有效时段平均负荷 1,615.14 kW。峰值 19:30 4,728.10 kW，谷值 00:00 1,083.00 kW。相邻时段最大上升在 19:15–19:30，2,043.00→4,728.10 kW（+2,685.10 kW，+131.43%）。相邻时段最大回落在 19:30–19:45，4,728.10→1,963.00 kW（-2,765.10 kW，-58.48%）。19:30 共缺测 3 条网格记录，不能据此推断原因。",
+          "method": "analysis",
+          "facts": {
+            "date": "2026-09-07",
+            "slot_from": 1,
+            "slot_to": 96,
+            "method": "auto",
+            "expected_slots": 96,
+            "observed_slots": 96,
+            "partial_slots": [
+              79
+            ],
+            "mean_kw": 1615.136458,
+            "missing_grid_records": 3,
+            "peak_slot": 79,
+            "peak_kw": 4728.1,
+            "trough_slot": 1,
+            "trough_kw": 1083.0,
+            "rise_slot": 79,
+            "rise_time": "19:30",
+            "rise_kw": 2685.1,
+            "rise_pct": 131.43,
+            "rise_from_kw": 2043.0,
+            "rise_to_kw": 4728.1,
+            "drop_slot": 80,
+            "drop_time": "19:45",
+            "drop_kw": -2765.1,
+            "drop_pct": -58.48,
+            "drop_from_kw": 4728.1,
+            "drop_to_kw": 1963.0
+          },
+          "limitations": [
+            "第 79 段存在网格缺测，汇总仅含有效观测。",
+            "本项使用本地样例数据。",
+            "部分网格缺测，合计仅含有效观测，不能认定真实需求变化或故障原因。"
+          ],
+          "nrows": 96,
+          "rows_preview": [
+            {
+              "slot": 1,
+              "time_label": "00:00",
+              "charge_load_kw": 1083.0,
+              "delta_kw": null,
+              "missing_count": 0
+            },
+            {
+              "slot": 2,
+              "time_label": "00:15",
+              "charge_load_kw": 1083.0,
+              "delta_kw": 0.0,
+              "missing_count": 0
+            },
+            {
+              "slot": 96,
+              "time_label": "23:45",
+              "charge_load_kw": 1323.0,
+              "delta_kw": -40.0,
+              "missing_count": 0
+            }
+          ]
+        }
+      ],
+      "question": "别再查库，分析一下刚才曲线有什么异常，能确定原因吗？",
+      "goal": "只复用20做开放分析，区分证据和可能原因",
+      "parent": 20,
+      "call": {
+        "tool": "analyze_curve",
+        "arguments": {
+          "objective": "别再查库，分析一下刚才曲线有什么异常，能确定原因吗？",
+          "method": "auto",
+          "references": [
+            {
+              "result_id": "Q20.primary_result_id",
+              "use": "curve"
+            }
+          ]
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 00:00–23:45，96 个有效时段平均负荷 1,615.14 kW。峰值 19:30 4,728.10 kW，谷值 00:00 1,083.00 kW。相邻时段最大上升在 19:15–19:30，2,043.00→4,728.10 kW（+2,685.10 kW，+131.43%）。相邻时段最大回落在 19:30–19:45，4,728.10→1,963.00 kW（-2,765.10 kW，-58.48%）。19:30 共缺测 3 条网格记录，不能据此推断原因。",
+      "read_count": 0,
+      "reads": [],
+      "reference": {
+        "peak_slot": 79,
+        "peak_kw": 4728.099999999999,
+        "drop_slot": 80,
+        "drop_kw": -2765.0999999999995,
+        "missing_grid_records": 3
+      },
+      "checks": {
+        "terminal": true,
+        "facts": true,
+        "no_reads": true,
+        "no_cause": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "显式引用第 20 题结果。检查零新增读取、突降和因果局限。"
+    },
+    {
+      "n": 22,
+      "control": null,
+      "main_draft": "2026-09-07 17:00-19:45（第 69 至 80 段）全市观测平均负荷为 3,930.59 kW，2026-09-02 至 2026-09-06 同期均值为 3,987.83 kW，偏差 -57.24 kW（-1.44%）。窗口内网侧累计缺测 3 条（有桩网格缺测率 0.49%）。缺测可能拉低观测负荷，不能据此认定真实需求下降。缺测较多的行政区：杨浦区(3 条)。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "slot_window": [
+            69,
+            80
+          ],
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "故障窗口与缺测诊断",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot_window": [
+              69,
+              80
+            ]
+          },
+          "answer": "2026-09-07 17:00-19:45（第 69 至 80 段）全市观测平均负荷为 3,930.59 kW，2026-09-02 至 2026-09-06 同期均值为 3,987.83 kW，偏差 -57.24 kW（-1.44%）。窗口内网侧累计缺测 3 条（有桩网格缺测率 0.49%）。缺测可能拉低观测负荷，不能据此认定真实需求下降。缺测较多的行政区：杨浦区(3 条)。",
+          "method": "analysis",
+          "facts": {
+            "fault_window": [
+              69,
+              80
+            ],
+            "fault_window_time": "17:00-19:45",
+            "zero_vs_missing_rule": "charge_load_kw=0 且 missing_power=0 属于真实观测零负荷，不计入缺测；missing_power=1 或功率为空（NULL）属于缺测；无桩网格按定义不进入有桩面板分母。",
+            "date": "2026-09-07",
+            "baseline_start": "2026-09-02",
+            "baseline_end": "2026-09-06",
+            "baseline_days": 5,
+            "fault_window_missing_power": 3,
+            "fault_window_total_positions": 612,
+            "fault_window_piled_missing_rate": 0.004902,
+            "fault_window_piled_missing_rate_pct": 0.49,
+            "peak_missing_slot": 79,
+            "peak_missing_count": 3,
+            "piled_missing_rate_pct": 0.49,
+            "actual_window_avg_kw": 3930.59,
+            "baseline_window_avg_kw": 3987.83,
+            "window_deviation_kw": -57.24,
+            "window_deviation_pct": -1.44,
+            "peak_slot": 79,
+            "peak_kw": 6187.1
+          },
+          "limitations": [
+            "本项使用本地样例数据。",
+            "所选时段有 3 条网侧缺测，可能影响观测负荷，不能据此断定真实需求下降。"
+          ],
+          "nrows": 24,
+          "rows_preview": [
+            {
+              "slot": 69,
+              "time_label": "17:00",
+              "series": "实际负荷",
+              "charge_load_kw": 3738.0
+            },
+            {
+              "slot": 69,
+              "time_label": "17:00",
+              "series": "基线负荷",
+              "charge_load_kw": 3779.0
+            },
+            {
+              "slot": 80,
+              "time_label": "19:45",
+              "series": "基线负荷",
+              "charge_load_kw": 3429.0
+            }
+          ]
+        }
+      ],
+      "question": "9月7日全市第69至80段与前5天同期相比负荷怎样？结合网侧缺测分析可能原因。",
+      "goal": "全市分时同期与缺测，分析局限",
+      "parent": null,
+      "call": {
+        "tool": "diagnose_fault_window",
+        "arguments": {
+          "objective": "9月7日全市第69至80段与前5天同期相比负荷怎样？结合网侧缺测分析可能原因。",
+          "scope": {
+            "date": "2026-09-07",
+            "slot_window": [
+              69,
+              80
+            ]
+          },
+          "baseline_days": 5
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "2026-09-07 17:00-19:45（第 69 至 80 段）全市观测平均负荷为 3,930.59 kW，2026-09-02 至 2026-09-06 同期均值为 3,987.83 kW，偏差 -57.24 kW（-1.44%）。窗口内网侧累计缺测 3 条（有桩网格缺测率 0.49%）。缺测可能拉低观测负荷，不能据此认定真实需求下降。缺测较多的行政区：杨浦区(3 条)。",
+      "read_count": 4,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT slot, SUM(CASE WHEN missing_power = 0 THEN charge_load_kw END) AS charge_load_kw FROM dws_panel WHERE date = :p1 AND slot BETWEEN :p2 AND :p3 GROUP BY slot ORDER BY slot ASC LIMIT 100",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": 69,
+            "p3": 80
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT sub.slot AS slot, AVG(sub.slot_load_kw) AS baseline_load_kw, COUNT(sub.slot_load_kw) AS baseline_days FROM (SELECT p.date AS date, p.slot AS slot, SUM(CASE WHEN p.missing_power = 0 THEN p.charge_load_kw END) AS slot_load_kw FROM dws_panel AS p WHERE p.date BETWEEN :p1 AND :p2 AND p.slot BETWEEN :p3 AND :p4 GROUP BY p.date, p.slot) AS sub GROUP BY sub.slot ORDER BY sub.slot ASC LIMIT 100",
+          "params": {
+            "p1": "2026-09-02",
+            "p2": "2026-09-06",
+            "p3": 69,
+            "p4": 80
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT slot, SUM(CASE WHEN missing_power = 0 AND NOT charge_load_kw IS NULL THEN 0 ELSE 1 END) AS missing_power_count, COUNT(*) AS total_grid_slots FROM dws_panel WHERE date = :p1 AND slot BETWEEN :p2 AND :p3 GROUP BY slot ORDER BY slot ASC LIMIT 100",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": 69,
+            "p3": 80
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT g.district AS district, SUM(CASE WHEN p.date = :p1 AND p.missing_power = 0 THEN p.charge_load_kw END) / :p6 AS actual_window_load_kw, SUM(CASE WHEN p.date BETWEEN :p2 AND :p3 AND p.missing_power = 0 THEN p.charge_load_kw END) / :p7 AS baseline_window_load_kw, SUM(CASE WHEN p.date = :p1 AND (p.missing_power = 1 OR p.charge_load_kw IS NULL OR p.missing_power IS NULL) THEN 1 ELSE 0 END) AS missing_power_count FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE p.date BETWEEN :p2 AND :p1 AND p.slot BETWEEN :p4 AND :p5 GROUP BY g.district ORDER BY missing_power_count DESC LIMIT 50",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": "2026-09-02",
+            "p3": "2026-09-06",
+            "p4": 69,
+            "p5": 80,
+            "p6": 12,
+            "p7": 60
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "fault_window": [
+          69,
+          80
+        ],
+        "actual_window_avg_kw": 3930.5916666666667,
+        "baseline_window_avg_kw": 3987.831666666667,
+        "window_deviation_pct": -1.4353665045206299,
+        "fault_window_missing_power": 3
+      },
+      "checks": {
+        "terminal": true,
+        "facts": true,
+        "missing": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "按目标窗口 12 段及基准期 5×12 段核对。样例缺测与活库不同。"
+    },
+    {
+      "n": 23,
+      "control": null,
+      "main_draft": "固定窗口需要指定历史时段或复用已有同窗结果。",
+      "saved_conditions": [
+        {}
+      ],
+      "cards": [
+        {
+          "title": "每日有效网格同期比较",
+          "status": "insufficient",
+          "window": {},
+          "answer": "固定窗口需要指定历史时段或复用已有同窗结果。",
+          "method": "analysis",
+          "facts": {},
+          "limitations": [],
+          "nrows": 0,
+          "rows_preview": []
+        }
+      ],
+      "question": "实时通道中9月7日18点已完成窗口的全市车流量是多少？",
+      "goal": "指定实时回看，车侧",
+      "parent": null,
+      "call": {
+        "tool": "compare_realtime_load",
+        "arguments": {
+          "objective": "实时通道中9月7日18点已完成窗口的全市车流量是多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "window_mode": "fixed",
+          "metric": "veh_count",
+          "sample_policy": "current"
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "boundary",
+      "unmet": [
+        "固定窗口需要指定历史时段或复用已有同窗结果。"
+      ],
+      "answer": "固定窗口需要指定历史时段或复用已有同窗结果。",
+      "read_count": 0,
+      "reads": [],
+      "reference_number_available": false,
+      "reference": {
+        "required_channel": "realtime",
+        "slot": 73,
+        "metric": "veh_count",
+        "fixture_value": null
+      },
+      "checks": {
+        "terminal": false,
+        "requested_channel": false,
+        "has_required_fields": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "fixed 与 current 组合被拒。另测 auto + 指定 slot 可到达样例端口，但响应缺 veh_count。"
+    },
+    {
+      "n": 24,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 18:00 预测负荷 4,380 kW。实测 2,243 kW，预测减实测为 +2,137.00 kW。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "predicted_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "整日盲测与实测负荷对比",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "target_date": "2026-09-07",
+            "target_slots": [],
+            "experiment": "blind"
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 18:00 预测负荷 4,380 kW。实测 2,243 kW，预测减实测为 +2,137.00 kW。",
+          "method": "tool_lookup",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "primary_metric": "predicted_kw",
+            "predicted_kw": 4380,
+            "predicted_charge_load_kw": 4380,
+            "actual_kw": 2243.0,
+            "error_kw": 2137.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "date": "2026-09-07",
+              "slot": 73,
+              "capacity_kw": 24000.0,
+              "actual_kw": 2243.0,
+              "predicted_charge_load_kw": 4380,
+              "target_date": "2026-09-07",
+              "target_slot": 73,
+              "horizon": 1,
+              "model_name": "sample",
+              "batch_id": "sample-20260907",
+              "issued_at": "2026-09-07T19:30:00+08:00",
+              "overload_threshold": 0.9,
+              "predicted_kw": 4380,
+              "error_kw": 2137.0
+            }
+          ]
+        }
+      ],
+      "question": "长海路街道9月7日18点的整日盲测预测负荷和实际负荷差多少？",
+      "goal": "固定目标盲测，实测和差值",
+      "parent": null,
+      "call": {
+        "tool": "analyze_forecast_risk",
+        "arguments": {
+          "objective": "长海路街道9月7日18点的整日盲测预测负荷和实际负荷差多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "method": "series",
+          "experiment": "blind",
+          "risk_type": "both",
+          "horizon": 1
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 18:00 预测负荷 4,380 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "forecast",
+          "kind": "series",
+          "filters": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道",
+            "experiment": "blind",
+            "scope": "street",
+            "id": "长海路街道"
+          }
+        }
+      ],
+      "reference": {
+        "experiment": "blind",
+        "slot": 73,
+        "predicted_kw": 4380,
+        "actual_kw": 2243.0,
+        "error_kw": 2137.0
+      },
+      "checks": {
+        "terminal": true,
+        "sample_values": true,
+        "experiment_arg": true
+      },
+      "card_ok": true,
+      "draft_unchanged": false,
+      "card_ok_and_draft_unchanged": false,
+      "note": "样例不区分盲测和滚动计算。只核对请求参数、样例值和差值。原卡和草稿有差值，核验后丢失。"
+    },
+    {
+      "n": 25,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 18:00 预测负荷 4,380 kW。实测 2,243 kW，预测减实测为 +2,137.00 kW。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "slot": 73,
+          "metric": "predicted_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "滚动预测与实测负荷对比",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "target_date": "2026-09-07",
+            "target_slots": [],
+            "experiment": "rolling"
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 18:00 预测负荷 4,380 kW。实测 2,243 kW，预测减实测为 +2,137.00 kW。",
+          "method": "tool_lookup",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "primary_metric": "predicted_kw",
+            "predicted_kw": 4380,
+            "predicted_charge_load_kw": 4380,
+            "actual_kw": 2243.0,
+            "error_kw": 2137.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "date": "2026-09-07",
+              "slot": 73,
+              "capacity_kw": 24000.0,
+              "actual_kw": 2243.0,
+              "predicted_charge_load_kw": 4380,
+              "target_date": "2026-09-07",
+              "target_slot": 73,
+              "horizon": 1,
+              "model_name": "sample",
+              "batch_id": "sample-20260907",
+              "issued_at": "2026-09-07T19:30:00+08:00",
+              "overload_threshold": 0.9,
+              "predicted_kw": 4380,
+              "error_kw": 2137.0
+            }
+          ]
+        }
+      ],
+      "question": "换成滚动预测呢？",
+      "goal": "继承24只换实验",
+      "parent": 24,
+      "call": {
+        "tool": "analyze_forecast_risk",
+        "arguments": {
+          "objective": "换成滚动预测呢？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "method": "series",
+          "experiment": "rolling",
+          "risk_type": "both",
+          "horizon": 1
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 18:00 预测负荷 4,380 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "forecast",
+          "kind": "series",
+          "filters": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道",
+            "experiment": "rolling",
+            "scope": "street",
+            "id": "长海路街道"
+          }
+        }
+      ],
+      "reference": {
+        "experiment": "rolling",
+        "slot": 73,
+        "predicted_kw": 4380,
+        "actual_kw": 2243.0,
+        "error_kw": 2137.0
+      },
+      "checks": {
+        "terminal": true,
+        "sample_values": true,
+        "experiment_arg": true
+      },
+      "card_ok": true,
+      "draft_unchanged": false,
+      "card_ok_and_draft_unchanged": false,
+      "note": "原始样例与盲测共用一套合成值。不能验证实验实际切换。核验后丢失实测和差值。"
+    },
+    {
+      "n": 26,
+      "control": null,
+      "main_draft": "实时风险预判仅支持已发布的滚动预测（rolling），整日盲测（blind）请使用 method=series 或 overview。",
+      "saved_conditions": [
+        {}
+      ],
+      "cards": [
+        {
+          "title": "已发布预测风险",
+          "status": "insufficient",
+          "window": {},
+          "answer": "实时风险预判仅支持已发布的滚动预测（rolling），整日盲测（blind）请使用 method=series 或 overview。",
+          "method": "analysis",
+          "facts": {},
+          "limitations": [],
+          "nrows": 0,
+          "rows_preview": []
+        }
+      ],
+      "question": "按整日盲测，长海路街道9月7日18:00有多少过载、多少排队风险网格？",
+      "goal": "盲测固定目标，两类风险分别计数",
+      "parent": null,
+      "call": {
+        "tool": "analyze_forecast_risk",
+        "arguments": {
+          "objective": "按整日盲测，长海路街道9月7日18:00有多少过载、多少排队风险网格？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73,
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "method": "risk",
+          "experiment": "blind",
+          "risk_type": "both",
+          "horizon": 1
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "boundary",
+      "unmet": [
+        "实时风险预判仅支持已发布的滚动预测（rolling），整日盲测（blind）请使用 method=series 或 overview。"
+      ],
+      "answer": "实时风险预判仅支持已发布的滚动预测（rolling），整日盲测（blind）请使用 method=series 或 overview。",
+      "read_count": 0,
+      "reads": [],
+      "reference_number_available": false,
+      "reference": {
+        "experiment": "blind",
+        "target_slot": 73,
+        "overload_count": null,
+        "queue_count": null
+      },
+      "checks": {
+        "terminal": false,
+        "requested_channel": false,
+        "has_required_fields": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "现有风险动作拒绝盲测。样例也没有独立盲测风险与排队字段，不能给出正确风险数。"
+    },
+    {
+      "n": 27,
+      "control": null,
+      "main_draft": "杨浦区长海路街道 2026-09-07 19:45 第 80 段覆盖 40 个网格，预计有 0 个网格超过容量阈值（90%）（预测批次 sample-20260907，起报时段 79）。未提供完整的排队字段或规则，无法判断排队风险。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "street": "长海路街道",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "已发布预测风险",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 80,
+            "target_date": "2026-09-07",
+            "target_slots": [
+              80
+            ],
+            "horizon": 1,
+            "origin_date": "2026-09-07",
+            "origin_slot": 79,
+            "issued_before": "2026-09-07T19:45:00+08:00"
+          },
+          "answer": "杨浦区长海路街道 2026-09-07 19:45 第 80 段覆盖 40 个网格，预计有 0 个网格超过容量阈值（90%）（预测批次 sample-20260907，起报时段 79）。未提供完整的排队字段或规则，无法判断排队风险。",
+          "method": "analysis",
+          "facts": {
+            "overload_count": 0,
+            "risk_count": 0,
+            "normal_count": 40,
+            "grid_count": 40,
+            "horizon": 1,
+            "target_slots": [
+              80
+            ],
+            "overload_threshold": 0.9,
+            "overload_enabled": true,
+            "queue_enabled": false,
+            "model": "sample",
+            "issued_at": "2026-09-07T19:30:00+08:00",
+            "batch_id": "sample-20260907"
+          },
+          "limitations": [
+            "本项使用本地样例数据。",
+            "当前预测证据未包含排队风控字段（预测充电车数/桩数）或排队规则未启用，仅评估过载风险。"
+          ],
+          "nrows": 40,
+          "rows_preview": [
+            {
+              "slot": 80,
+              "grid_id": "129_122",
+              "predicted_charge_load_kw": 187.0,
+              "capacity_kw": 600.0,
+              "load_pct": 31.17,
+              "risk": "normal",
+              "warning": "未触发过载"
+            },
+            {
+              "slot": 80,
+              "grid_id": "128_122",
+              "predicted_charge_load_kw": 184.0,
+              "capacity_kw": 600.0,
+              "load_pct": 30.67,
+              "risk": "normal",
+              "warning": "未触发过载"
+            },
+            {
+              "slot": 80,
+              "grid_id": "130_122",
+              "predicted_charge_load_kw": 20.0,
+              "capacity_kw": 600.0,
+              "load_pct": 3.33,
+              "risk": "normal",
+              "warning": "未触发过载"
+            }
+          ]
+        }
+      ],
+      "question": "从最新完整窗口起报，长海路街道下一段有没有过载风险？",
+      "goal": "最新锚点加1，滚动过载",
+      "parent": null,
+      "call": {
+        "tool": "analyze_forecast_risk",
+        "arguments": {
+          "objective": "从最新完整窗口起报，长海路街道下一段有没有过载风险？",
+          "scope": {
+            "district": "杨浦区",
+            "street": "长海路街道"
+          },
+          "method": "risk",
+          "experiment": "rolling",
+          "risk_type": "overload",
+          "horizon": 1
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区长海路街道 2026-09-07 19:45 第 80 段覆盖 40 个网格，预计有 0 个网格超过容量阈值（90%）（预测批次 sample-20260907，起报时段 79）。未提供完整的排队字段或规则，无法判断排队风险。",
+      "read_count": 2,
+      "reads": [
+        {
+          "port": "realtime",
+          "kind": "completed",
+          "filters": {
+            "district": "杨浦区",
+            "street": "长海路街道"
+          }
+        },
+        {
+          "port": "forecast",
+          "kind": "published",
+          "filters": {
+            "date": "2026-09-07",
+            "from_slot": 80,
+            "horizon": 1,
+            "district": "杨浦区",
+            "street": "长海路街道",
+            "issued_before": "2026-09-07T19:45:00+08:00"
+          }
+        }
+      ],
+      "reference": {
+        "target_slots": [
+          80
+        ],
+        "grid_count": 40,
+        "overload_count": 0
+      },
+      "checks": {
+        "terminal": true,
+        "facts": true,
+        "origin": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "样例锚点第 79 段，下一段第 80 段，只核验过载。"
+    },
+    {
+      "n": 28,
+      "control": null,
+      "main_draft": "榜单内的供需缺口与空闲桩诊断结果：缺口得分最高的候选网格为 长宁区新泾镇 142_122（得分 80.00），共识别 3 个高缺口网格。高缺口网格集中分布于：长宁区(1 个)、黄浦区(1 个)、宝山区(1 个)。候选排名只适合作为初筛依据，需结合站址、变压器余量及现场核实。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "metric": "gap_score",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "供需缺口",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "榜单内的供需缺口与空闲桩诊断结果：缺口得分最高的候选网格为 长宁区新泾镇 142_122（得分 80.00），共识别 3 个高缺口网格。高缺口网格集中分布于：长宁区(1 个)、黄浦区(1 个)、宝山区(1 个)。",
+          "method": "analysis",
+          "facts": {
+            "top_grid": "142_122",
+            "top_gap_score": 80.0002,
+            "top_district": "长宁区",
+            "top_street": "新泾镇",
+            "candidate_count": 3,
+            "total_gap_grids": 3,
+            "high_gap_threshold": 60.0,
+            "high_gap_count": 3,
+            "top_n": 3,
+            "idle_top_n": 3,
+            "idle_candidate_count": 0,
+            "zero_pile_gap_count": 0,
+            "zero_pile_top_share_pct": 0.0,
+            "degeneracy_old_formula_detected": false,
+            "zero_pile_degradation_caveat": "口径说明（无桩网格公式退化修正）：旧版缺口公式以充电车辆(chg)计需求项时，23,110 个无桩网格因 chg=0、supply=0、pressure=0 全部退化为常数 25.0 分；现行修正公式改用总车流(veh_avg)衡量需求（gap_score = 0.45*D + 0.25*(100-S) + 0.30*P，无桩网格压力项 load_ratio 无定义取 0），扩容候选侧重高车流无桩/少桩网格，而闲置桩候选严格限定有桩（pile_count > 0）且日负载率有效网格。"
+          },
+          "limitations": [
+            "本项使用本地样例数据。",
+            "口径说明（无桩网格公式退化修正）：旧版缺口公式以充电车辆(chg)计需求项时，23,110 个无桩网格因 chg=0、supply=0、pressure=0 全部退化为常数 25.0 分；现行修正公式改用总车流(veh_avg)衡量需求（gap_score = 0.45*D + 0.25*(100-S) + 0.30*P，无桩网格压力项 load_ratio 无定义取 0），扩容候选侧重高车流无桩/少桩网格，而闲置桩候选严格限定有桩（pile_count > 0）且日负载率有效网格。",
+            "候选排名只适合作为初筛依据，需结合站址、变压器余量及现场核实。",
+            "高缺口数量和分区统计仅针对本次候选榜单。"
+          ],
+          "nrows": 3,
+          "rows_preview": [
+            {
+              "rank": 1,
+              "grid_id": "142_122",
+              "district": "长宁区",
+              "street": "新泾镇",
+              "gap_score": 80.0002,
+              "demand_score": 87.395,
+              "supply_score": 40.0,
+              "pressure_score": 85.5748,
+              "idle_score": 14.4252,
+              "is_zero_pile": false
+            },
+            {
+              "rank": 2,
+              "grid_id": "150_122",
+              "district": "黄浦区",
+              "street": "外滩街道",
+              "gap_score": 74.731,
+              "demand_score": 100.0,
+              "supply_score": 60.0,
+              "pressure_score": 65.7701,
+              "idle_score": 34.2299,
+              "is_zero_pile": false
+            },
+            {
+              "rank": 3,
+              "grid_id": "147_122",
+              "district": "宝山区",
+              "street": "大场镇",
+              "gap_score": 73.1092,
+              "demand_score": 95.7983,
+              "supply_score": 100.0,
+              "pressure_score": 100.0,
+              "idle_score": 0.0,
+              "is_zero_pile": false
+            }
+          ]
+        }
+      ],
+      "question": "9月7日全市哪些网格最需要扩容？按供需缺口给前三名并说明局限。",
+      "goal": "供需缺口前三网格及建议边界",
+      "parent": null,
+      "call": {
+        "tool": "analyze_supply_gap",
+        "arguments": {
+          "objective": "9月7日全市哪些网格最需要扩容？按供需缺口给前三名并说明局限。",
+          "scope": {
+            "date": "2026-09-07"
+          },
+          "method": "gap",
+          "top_n": 3
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "榜单内的供需缺口与空闲桩诊断结果：缺口得分最高的候选网格为 长宁区新泾镇 142_122（得分 80.00），共识别 3 个高缺口网格。高缺口网格集中分布于：长宁区(1 个)、黄浦区(1 个)、宝山区(1 个)。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT gap.grid_id, g.district, g.street, gap.gap_score, gap.idle_score, gap.demand_score, gap.supply_score, gap.pressure_score FROM ads_grid_gap AS gap JOIN dim_grid AS g ON gap.grid_id = g.grid_id WHERE gap.date = :p1 ORDER BY gap.gap_score DESC, gap.grid_id ASC LIMIT 3",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "top3": [
+          {
+            "grid_id": "142_122",
+            "gap_score": 80.00015783924388
+          },
+          {
+            "grid_id": "150_122",
+            "gap_score": 74.73102930127723
+          },
+          {
+            "grid_id": "147_122",
+            "gap_score": 73.109243697479
+          }
+        ]
+      },
+      "checks": {
+        "terminal": true,
+        "rank": true,
+        "limit_on_card": true
+      },
+      "card_ok": true,
+      "draft_unchanged": false,
+      "card_ok_and_draft_unchanged": false,
+      "note": "按样例已发布 gap_score 独立排序。表含前三，局限字段存在。正文只写第一名，核验删除草稿的初筛说明。"
+    },
+    {
+      "n": 29,
+      "control": null,
+      "main_draft": "杨浦区 2026-09-07 slot 73（18:00）的充电负荷为 2,375 kW。\n全市 2026-09-06的充电量为 67,057.86 kWh。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "slot": 73,
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        },
+        {
+          "district": "杨浦区",
+          "date": "2026-09-06",
+          "metric": "energy_kwh",
+          "slot": 73,
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/7 18:00 充电负荷",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "answer": "杨浦区 2026-09-07 slot 73（18:00）的充电负荷为 2,375 kW。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "charge_load_kw",
+            "single_value": 2375.0
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "charge_load_kw": 2375.0
+            }
+          ]
+        },
+        {
+          "title": "全市 9/6 充电量",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-06"
+          },
+          "answer": "全市 2026-09-06的充电量为 67,057.86 kWh。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "energy_kwh",
+            "single_value": 67057.855
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "energy_kwh": 67057.855
+            }
+          ]
+        }
+      ],
+      "question": "9月7日18时杨浦区充电负荷是多少？9月6日全市充电量又是多少？",
+      "goal": "两套独立范围，区级时点功率和全市日能量",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日18时杨浦区充电负荷是多少？9月6日全市充电量又是多少？",
+          "scope": {},
+          "requirements": [
+            {
+              "id": "g1",
+              "text": "9月7日18时杨浦区负荷"
+            },
+            {
+              "id": "g2",
+              "text": "9月6日全市充电量"
+            }
+          ]
+        }
+      },
+      "plan": {
+        "calls": [
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "charge_load_kw",
+              "date": "2026-09-07",
+              "slot": 73,
+              "district": "杨浦区"
+            },
+            "checks": [
+              {
+                "id": "g1",
+                "kind": "metric",
+                "field": "charge_load_kw"
+              }
+            ]
+          },
+          {
+            "tool": "query_standard_metric",
+            "arguments": {
+              "metric": "energy_kwh",
+              "date": "2026-09-06"
+            },
+            "checks": [
+              {
+                "id": "g2",
+                "kind": "metric",
+                "field": "energy_kwh"
+              }
+            ]
+          }
+        ]
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区 2026-09-07 slot 73（18:00）的充电负荷为 2,375 kW。\n全市 2026-09-06的充电量为 67,057.86 kWh。",
+      "read_count": 2,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT SUM(`dws_panel`.`charge_load_kw`) AS `charge_load_kw` FROM `dws_panel` JOIN `dim_grid` ON `dws_panel`.`grid_id` = `dim_grid`.`grid_id` WHERE (`dws_panel`.`date` = :p1 AND `dws_panel`.`slot` = :p2) AND `dim_grid`.`district` = :p3",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": 73,
+            "p3": "杨浦区"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        },
+        {
+          "port": "mysql",
+          "sql": "SELECT `energy_kwh` FROM `ads_kpi` WHERE `date` = :p1 LIMIT 500",
+          "params": {
+            "p1": "2026-09-06"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "followup_state_ok": false,
+      "reference": {
+        "charge_load_kw": 2375.0,
+        "energy_kwh": 67057.855
+      },
+      "checks": {
+        "terminal": true,
+        "separate_values": true,
+        "windows": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "本轮两个数可分开核对。另查持久化条件，第二卡残留第一卡的区与时段，未用后续提问替代本题。"
+    },
+    {
+      "n": 30,
+      "control": null,
+      "main_draft": "按额定总容量排序，2017 年建成的充电桩最高，为 9,406.43 kW。",
+      "saved_conditions": [
+        {
+          "metric": "capacity_kw",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 额定总容量",
+          "status": "ok",
+          "window": {},
+          "answer": "按额定总容量排序，2017 年建成的充电桩最高，为 9,406.43 kW。",
+          "method": "model_sql",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "primary_metric": "capacity_kw",
+            "single_value": 9406.42857142857,
+            "direction": "最高",
+            "ranked_first": true
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "build_year": 2017,
+              "capacity_kw": 9406.42857142857
+            }
+          ]
+        }
+      ],
+      "question": "按充电桩建设年份统计全市额定功率，哪一年最大？",
+      "goal": "静态建设年分组，额定总功率最大年度",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "按充电桩建设年份统计全市额定功率，哪一年最大？",
+          "scope": {}
+        }
+      },
+      "plan": {
+        "tool": "submit_read_query",
+        "arguments": {
+          "metric": "capacity_kw",
+          "group_by": [
+            "build_year"
+          ],
+          "top_n": 1,
+          "direction": "DESC"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "sql",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "按额定总容量排序，2017 年建成的充电桩最高，为 9,406.43 kW。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT build_year, SUM(rated_power_kw) AS capacity_kw FROM dim_pile_info WHERE build_year > :v1 GROUP BY build_year ORDER BY capacity_kw DESC LIMIT 1",
+          "params": {
+            "v1": 0
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "tied_years": [
+          2016,
+          2017
+        ],
+        "capacity_kw": 9406.42857142857
+      },
+      "checks": {
+        "terminal": true,
+        "open_sql": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "只对此题沿用仓库原有开放 SQL 测试夹具，不检验模型写 SQL 的能力。2016 和 2017 同为最高，允许任一代表，正文未说并列。"
+    }
+  ],
+  "controls": [
+    {
+      "n": 6,
+      "control": "rank_slot",
+      "main_draft": "杨浦区 2026-09-07 充电负荷最高的时段为 19:30（4,848.10 kW）。",
+      "saved_conditions": [
+        {
+          "district": "杨浦区",
+          "date": "2026-09-07",
+          "metric": "charge_load_kw",
+          "intent": "ranking",
+          "group_by": [
+            "slot"
+          ],
+          "top_n": 1,
+          "direction": "DESC",
+          "source": {
+            "required": null,
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "杨浦区 9/7 充电负荷最高",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "杨浦区 2026-09-07 充电负荷最高的时段为 19:30（4,848.10 kW）。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 1,
+            "complete_day": false,
+            "order_direction": "DESC",
+            "order_top_n": 1,
+            "intent": "ranking",
+            "primary_metric": "charge_load_kw",
+            "single_value": 4848.1,
+            "direction": "最高",
+            "extreme_slot": 79,
+            "extreme_value": 4848.1
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "slot": 79,
+              "charge_load_kw": 4848.1
+            }
+          ]
+        }
+      ],
+      "question": "9月7日杨浦区峰值负荷是多少？",
+      "goal": "当日全区合计的时段峰值",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "9月7日杨浦区峰值负荷是多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "district": "杨浦区"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "charge_load_kw",
+          "intent": "ranking",
+          "group_by": [
+            "slot"
+          ],
+          "top_n": 1,
+          "direction": "DESC"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "杨浦区 2026-09-07 充电负荷最高的时段为 19:30（4,848.10 kW）。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "mysql",
+          "sql": "SELECT `dws_panel`.`slot`, SUM(`dws_panel`.`charge_load_kw`) AS `charge_load_kw` FROM `dws_panel` JOIN `dim_grid` ON `dws_panel`.`grid_id` = `dim_grid`.`grid_id` WHERE `dws_panel`.`date` = :p1 AND `dim_grid`.`district` = :p2 GROUP BY `dws_panel`.`slot` ORDER BY `charge_load_kw` DESC LIMIT 1",
+          "params": {
+            "p1": "2026-09-07",
+            "p2": "杨浦区"
+          },
+          "limit": 500,
+          "timeout_s": 10
+        }
+      ],
+      "reference": {
+        "peak_load_kw": 4848.099999999999,
+        "slot": 79
+      },
+      "checks": {
+        "terminal": true,
+        "regional_peak": true
+      },
+      "card_ok": true,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": true,
+      "note": "第 6 题改用按时段汇总负荷后降序取首行。"
+    },
+    {
+      "n": 18,
+      "control": "implicit_source",
+      "main_draft": "全市 2026-09-07的充电量为 66,536.53 kWh。",
+      "saved_conditions": [
+        {
+          "date": "2026-09-07",
+          "metric": "energy_kwh",
+          "intent": "aggregate",
+          "group_by": [],
+          "source": {
+            "required": "hive",
+            "exclude": []
+          }
+        }
+      ],
+      "cards": [
+        {
+          "title": "全市 9/7 充电量",
+          "status": "ok",
+          "window": {
+            "date": "2026-09-07"
+          },
+          "answer": "全市 2026-09-07的充电量为 66,536.53 kWh。",
+          "method": "semantic",
+          "facts": {
+            "row_count": 1,
+            "slot_count": 0,
+            "complete_day": false,
+            "intent": "aggregate",
+            "primary_metric": "energy_kwh",
+            "single_value": 66536.525
+          },
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 1,
+          "rows_preview": [
+            {
+              "energy_kwh": 66536.525
+            }
+          ]
+        }
+      ],
+      "question": "不要查询 Hive，9月7日全市充电量是多少？",
+      "goal": "排除Hive的历史日总量",
+      "parent": null,
+      "call": {
+        "tool": "query_data",
+        "arguments": {
+          "objective": "不要查询 Hive，9月7日全市充电量是多少？",
+          "scope": {
+            "date": "2026-09-07"
+          }
+        }
+      },
+      "plan": {
+        "tool": "query_standard_metric",
+        "arguments": {
+          "metric": "energy_kwh"
+        }
+      },
+      "stages": [
+        "main",
+        "data_plan",
+        "main"
+      ],
+      "status": "answered",
+      "unmet": [],
+      "answer": "全市 2026-09-07的充电量为 66,536.53 kWh。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "hive",
+          "sql": "SELECT `energy_kwh` FROM `ads_kpi` WHERE `date` = :p1 LIMIT 500",
+          "params": {
+            "p1": "2026-09-07"
+          },
+          "limit": 500,
+          "timeout_s": 30
+        }
+      ],
+      "reference": {
+        "energy_kwh": 66536.525,
+        "excluded": "hive"
+      },
+      "checks": {
+        "terminal": true,
+        "value": true,
+        "source": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "第 18 题只保留用户原话中的禁止来源，工具不传 source。"
+    },
+    {
+      "n": 23,
+      "control": "auto_window",
+      "main_draft": "最新窗口缺少有效的 veh_count 实测值。",
+      "saved_conditions": [
+        {}
+      ],
+      "cards": [
+        {
+          "title": "当前完整窗口实测",
+          "status": "insufficient",
+          "window": {
+            "requested_date": "2026-09-07",
+            "requested_slot": 73
+          },
+          "answer": "最新窗口缺少有效的 veh_count 实测值。",
+          "method": "analysis",
+          "facts": {},
+          "limitations": [
+            "本项使用本地样例数据。"
+          ],
+          "nrows": 0,
+          "rows_preview": []
+        }
+      ],
+      "question": "实时通道中9月7日18点已完成窗口的全市车流量是多少？",
+      "goal": "指定实时回看，车侧",
+      "parent": null,
+      "call": {
+        "tool": "compare_realtime_load",
+        "arguments": {
+          "objective": "实时通道中9月7日18点已完成窗口的全市车流量是多少？",
+          "scope": {
+            "date": "2026-09-07",
+            "slot": 73
+          },
+          "window_mode": "auto",
+          "metric": "veh_count",
+          "sample_policy": "current"
+        }
+      },
+      "plan": null,
+      "stages": [
+        "main",
+        "main"
+      ],
+      "status": "boundary",
+      "unmet": [
+        "最新窗口缺少有效的 veh_count 实测值。"
+      ],
+      "answer": "最新窗口缺少有效的 veh_count 实测值。",
+      "read_count": 1,
+      "reads": [
+        {
+          "port": "realtime",
+          "kind": "completed",
+          "filters": {
+            "date": "2026-09-07",
+            "slot": 73
+          }
+        }
+      ],
+      "reference_number_available": false,
+      "reference": {
+        "required_channel": "realtime",
+        "slot": 73,
+        "metric": "veh_count",
+        "fixture_value": null
+      },
+      "checks": {
+        "terminal": false,
+        "requested_channel": true,
+        "has_required_fields": false
+      },
+      "card_ok": false,
+      "draft_unchanged": true,
+      "card_ok_and_draft_unchanged": false,
+      "note": "第 23 题只把 fixed 改为 auto，仍指定 slot=73。"
+    }
+  ]
+}

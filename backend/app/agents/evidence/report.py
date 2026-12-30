@@ -18,8 +18,9 @@ from app.agents.evidence.verify import (
 
 from app.agents.lexicon import VALID_DATE_MAX
 from app.agents.query.errors import display_error as _display_error
-from app.agents.semantic.metrics import METRIC_REGISTRY
+from app.agents.semantic.metrics import METRIC_REGISTRY, TIME_ADDITIVE
 from app.schemas.chat import ChatOutput, Evidence
+from app.agents.evidence.provenance import annotate
 
 _ANALYSIS_COLUMN_META: dict[str, dict[str, str]] = {
     "charge_load_kw": {"label": "观测负荷", "unit": "kW", "role": "measure"},
@@ -52,7 +53,10 @@ def _format_value(val: Any, unit: str) -> str:
     except (TypeError, ValueError):
         return str(val)
     if unit == "kWh":
-        return f"{Decimal(str(val)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f} kWh"
+        # Floating-point SUM can land a few ulps below an exact half cent.
+        # Stabilize the display only, retaining full precision in evidence.
+        amount = Decimal(str(round(num, 8))) if isinstance(val, float) else Decimal(str(val))
+        return f"{amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f} kWh"
     if unit == "ratio":
         return f"{num * 100:.2f}%"
     if unit == "%":
@@ -182,7 +186,10 @@ def _describe_analysis(
             if piled_pct is not None:
                 rate_desc.append(f"有桩网格缺测率 {piled_pct:.2f}%")
             if full_pct is not None:
-                rate_desc.append(f"全量网格口径 {full_pct:.2f}%")
+                rate_desc.append(f"按有桩缺测数除以全量网格时点数 {full_pct:.2f}%")
+            observed = facts.get("full_observed_missing_rate_pct")
+            if observed is not None:
+                rate_desc.append(f"全量网格实际缺测率 {observed:.2f}%")
             extra = f"（{'，'.join(rate_desc)}）" if rate_desc else ""
             parts.append(f"窗口内网侧累计缺测 {miss_n:,} 条{extra}。")
             if miss_n and facts.get("baseline_start"):
@@ -248,11 +255,12 @@ def _describe_series(name, date_txt, interval, rows, metric, label, unit, facts,
     prefix = f"{name} " + (f"{interval[0]} 至 {interval[1]} " if interval else date_txt)
     if slot_window:
         prefix += f"{slot_to_time_label(slot_window[0])}–{slot_to_time_label(slot_window[1])} "
-    text = f"{prefix}{label}共 {len(valid)} 条有效观测"
+    full = len(valid) == 96 and not interval and {r["slot"] for r in valid} == set(range(1, 97))
+    count = "全天共 96 段" if full else f"共 {len(valid)} 条有效观测"
+    text = f"{prefix}{label}{count}"
     if any(r.get("missing_count") for r in rows) or len(valid) < len(rows):
         text += "，存在缺测，仅按有效观测统计"
-    full = len(valid) == 96 and not interval and {r["slot"] for r in valid} == set(range(1, 97))
-    if full and metric in ("veh_count", "charging_veh_count", "energy_kwh"):
+    if full and metric in TIME_ADDITIVE:
         facts["total"] = math.fsum(r[metric] for r in valid)
         text += f"，各时段合计 {_format_value(facts['total'], unit)}"
         if metric != "energy_kwh":
@@ -344,7 +352,14 @@ def _describe_query_output(
                 sl = first.get("slot") or first.get("target_slot")
                 t_lbl = slot_to_time_label(int(sl)) if sl is not None else ""
                 pred = first.get("predicted_kw", first.get("predicted_charge_load_kw"))
-                detail = f"{name} {date_txt}{t_lbl} 预测负荷 {_format_value(pred, 'kW')}。"
+                experiment = first.get("experiment") or window.get("experiment")
+                method = "15 分钟滚动预测" if experiment == "rolling" else "整日盲测预测" if experiment == "blind" else ""
+                detail = f"{name} {date_txt}{t_lbl} {method}"
+                if first.get("valid_count") is not None and first.get("expected_count") is not None:
+                    detail += f"配对网格小计（{first['valid_count']}/{first['expected_count']} 个网格），"
+                detail += f"预测负荷 {_format_value(pred, 'kW')}。"
+                if first.get("forecast_total_kw") is not None:
+                    detail += f"全量预测总量 {_format_value(first['forecast_total_kw'], 'kW')}。"
                 if pairs:
                     detail += f"实测 {_format_value(first.get('actual_kw'), 'kW')}，预测减实测为 {float(first['error_kw']):+,.2f} kW。"
                 return detail
@@ -385,15 +400,17 @@ def _describe_query_output(
             date_txt = f"{interval[0]} 至 {interval[1]} "
         labels = [
             f"{(str(r['date']) + ' ') if r.get('date') else ''}{slot_to_time_label(int(r['slot']))}"
-            f"（{_format_value(r.get(primary_metric), unit)}）"
+            f"（第 {int(r['slot'])} 段）{_format_value(r.get(primary_metric), unit)}"
             for r in rows
         ]
         facts.update(direction=direction, extreme_slot=rows[0]["slot"], extreme_value=rows[0].get(primary_metric))
         if rows[0].get("date"):
             facts["extreme_date"] = str(rows[0]["date"])[:10]
         if len(rows) == 1:
-            return f"{name} {date_txt}{metric_label}{direction}的时段为 {labels[0]}。"
-        return f"{name} {date_txt}{metric_label}{direction}的 {len(rows)} 个时段依次为{'、'.join(labels)}。"
+            count = (ev.get("coverage") or {}).get("tie_count") or 1
+            tie = f"共 {count} 个时段并列，显示其中一个。" if count > 1 else ""
+            return f"{name} {date_txt}{metric_label}{direction}的时段为 {labels[0]}。{tie}"
+        return f"{date_txt}{name}{metric_label}{direction}的 {len(rows)} 个时段依次为{'、'.join(labels)}。"
     if primary_metric and rows[0].get("slot") is not None and (interval or conditions.get("group_by") == ["slot"] or goal == "curve"):
         return _describe_series(name, date_txt, interval, rows, primary_metric, metric_label, unit, facts,
                                 window.get("slot_window") or conditions.get("slot_window"))
@@ -444,6 +461,13 @@ def _describe_query_output(
         subj = " ".join(dim_parts) if dim_parts else f"{name} {date_txt}{slot_txt}".strip()
         if dim_parts and not rows[0].get("date") and primary_metric not in ("pile_count", "piled_grid_count", "grid_count"):
             subj = f"{subj} {date_txt}{slot_txt}".strip()
+        if rows[0].get("date") and not any(rows[0].get(k) for k in ("district", "street", "grid_id")):
+            subj = f"{name} {subj}"
+        if rows[0].get("date") and rows[0].get("slot"):
+            point = int(rows[0]["slot"])
+            subj += f" {slot_to_time_label(point)}（第 {point} 段）"
+            if primary_metric == "peak_load_kw":
+                facts.update(extreme_slot=point, extreme_date=rows[0]["date"])
         rank = (ev.get("semantic") or {}).get("ranked_by") or {}
         if (rank.get("field") == primary_metric and rank.get("limit") == 1
                 and rank.get("direction") in ("DESC", "ASC") and dim_parts):
@@ -493,7 +517,20 @@ def _describe_query_output(
                 if r.get("street") and r.get("district"):
                     label = r["district"] + r["street"]
                 items.append(f"{label}（{_format_value(r.get(primary_metric), unit)}）")
+            sem = ev.get("semantic") or {}
+            rank = sem.get("ranked_by") or {}
+            if (sem.get("include_ties") and (ev.get("coverage") or {}).get("tie_count") == len(rows) > 1
+                    and rank.get("field") == primary_metric and rank.get("limit") == 1
+                    and rank.get("direction") in ("ASC", "DESC")):
+                direction = "最低" if rank["direction"] == "ASC" else "最高"
+                dimension = next((c.get("label") for c in cols if c["key"] == dim_key), None) or dim_key
+                facts.update(direction=direction, tie_count=len(rows), tie_dimension=dim_key)
+                return f"{date_txt}{slot_txt}按{dimension}统计，{metric_label}并列{direction}的是{'、'.join(items)}。"
             n = conditions.get("top_n")
+            if n == 1 and len(items) == 1 and conditions.get("intent") == "ranking":
+                direction = "最低" if conditions.get("direction") == "ASC" else "最高"
+                facts.update(direction=direction, ranked_first=True)
+                return f"{date_txt}{slot_txt}{metric_label}{direction}的是{items[0]}。"
             short = f"仅返回 {len(rows)} 项，不足 {n} 项。" if n and len(rows) < n else ""
             if short:
                 facts["shortfall"] = n - len(rows)
@@ -586,8 +623,10 @@ def _build_map_spec(
     if intent == "filter" or any(conditions.get(k) is not None for k in ("threshold", "op", "count_of")):
         return None
 
-    # Forecast series / single-slot predictions map cleanly to /forecast/heatmap.
+    # The forecast heatmap API requires a single target slot (1–96).
     if expected_source == "forecast":
+        if len(row_dicts) != 1:
+            return None
         first = row_dicts[0]
         if "rule_id" in first or "wape" in first:
             return None
@@ -650,7 +689,19 @@ def _build_map_spec(
     grouped = conditions.get("group_by") or []
     if isinstance(grouped, str):
         grouped = [grouped]
-    has_spatial_group = any(k in ("district", "street", "grid_id") for k in grouped)
+    # Some parsers retain a constant district in GROUP BY. A fixed scope
+    # does not turn a single regional indicator into a spatial distribution.
+    has_spatial_group = any(k in ("district", "street", "grid_id") and not scope.get(k) for k in grouped)
+    if not has_spatial_group and (window.get("date_range") or conditions.get("date_range")):
+        if len(row_dicts) == 1 and not row_dicts[0].get("slot") and not scope.get("grid_id"):
+            return None
+    # A temporal result alone is not a spatial result. Explicit grid/street point
+    # queries and geospatial rankings keep their map. Do not invent a ratio layer.
+    if not has_spatial_group and not any(scope.get(k) or row_dicts[0].get(k)
+                                         for k in ("district", "street", "grid_id")):
+        return None
+    if not has_spatial_group and conditions.get("metric") == "load_ratio" and not scope.get("grid_id"):
+        return None
 
     # Resolve target slot: explicit window/condition slot > extreme_slot > curve/series peak_slot > daily (0).
     slot_raw = window.get("slot") if window.get("slot") is not None else conditions.get("slot")
@@ -900,12 +951,17 @@ def _curve_facts(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "peak_slot": peak, "peak_value": round(values[peak], 4),
         "min_slot": low, "min_value": round(values[low], 4),
         "missing_slot_count": len(missing), "missing_slots": sorted(missing)[:8],
-        "partial_slot_count": len(partial), "partial_slots": sorted(partial)[:8],
+        "partial_slot_count": len(partial) if flags_known else None, "partial_slots": sorted(partial)[:8],
         "complete_coverage": flags_known and not missing and not partial,
     }
 
 
-def verify_and_build_output(
+def verify_and_build_output(task, *, finding, relevant_evidence, offline=False):
+    card = _build_output(task, finding=finding, relevant_evidence=relevant_evidence, offline=offline)
+    return annotate(card, relevant_evidence)
+
+
+def _build_output(
     task: dict[str, Any],
     *,
     finding: dict[str, Any] | None,
@@ -1109,6 +1165,11 @@ def verify_and_build_output(
         )
         chart_type, legacy_c = legacy_chart(table, spec)
         answer = _describe_analysis(op_id, facts, window, scope, unit, metric)
+        if op_id == "supply_gap" and metric == "gap_score":
+            ranked = [f"{r['grid_id']}（{r['gap_score']:.2f}）" for r in table["rows"][:10]
+                      if r.get("grid_id") and isinstance(r.get("gap_score"), (int, float))]
+            if ranked:
+                answer += "按缺口得分排序为" + "、".join(ranked) + "。仅供初筛，扩容前仍需核实接电容量、用地与利用率。"
 
         # Accurate P1 dashboard link
         if op_id == "forecast_risk":
@@ -1277,6 +1338,8 @@ def verify_and_build_output(
             and len({r.get("date") for r in clean_rows if r.get("date")}) <= 1):
         try:
             curve_facts = _curve_facts(clean_rows)
+            if curve_facts["partial_slot_count"] is None:
+                limitations.append("曲线只反映各时段观测合计，未提供完整的逐网格缺测统计。")
         except ValueError as exc:
             checks.append({"name": "curve_coverage", "passed": False, "detail": str(exc)})
             rows_ok = False
@@ -1337,6 +1400,10 @@ def verify_and_build_output(
             x_field = "slot"
             if mark_hint is None and is_ranking:
                 mark_hint = "bar_horizontal"
+    if is_ranking and x_field is None:
+        dims = conditions.get("group_by") or []
+        x_field = next((k for k in ("grid_id", "street", "district")
+                        if k in dims and k in clean_rows[0]), None)
     if x_field is None and len(clean_rows) > 1:
         first_keys = set(clean_rows[0].keys())
         if "slot" in first_keys:
@@ -1363,6 +1430,16 @@ def verify_and_build_output(
         if x_field == "slot" and not is_ranking and len({r.get("date") for r in clean_rows if r.get("date")}) > 1
         else None
     )
+
+    # A filter's measure is not the output of a count. A custom single
+    # measure must use its own registered unit throughout the chart and answer.
+    if strategy == "model_sql" and not y_field:
+        measures = [k for k in clean_rows[0] if k in METRIC_REGISTRY]
+        if len(measures) == 1:
+            y_field = measures[0]
+            definition = METRIC_REGISTRY[y_field]
+            unit = definition.unit
+            sem_raw = {**sem_raw, "metrics": [dict(key=y_field, label=definition.label, unit=unit)]}
 
     table, spec = build_table_and_spec(
         clean_rows,
@@ -1416,7 +1493,14 @@ def verify_and_build_output(
                 facts["peak_value"] = round(pk_v, 4)
                 facts["avg_value"] = round(math.fsum(v for _, v in valid_pts) / len(valid_pts), 4)
 
+    if ev.get("truncated") or (ev.get("coverage") or {}).get("truncated"):
+        table["truncated"] = True
     answer = _describe_query_output(task, ev, clean_rows, table, spec, facts)
+    requested = sem_raw.get("requested_top_n")
+    if (strategy == "model_sql" and type(requested) is int and len(clean_rows) < requested
+            and not table.get("truncated") and not facts.get("shortfall")):
+        facts.update(shortfall=requested - len(clean_rows), order_top_n=requested)
+        answer += f"仅返回 {len(clean_rows)} 项，不足 {requested} 项。"
     link = _build_query_link(ev, clean_rows, facts=facts)
     map_spec = _build_map_spec(
         ev=ev,
@@ -1430,7 +1514,7 @@ def verify_and_build_output(
     )
 
     if sem_raw.get("correction"):
-        answer = f"{sem_raw['correction']}。{answer}"
+        answer = f"{sem_raw['correction'].rstrip('。')}。{answer}"
     certified = bool(ev.get("certified", False))
     semantic = {
         "query_spec": _as_dict(sem_raw.get("query_spec")),

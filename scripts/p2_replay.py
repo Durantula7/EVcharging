@@ -144,7 +144,13 @@ def report(records, db):
             result = outputs.get("comparison", {})
             previous = comparisons.get((run, text))
             good &= bool(previous and result.get("status") == previous["status"] == "ok"
-                         and result["facts"] == previous["facts"] and result["table"] == previous["table"]
+                         # Same values, distinct origins: explicit historical time vs latest live anchor.
+                         and result["facts"].get("data_freshness") == {"channel":"history", "badge":"历史离线数据"}
+                         and previous["facts"].get("data_freshness") == {
+                             "channel":"realtime", "badge":"实时流", "stream_state":"running",
+                             "stale":False, "run_id":"sample"}
+                         and {**result["facts"], "data_freshness":previous["facts"]["data_freshness"]} == previous["facts"]
+                         and result["table"] == previous["table"]
                          and result["window"]["slot"] == previous["window"]["slot"] == 79
                          and result["window"]["date"] == previous["window"]["date"] == "2026-09-07"
                          and ports == ["hive"] * (2 if text == FIXED_COMMON else 1))

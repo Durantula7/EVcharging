@@ -298,6 +298,14 @@ class FaultMissingOperator(BaseAnalysisOperator):
                     }
                 )
         elif buckets["slots"]:
+            counts = {safe_int(r.get("full_grid_count")) for r in buckets["slots"]}
+            if len(counts) != 1:
+                raise ValueError("窗口内网格总数不一致，不能合并缺测口径。")
+            observed_total = counts.pop()
+            if observed_total is not None:
+                if observed_total <= 0 or full_grid_count not in (None, observed_total):
+                    raise ValueError("全量网格分母与同窗维表不一致。")
+                full_grid_count = observed_total
             for r in buckets["slots"]:
                 s = safe_int(r.get("slot"))
                 if s is None or not 1 <= s <= 96:
@@ -306,6 +314,8 @@ class FaultMissingOperator(BaseAnalysisOperator):
                 tot_cnt = safe_int(r.get("total_count", r.get("total_grid_slots")))
                 if miss_cnt is None or tot_cnt is None or tot_cnt <= 0 or miss_cnt < 0 or miss_cnt > tot_cnt:
                     raise ValueError(f"时段 {s} 的缺测计数或总记录数不合法。")
+                if full_grid_count is not None and tot_cnt > full_grid_count:
+                    raise ValueError("有桩网格数量超过了全量分母。")
                 rate = round(miss_cnt / tot_cnt, 6)
                 row_item: dict[str, Any] = {
                     "slot": s,
@@ -352,7 +362,8 @@ class FaultMissingOperator(BaseAnalysisOperator):
             if "piled_missing_rate_pct" not in facts and fault_piled_pct is not None:
                 facts["piled_missing_rate_pct"] = fault_piled_pct
 
-            # Full-grid denominator comparison when full_grid_count provided
+            # This uses the panel numerator. A true all-grid missing rate
+            # requires a separate source measurement at the very same grain.
             if full_grid_count is not None and full_grid_count > 0 and fault_slot_rows:
                 full_denom = full_grid_count * len(fault_slot_rows)
                 full_rate = round(fault_miss / full_denom, 6)
@@ -362,6 +373,15 @@ class FaultMissingOperator(BaseAnalysisOperator):
                 facts["fault_window_full_missing_rate_pct"] = round(full_rate * 100.0, 2)
                 if "full_grid_missing_rate_pct" not in facts:
                     facts["full_grid_missing_rate_pct"] = facts["fault_window_full_missing_rate_pct"]
+                audits = {(safe_int(r.get("full_missing_count")), safe_int(r.get("full_positions")))
+                          for r in buckets["slots"]}
+                if len(audits) == 1 and window and window.get("date") == "2026-09-07" and (slot_from, slot_to) == (69, 80):
+                    num, den = audits.pop()
+                    if den == full_denom and num is not None and fault_miss <= num <= den:
+                        facts.update(full_observed_missing_power=num, full_observed_positions=den,
+                                     full_observed_missing_rate_pct=round(100.0 * num / den, 2))
+                    elif num is not None or den is not None:
+                        limitations.append("全量网格质量记录与本次时段或分母不匹配，未推断全量实际缺测率。")
 
             if fault_miss > 0:
                 limitations.append(
@@ -444,6 +464,7 @@ class FaultMissingOperator(BaseAnalysisOperator):
                 key=lambda x: (-x["missing_power_count"], x["district"])
             )
             facts["district_ranking"] = dist_out
+            facts["top_missing_districts"] = dist_out[:3]
 
         # 5. Dual-capacity diagnostics (all vs normal piles, 2.83% diff)
         dual_cap = _compute_dual_capacity(buckets["capacity"])

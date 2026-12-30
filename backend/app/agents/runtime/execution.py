@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field
+from inspect import signature
 import json
 import logging
+import math
+from threading import Lock
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -91,6 +94,16 @@ def new_id() -> str:
     return uuid4().hex[:16]
 
 
+def sql_timeout(engine: str, settings: Any, requested: float = 10.0) -> float:
+    """Online SQL has one hard upper bound. A shorter caller or Hive limit wins."""
+    seconds = float(requested)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise TimeoutError("查询时间预算已用完。")
+    if engine == "hive":
+        seconds = min(seconds, float(getattr(settings, "hive_query_timeout_sec", 10) or 10))
+    return min(10.0, seconds)
+
+
 @dataclass
 class Budget:
     policy: Access
@@ -109,6 +122,9 @@ class Budget:
     def __post_init__(self):
         self.sql.setdefault("remaining", self.settings.chat_sql_budget)
         self.semaphore = asyncio.Semaphore(self.settings.chat_max_concurrency)
+        # Real SQL adapters charge on entry to the driver worker. Mock and
+        # non-SQL readers charge immediately before entering the async port.
+        self.read_count_lock = Lock()
 
     def check(self):
         if self.cancelled:
@@ -160,7 +176,9 @@ class AuthorizedPorts:
         # in-turn caching or failure memoization (limit and engine remain part of the key).
         key_kwargs = {k: v for k, v in kwargs.items() if k != "timeout_s"}
         key = json.dumps([method, args, key_kwargs], sort_keys=True, default=str, ensure_ascii=False)
-        async with b.read_locks.setdefault(key, asyncio.Lock()):
+        start = time.monotonic()
+        deadline = min(b.deadline, start + kwargs.get("timeout_s", 10.0))
+        async with asyncio.timeout_at(deadline), b.read_locks.setdefault(key, asyncio.Lock()):
             b.check()
             if key in b.cache:
                 return deepcopy(b.cache[key])
@@ -168,34 +186,56 @@ class AuthorizedPorts:
                 # The failure is scoped to this turn. Rephrasing may not retry a timed-out read.
                 raise b.failures[key]
             try:
-                return await self._perform(key, source, method, *args, **kwargs)
+                return await self._perform(key, source, method, deadline, *args, **kwargs)
             except Exception as exc:
                 b.failures[key] = exc
                 raise
 
-    async def _perform(self, key, source, method, *args, **kwargs):
+    async def _perform(self, key, source, method, deadline, *args, **kwargs):
         b = self._budget
         start = time.monotonic()
-        if source == "hive":
-            hive_cap = max(1.0, min(60.0, float(getattr(b.settings, "hive_query_timeout_sec", 30) or 30)))
-            req_timeout = kwargs.get("timeout_s")
-            read_cap = min(hive_cap, float(req_timeout)) if isinstance(req_timeout, (int, float)) and req_timeout > 0 else hive_cap
-        else:
-            read_cap = 10.0
-        async with b.semaphore:
-            b.check()
-            if b.usage["reads"] >= b.settings.chat_max_reads:
-                raise PermissionError("本轮数据读取预算已用完。")
-            b.usage["reads"] += 1
-            self.attempts += 1
-            try:
-                async with asyncio.timeout_at(min(start + read_cap, b.deadline)):
-                    response = await getattr(self._ports, method)(*args, **kwargs)
+        started = closed = False
+
+        def charge():
+            nonlocal started
+            with b.read_count_lock:
                 b.check()
+                left = deadline - time.monotonic()
+                if closed or left <= 0:
+                    raise TimeoutError()
+                if b.usage["reads"] >= b.settings.chat_max_reads:
+                    raise PermissionError("本轮数据读取预算已用完。")
+                b.usage["reads"] += 1
+                self.attempts += 1
+                started = True
+                return left
+
+        async with b.semaphore:
+            try:
+                reader = getattr(self._ports, method)
+                if method == "select" and "_on_start" in signature(reader).parameters:
+                    kwargs["_on_start"] = charge
+                    kwargs["timeout_s"] = deadline - time.monotonic()
+                elif method == "select":
+                    kwargs["timeout_s"] = charge()
+                else:
+                    charge()
+                response = await reader(*args, **kwargs)
+                b.check()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError()
                 if len(response.get("rows", ())) > 500:
                     raise ValueError("数据源返回超出 500 行，无法核实完整性。")
                 b.cache[key] = deepcopy(response)
                 return response
+            except asyncio.CancelledError:
+                # The tool/turn timeout can expire before our own timer. A
+                # physically issued query must not be retried under a new ID.
+                with b.read_count_lock:
+                    closed = True
+                    if started:
+                        b.failures[key] = TimeoutError("本轮同一读取已超时或取消。")
+                raise
             finally:
                 logger.info("p2 read turn=%s call=%s source=%s method=%s elapsed_ms=%.1f",
                             b.policy.turn_id, self.call_id, source, method, 1000*(time.monotonic()-start))
@@ -207,13 +247,8 @@ class AuthorizedPorts:
         if not guard.allowed or not set(guard.tables) <= self._budget.policy.tables:
             raise PermissionError("查询未通过只读访问校验。")
         self.tables_read.update(guard.tables)
-        cap = (
-            max(1, min(60, int(getattr(self._budget.settings, "hive_query_timeout_sec", 30) or 30)))
-            if engine == "hive"
-            else 10
-        )
         return await self._read(engine, "select", engine, guard.rewritten_sql, params,
-                                timeout_s=min(max(1, int(timeout_s)), cap), limit=limit)
+                                timeout_s=sql_timeout(engine, self._budget.settings, timeout_s), limit=limit)
 
     async def grid_get(self, grid_id):
         return await self._read("hbase", "grid_get", grid_id)

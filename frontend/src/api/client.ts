@@ -3,6 +3,7 @@
  * Configures `/api/v1` base path once; v1 realtime refresh uses polling (no SSE required).
  */
 
+export type StreamState = 'waiting' | 'running' | 'review' | 'stale' | 'completed';
 export type MetaStatus = 'ok' | 'partial' | 'unavailable' | 'stale';
 export type MetaMode = 'real' | 'replay' | 'mock' | 'placeholder';
 export type QualityFlag = 'ok' | 'partial' | 'missing' | 'undefined';
@@ -15,6 +16,10 @@ export interface ApiMeta {
   data_time: string | null;
   generated_at: string;
   stale: boolean;
+  stream_state?: StreamState | null;
+  run_id?: string | null;
+  batch_id?: string | null;
+  experiment?: 'rolling' | 'blind' | null;
   placeholder: boolean;
 }
 

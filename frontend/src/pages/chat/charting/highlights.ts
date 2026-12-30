@@ -17,22 +17,9 @@ export function isUncertifiedResult(res: ResultViewData | null | undefined): boo
 }
 
 export function extractBaselineFallbackNote(res: ResultViewData | null | undefined): string {
-  if (!res) return '';
-  for (const row of res.table?.rows ?? []) {
-    if (typeof row.source_note === 'string' && row.source_note.trim()) {
-      return row.source_note.trim();
-    }
-  }
-  const hasBaselineSource = (res.sources ?? []).some(
-    (s) => /均值基线|grid_slot_mean/.test(s.name || ''),
-  );
-  const hasBaselineTrace = (res.trace ?? []).some((t) =>
-    /均值基线|grid_slot_mean/.test(`${t.source || ''} ${t.summary || ''}`),
-  );
-  if (hasBaselineSource || hasBaselineTrace) {
-    return '预测表暂缺，已自动降级为历史同段均值基线 (grid_slot_mean)';
-  }
-  return '';
+  const fallback = res?.facts?.data_fallback;
+  if (fallback?.kind !== 'forecast_baseline') return '';
+  return fallback.note || fallback.reason || '预测已降级为历史同段均值基线，仅供参考。';
 }
 
 export function formatKpiMetric(val: number, unit?: string): string {
@@ -68,11 +55,12 @@ export function computeKpiHighlights(input: {
   if (facts && typeof facts.peak_value === 'number' && typeof facts.peak_slot === 'number' &&
       typeof facts.avg_value === 'number' && typeof facts.min_value === 'number' && typeof facts.min_slot === 'number') {
     const unit = table.columns.find(col => col.key === facts.primary_metric)?.unit || spec.unit;
+    const when = (date: unknown, slot: number) => [typeof date === 'string' ? date : '', timeLabel(slot)].filter(Boolean).join(' ');
     return [
-      {label:'观测峰值', value:formatKpiMetric(facts.peak_value, unit), sub:timeLabel(facts.peak_slot)},
+      {label:'观测峰值', value:formatKpiMetric(facts.peak_value, unit), sub:when(facts.peak_date, facts.peak_slot)},
       {label:'观测均值', value:formatKpiMetric(facts.avg_value, unit),
         sub: typeof facts.valid_slots === 'number' ? '有效时段 ' + facts.valid_slots : ''},
-      {label:'观测低谷', value:formatKpiMetric(facts.min_value, unit), sub:timeLabel(facts.min_slot)},
+      {label:'观测低谷', value:formatKpiMetric(facts.min_value, unit), sub:when(facts.min_date, facts.min_slot)},
     ];
   }
   if (facts && typeof facts.mean_kw === 'number' && typeof facts.observed_slots === 'number' &&

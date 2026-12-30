@@ -217,7 +217,8 @@ def test_open_power_question_with_and_without_structured_plan(ports, metric):
         return
     assert result["status"] == "ok", result["error"]
     assert result["strategy"] == "model_sql" and gen.await_count == 1 and len(ports.calls) == 1
-    assert result["rows"] == ports._rows(_POWER_BY_YEAR)
+    assert result["rows"] == ports._rows(_POWER_BY_YEAR.replace("DESC LIMIT 1", "DESC, build_year ASC LIMIT 2"))
+    assert result["coverage"]["tie_count"] == 2
     assert result["metric"] == "capacity_kw" and result["unit"] == "kW"
     assert 0 in ports.calls[0]["params"].values()
 

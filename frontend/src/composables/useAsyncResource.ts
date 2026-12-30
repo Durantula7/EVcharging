@@ -89,6 +89,8 @@ export function useAsyncResource<T>(
       }
 
       if (!keepPrevious) {
+        // A → B → A while B is still loading must re-fetch the cleared A.
+        lastCompletedKey = null;
         data.value = null;
         meta.value = undefined;
       }

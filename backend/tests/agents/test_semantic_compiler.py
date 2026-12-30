@@ -102,7 +102,7 @@ class RouterTests(unittest.TestCase):
         )
         self.assertEqual(
             route_query(QuerySpec(intent="aggregate", metrics=["missing_rate"])).table,
-            "ads_quality",
+            "dws_panel",
         )
         miss_dist_route = route_query(
             QuerySpec(
@@ -265,7 +265,8 @@ class GoldenT07CompilerTests(unittest.TestCase):
             ),
             (
                 "负载率超过1%的网格有多少个？",
-                "SELECT COUNT(DISTINCT grid_id) AS grid_count FROM ads_grid_heatmap WHERE date = :p1 AND load_ratio > :p2",
+                "SELECT COUNT(DISTINCT grid_id) AS grid_count FROM ads_grid_heatmap"
+                " WHERE (date = :p1 AND valid_slots > 0) AND load_ratio > :p2",
                 {"p1": "2026-09-07", "p2": 0.01},
             ),
             (

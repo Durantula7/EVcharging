@@ -31,8 +31,8 @@ export function humanizeClockText(raw: string): string {
       if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to > 96) {
         return match;
       }
-      if (from === 69 && to === 80) return '17:00–20:00';
-      return `${slotToClock(from)}–${slotToClock(to)}`;
+      if (from > to) return match;
+      return `${slotToClock(from)}–${to === 96 ? '24:00' : slotToClock(to + 1)}`;
     },
   );
 

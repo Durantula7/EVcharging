@@ -187,7 +187,9 @@ def test_prefetched_schema_and_verified_grouped_ranking_requirements(db):
     assert "build_year" not in payload["standard_dimensions"]
     assert ev["semantic"]["group_by"] == ["build_year"]
     assert ev["semantic"]["aggregates"]["capacity_kw"]["operation"] == "SUM"
-    assert ev["rows"] == [{"build_year": 2017, "capacity_kw": pytest.approx(9406.43, abs=.005)}]
+    assert ev["rows"] == [{"build_year": year, "capacity_kw": pytest.approx(9406.43, abs=.005)}
+                          for year in (2016, 2017)]
+    assert ev["coverage"]["tie_count"] == 2
     assert ev["data_status"] == "ok" and [r["state"] for r in ev["requirements"]] == ["met", "met"]
 
 
@@ -198,7 +200,8 @@ def test_sql_repair_with_shared_budget_and_auditable_ranking(db):
     assert calls == ["data_plan", "sql", "sql_repair"]
     assert len(db.calls) == 1 and budget["remaining"] == 0
     assert ev["status"] == "ok" and ev["semantic"]["ranked_by"]["direction"] == "DESC"
-    assert ev["rows"] == db._rows(SQL) and ev["certified"] is False
+    assert ev["rows"] == db._rows(SQL.replace("DESC LIMIT 1", "DESC, build_year ASC LIMIT 2"))
+    assert ev["certified"] is False and ev["coverage"]["tie_count"] == 2
     assert ev["trace"]["attempt"] == 2 and ev["sql"]
     assert ev["unit"] == "kW" and ev["metric"] == "capacity_kw"
 
@@ -368,8 +371,11 @@ def test_shared_checks_extrema_and_omitted_checks_recovery(db):
         "scope": {"date": DAY},
         "requirements": [{"id": "piles", "text": "全市充电桩数"}],
     }
+    before = len(db.calls)
     ev, _ = run(db, wrong_req, action(metric="energy_kwh"))
-    assert ev["status"] == "ok" and [r["state"] for r in ev["requirements"]] == ["unmet"]
+    assert ev["status"] == "insufficient" and len(db.calls) == before
+    ev, _ = run(db, wrong_req, action(metric="pile_count"))
+    assert ev["status"] == "ok" and [r["state"] for r in ev["requirements"]] == ["met"]
 
 
 def test_wave3_range_threshold_count_slot_ranking_ratio_norm_hbase_guard_and_coverage(db):
@@ -378,7 +384,12 @@ def test_wave3_range_threshold_count_slot_ranking_ratio_norm_hbase_guard_and_cov
         "objective": "9月1日至9月7日全市负载率超过1%的网格有多少个",
         "scope": {"date_range": ["2026-09-01", DAY]},
     }
-    ev, _ = run(db, rng_req, action(metric="load_ratio", intent="filter", op="≥", threshold=1, count_of="grid_id"))
+    inclusive = action(metric="load_ratio", intent="filter", op="≥", threshold=1, count_of="grid_id")
+    ev, _ = run(db, rng_req, inclusive)
+    assert ev["status"] == "insufficient" and not db.calls
+    ev, _ = run(db, {**rng_req, "objective": rng_req["objective"].replace("超过", "大于等于")}, inclusive)
+    assert ev["status"] == "ok" and ">=" in ev["sql"]
+    ev, _ = run(db, rng_req, action(metric="load_ratio", intent="filter", op=">", threshold=1, count_of="grid_id"))
     assert ev["status"] == "ok" and "COUNT(DISTINCT" in (ev["sql"] or "")
     assert "区间内按每日阈值筛选并去重统计网格" in (ev.get("semantic") or {}).get("correction", "")
 

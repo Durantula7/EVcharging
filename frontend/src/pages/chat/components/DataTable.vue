@@ -22,7 +22,7 @@ const transformed = computed(() => applyViewTransform(props.table, props.spec, p
 function formatCell(val: unknown, col: TableColumn): string {
   if (val === null || val === undefined) return '—';
   if (col.key === 'slot' && typeof val === 'number' && Number.isFinite(val)) {
-    return timeLabel(val);
+    return val ? `${timeLabel(val)}（第 ${val} 段）` : '全天';
   }
   if (typeof val === 'number') {
     return format(val, col.unit || '', 2);
@@ -38,8 +38,7 @@ function cellTitle(val: unknown, col: TableColumn): string | undefined {
 }
 
 function headerUnit(col: TableColumn): string {
-  if (!col.unit || isRatioUnit(col.unit)) return '';
-  return col.unit;
+  return isRatioUnit(col.unit) ? '%' : col.unit || '';
 }
 </script>
 

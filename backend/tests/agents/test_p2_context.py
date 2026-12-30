@@ -340,7 +340,11 @@ def test_model_sql_one_call_and_observation_reply_fact_check(ports):
         out = data["outputs"][0]
         assert out["query_method"] == "model_sql" and not out["semantic"]["certified"]
         assert len(ports.calls) == 1
-        assert out["table"]["rows"][0]["build_year"] == ports.db.execute(valid).fetchone()[0]
+        # An unordered tie at LIMIT 1 previously lost one of the two years.
+        by_year = dict(ports.db.execute(valid.removesuffix(" ORDER BY total_power_kw DESC LIMIT 1")))
+        assert [row["build_year"] for row in out["table"]["rows"]] == sorted(
+            year for year, kw in by_year.items() if kw == max(by_year.values())
+        )
         assert out["answer"] in data["answer"]
 
     asyncio.run(run())

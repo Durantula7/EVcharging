@@ -9,6 +9,7 @@ import type { View } from './views';
 defineProps<{
   grid: string;
   district: string;
+  street: string;
   blind: boolean;
   preview: boolean;
   active: number;
@@ -81,7 +82,7 @@ const emit = defineEmits<{
         :heat="filtered || null"
         :scale-max="filtered?.color_domain.max || 0"
         :district="district"
-        street=""
+        :street="street"
         :selected="selected"
         @district="emit('focus', $event)"
         @grid="emit('selectGrid', $event)"
@@ -122,15 +123,15 @@ const emit = defineEmits<{
     <div class="map-foot">
       <div class="row foot-row">
         <b v-if="grid"
-          >{{ selected?.district || district }} {{ selected?.street }}　{{ grid }}
+          >{{ selected?.district || district }} {{ selected?.street || street }}　{{ grid }}
           <span v-if="detail" :class="detail.risk">{{ risks[detail.risk] }}</span></b
         >
         <b v-else
-          >{{ district || '上海市' }}　{{ format(shownCount) }} 个{{
+          >{{ street || district || '上海市' }}　{{ format(shownCount) }} 个{{
             onlyMissing ? '缺测或异常' : '有桩'
           }}网格</b
         >
-        <button v-if="grid || district" type="button" @click="emit('focus')">清除定位</button>
+        <button v-if="grid || street || district" type="button" @click="emit('focus')">清除定位</button>
         <small v-else-if="!preview">点击网格可定位查看该网格预测详情与图表</small>
       </div>
       <small v-if="detailError" class="error"
@@ -161,7 +162,7 @@ const emit = defineEmits<{
       <small
         v-else-if="point?.forecast_total_kw != null && !grid && (active === 0 || blind) && seek == null"
       >
-        全市预测总量 {{ format(point.forecast_total_kw, '', 2) }} kW　{{
+        {{ street || district || '全市' }}预测总量 {{ format(point.forecast_total_kw, '', 2) }} kW　{{
           partial
             ? '其中仅预测 ' + format(point.prediction_only_kw, '', 2) + ' kW，不参与对比'
             : '地图按预测负荷着色'

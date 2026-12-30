@@ -8,7 +8,16 @@ from copy import deepcopy
 from app.agents.chart import slot_to_time_label
 from app.agents.conversation.pending_offer import valid_offer
 from app.agents.storage import get_chat_history_store
+from app.agents.semantic.synonyms import FILTER_OP_SYNONYMS
 from app.agents.runtime.execution import Reference
+
+
+def _comparison_key(text):
+    # Nothing else changes: scope, threshold, wording and source all stay bound.
+    for term, symbol in FILTER_OP_SYNONYMS:
+        if term in text:
+            return text.replace(term, symbol, 1)
+    return text
 
 
 def _round_compact(value):
@@ -29,6 +38,12 @@ def compact(card):
     out = {k: card.get(k) for k in ("result_id", "status", "title", "answer", "facts", "window", "limitations")}
     if isinstance(out.get("facts"), dict):
         out["facts"] = _round_compact(out["facts"])
+        # A scalar or a top-N result has no time-series coverage assertion.
+        # Keep the v2 wire format, but do not present its defaults as evidence.
+        if not out["facts"].get("curve") and not (
+                card.get("chart_type") == "line" and out["facts"].get("slot_count")):
+            out["facts"].pop("complete_day", None)
+            out["facts"].pop("slot_count", None)
     if isinstance(out.get("window"), dict):
         out["window"] = _round_compact(out["window"])
     return out
@@ -43,6 +58,7 @@ class History:
         self.store = get_chat_history_store()
         self.request, self.budget = request, budget
         self.sid = request.session_id
+        self.owner: str | None = None
         saved = self.store.get_session_memory(self.sid) or {}
         self.pause = saved.get("pause") or {}
         self.messages = saved.get("messages") or []
@@ -60,6 +76,8 @@ class History:
         if self.focus != self.event.get("result_id"):
             self.event = {}
         self.pending_offer = self.state.get("pending_offer") or None
+        self.pending_city = None
+        self.confirmed_city = False
         self.pending = {}
         self.cards = {}
         self.question = request.message
@@ -116,7 +134,12 @@ class History:
                 ev = self.pending.get(eid) or self.store.get_evidence(self.sid, eid)
                 if not ev or ev.get("status") != "ok" or ev.get("truncated") or (ev.get("coverage") or {}).get("truncated"):
                     raise ValueError("原始证据不完整，无法安全复算。")
-                evidence.append(dict(deepcopy(ev), result_id=ref.result_id, use=ref.use))
+                reused = dict(deepcopy(ev), result_id=ref.result_id, use=ref.use)
+                for trace in reused.get("traces") or [reused.get("trace")]:
+                    if trace:
+                        trace.update(status="skipped", elapsed_ms=0,
+                                     summary="复用已核实证据 · " + trace["summary"].removeprefix("复用已核实证据 · "))
+                evidence.append(reused)
             if not any(e["result_id"] == ref.result_id for e in evidence):
                 raise ValueError("缺少完整原始证据。")
         return evidence
@@ -150,6 +173,40 @@ class History:
             self.focus = rid
             if card["status"] != "empty" and name != "analyze_curve":
                 self.conditions = conditions
+
+    def reuse_fixed_history(self):
+        """Only an identical, dated, complete request can reuse an earlier historical receipt."""
+        if self.request.resume or self.request.focus_ref or not self.messages or not self.visible(self.focus):
+            return None
+        last = self.messages[-1]
+        if last.get("result_id") != self.focus or last.get("unmet"):
+            return None
+        prior_question = last.get("question") or ""
+        if prior_question != self.question and (self.conditions.get("threshold") is None
+                or _comparison_key(prior_question) != _comparison_key(self.question)):
+            return None
+        prior = self.index[self.focus]
+        if not prior["sources"] or not set(prior["sources"]) <= {"mysql", "hive"}:
+            return None
+        if prior["tool"] not in ("compare_realtime_load", "query_data"):
+            return None
+        old = self.store.get_turn(self.sid, prior["turn_id"])
+        result = (old or {}).get("result") or {}
+        if result.get("status") != "answered" or len(result.get("outputs", [])) != 1:
+            return None
+        card = deepcopy(self.card(self.focus))
+        if (card["status"] != "ok" or (card.get("table") or {}).get("truncated")
+                or (card["facts"].get("data_freshness") or {}).get("channel") != "history"):
+            return None
+        reference = Reference(result_id=self.focus, use="facts")
+        try:
+            self.resolve([reference], self.allowed)
+        except (ValueError, PermissionError):
+            return None
+        card["facts"]["reused_from"] = dict(result_id=self.focus, turn_id=prior["turn_id"])
+        card["trace"] = []
+        card["answer"] = "复用上次核验结果 · " + card["answer"].removeprefix("复用上次核验结果 · ")
+        return card, prior, reference
 
     def select_event(self, ref, text, fact=None):
         """Only verified, adjacent measurements can become the focus of a handover."""
@@ -198,6 +255,8 @@ class History:
             pause = dict(turn_id=data.turn_id, original_message=self.question, focus=self.focus,
                          clarify_count=self.rounds, clarify=data.clarify.model_dump(), context=self.context,
                          expires=time.time()+settings.chat_evidence_ttl_sec)
+            if self.pending_city is not None and data.clarify.slot == "fault_scope":
+                pause["pending_city"] = self.pending_city
         if self.request.resume and self.messages:
             self.messages.pop()
         self.messages.append(dict(question=self.question, answer=data.answer[:800],
@@ -210,8 +269,11 @@ class History:
         index = {k:self.index[k] for k in keys if self.valid(k)}
         saved_offer = self.pending_offer if valid_offer(self.pending_offer) else None
         with self.store.transaction():
+            if self.owner:
+                self.store.check_session(self.sid, self.owner)
             self.store.save_turn(self.sid, data.turn_id, self.question, self.conditions.get("date") or "",
                                  data.model_dump(mode="json"))
+            self.store.register_request(self.request, data.turn_id)
             for eid, ev in self.pending.items():
                 self.store.save_evidence(self.sid, data.turn_id, ev["task_id"], eid, ev)
             self.store.upsert_session_memory(self.sid, summary=self.summary, messages=self.messages, pause=pause,

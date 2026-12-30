@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import replace
 from datetime import date, timedelta
 from typing import Any, Callable
 
-from app.agents.lexicon import MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, extract_slots
+from app.agents.lexicon import (
+    MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, coordinated_grid_ids, extract_slots,
+)
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
-from app.agents.semantic.dsl import ALLOWED_GROUP_BY_FIELDS, FilterSpec, MeasureFilterSpec, OrderSpec, QuerySpec
+from app.agents.semantic.dsl import (
+    ALLOWED_GROUP_BY_FIELDS, FilterSpec, MeasureFilterSpec, OrderSpec, QuerySpec, threshold_scope,
+)
+from app.agents.semantic.metrics import get_metric
 from app.agents.semantic.synonyms import FILTER_OP_SYNONYMS, parse_chinese_or_arabic_int
 
-_CITY = {"上海市", "全市", "上海", "city", "all", "shanghai"}
+CITY_NAMES = {"上海市", "全市", "上海", "city", "all", "shanghai"}
 _SOURCES = {"auto", "mysql", "hive", "hbase", "realtime", "forecast"}
 _DAILY_HEATMAP_METRICS = frozenset({
     "load_ratio", "energy_kwh", "avg_charge_load_kw",
-    "avg_veh_count", "avg_charging_veh_count", "pile_count",
+    "avg_veh_count", "avg_charging_veh_count", "pile_count", "veh_count",
+    "charging_veh_count", "charge_load_kw", "missing_rate",
 })
 _OP_ALIASES: dict[str, str] = {
     **{k.lower(): v for k, v in FILTER_OP_SYNONYMS},
@@ -88,7 +95,7 @@ def _groups(value: Any, *, custom: bool = False) -> list[str]:
     allowed = frozenset().union(*TABLE_COLUMNS.values()) if custom else ALLOWED_GROUP_BY_FIELDS
     if not isinstance(groups, list) or not all(isinstance(x, str) and x in allowed for x in groups):
         raise ValueError("分组维度不在业务目录中。")
-    if groups == ["street"]:
+    if groups == ["street"] or (not custom and groups == ["street", "district"]):
         return ["district", "street"]
     if len(groups) != len(set(groups)) or ("street" in groups and "district" not in groups):
         raise ValueError("分组维度重复或街道缺少行政区维度。")
@@ -149,9 +156,9 @@ def _fault_conditions(c: dict[str, Any]) -> None:
 _SOURCE_NAME = re.compile("mysql|hive|hbase", re.I)
 _NEGATIVE_SOURCE = re.compile(
     r"(?:不要|别|不|禁止|禁用|拒绝|避免|排除|跳过|无需|不用|不得|不许|不必|不能|除)"
-    r"(?:再|走|选|使用|用|通过|从|查|访问|依赖|读|取|采用|调用|选择|接入|使用的|\s)*$"
+    r"(?:再|走|选|使用|用|通过|从|查询|查|检索|读取|访问|依赖|读|取|采用|调用|选择|接入|使用的|\s)*$"
 )
-_NEGATIVE_SUFFIX = re.compile(r"^\s*(?:不要用|不用|禁用|除外|不允许|禁止|不可用|不能用)")
+_NEGATIVE_SUFFIX = re.compile(r"^\s*(?:不要(?:查询|查|用|访问)|不用|禁用|除外|不允许|禁止|不可用|不能用)")
 
 
 def parse_source_policy(text: str) -> dict[str, Any]:
@@ -167,6 +174,21 @@ def parse_source_policy(text: str) -> dict[str, Any]:
     if len(required) > 1 or required & excluded:
         raise ValueError("指定的数据源相互冲突，请明确本次查询使用哪个数据源。")
     return {"required": next(iter(required), None), "exclude": sorted(excluded)}
+
+
+def realtime_point(text: str, slots: ExtractedSlots) -> str | None:
+    """An explicit real-time channel stays real-time even with a date.
+    Only unambiguous point measurements have a single equivalent tool.
+    """
+    if not any(word in text for word in ("实时", "最新", "刚结束")):
+        return None
+    if (slots.metric_ambiguous or slots.date_range or slots.slot_window or slots.compare_districts
+            or slots.top_n or slots.threshold is not None or _PRIOR_DAYS.search(text)
+            or any(w in text for w in ("历史", "同期", "同一时段", "曲线", "预测", "对比", "比较", "过去"))):
+        return None
+    if slots.metric in ("charge_load_kw", "energy_kwh", "veh_count", "charging_veh_count"):
+        return slots.metric
+    return None
 
 
 def required_source(task: dict[str, Any]) -> str | None:
@@ -226,6 +248,149 @@ def _series_interval(c: dict[str, Any], original: str, explicit_range: bool) -> 
         raise ValueError("分时曲线超过 500 行，请缩小日期或时段范围。")
 
 
+def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
+    """Separate independent requests, sharing coordinates only within a coordinated list."""
+    if re.search(r"若|如果|或|不[查要用看]|别[查看]|无需", original):
+        return []
+    result = []
+    for sentence in re.split(r"[？?；;。！!]", original):
+        if not sentence.strip():
+            continue
+        # Only cut between two named measures. Keep a date prefix, a street
+        # like 共和新路街道, or a trailing pair of extrema with its measure.
+        start, pieces = 0, []
+        for sep in re.finditer(r"以及|[和与及、，,]", sentence):
+            left = sentence[start:sep.start()].strip()
+            before = extract_slots(left)
+            if not before.metric:
+                continue
+            after = extract_slots(sentence[sep.end():])
+            if not after.metric:
+                continue
+            # Counting grids passing a cutoff is a reduction of the preceding
+            # measure, not a second request for the total grid inventory.
+            if (after.metric == "grid_count" and not (after.data_date or after.date_range)
+                    and extract_slots(sentence[start:]).threshold is not None):
+                continue
+            street, _ = get_default_street_cache().match_in_text(sentence[start:])
+            if street and street in sentence[start:]:
+                pos = sentence.index(street, start)
+                if pos <= sep.start() < pos + len(street):
+                    continue
+            pieces.append(left)
+            start = sep.end()
+        pieces.append(sentence[start:].strip())
+        prior = None
+        for text in pieces:
+            item = extract_slots(text)
+            if not item.metric:
+                continue
+            if prior and not (item.data_date or item.date_range or item.date_out_of_range):
+                previous, anchor = prior
+                item.data_date, item.date_range = anchor.data_date, anchor.date_range
+                # A daily stock cannot inherit a 15-minute observation window.
+                metric = get_metric(item.metric)
+                if not item.time_explicit and metric and "dws_panel" in metric.table_exprs:
+                    item.slot, item.slot_window, item.time_explicit = anchor.slot, anchor.slot_window, anchor.time_explicit
+                if not (item.district or item.street or item.grid_id or item.street_candidates or "全市" in text):
+                    item.district, item.street, item.grid_id = anchor.district, anchor.street, anchor.grid_id
+                    item.street_candidates, item.compare_districts = anchor.street_candidates, anchor.compare_districts
+                    if "全市" in previous:
+                        text = "全市" + text
+            if item.data_date or item.date_range or item.slot or item.district or item.street or item.grid_id or "全市" in text:
+                prior = (text, item)
+                # A list of IDs at the same historical instant is a set of
+                # separate observations. Bind the read to exactly one member.
+                grids = coordinated_grid_ids(text)
+                if (len(grids) > 1 and item.data_date and item.slot
+                        and item.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh")
+                        and not re.search(r"预测|实时|最新|同期|合计|总计|总和|一共|加起来|合并|排除|除了", text)):
+                    result.extend((text, replace(item, grid_id=grid)) for grid in grids)
+                else:
+                    result.append(prior)
+    return result
+
+
+def _bind_excerpt(original: str, c: dict[str, Any]) -> tuple[str, ExtractedSlots]:
+    """Keep independent subquestions separate. Never borrow another goal's date or scope."""
+    scoped = scoped_sections(original)
+    if len(scoped) > 1:
+        candidates, exact = [], []
+        area = {"district", "street", "grid_id"}
+        requested = {k: c[k] for k in (*area, "date", "slot", "date_range", "slot_window") if c.get(k)}
+        for part, item in scoped:
+            if item.metric != c.get("metric"):
+                continue
+            if ("实时" in original and "历史" in original
+                    and ("实时" in part) != (c.get("channel") == "realtime")):
+                continue
+            coords = dict(district=item.district, street=item.street, grid_id=item.grid_id,
+                          date=item.data_date, slot=item.slot, date_range=list(item.date_range or ()),
+                          slot_window=list(item.slot_window or ()))
+            coords = {k:v for k,v in coords.items() if v}
+            if "全市" in part and not area.intersection(coords) and area.intersection(requested):
+                continue
+            if any(requested[k] != coords[k] for k in requested.keys() & coords.keys()):
+                continue
+            candidates.append((part, item))
+            if requested == coords:
+                exact.append((part, item))
+        candidates = exact or candidates
+        if candidates and all(item == candidates[0][1] for _, item in candidates):
+            return "；".join(text for text, _ in candidates), candidates[0][1]
+        raise ValueError("无法将查询范围唯一对应到原问中的一项要求。")
+    return original, extract_slots(original)
+
+
+def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable) -> None:
+    """Typed SQL actions are proposals. Check explicit user constraints before I/O."""
+    original = str(task.get("original_question") or task.get("question") or "")
+    if not original:
+        return
+    text, raw = _bind_excerpt(original, c)
+    if raw.date_out_of_range:
+        raise OutsideCoverage("原问日期超出数据覆盖范围。")
+    if raw.date_range:
+        put("date_range", list(raw.date_range))
+    else:
+        put("date", raw.data_date)
+    put("slot", raw.slot)
+    put("slot_window", raw.slot_window)
+    if raw.compare_districts:
+        if c.get("district") and c["district"] not in raw.compare_districts:
+            raise ValueError("查询地区不在原问比较范围内。")
+        if not c.get("district"):
+            put("compare_districts", raw.compare_districts)
+    else:
+        put("district", raw.district)
+    for key in ("street", "grid_id"):
+        put(key, getattr(raw, key))
+    if "全市" in text and not (raw.district or raw.street or raw.grid_id) and any(
+        k in c for k in ("district", "street", "grid_id", "compare_districts")
+    ):
+        raise ValueError("全市查询不能缩小到单个地区或网格。")
+    if len(raw.street_candidates) > 1 and not c.get("district"):
+        raise ValueError("街镇重名，请补充所属行政区。")
+    if raw.threshold is not None:
+        put("threshold", raw.threshold)
+        put("op", raw.op)
+        if raw.count_of == "grid_id":
+            put("count_of", raw.count_of)
+    if c.get("direction"):
+        _check_direction(c["direction"], text)
+    if c.get("intent") == "ranking" and raw.top_n and not _PRIOR_DAYS.search(text):
+        put("top_n", raw.top_n)
+    # A single metric may be one of several goals sharing these coordinates.
+    counted = raw.metric == "grid_count" and c.get("count_of") == "grid_id" and "threshold" in c
+    if raw.metric and c.get("metric") and raw.metric != c["metric"] and not raw.metric_ambiguous and not counted:
+        mentioned = {extract_slots(p).metric for p in re.split(r"[、，,；;和与及]", text)}
+        if c["metric"] not in mentioned and not (
+            raw.metric == "peak_load_kw" and c["metric"] == "charge_load_kw"
+            and c.get("group_by") in (["slot"], ["date", "slot"]) and c.get("direction") != "ASC"
+        ):
+            raise ValueError("查询指标 metric 与原问明确要求不一致。")
+
+
 def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Callable) -> dict[str, Any]:
     """One validated set of business conditions, shared by all four tool strategies."""
     structured = task.get("business") or task.get("action")
@@ -256,7 +421,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 key = "date"
             if key == "scope":
                 if isinstance(value, str):
-                    if value.lower() in _CITY:
+                    if value.lower() in CITY_NAMES:
                         put("city", True)
                         continue
                     scope = extract_slots(value)
@@ -269,7 +434,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                     put(k, _district(v) if k == "district" and v is not None else v)
                 continue
             if key == "district":
-                if isinstance(value, str) and value.lower() in _CITY:
+                if isinstance(value, str) and value.lower() in CITY_NAMES:
                     put("city", True)
                     continue
                 value = _district(value)
@@ -354,10 +519,27 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 raise ValueError("查询开关必须为布尔值。")
             put(key, value)
 
+    if task.get("action") in ("query_standard_metric", "submit_read_query", "lookup_hbase"):
+        _bind_user_conditions(task, conditions, put)
+        # Resolve singletons after binding dates and grid IDs from either
+        # the original question or the typed arguments. Preserve a NULL row.
+        if (task["action"] == "query_standard_metric" and conditions.get("grid_id")
+                and conditions.get("slot") and conditions.get("group_by") == ["grid_id"]
+                and conditions.get("intent", "aggregate") == "aggregate"
+                and {"op", "threshold", "count_of", "direction", "top_n"}.isdisjoint(conditions)):
+            conditions.pop("group_by")
+        # All 96 slots are the default. Use one SQL/cache key for both
+        # representations of a day when reducing actual 15-minute readings.
+        if (task["action"] == "query_standard_metric" and conditions.get("slot_window") == (1, 96)
+                and conditions.get("metric") in ("veh_count", "energy_kwh", "charge_load_kw", "charging_veh_count")
+                and conditions.get("intent") in ("aggregate", "ranking")
+                and not extract_slots(task.get("original_question") or "").slot_window):
+            conditions.pop("slot_window")
     if goal == "curve" and (conditions.get("date_range") or raw.date_range or slots.date_range):
         put("group_by", ["date", "slot"])
     series = (
         conditions.get("group_by") == ["date", "slot"]
+        and conditions.get("slot") is None
         and conditions.get("intent") != "ranking"
         and "top_n" not in conditions
         and "direction" not in conditions
@@ -521,6 +703,8 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         raise ValueError("阈值缺少比较符。")
     if "op" in conditions and "threshold" not in conditions:
         raise ValueError("缺少比较阈值。")
+    if "threshold" in conditions:
+        conditions["threshold_scope"] = threshold_scope(str(task.get("original_question") or task.get("question") or ""))
     return conditions
 
 
@@ -528,6 +712,10 @@ def standard_spec(c: dict[str, Any], default_date: str) -> QuerySpec:
     """Compile a typed action. Never infer filters or intent from rewritten user text."""
     metric = c["metric"]
     groups = c.get("group_by", [])
+    if c.get("slot") is not None and c.get("date") and groups in (["slot"], ["date", "slot"]):
+        # A single dated point can carry explicit display dimensions.
+        groups = []
+        c = {**c, "group_by": [], "intent": "aggregate"}
     filters = [FilterSpec(field=key, value=c[key]) for key in ("district", "street", "grid_id") if key in c]
     compare = c.get("compare_districts", [])
     count = c.get("count_of")
@@ -553,6 +741,7 @@ def standard_spec(c: dict[str, Any], default_date: str) -> QuerySpec:
         intent="filter" if count else "compare" if compare else "aggregate",
         metrics=["grid_count" if count else metric],
         filters=filters, group_by=groups, count_of=count,
+        threshold_scope=c.get("threshold_scope", "row"),
         date=c.get("date", None if static else default_date), slot=c.get("slot"),
         compare_values=compare,
         measure_filters=[MeasureFilterSpec(metric=metric, op=c["op"], value=c["threshold"])] if count else [],
@@ -567,6 +756,8 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
                      standalone: str = "") -> QuerySpec:
     """Complete the existing DSL without replacing any explicit filter."""
     groups = conditions.get("group_by") or spec.group_by
+    if spec.measure_filters:
+        spec.threshold_scope = conditions.get("threshold_scope") or threshold_scope(question)
     requested = conditions.get("intent")
     # A planner may paraphrase “哪天” as “最高的一天”. Fill only an omitted
     # dimension from the user question, preserving all explicit filters.

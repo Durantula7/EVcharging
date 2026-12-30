@@ -317,7 +317,11 @@ class ForecastRiskOperator(BaseAnalysisOperator):
             )
 
         first_cell = cells[0]
+        experiment = window.get("experiment") or first_cell.get("experiment") or "rolling"
+        if params.get("experiment", experiment) != experiment:
+            raise ValueError("请求的预测实验与已发布批次不符。")
         facts: dict[str, Any] = {
+            "model_experiment": experiment,
             "overload_count": overload_total if rule.overload_enabled else None,
             "queue_count": queue_total if rule.queue_enabled else None,
             "queue_trigger_count": queue_total + len(dual_risk_cells) if rule.queue_enabled else None,
@@ -379,6 +383,9 @@ class ForecastRiskOperator(BaseAnalysisOperator):
 
         cells = list(forecast.get("rows") or [])
         if len(rows) != len(cells):
+            return False
+        window = forecast.get("window") or {}
+        if facts.get("model_experiment") != (window.get("experiment") or cells[0].get("experiment") or "rolling"):
             return False
 
         # Resolve independently from the batch, never from model-supplied or derived facts.

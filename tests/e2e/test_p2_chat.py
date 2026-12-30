@@ -169,7 +169,11 @@ def _ask(page, text, *, online_case=None):
     assert all(e[key] == events[0][key] for key in ("session_id","turn_id","request_id") for e in events)
     req = r.request.post_data_json
     assert req["contract_version"] == 2
-    assert set(req) <= {"session_id","message","context","focus_ref","resume","contract_version"}
+    assert set(req) <= {"session_id","client_turn_id","message","context","focus_ref","resume","contract_version"}
+    if req.get("resume"):
+        assert "client_turn_id" not in req
+    else:
+        assert 8 <= len(req["client_turn_id"]) <= 80
     ids = {o["result_id"] for o in events[-1]["data"]["outputs"]}
     assert all(e["output"]["result_id"] in ids for e in events if e["type"] == "result")
     page.wait_for_function("window.replyTiming.done !== undefined")
@@ -342,17 +346,25 @@ def test_p2_backend_browser(services, width, height):
             with sqlite3.connect(history) as db:
                 assert db.execute("SELECT COUNT(*) FROM chat_turns WHERE session_id=?", (req["session_id"],)).fetchone()[0] == 3
                 assert db.execute("SELECT favorite FROM chat_turns WHERE turn_id=?", (second["turn_id"],)).fetchone()[0] == 1
+            # The fixed cohort inherits the latest realtime anchor. A fully
+            # historical comparison (without a live anchor) remains in history.
+            assert third["outputs"][0]["facts"]["data_freshness"]["channel"] == "realtime"
+            assert third["outputs"][0]["link"]["page"] == "realtime"
             page.locator(".jump-btn").click()
-            page.wait_for_url("**/history**")
+            page.wait_for_url("**/realtime**")
             route = parse_qs(urlparse(page.url).query)
             assert "79" in route.get("slot", []) and "长海路街道" in route.get("street", [])
             page.locator(".chat-link").click()
             page.wait_for_url("**/chat")
             saved = page.evaluate("JSON.parse(localStorage.getItem('evcharging.ui.a1'))")
             assert saved["focusStreet"] == "长海路街道" and saved["slot"] == 79
-            page.get_by_label("返回大屏", exact=True).click()
-            page.wait_for_url("**/history")
+            with page.expect_request("**/api/v1/realtime/overview?*") as restored:
+                page.get_by_label("返回大屏", exact=True).click()
+            page.wait_for_url("**/realtime")
             assert saved["slot"] == page.evaluate("JSON.parse(localStorage.getItem('evcharging.ui.a1')).slot")
+            restored_query = parse_qs(urlparse(restored.value.url).query)
+            assert restored_query["scope"] == ["street"] and restored_query["id"] == ["长海路街道"]
+            assert restored_query["slot"] == ["79"] and restored_query["date"] == ["2026-09-07"]
             page.goto(url)
             expect(page.locator(".timeline-turn")).to_have_count(3, timeout=30000)
             switch(0)
@@ -384,6 +396,7 @@ def test_p2_backend_browser(services, width, height):
             with page.expect_response("**/api/v1/chat/turn") as response:
                 page.locator(".pause-submit").click()
             assert response.value.request.post_data_json["resume"] == {"turn_id":paused["turn_id"],"text":"充电桩数"}
+            assert "client_turn_id" not in response.value.request.post_data_json
             resumed = json.loads(response.value.body().decode().splitlines()[-1])["data"]
             assert resumed["turn_id"] == paused["turn_id"] and resumed["status"] == "answered"
             expect(page.get_by_label("输入问题")).to_be_enabled()

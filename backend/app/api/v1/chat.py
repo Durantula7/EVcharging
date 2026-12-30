@@ -251,15 +251,15 @@ async def post_chat_turn(payload: ChatTurnRequest, request: Request):
 
     try:
         with ExitStack() as reservation:
-            reservation.enter_context(exclusive_session(payload.session_id, rid))
+            owner = reservation.enter_context(exclusive_session(payload.session_id, rid))
             validate_session(payload, rid)
             if "application/x-ndjson" in accept:
-                events = orc.stream_turn(payload, rid, _reserved=True)
+                events = orc.stream_turn(payload, rid, _reserved=owner)
                 return _TurnResponse(
                     with_heartbeat(events, every=DEFAULT_HEARTBEAT_SEC, request_id=rid),
                     reservation.pop_all(),
                 )
-            response = await orc.handle_turn(payload, rid, _reserved=True)
+            response = await orc.handle_turn(payload, rid, _reserved=owner)
             return response.model_dump()
     except ChatTurnError as exc:
         return _error_response(exc)
