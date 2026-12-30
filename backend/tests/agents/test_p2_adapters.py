@@ -68,7 +68,7 @@ def test_hive_driver_uses_dialect_bound_values_timeout_and_separate_engine():
         assert out["sql"].count(":slot") == 1
         connect.assert_called_once()
         assert connect.call_args.args[0] is ports.settings
-        assert 0 < connect.call_args.args[1] <= 10
+        assert 10 < connect.call_args.args[1] <= 20
         cursor.poll.return_value = SimpleNamespace(operationState=code.TIMEDOUT_STATE)
         with pytest.raises(DataSourceTimeoutError):
             asyncio.run(ports.select("hive", params["sql"], params["params"]))
@@ -140,7 +140,9 @@ def test_sql_timeout_honors_shorter_hive_configuration_and_common_ceiling(config
         out = asyncio.run(HiveQueryTool(ports).aexecute(dict(params, timeout_s=45)))
         assert out["status"] == "ok" and out["engine"] == "hive"
         connect.assert_called_once()
-        assert 0 < connect.call_args.args[1] <= min(configured, 10)
+        assert 0 < connect.call_args.args[1] <= configured
+        if configured > 10:
+            assert connect.call_args.args[1] > 10
     # MySQL stays capped at 10s even when a larger timeout is requested.
     with patch.object(ports, "_execute_ro_sync", return_value=([{"pile_count": 250}], 5.0)) as exec_mysql:
         out_m = asyncio.run(HiveQueryTool(ports).aexecute({

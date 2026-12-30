@@ -218,7 +218,7 @@ class HiveQueryTool(BaseAgentTool):
             "sql": {"type": "string"},
             "params": {"type": ["array", "object"]},
             "engine": {"type": "string", "enum": ["mysql", "hive"]},
-            "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+            "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 60},
             "method": {"type": "string", "enum": ["template", "semantic", "model_sql"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
@@ -239,60 +239,64 @@ class HiveQueryTool(BaseAgentTool):
         return get_agent_settings()
 
     async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
+        started = time.perf_counter()
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
         settings = self._settings()
-        timeout_s = sql_timeout(engine, settings, params.get("timeout_s", 10))
+        default_timeout = (
+            float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
+        )
+        requested_timeout = params.get("timeout_s")
+        timeout_s = sql_timeout(engine, settings, default_timeout if requested_timeout is None else requested_timeout)
         limit = max(1, min(500, int(params.get("limit") or 500)))
         raw_params = params.get("params")
 
-        if engine not in ("mysql", "hive"):
+        def elapsed_ms() -> float:
+            return round((time.perf_counter() - started) * 1000.0, 2)
+
+        def failure(status: str, error: str, *, error_kind: str, source: str = "hive_query",
+                    sql: str = raw_sql, tables: list[str] | None = None) -> dict[str, Any]:
             return {
                 "rows": [],
                 "row_count": 0,
-                "source": "hive_query",
+                "source": source,
                 "mode": "real",
                 "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": raw_sql,
-                "tables": [],
-                "status": "invalid_params",
-                "error": f"不支持的查询引擎: {engine!r}",
+                "elapsed_ms": elapsed_ms(),
+                "sql": sql,
+                "tables": tables or [],
+                "status": status,
+                "error": error,
+                "error_kind": error_kind,
             }
+
+        def hive_failure(kind: str, detail: str, *, sql: str, tables: list[str], source: str) -> str:
+            host = getattr(settings, "hive_host", "127.0.0.1")
+            port = getattr(settings, "hive_port", 10000)
+            lowered = detail.lower()
+            if kind == "timeout":
+                return f"Hive 查询超时（预算 {timeout_s:g} 秒），已取消未完成查询；请缩小范围或稍后重试。"
+            if "未配置" in detail or "未启用" in detail or "hive_enabled" in lowered:
+                return "Hive 数据源未启用或未配置，无法执行指定来源查询。"
+            if any(token in lowered for token in ("timed out", "timeout", "超时")):
+                return f"HiveServer2 连接超时（{host}:{port}）：请确认 Hive 服务已启动且端口可达；本轮未改用 MySQL。"
+            return f"HiveServer2 不可达（{host}:{port}）：请确认 Hive 服务已启动且端口可达；本轮未改用 MySQL。"
+
+        if engine not in ("mysql", "hive"):
+            return failure("invalid_params", f"不支持的查询引擎: {engine!r}", error_kind="invalid_params")
 
         if raw_params is None:
             bound_params: Mapping[str, Any] | Sequence[Any] = ()
         elif isinstance(raw_params, (Mapping, list, tuple)):
             bound_params = raw_params
         else:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "source": "hive_query",
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": raw_sql,
-                "tables": [],
-                "status": "invalid_params",
-                "error": "params 必须为数组或对象",
-            }
+            return failure("invalid_params", "params 必须为数组或对象", error_kind="invalid_params")
 
         # Mandatory AST guardrail validation BEFORE calling DataSourcePorts
         guard = validate_sql_ast(raw_sql, max_limit=limit)
         if not guard.allowed or not guard.rewritten_sql:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "source": "guard",
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": raw_sql,
-                "tables": [],
-                "status": "rejected",
-                "error": guard.reason or "SQL 未通过 AST 只读安全护栏校验",
-            }
+            return failure("rejected", guard.reason or "SQL 未通过 AST 只读安全护栏校验",
+                           error_kind="rejected", source="guard")
 
         rewritten_sql = guard.rewritten_sql
         tables = _extract_tables_from_sql(rewritten_sql)
@@ -314,64 +318,33 @@ class HiveQueryTool(BaseAgentTool):
                 timeout_s=timeout_s,
                 limit=limit,
             ), timeout=timeout_s)
-        except TimeoutError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "source": default_source,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": rewritten_sql,
-                "tables": tables,
-                "status": "timeout",
-                "error": "查询超时，请缩小范围",
-            }
+        except (TimeoutError, DataSourceTimeoutError) as exc:
+            error = (
+                hive_failure("timeout", str(exc), sql=rewritten_sql, tables=tables, source=default_source)
+                if engine == "hive" else "查询超时，请缩小范围"
+            )
+            return failure("timeout", error, error_kind="timeout", source=default_source,
+                           sql=rewritten_sql, tables=tables)
         except SqlExecutionError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "source": default_source,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": rewritten_sql,
-                "tables": tables,
-                "status": "query_error",
-                "error": str(exc),
-            }
+            return failure("query_error", str(exc), error_kind="query_error", source=default_source,
+                           sql=rewritten_sql, tables=tables)
         except DataSourceUnavailableError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "source": default_source,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": rewritten_sql,
-                "tables": tables,
-                "status": "unavailable",
-                "error": str(exc),
-            }
+            error = (
+                hive_failure("unavailable", str(exc), sql=rewritten_sql, tables=tables, source=default_source)
+                if engine == "hive" else str(exc)
+            )
+            return failure("unavailable", error, error_kind="unavailable", source=default_source,
+                           sql=rewritten_sql, tables=tables)
         except PermissionError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "source": "guard",
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "sql": rewritten_sql,
-                "tables": tables,
-                "status": "rejected",
-                "error": str(exc),
-            }
+            return failure("rejected", str(exc), error_kind="permission", source="guard",
+                           sql=rewritten_sql, tables=tables)
 
         rows = sanitize_rows(list(res.get("rows") or []))
         if engine == "hive" and not (res.get("mode") == "mock" or res.get("engine") == "hive"
                                      or str(res.get("source", "")).lower().startswith("hive")):
-            return {"rows": [], "status": "unavailable", "error": "无法核实 Hive 实际读取来源",
-                    "source": res.get("source") or "未知"}
+            return failure("unavailable", "无法核实 Hive 实际读取来源", error_kind="source_mismatch",
+                           source=str(res.get("source") or "未知"), sql=str(res.get("sql") or rewritten_sql),
+                           tables=tables)
         return {
             "read_id": res.get("read_id"),
             "rows": rows[:limit],
@@ -402,6 +375,21 @@ async def _point_lookup_mysql(ports: DataSourcePorts, kind: str, params: dict) -
             "ORDER BY h.date DESC LIMIT 1"
         )
         bindings, limit = {"p1": params["grid_id"]}, 1
+    elif kind == "grid_15min":
+        slot_sql = " AND p.slot = :p3" if params.get("slot") is not None else ""
+        sql = (
+            "SELECT p.date, p.slot, p.grid_id, d.district, d.street, p.charge_load_kw, "
+            "p.station_load_kw, p.pv_gen_kw, p.charge_load_kw * 0.25 AS energy_kwh, "
+            "p.veh_count, p.charging_veh_count, p.pile_occupied, p.capacity_kw, "
+            "CASE WHEN p.capacity_kw > 0 THEN p.charge_load_kw / p.capacity_kw END AS load_ratio, "
+            "p.missing_power, p.missing_vehicle, p.missing_pile "
+            "FROM dws_panel AS p JOIN dim_grid AS d ON p.grid_id = d.grid_id "
+            "WHERE p.grid_id = :p1 AND p.date = :p2" + slot_sql + " ORDER BY p.slot ASC LIMIT 96"
+        )
+        bindings = {"p1": params["grid_id"], "p2": params["date"]}
+        if params.get("slot") is not None:
+            bindings["p3"] = int(params["slot"])
+        limit = 96
     else:
         bindings = {"p1": params["district"], "p2": params["street"], "p3": params["date"]}
         if kind == "street_daily":
@@ -445,13 +433,14 @@ class HBaseLookupTool(BaseAgentTool):
         "properties": {
             "lookup_type": {
                 "type": "string",
-                "enum": ["street_15min", "street_daily", "grid_latest"],
+                "enum": ["street_15min", "street_daily", "grid_latest", "grid_15min"],
             },
             "require_hbase": {"type": "boolean"},
             "district": {"type": "string"},
             "street": {"type": "string"},
             "grid_id": {"type": "string"},
             "date": {"type": "string"},
+            "slot": {"type": "integer", "minimum": 1, "maximum": 96},
         },
         "required": ["lookup_type"],
     }
@@ -462,8 +451,18 @@ class HBaseLookupTool(BaseAgentTool):
         street = str(params.get("street") or "").strip() or None
         grid_id = str(params.get("grid_id") or "").strip() or None
         date = str(params.get("date") or "").strip() or None
+        slot = params.get("slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= 96:
+                return {
+                    "rows": [], "row_count": 0, "lookup_type": lookup_type,
+                    "district": district, "street": street, "grid_id": grid_id, "date": date, "slot": slot,
+                    "source": "hbase_lookup", "fallback_used": False, "mode": "real",
+                    "data_time": None, "elapsed_ms": 0.0, "status": "invalid_params",
+                    "error": "slot 必须是 1..96 的整数",
+                }
 
-        if lookup_type not in ("street_15min", "street_daily", "grid_latest"):
+        if lookup_type not in ("street_15min", "street_daily", "grid_latest", "grid_15min"):
             return {
                 "rows": [],
                 "row_count": 0,
@@ -485,6 +484,11 @@ class HBaseLookupTool(BaseAgentTool):
         if lookup_type == "grid_latest":
             if not grid_id:
                 missing_fields.append("grid_id")
+        elif lookup_type == "grid_15min":
+            if not grid_id:
+                missing_fields.append("grid_id")
+            if not date:
+                missing_fields.append("date")
         else:
             if not district:
                 missing_fields.append("district")
@@ -524,6 +528,8 @@ class HBaseLookupTool(BaseAgentTool):
             try:
                 if lookup_type == "grid_latest":
                     res = await ports.grid_get(grid_id or "")
+                elif lookup_type == "grid_15min":
+                    res = await ports.grid_scan(grid_id or "", date or "", slot=slot)
                 else:
                     res = await ports.street_scan(
                         district or "", street or "", date or "", daily=lookup_type == "street_daily",
@@ -581,6 +587,7 @@ class HBaseLookupTool(BaseAgentTool):
             "street": street,
             "grid_id": grid_id,
             "date": date,
+            "slot": slot,
             "source": source,
             "fallback_used": fallback_used,
             "sql": res.get("sql"),

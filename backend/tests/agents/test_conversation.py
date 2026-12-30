@@ -326,7 +326,10 @@ async def test_rephrased_query_data_retry_after_hive_timeout_is_skipped_not_retr
         return dict(action="answer", answer="Hive 查询超时，暂无法获取充电桩数量。", refs=[], unmet=["全市充电桩数量查询超时"])
 
     res = (await agent(ports, decide).handle_turn(req("用 Hive 查全市充电桩数"))).data
-    assert res.status == "failed"
+    assert res.status == "clarify"
+    assert res.clarify and res.clarify.slot == "source_fallback"
+    assert {o.id for o in res.clarify.options} == {"switch_mysql", "keep_hive"}
+    assert "Hive" in res.answer
     assert len(ports.calls) == 1
     assert calls_seen.count("data_plan") == 1
 

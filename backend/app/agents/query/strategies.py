@@ -380,18 +380,28 @@ def _pick_sql_engine(
     tools: dict[str, BaseAgentTool],
     *,
     prefer_hive: bool = False,
+    note_sink: list[str] | None = None,
 ) -> tuple[str, str]:
-    """Return `(execution_engine, expected_source)` honoring explicit `require_hive` without silent downgrade."""
+    """Return `(execution_engine, expected_source)` honoring explicit `require_hive`.
+
+    Automatic Hive preference only falls back to MySQL after recording the reason.
+    An explicit Hive request (require_hive / source_hint=hive) never silently switches.
+    """
     require_hive = bool(extra.get("require_hive"))
     if require_hive:
         return "hive", "hive"
     if source_hint == "mysql":
         return "mysql", "mysql"
-    if source_hint == "hive" or prefer_hive:
+    if source_hint == "hive":
+        # Even when Hive is not ready, return hive so the execution reports the
+        # truthful source failure instead of silently reading MySQL.
+        return "hive", "hive"
+    if prefer_hive:
         hive_tool = tools.get("hive_query")
         if hive_tool is not None and hive_tool.source_status("hive") in ("ready", "mock"):
             return "hive", "hive"
-        return "mysql", "mysql"
+        if note_sink is not None:
+            note_sink.append("首选 Hive 当前不可用，已按自动来源改用 MySQL 读取。")
     return "mysql", "mysql"
 
 
@@ -632,7 +642,10 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             win["slot"] = int(anchor_slot)
         sql_params, mspec = build_multi_day_history_sql(scope, win, days, is_history_details, eff_metric)
         start_date = sql_params["params"]["start_date"]
-        engine, expected_source = _pick_sql_engine(question, source_hint, extra, tools, prefer_hive=True)
+        source_notes: list[str] = []
+        engine, expected_source = _pick_sql_engine(
+            question, source_hint, extra, tools, prefer_hive=True, note_sink=source_notes
+        )
         sql_params["engine"] = engine
         goal = "details" if is_history_details else "history"
 
@@ -666,6 +679,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             "unit": mspec.unit,
             "expected_source": expected_source,
             "certified": True,
+            **({"source_note": source_notes[0]} if source_notes else {}),
             "semantic_summary": {
                 "metrics": [{"key": mspec.key, "label": mspec.label, "formula": mspec.formula, "unit": mspec.unit}],
                 "filters": {**scope, "date_range": [start_date, anchor_date], **({"slot": int(anchor_slot)} if anchor_slot is not None else {})},
@@ -876,8 +890,9 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             },
         }
 
-    # 5. Controlled HBase Point Lookup (`street_15min` / `street_daily` / `grid_latest`)
+    # 5. Controlled HBase Point Lookup (`street_15min` / `street_daily` / `grid_latest` / `grid_15min`)
     is_grid_snapshot = explicit_goal == "grid_latest" or extra.get("lookup_type") == "grid_latest"
+    is_grid_15min = explicit_goal in ("grid_15min", "grid_curve") or extra.get("lookup_type") == "grid_15min"
     is_street_lookup = (
         explicit_goal in ("curve", "street_daily")
         or extra.get("lookup_type") in ("street_15min", "street_daily")
@@ -887,6 +902,17 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
         is_street_lookup |= bool(scope.get("street") and not is_grid_snapshot)
     daily = (explicit_goal == "street_daily" or extra.get("lookup_type") == "street_daily"
              or (not structured and metric == "energy_kwh" and "slot" not in (extra.get("group_by") or [])))
+    if is_grid_15min:
+        if (scope.get("street") and not scope.get("grid_id")) or (
+            metric and metric not in {
+                "charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh", "load_ratio", "capacity_kw",
+            }
+        ) or slots.date_range or slots.slot_window or slots.top_n or extra.get("intent") == "ranking" \
+                or extra.get("threshold") is not None:
+            if source_hint == "hbase":
+                return _finish_error("HBase 网格分时接口仅支持单网格、单日点查或负荷 96 段曲线。",
+                                     code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
+            is_grid_15min = False
     if is_street_lookup and (
         (metric and metric != ("energy_kwh" if daily else "charge_load_kw"))
         or (scope.get("district") and not scope.get("street") and extra.get("group_by") == ["slot"])
@@ -896,21 +922,21 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             return _finish_error("指定的 HBase 街道接口不支持该指标、时段或排名条件。",
                                  code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
         is_street_lookup = False
-    if source_hint == "hbase" and not (is_grid_snapshot or is_street_lookup):
+    if source_hint == "hbase" and not (is_grid_snapshot or is_grid_15min or is_street_lookup):
         return _finish_error(
-            "HBase 仅支持街道 96 段曲线、街道日汇总和网格最新快照，请补充街道或网格编号。",
+            "HBase 仅支持街道 96 段曲线、街道日汇总、网格最新快照和单网格单日分时点查，请补充街道或网格编号。",
             code="MISSING_SCOPE",
             expected_source="hbase",
             tool_name="hbase_lookup",
         )
 
-    if (is_grid_snapshot or is_street_lookup) and source_hint not in ("hive", "mysql"):
-        if is_grid_snapshot and not scope.get("grid_id") or (
-            not is_grid_snapshot and not (scope.get("district") and scope.get("street"))
+    if (is_grid_snapshot or is_grid_15min or is_street_lookup) and source_hint not in ("hive", "mysql"):
+        if is_grid_snapshot and not scope.get("grid_id") or is_grid_15min and not scope.get("grid_id") or (
+            not is_grid_snapshot and not is_grid_15min and not (scope.get("district") and scope.get("street"))
         ):
             return _finish_error("HBase 点查缺少街镇或网格编号。", code="MISSING_SCOPE",
                                  expected_source="hbase", tool_name="hbase_lookup")
-        if slots.slot is not None or slots.date_range:
+        if (slots.slot is not None and not is_grid_15min) or slots.date_range:
             return _finish_error("该点查不支持指定的区间或时段。", code="INVALID_TASK",
                                  expected_source="hbase", tool_name="hbase_lookup")
         require_hbase = bool(extra.get("require_hbase"))
@@ -939,6 +965,27 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             hb_window = {"date": target_date}
             eff_metric = metric or "avg_charge_load_kw"
             goal = "grid_latest"
+        elif is_grid_15min:
+            if not (extra.get("date") or slots.data_date or (
+                    isinstance(window_ref, dict) and window_ref.get("requested_date"))):
+                return _finish_error("HBase 网格分时点查必须指定日期。", code="MISSING_SCOPE",
+                                     expected_source="hbase", tool_name="hbase_lookup")
+            slot_req = slots.slot if slots.slot is not None else extra.get("slot")
+            eff_metric = metric or "charge_load_kw"
+            if slot_req is None and eff_metric != "charge_load_kw":
+                return _finish_error("HBase 网格分时全天曲线仅支持充电负荷（charge_load_kw）。",
+                                     code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
+            ltype = "grid_15min"
+            hb_params = {
+                "lookup_type": "grid_15min",
+                "grid_id": scope["grid_id"],
+                "date": target_date,
+                "require_hbase": require_hbase,
+            }
+            if slot_req is not None:
+                hb_params["slot"] = int(slot_req)
+            hb_window = {"date": target_date, **({"slot": int(slot_req)} if slot_req is not None else {})}
+            goal = "grid_curve" if slot_req is None else "grid_15min"
         else:
             ltype = str(extra.get("lookup_type") or ("street_daily" if daily else "street_15min"))
             hb_params = {
@@ -954,6 +1001,21 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
 
         eff_unit = _UNIT_BY_METRIC.get(eff_metric, "kW")
 
+        semantic_body: dict[str, Any] = {
+            "metrics": [{"key": eff_metric, "label": (get_metric(eff_metric).label if get_metric(eff_metric) else eff_metric), "unit": eff_unit}],
+            "filters": {**scope, "date": target_date, **({"slot": int(slot_req)} if ltype == "grid_15min" and slot_req is not None else {})},
+            "grain": "slot" if ltype in ("street_15min", "grid_15min") else ("grid" if ltype == "grid_latest" else "street"),
+            "tables": ["dws_panel" if ltype == "grid_15min" else (
+                "ads_grid_heatmap" if ltype == "grid_latest" else (
+                    "ads_street_daily" if ltype == "street_daily" else "dws_panel"))],
+            "certified": True,
+        }
+        if ltype == "grid_15min":
+            semantic_body["query_spec"] = {
+                "date": target_date, "metric": eff_metric, "grid_id": scope["grid_id"],
+                **({"slot": int(slot_req), "intent": "aggregate", "group_by": []}
+                   if goal == "grid_15min" else {"intent": "time", "group_by": ["slot"]}),
+            }
         return {
             "strategy": "tool_lookup",
             "tool_name": "hbase_lookup",
@@ -972,13 +1034,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             "unit": eff_unit,
             "expected_source": "hbase",
             "certified": True,
-            "semantic_summary": {
-                "metrics": [{"key": eff_metric, "label": (get_metric(eff_metric).label if get_metric(eff_metric) else eff_metric), "unit": eff_unit}],
-                "filters": {**scope, "date": target_date},
-                "grain": "slot" if ltype == "street_15min" else ("grid" if ltype == "grid_latest" else "street"),
-                "tables": ["ads_grid_heatmap" if ltype == "grid_latest" else ("ads_street_daily" if ltype == "street_daily" else "dws_panel")],
-                "certified": True,
-            },
+            "semantic_summary": semantic_body,
         }
 
     # No text routing for structured calls. Only the data agent can request generated SQL.
@@ -1158,7 +1214,10 @@ async def _execute_tool_with_budget(
     settings = _resolve_settings(configurable)
     eff_params = dict(params)
     engine = str(eff_params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
-    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s", 10)) if tool_name == "hive_query" else 10.0
+    default_timeout = (
+        float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
+    )
+    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s", default_timeout)) if tool_name == "hive_query" else 10.0
     remaining = _remaining_seconds(configurable, default_budget=budget_cap)
     if remaining <= 0:
         return {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。", "elapsed_ms": 0.0}
@@ -1462,6 +1521,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     extra_params = task.get("extra_params") if isinstance(task.get("extra_params"), dict) else {}
     excluded_sources = set(task.get("exclude_sources") or [])
     src_hint = str(task.get("source_hint") or "auto").lower()
+    source_note = ""
     can_fallback_mysql = (
         tool_name == "hive_query"
         and engine == "hive"
@@ -1488,6 +1548,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
             rows = list(res.get("rows") or [])
             engine = "mysql"
             expected_source = "mysql"
+            source_note = "首选 Hive 不可达，已自动回退 MySQL 读取。"
             trace_list.append({
                 "step": int(task.get("step") or 1),
                 "task_id": task_id,
@@ -1517,9 +1578,11 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
         "tool_result": res,
         "error": str(res.get("error") or ""),
         "error_code": err_code,
+        "error_kind": str(res.get("error_kind") or ""),
         "expected_source": expected_source,
         "actual_source": str(res.get("source") or tool_name),
         "trace": trace_list,
+        **({"source_note": source_note} if source_note else {}),
     }
 
 
@@ -1842,6 +1905,58 @@ def _validate_street_curve(
     return filled
 
 
+def _validate_grid_curve(
+    rows: list[dict[str, Any]],
+    window: dict[str, Any],
+    scope: dict[str, str],
+    coverage: dict[str, Any],
+    limitations: list[str],
+) -> list[dict[str, Any]]:
+    """Validate one grid's 96-slot load curve from HBase cpw:grid_15min."""
+    target_date = str(window.get("date") or "")[:10]
+    grid_id = str(scope.get("grid_id") or "")
+    if not target_date or not grid_id:
+        raise ValueError("网格分时曲线缺少日期或网格编号。")
+    by_slot: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        if str(row.get("grid_id") or "") != grid_id or str(row.get("date") or "")[:10] != target_date:
+            raise ValueError("网格分时曲线日期或网格编号与请求不一致。")
+        raw_slot = row.get("slot")
+        if raw_slot is None:
+            raise ValueError("网格分时曲线缺少时段编号。")
+        slot_num = int(raw_slot)
+        if not 1 <= slot_num <= 96 or slot_num in by_slot:
+            raise ValueError("网格分时曲线出现重复或无效时段。")
+        by_slot[slot_num] = dict(row)
+    missing = [n for n in range(1, 97) if by_slot.get(n, {}).get("charge_load_kw") is None]
+    if len(missing) == 96:
+        raise ValueError("该网格全天负荷均缺测，无法展示曲线。")
+    missing_power = sum(int(r.get("missing_power") or 0) for r in rows)
+    coverage.update({
+        "rows": len(rows), "时段数": len(rows), "图表时段数": 96,
+        "无负荷记录的时段": missing, "missing_count": missing_power,
+    })
+    if missing:
+        limitations.append(f"有 {len(missing)} 个时段无负荷记录，已保留空值，未按零填充。")
+    if missing_power:
+        limitations.append(f"该网格有 {missing_power} 个时段网侧缺测。")
+    if not any("missing_power" in r for r in rows):
+        limitations.append("来源未提供缺测标记，时段齐全不代表该网格观测完整。")
+    filled: list[dict[str, Any]] = []
+    for slot_num in range(1, 97):
+        if slot_num in by_slot:
+            filled.append(by_slot[slot_num])
+        else:
+            gap: dict[str, Any] = {"slot": slot_num, "date": target_date, "grid_id": grid_id,
+                                   "charge_load_kw": None}
+            if scope.get("district"):
+                gap["district"] = scope["district"]
+            if scope.get("street"):
+                gap["street"] = scope["street"]
+            filled.append(gap)
+    return filled
+
+
 def _project_window_summary(rows: list[dict], spec: dict, window: dict) -> list[dict]:
     """Validate the joint receipt before projecting the requested operation only."""
     if len(rows) not in (1, 2):
@@ -1929,6 +2044,8 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         limitations.append("当前按本地标准口径降级执行，存在未确认条件。")
     if strategy == "model_sql" and state.get("repair_attempts") and not state.get("error"):
         limitations.append("模型 SQL 经 1 次自动修复后通过安全护栏与执行校验。")
+    if state.get("source_note") and str(state["source_note"]) not in limitations:
+        limitations.append(str(state["source_note"]))
 
     coverage: dict[str, Any] = {"rows": len(rows)}
     if res.get("stream_state"):
@@ -1936,6 +2053,9 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                       stale=res["stream_state"] == "stale")
     error = str(state.get("error") or res.get("error") or "")
     error_code = str(state.get("error_code") or "")
+    error_kind = str(state.get("error_kind") or res.get("error_kind") or "")
+    if res.get("source_note") and str(res["source_note"]) not in limitations:
+        limitations.append(str(res["source_note"]))
 
     # Determine baseline status
     if state.get("out_of_range"):
@@ -1998,7 +2118,8 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                 # 3. Scope consistency check (unless multi-district comparison)
                 is_multi_cmp = len(slots.get("compare_districts") or []) >= 2
                 if scope and not is_multi_cmp:
-                    strict_scope = goal in ("latest", "forecast", "curve", "grid_latest", "street_daily")
+                    strict_scope = goal in ("latest", "forecast", "curve", "grid_latest", "street_daily",
+                                            "grid_curve", "grid_15min")
                     for row in rows:
                         for key, expected_val in scope.items():
                             if strict_scope or key in row:
@@ -2095,9 +2216,27 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     rows = _validate_street_curve(rows, window, scope, coverage, limitations)
                     if res.get("fallback_used"):
                         limitations.append("HBase 未启用，已回退至 MySQL 读取。")
-                elif goal in ("grid_latest", "street_daily"):
+                elif goal == "grid_curve":
+                    rows = _validate_grid_curve(rows, window, scope, coverage, limitations)
+                    if res.get("fallback_used"):
+                        limitations.append("HBase 网格分时不可用，已回退至 MySQL 读取。")
+                elif goal in ("grid_latest", "street_daily", "grid_15min"):
                     target_date = str(window.get("date") or "")[:10]
-                    if target_date and any(r.get("date") and str(r["date"])[:10] != target_date for r in rows):
+                    if goal == "grid_15min":
+                        slot_req = window.get("slot")
+                        if (len(rows) != 1 or not rows[0].get("grid_id")
+                                or str(rows[0].get("grid_id")) != str(scope.get("grid_id") or "")
+                                or str(rows[0].get("date") or "")[:10] != target_date
+                                or (slot_req is not None and int(rows[0].get("slot") or 0) != int(slot_req))):
+                            raise ValueError("HBase 网格点查的日期、时段或网格编号与请求不一致。")
+                        if rows[0].get(metric) is None:
+                            coverage["missing_point"] = True
+                            rows = []
+                            status = "empty"
+                            limitations.append("该范围没有有效测量值，未按零计算。")
+                        else:
+                            coverage.update(grid_count=1, observed_count=1, missing_count=0)
+                    elif target_date and any(r.get("date") and str(r["date"])[:10] != target_date for r in rows):
                         raise ValueError("点查日期与请求不一致。")
                     if res.get("fallback_used"):
                         limitations.append("HBase 未启用，已回退至 MySQL 读取。")
@@ -2214,6 +2353,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                        if window.get("requested_slot") else "等待数据，尚无已完成的实时窗口。"),
             "history": "历史同期没有返回观测记录。",
             "details": "没有可复核的网格明细。",
+            "grid_15min": "该网格时段没有有效读数，未按零计算。",
         }.get(goal, "该范围没有返回记录。")
 
     if status != "ok":
@@ -2281,6 +2421,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         "status": status,
         "error": error,
         "error_code": error_code,
+        "error_kind": error_kind,
         "limitations": limitations,
         "rows": rows,
         "data_time": str(data_time) if data_time is not None else None,
@@ -2295,6 +2436,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         "rows": rows,
         "error": error,
         "error_code": error_code,
+        "error_kind": error_kind,
         "unit": unit,
         "window": window,
         "semantic_summary": semantic_summary,

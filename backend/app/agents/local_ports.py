@@ -187,6 +187,24 @@ class SamplePorts:
             rows.pop(70)
         return self._result("hbase.street_daily" if daily else "hbase.street_15min", rows, date)
 
+    async def grid_scan(self, grid_id, date, *, slot=None):
+        await self._record("hbase", grid_id=grid_id, date=date, slot=slot)
+        sql = (
+            "SELECT p.date, p.slot, p.grid_id, g.district, g.street, p.charge_load_kw, "
+            "p.charge_load_kw * 0.25 AS energy_kwh, "
+            "p.veh_count, p.charging_veh_count, p.capacity_kw, "
+            "CASE WHEN p.capacity_kw > 0 THEN p.charge_load_kw / p.capacity_kw END AS load_ratio, "
+            "p.missing_power, p.missing_vehicle, p.missing_pile "
+            "FROM dws_panel p JOIN dim_grid g ON p.grid_id = g.grid_id "
+            "WHERE p.grid_id = ? AND p.date = ?"
+        )
+        params: list[Any] = [grid_id, date]
+        if slot is not None:
+            sql += " AND p.slot = ?"
+            params.append(int(slot))
+        rows = self._rows(sql + " ORDER BY p.slot", tuple(params), limit=96)
+        return self._result("hbase.grid_15min", rows, date)
+
     def _scope(self, filters):
         keys = [k for k in ("district", "street", "grid_id") if filters.get(k)]
         return "".join(f" AND {k}=?" for k in keys), tuple(filters[k] for k in keys)
@@ -284,6 +302,7 @@ class DevelopmentPorts:
         self.calls = self.sample.calls
         self.grid_get = self._port("hbase").grid_get
         self.street_scan = self._port("hbase").street_scan
+        self.grid_scan = self._port("hbase").grid_scan
         self.forecast_read = self._port("forecast").forecast_read
         self.realtime_read = self._port("realtime").realtime_read
 

@@ -95,12 +95,13 @@ def new_id() -> str:
 
 
 def sql_timeout(engine: str, settings: Any, requested: float = 10.0) -> float:
-    """Online SQL has one hard upper bound. A shorter caller or Hive limit wins."""
+    """MySQL online SQL keeps a 10s hard bound; Hive follows its configured budget."""
     seconds = float(requested)
     if not math.isfinite(seconds) or seconds <= 0:
         raise TimeoutError("查询时间预算已用完。")
     if engine == "hive":
-        seconds = min(seconds, float(getattr(settings, "hive_query_timeout_sec", 10) or 10))
+        configured = float(getattr(settings, "hive_query_timeout_sec", 10) or 10)
+        return min(seconds, configured)
     return min(10.0, seconds)
 
 
@@ -258,18 +259,25 @@ class AuthorizedPorts:
                 logger.info("p2 read turn=%s call=%s source=%s method=%s elapsed_ms=%.1f",
                             b.policy.turn_id, self.call_id, source, method, 1000*(time.monotonic()-start))
 
-    async def select(self, engine, sql, params=(), *, timeout_s=10, limit=500):
+    async def select(self, engine, sql, params=(), *, timeout_s: float | None = None, limit=500):
         if engine not in {"mysql", "hive"} or not 1 <= limit <= 500:
             raise PermissionError("不支持的查询来源或规模。")
         guard = validate_sql_ast(sql, max_limit=limit)
         if not guard.allowed or not set(guard.tables) <= self._budget.policy.tables:
             raise PermissionError("查询未通过只读访问校验。")
         self.tables_read.update(guard.tables)
+        settings = self._budget.settings
+        requested = timeout_s if timeout_s is not None else (
+            float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
+        )
         return await self._read(engine, "select", engine, guard.rewritten_sql, params,
-                                timeout_s=sql_timeout(engine, self._budget.settings, timeout_s), limit=limit)
+                                timeout_s=sql_timeout(engine, settings, requested), limit=limit)
 
     async def grid_get(self, grid_id):
         return await self._read("hbase", "grid_get", grid_id)
+
+    async def grid_scan(self, grid_id, date, *, slot=None):
+        return await self._read("hbase", "grid_scan", grid_id, date, slot=slot)
 
     async def street_scan(self, district, street, date, *, daily=False):
         return await self._read("hbase", "street_scan", district, street, date, daily=daily)

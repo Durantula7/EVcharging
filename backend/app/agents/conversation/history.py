@@ -77,6 +77,7 @@ class History:
             self.event = {}
         self.pending_offer = self.state.get("pending_offer") or None
         self.pending_city = None
+        self.pending_source_switch = None
         self.confirmed_city = False
         self.pending = {}
         self.cards = {}
@@ -257,6 +258,8 @@ class History:
                          expires=time.time()+settings.chat_evidence_ttl_sec)
             if self.pending_city is not None and data.clarify.slot == "fault_scope":
                 pause["pending_city"] = self.pending_city
+            if self.pending_source_switch and data.clarify.slot == "source_fallback":
+                pause["pending_source_switch"] = self.pending_source_switch
         if self.request.resume and self.messages:
             self.messages.pop()
         self.messages.append(dict(question=self.question, answer=data.answer[:800],

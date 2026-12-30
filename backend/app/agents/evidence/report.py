@@ -1313,7 +1313,8 @@ def _build_output(
             trace=traces,
             evidence_ids=[e.evidence_id for e in light_evidence],
             evidence=light_evidence,
-            facts={"error_code": err_code} if err_code else {},
+            facts=({"error_code": err_code} if err_code else {})
+            | ({"error_kind": ev.get("error_kind")} if ev.get("error_kind") else {}),
             limitations=limitations,
             follow_up_questions=[],
         ).model_dump()

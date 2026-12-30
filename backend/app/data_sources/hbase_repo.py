@@ -4,6 +4,7 @@ Tables (namespace cpw, column family `d`):
 - cpw:street_15min  rowkey = district|street|date|slot(2 digits)
 - cpw:street_daily  rowkey = district|street|date
 - cpw:grid_latest   rowkey = grid_id (last day snapshot)
+- cpw:grid_15min    rowkey = grid_id|date|slot(2 digits) (optional loader table)
 
 Local stack runs self-built Apache HBase 2.6.6 (infra/hbase, standalone, Thrift 9090).
 When HBase is disabled/unreachable callers fall back to MySQL and keep an honest `source`.
@@ -19,7 +20,7 @@ NUMERIC_FIELDS = {
     "load_avg", "load_peak", "veh_day", "chg_day", "piles", "avg_charge_load_kw",
     "avg_veh_count", "avg_charging_veh_count", "valid_slots", "lng", "lat", "veh", "chg",
 }
-STRING_FIELDS = {"district", "street", "date", "xzq_name", "jd_name"}
+STRING_FIELDS = {"district", "street", "date", "grid_id", "xzq_name", "jd_name"}
 
 
 def _decode_value(field: str, raw: bytes | str) -> Any:
@@ -119,3 +120,23 @@ class HBaseRepository:
         item["grid_id"] = str(grid_id)
         item["rowkey"] = str(grid_id)
         return [item]
+
+    def scan_grid_15min(self, grid_id: str, data_date: str, slot: int | None = None) -> list[dict[str, Any]]:
+        """Single point (slot given) or 96-slot curve for one grid and date."""
+        table = self._table("grid_15min")
+        if slot is not None:
+            rowkey = f"{grid_id}|{data_date}|{int(slot):02d}".encode("utf-8")
+            data = table.row(rowkey)
+            if not data:
+                return []
+            item = _decode_row(data)
+            item.update(grid_id=str(grid_id), rowkey=rowkey.decode("utf-8"))
+            return [item]
+        prefix = f"{grid_id}|{data_date}|".encode("utf-8")
+        rows = []
+        for key, data in table.scan(row_prefix=prefix):
+            item = _decode_row(data)
+            item["rowkey"] = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+            rows.append(item)
+        rows.sort(key=lambda r: int(r.get("slot") or 0))
+        return rows

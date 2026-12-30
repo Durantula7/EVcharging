@@ -82,7 +82,12 @@ async def test_authorized_ports_hive_timeout_cap_and_timeout_independent_dedup()
     r1 = await ports.select("hive", sql, timeout_s=30)
     r2 = await ports.select("hive", sql, timeout_s=22)
     assert r1["rows"] == r2["rows"] == [{"pile_count": 250}]
-    assert len(raw.calls) == 1 and 0 < raw.calls[0]["timeout_s"] <= 10
+    assert len(raw.calls) == 1 and 10 < raw.calls[0]["timeout_s"] <= 30
+    # MySQL keeps its 10-second hard bound regardless of the Hive setting.
+    mysql_raw = SamplePorts()
+    mysql_ports = AuthorizedPorts(mysql_raw, budget(hive_query_timeout_sec=30), SourceConstraint(), "c-mysql")
+    await mysql_ports.select("mysql", "SELECT COUNT(*) AS pile_count FROM dim_pile_info", timeout_s=30)
+    assert len(mysql_raw.calls) == 1 and 0 < mysql_raw.calls[0]["timeout_s"] <= 10
     # Failure memoization also hits across shrinking timeout_s values
     raw_to = SamplePorts("hive_timeout")
     b_to = budget(hive_query_timeout_sec=30)

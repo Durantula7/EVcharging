@@ -303,6 +303,8 @@ class Turn:
         self.default_day = None
         self.filter_context = {}
         self.forecast_edit = {}
+        self.source_fallback = {}
+        self.delegation_question = None
         self.policy = SourceConstraint()
 
     def stage(self, call_id, actor, title, status, detail=""):
@@ -420,6 +422,25 @@ class Turn:
             self.unmet.append("已保留核实的统计结果，未取得可核验的补充分析。")
         self.stage(cid, "main", "复核分析", "ok" if text else "failed")
 
+    async def _resume_source_switch(self) -> None:
+        """A confirmed switch from an explicit Hive request to MySQL keeps the same query."""
+        h, resume = self.history, self.history.request.resume
+        pending = h.pause.get("pending_source_switch") or {}
+        original = str(pending.get("original_question") or h.question)
+        h.pending_source_switch = None
+        if resume is None or resume.choice_id != "switch_mysql":
+            h.question = original
+            self.answer = "已保留 Hive 来源限制，未改用 MySQL。"
+            return
+        self.policy = SourceConstraint(required="mysql", exclude=["hive"])
+        h.allowed = self.policy.allowed() & self.b.policy.sources
+        self.delegation_question = str(pending.get("delegation_question") or original)
+        h.question = original + "（已确认改用 MySQL 重试）"
+        invocation = dict(pending.get("invocation") or {})
+        arguments = dict(invocation.get("arguments") or {})
+        arguments["source"] = {"required": "mysql", "exclude": ["hive"]}
+        await self.execute(Invocation(tool=str(invocation.get("tool") or "query_data"), arguments=arguments), 0)
+
     async def execute(self, invocation, position):
         name, args = invocation.tool, invocation.arguments
         call_id = new_id()
@@ -438,6 +459,10 @@ class Turn:
                 scope["district"] = scope.pop("city").strip()
                 args = {**args, "scope": scope}
             spec = MODELS.get(name, DataRequest).model_validate(args)
+            fallback_invocation = {
+                "tool": "query_data" if name == "query_data" else name,
+                "arguments": spec.model_dump(mode="json", exclude_unset=True, exclude={"references"}),
+            }
             question = self.history.question
             q_slots = extract_slots(question, street_cache=self.owner.street_cache)
             if self.goals and name in ("compare_realtime_load", "query_data") and realtime_point(question, q_slots):
@@ -602,7 +627,7 @@ class Turn:
             args = spec.model_dump(exclude_unset=True)
             if "scope" in args:
                 args["scope"] = {k:v for k,v in args["scope"].items() if v not in (None,"")}
-            args.update(source=source.model_dump(), original_question=self.history.question,
+            args.update(source=source.model_dump(), original_question=self.delegation_question or self.history.question,
                         resolved_refs=refs, context=self.context)
             ports = AuthorizedPorts(self.owner.ports, self.b, source, call_id, read=not self.no_reads)
             cfg = dict(budget=self.b, ports=ports, tools=build_default_tool_registry(ports=ports),
@@ -683,6 +708,16 @@ class Turn:
                 if receipt in self.receipts:
                     continue
                 self.receipts.add(receipt)
+                if (name == "query_data" and self.policy.required == "hive" and not self.no_reads
+                        and first.get("expected_source") == "hive" and first.get("status") in ("unavailable", "timeout")
+                        and card["status"] in ("unavailable", "timeout")):
+                    self.source_fallback = {
+                        "from": "hive", "to": "mysql",
+                        "original_question": self.history.question,
+                        "delegation_question": spec.objective,
+                        "invocation": fallback_invocation,
+                        "reason": str(first.get("error") or card.get("answer") or "Hive 数据源当前不可用。"),
+                    }
                 if card["status"] in ("timeout","unavailable") and first:
                     self.unavailable.append((name, first.get("scope") or {}, first.get("window") or {}, spec))
                     if name == "query_data":
@@ -781,6 +816,9 @@ class Turn:
 
     async def run(self):
         h = self.history
+        if h.request.resume and "pending_source_switch" in (h.pause or {}):
+            await self._resume_source_switch()
+            return
         try:
             self.policy = SourceConstraint.model_validate(parse_source_policy(h.question))
             # Requiring the same source is an explicit user decision. A simple
@@ -1115,6 +1153,19 @@ class Turn:
         if self.clarify and (h.rounds >= 2 or (cards and h.pending_city is None)):
             self.unmet.append(self.clarify.question)
             self.clarify = None
+        if self.source_fallback and not valid and not stop and not self.clarify:
+            reason = str(self.source_fallback.get("reason") or self.answer or "Hive 数据源当前不可用。").rstrip("。；; ")
+            self.clarify = ClarifyPayload(
+                question=f"{reason}。是否改用 MySQL 查询同一范围？",
+                reason="Hive 数据源当前不可用，本轮未改用 MySQL。",
+                slot="source_fallback",
+                options=[
+                    {"id": "switch_mysql", "label": "改用 MySQL 重试"},
+                    {"id": "keep_hive", "label": "不切换"},
+                ],
+                allow_free_text=False,
+            )
+            h.pending_source_switch = self.source_fallback
         if stop:
             for item in self.progress.values():
                 if item["status"] == "running":

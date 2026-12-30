@@ -32,7 +32,7 @@ def _s(v) -> str:
 
 
 def _ensure_tables(conn) -> None:
-    for t in ("cpw:street_15min", "cpw:street_daily", "cpw:grid_latest"):
+    for t in ("cpw:street_15min", "cpw:street_daily", "cpw:grid_latest", "cpw:grid_15min"):
         if t.encode() not in conn.tables():
             conn.create_table(t, {"d": {}})
             print(f"[hbase] created table {t}", flush=True)
@@ -42,6 +42,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--with-grid-15min", action="store_true",
+                    help="also load cpw:grid_15min from dws_panel (large table; optional)")
+    ap.add_argument("--grid-15min-grid", default="", help="limit grid_15min loading to one grid_id")
     args = ap.parse_args()
     try:
         import happybase  # type: ignore
@@ -165,6 +168,55 @@ def main() -> None:
                     "d:capacity_kw": _s(r["capacity_kw"]), "d:valid_slots": _s(r["valid_slots"]),
                 })
         print(f"[hbase] cpw:grid_latest date={latest} rows={len(grids)} elapsed={time.time()-t0:.1f}s", flush=True)
+
+        if args.with_grid_15min:
+            import pymysql
+            from pymysql.cursors import SSCursor
+
+            ro = pymysql.connect(
+                host=settings.mysql_host, port=int(settings.mysql_port),
+                user=settings.mysql_ro_user, password=settings.mysql_ro_password,
+                database=settings.mysql_database, charset="utf8mb4", cursorclass=SSCursor,
+            )
+            try:
+                sql = (
+                    "SELECT p.date, p.slot, p.grid_id, g.district, g.street, p.charge_load_kw, "
+                    "p.station_load_kw, p.pv_gen_kw, p.charge_load_kw * 0.25 AS energy_kwh, "
+                    "p.veh_count, p.charging_veh_count, p.pile_occupied, p.capacity_kw, "
+                    "CASE WHEN p.capacity_kw > 0 THEN p.charge_load_kw / p.capacity_kw END AS load_ratio, "
+                    "p.missing_power, p.missing_vehicle, p.missing_pile "
+                    "FROM dws_panel p JOIN dim_grid g ON p.grid_id = g.grid_id"
+                )
+                params: tuple = ()
+                if args.grid_15min_grid:
+                    sql += " WHERE p.grid_id = %s"
+                    params = (args.grid_15min_grid,)
+                sql += " ORDER BY p.date, p.grid_id, p.slot"
+                t_grid15 = conn.table("cpw:grid_15min")
+                count15 = 0
+                with ro.cursor() as cur:
+                    cur.execute(sql, params)
+                    with t_grid15.batch(batch_size=1000) as b:
+                        for r in cur:
+                            day, slot, gid = str(r[0])[:10], int(r[1]), str(r[2])
+                            key = f"{gid}|{day}|{slot:02d}".encode("utf-8")
+                            b.put(key, {
+                                "d:grid_id": gid, "d:date": day, "d:slot": _s(slot),
+                                "d:district": _s(r[3]), "d:street": _s(r[4]),
+                                "d:charge_load_kw": _s(r[5] or 0), "d:station_load_kw": _s(r[6] or 0),
+                                "d:pv_gen_kw": _s(r[7] or 0), "d:energy_kwh": _s(r[8] or 0),
+                                "d:veh_count": _s(r[9] or 0), "d:charging_veh_count": _s(r[10] or 0),
+                                "d:pile_occupied": _s(r[11] or 0), "d:capacity_kw": _s(r[12] or 0),
+                                "d:load_ratio": _s(r[13] if r[13] is not None else ""),
+                                "d:missing_power": _s(r[14] or 0), "d:missing_vehicle": _s(r[15] or 0),
+                                "d:missing_pile": _s(r[16] or 0),
+                            })
+                            count15 += 1
+                print(f"[hbase] cpw:grid_15min rows={count15} elapsed={time.time()-t0:.1f}s", flush=True)
+            finally:
+                ro.close()
+        else:
+            print("[hbase] cpw:grid_15min skipped (pass --with-grid-15min to load; large table)", flush=True)
     finally:
         conn.close()
         repo.close()

@@ -62,6 +62,16 @@ class DataSourcePorts(Protocol):
         """Prefix scan against HBase `cpw:street_15min` (<=96 rows) or `cpw:street_daily`."""
         ...
 
+    async def grid_scan(
+        self,
+        grid_id: str,
+        date: str,
+        *,
+        slot: int | None = None,
+    ) -> PortQueryResult:
+        """Point/prefix read against HBase `cpw:grid_15min` (one grid, date, optional slot)."""
+        ...
+
     async def realtime_read(
         self,
         kind: RealtimeReadKind,
@@ -284,6 +294,47 @@ class LocalDataSourcePorts:
         return {
             "rows": rows,
             "source": source,
+            "data_time": f"{date}T23:45:00+08:00",
+            "mode": "real",
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+
+    async def grid_scan(
+        self, grid_id: str, date: str, *, slot: int | None = None
+    ) -> PortQueryResult:
+        import time
+
+        started = time.perf_counter()
+        if self.hbase.enabled:
+            try:
+                rows = self.hbase.scan_grid_15min(grid_id, date, slot)
+                return {
+                    "rows": rows,
+                    "source": "hbase.cpw:grid_15min",
+                    "data_time": f"{date}T23:45:00+08:00",
+                    "mode": "real",
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+            except Exception:  # noqa: BLE001 - automatic MySQL fallback
+                pass
+        params: tuple[Any, ...] = (grid_id, date)
+        slot_clause = ""
+        if slot is not None:
+            slot_clause = " AND p.slot=%s"
+            params = (grid_id, date, int(slot))
+        rows = self.ro_repo.fetch_all(
+            "SELECT p.date, p.slot, p.grid_id, g.district, g.street, p.charge_load_kw, "
+            "p.station_load_kw, p.pv_gen_kw, p.charge_load_kw * 0.25 AS energy_kwh, "
+            "p.veh_count, p.charging_veh_count, p.pile_occupied, p.capacity_kw, "
+            "CASE WHEN p.capacity_kw > 0 THEN p.charge_load_kw / p.capacity_kw END AS load_ratio, "
+            "p.missing_power, p.missing_vehicle, p.missing_pile "
+            "FROM dws_panel p JOIN dim_grid g ON p.grid_id=g.grid_id "
+            "WHERE p.grid_id=%s AND p.date=%s" + slot_clause + " ORDER BY p.slot LIMIT 96",
+            params,
+        )
+        return {
+            "rows": rows,
+            "source": "mysql.dws_panel",
             "data_time": f"{date}T23:45:00+08:00",
             "mode": "real",
             "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),

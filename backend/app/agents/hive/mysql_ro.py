@@ -423,6 +423,56 @@ class AgentPorts:
             return await self._hbase("street_daily" if daily else "street_15min", district, street, date)
         raise HBaseDisabled("HBase 未启用。")
 
+    async def grid_scan(self, grid_id: str, date: str, *, slot: int | None = None) -> PortQueryResult:
+        gid, day = str(grid_id or ""), str(date or "")
+        if not gid or "|" in gid or len(gid) > 100:
+            raise ValueError("无效的 HBase 网格编号")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            raise ValueError("无效的 HBase 网格日期")
+        if slot is not None and (not isinstance(slot, int) or isinstance(slot, bool) or not 1 <= slot <= 96):
+            raise ValueError("无效的 HBase 网格时段")
+        if not self.settings.hbase_enabled:
+            raise HBaseDisabled("HBase 未启用。")
+        started = time.perf_counter()
+
+        def read():
+            repo = HBaseRepository(
+                True, self.settings.hbase_thrift_host, self.settings.hbase_thrift_port,
+                self.settings.hbase_namespace, timeout_ms=10000,
+            )
+            try:
+                return repo.scan_grid_15min(gid, day, slot)
+            finally:
+                repo.close()
+
+        try:
+            async with self._get_semaphore():
+                raw = await asyncio.wait_for(asyncio.to_thread(read), 10)
+            rows = []
+            for row in raw:
+                if str(row.get("grid_id") or "") != gid or str(row.get("date") or "")[:10] != day:
+                    raise DataSourceUnavailableError("HBase 行键与网格日期不一致")
+                if slot is not None and int(row.get("slot") or 0) != int(slot):
+                    raise DataSourceUnavailableError("HBase 行键与网格时段不一致")
+                item = dict(row)
+                item.setdefault("grid_id", gid)
+                item.setdefault("date", day)
+                rows.append(item)
+            rows.sort(key=lambda r: int(r.get("slot") or 0))
+        except (TimeoutError, socket.timeout) as exc:
+            raise DataSourceTimeoutError("HBase 网格点查超时") from exc
+        except DataSourceUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            ename = type(exc).__name__
+            if isinstance(exc, OSError) or "TTransport" in ename or "Connection" in ename:
+                raise HBaseUnreachableError(f"HBase 不可达（{ename}）") from exc
+            raise DataSourceUnavailableError(f"HBase 网格点查失败（{ename}）") from exc
+        return PortQueryResult(
+            rows=_normalize_rows(rows), source="HBase cpw:grid_15min", data_time=day,
+            mode="real", elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+
     async def realtime_read(
         self,
         kind: RealtimeReadKind | str,

@@ -100,7 +100,9 @@ class RealtimeApiTests(unittest.TestCase):
         self.assertAlmostEqual(comp["charge_load_kw"]["difference"], 0.0, places=1)
         self.assertAlmostEqual(comp["veh_count"]["difference"], 0.0, places=1)
         self.assertAlmostEqual(comp["charging_veh_count"]["difference"], 0.0, places=1)
-        self.assertIn(d["connection"]["state"], ("running", "stale"))
+        # Viewing an earlier fixed slot after the replay advanced/finished is a review view.
+        self.assertIn(d["connection"]["state"], ("running", "stale", "review", "completed"))
+        self.assertIn(d["connection"].get("live_state", d["connection"]["state"]), ("running", "stale", "completed"))
 
     def test_provisional_window_contract(self) -> None:
         repo = MySQLRepository(readonly=False)
