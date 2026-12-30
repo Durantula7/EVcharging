@@ -337,6 +337,9 @@ services:
     image: apache/hive:4.1.0
     container_name: evcharging-hive
     hostname: hive
+    # 清理上次异常停止残留的 PID 1 锁文件，避免重启同一容器时 hiveserver2.sh 误判自身仍在运行
+    entrypoint: ["sh", "-c", "rm -f /opt/hive/conf/hiveserver2.pid && exec /entrypoint.sh"]
+    stop_grace_period: 30s
     depends_on:
       hive-metastore:
         condition: service_healthy
