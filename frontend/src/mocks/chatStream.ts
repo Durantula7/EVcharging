@@ -1488,24 +1488,27 @@ export async function streamMockChatTurn(
   if (stepDelayMs > 0) await delayWithSignal(stepDelayMs, signal);
   const {session_id, turn_id, intent, status, clarify, follow_up_questions, ...content} =
     upgradeMockTurnData(data, req, date, turnId);
-  const mockSpatialMetrics = new Set([
+  const mockDailyMetrics = new Set([
     'energy_kwh', 'avg_charge_load_kw', 'load_ratio', 'avg_veh_count', 'avg_charging_veh_count', 'pile_count',
-    'charge_load_kw', 'veh_count', 'charging_veh_count',
+  ]);
+  const mockSlotMetrics = new Set([
+    'charge_load_kw', 'load_ratio', 'veh_count', 'charging_veh_count', 'station_load_kw', 'pv_gen_kw',
   ]);
   const link = content.link;
-  const rows = content.table?.rows ?? [];
-  const hasSpatialDim =
-    rows.length > 1 && rows.some((r) => Boolean(r.district || r.street || r.grid_id));
+  const linkSlot = link?.slot ?? 0;
+  const metricAllowed =
+    Boolean(link?.metric) &&
+    (linkSlot > 0 ? mockSlotMetrics.has(link!.metric!) : mockDailyMetrics.has(link!.metric!));
   const derivedMapSpec =
     content.map_spec !== undefined
       ? content.map_spec
-      : link && link.page === 'history' && link.date && link.metric && mockSpatialMetrics.has(link.metric) &&
-          (hasSpatialDim || Boolean(link.grid_id))
+      : link && link.page === 'history' && link.date && metricAllowed &&
+          intent !== 'filter' && intent !== 'open_sql'
         ? {
             page: 'history' as const,
             date: link.date,
-            slot: link.slot ?? 0,
-            metric: link.metric,
+            slot: linkSlot,
+            metric: link.metric!,
             mode: 'grid' as const,
             focus: link.focus ?? null,
             street: link.street ?? null,

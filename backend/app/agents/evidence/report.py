@@ -570,37 +570,118 @@ def _build_map_spec(
     rows: list[dict[str, Any]],
     query_method: str,
     metric_hint: str = "",
+    facts: dict[str, Any] | None = None,
+    goal: str = "",
 ) -> dict[str, Any] | None:
-    """Return an explicit map payload only when this result has a matching geography layer."""
+    """Return an explicit map payload whenever an exact semantic-match heatmap layer exists."""
     row_dicts = [r for r in rows if isinstance(r, dict)]
     if not row_dicts or query_method not in ("semantic", "template", "tool_lookup"):
         return None
+    fact_map = facts or {}
+    scope = _as_dict(ev.get("scope"))
     expected_source = str(ev.get("expected_source") or "")
-    if expected_source in ("realtime", "forecast"):
-        return None
-    if any(conditions.get(k) is not None for k in (
-        "threshold", "op", "compare_districts", "count_of", "street_keys",
-    )):
-        return None
+
+    # Threshold counts / filtered grid counts cannot be faithfully shown as an unfiltered heatmap.
     intent = str(conditions.get("intent") or "")
-    if intent in ("filter", "compare"):
+    if intent == "filter" or any(conditions.get(k) is not None for k in ("threshold", "op", "count_of")):
         return None
+
+    # Forecast series / single-slot predictions map cleanly to /forecast/heatmap.
+    if expected_source == "forecast":
+        first = row_dicts[0]
+        if "rule_id" in first or "wape" in first:
+            return None
+        if not any("predicted_kw" in r or "predicted_charge_load_kw" in r for r in row_dicts):
+            return None
+        date_raw = window.get("date") or first.get("date") or first.get("target_date")
+        date_val = str(date_raw or "").strip()[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val):
+            return None
+        slot_raw = (
+            window.get("slot")
+            if window.get("slot") is not None
+            else (
+                fact_map.get("peak_slot")
+                if fact_map.get("peak_slot") is not None
+                else (first.get("slot") or first.get("target_slot"))
+            )
+        )
+        try:
+            slot = int(slot_raw) if slot_raw is not None else 0
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= slot <= 96:
+            return None
+        return {
+            "page": "forecast",
+            "date": date_val,
+            "slot": slot,
+            "metric": "predicted_charge_load_kw",
+            "mode": "grid",
+            "focus": str(scope.get("district") or "") or None,
+            "street": str(scope.get("street") or "") or None,
+            "grid_id": str(scope.get("grid_id") or "") or None,
+        }
+
+    # Realtime lookup with a concrete slot & charge_load_kw maps onto the exact same slot heatmap.
+    if expected_source == "realtime":
+        first = row_dicts[0]
+        if "rule_id" in first or first.get("charge_load_kw") is None:
+            return None
+        date_val = str(window.get("date") or first.get("date") or "").strip()[:10]
+        slot_raw = window.get("slot") if window.get("slot") is not None else first.get("slot")
+        try:
+            slot = int(slot_raw) if slot_raw is not None else 0
+        except (TypeError, ValueError):
+            return None
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val) or not 1 <= slot <= 96:
+            return None
+        return {
+            "page": "history",
+            "date": date_val,
+            "slot": slot,
+            "metric": "charge_load_kw",
+            "mode": "grid",
+            "focus": str(scope.get("district") or "") or None,
+            "street": str(scope.get("street") or "") or None,
+            "grid_id": str(scope.get("grid_id") or "") or None,
+        }
+
+    grouped = conditions.get("group_by") or []
+    if isinstance(grouped, str):
+        grouped = [grouped]
+    has_spatial_group = any(k in ("district", "street", "grid_id") for k in grouped)
+
+    # Resolve target slot: explicit window/condition slot > extreme_slot > curve/series peak_slot > daily (0).
+    slot_raw = window.get("slot") if window.get("slot") is not None else conditions.get("slot")
+    if slot_raw is None and fact_map.get("extreme_slot") is not None:
+        slot_raw = fact_map.get("extreme_slot")
+    if slot_raw is None and (goal == "curve" or "slot" in row_dicts[0]):
+        if fact_map.get("peak_slot") is not None:
+            slot_raw = fact_map.get("peak_slot")
+        elif len(row_dicts) == 1 and row_dicts[0].get("slot") is not None:
+            slot_raw = row_dicts[0].get("slot")
+    try:
+        slot = int(slot_raw) if slot_raw is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if slot != 0 and not 1 <= slot <= 96:
+        return None
+
+    metric = str(conditions.get("metric") or metric_hint or ev.get("metric") or "")
     raw_range = window.get("date_range") or conditions.get("date_range")
     date_range: list[str] | None = None
-    if raw_range is not None:
-        if not isinstance(raw_range, (list, tuple)) or len(raw_range) != 2:
+
+    if slot > 0:
+        # Slot-level heatmap is single-day exact (date, slot, metric).
+        if metric not in _MAP_SLOT_METRICS:
             return None
-        start, end = (str(part).strip()[:10] for part in raw_range)
-        if (
-            not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start)
-            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end)
-            or start > end
-        ):
-            return None
-        date_range = [start, end]
-        date_val = end
-    else:
-        date_val = window.get("date") or conditions.get("date")
+        date_val = (
+            fact_map.get("extreme_date")
+            or window.get("date")
+            or conditions.get("date")
+            or (row_dicts[0].get("date") if row_dicts[0].get("date") else None)
+        )
         if not date_val:
             dates = {
                 str(r.get("date"))[:10] for r in row_dicts
@@ -608,53 +689,65 @@ def _build_map_spec(
             }
             if len(dates) == 1:
                 date_val = next(iter(dates))
-    if not isinstance(date_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val.strip()):
-        return None
-    date_val = date_val.strip()[:10]
-    slot_raw = window.get("slot") if window.get("slot") is not None else conditions.get("slot")
-    try:
-        slot = int(slot_raw) if slot_raw is not None else 0
-    except (TypeError, ValueError):
-        return None
-    if slot != 0 and not 1 <= slot <= 96:
-        return None
-    if date_range and slot != 0:
-        return None
-    metric = str(conditions.get("metric") or metric_hint or ev.get("metric") or "")
-    if date_range:
-        if metric not in _MAP_RANGE_METRICS:
+        if not isinstance(date_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val.strip()[:10]):
             return None
+        date_val = date_val.strip()[:10]
     else:
-        allowed = _MAP_SLOT_METRICS if slot else _MAP_DAILY_METRICS
-        if metric not in allowed:
-            return None
-    scope = _as_dict(ev.get("scope"))
-    grouped = conditions.get("group_by") or []
-    if isinstance(grouped, str):
-        grouped = [grouped]
-    has_spatial_group = any(k in ("district", "street", "grid_id") for k in grouped)
+        # Daily (slot=0) heatmap: single day or multi-day interval (restricted to energy_kwh / load_ratio).
+        if raw_range is not None:
+            if not isinstance(raw_range, (list, tuple)) or len(raw_range) != 2:
+                return None
+            start, end = (str(part).strip()[:10] for part in raw_range)
+            if (
+                not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start)
+                or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end)
+                or start > end
+            ):
+                return None
+            if fact_map.get("extreme_date") and not has_spatial_group:
+                # Multi-day date series winner ("哪天充电量最高") -> map that exact winning day.
+                if metric not in _MAP_DAILY_METRICS:
+                    return None
+                date_val = str(fact_map["extreme_date"])[:10]
+            else:
+                if metric not in _MAP_RANGE_METRICS:
+                    return None
+                date_range = [start, end]
+                date_val = end
+        else:
+            if metric not in _MAP_DAILY_METRICS:
+                return None
+            date_val = window.get("date") or conditions.get("date")
+            if not date_val:
+                dates = {
+                    str(r.get("date"))[:10] for r in row_dicts
+                    if isinstance(r.get("date"), str) and r.get("date")
+                }
+                if len(dates) == 1:
+                    date_val = next(iter(dates))
+            if not date_val and metric == "pile_count":
+                # Static citywide/district pile_count is identical across snapshot dates.
+                date_val = VALID_DATE_MAX
+            if not isinstance(date_val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val.strip()[:10]):
+                return None
+            date_val = date_val.strip()[:10]
+
     scope_grid = str(scope.get("grid_id") or "")
     scope_district = str(scope.get("district") or "")
-    row_grid = any(r.get("grid_id") for r in row_dicts)
+    scope_street = str(scope.get("street") or "")
     districts = {str(r.get("district")) for r in row_dicts if r.get("district")}
     streets = {
         (str(r.get("district") or ""), str(r.get("street")))
         for r in row_dicts if r.get("street")
     }
-    if len(row_dicts) == 1 and intent != "ranking" and not row_grid and not scope_grid:
-        return None
-    spatial_relevant = (
-        has_spatial_group or row_grid or bool(scope_grid)
-        or len(districts) >= 2 or len(streets) >= 2
-    )
-    if not spatial_relevant:
-        return None
     focus = scope_district or None
     if not focus and len(districts) == 1:
         focus = next(iter(districts))
     if not focus and len(row_dicts) == 1 and row_dicts[0].get("district") and has_spatial_group:
         focus = str(row_dicts[0]["district"])
-    street = str(scope.get("street") or "") or None
+    street = scope_street or (
+        next(iter(streets))[1] if len(streets) == 1 and not has_spatial_group else None
+    )
     grid_id = scope_grid or (
         str(row_dicts[0].get("grid_id"))
         if len(row_dicts) == 1 and row_dicts[0].get("grid_id") else None
@@ -679,9 +772,10 @@ def _build_analysis_map_spec(
     facts: dict[str, Any],
     window: dict[str, Any],
     scope: dict[str, Any],
+    metric: str = "",
 ) -> dict[str, Any] | None:
-    """Emit map_spec for Branch A ONLY when the underlying map layer matches the operator metric."""
-    date_val = str(window.get("date") or "")[:10]
+    """Emit map_spec for Branch A whenever the underlying map layer matches the operator metric."""
+    date_val = str(window.get("date") or facts.get("date") or "")[:10]
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_val):
         return None
     if op_id == "forecast_risk":
@@ -715,6 +809,68 @@ def _build_analysis_map_spec(
             "focus": facts.get("top_district") or scope.get("district"),
             "street": facts.get("top_street") or scope.get("street"),
             "grid_id": facts.get("top_grid") or scope.get("grid_id"),
+        }
+    if op_id in ("multi_compare", "period_compare"):
+        slot_raw = window.get("slot")
+        eff_metric = metric or "charge_load_kw"
+        if slot_raw is None or eff_metric not in _MAP_SLOT_METRICS:
+            return None
+        try:
+            slot = int(slot_raw)
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= slot <= 96:
+            return None
+        return {
+            "page": "history",
+            "date": date_val,
+            "slot": slot,
+            "metric": eff_metric,
+            "mode": "grid",
+            "focus": scope.get("district"),
+            "street": scope.get("street"),
+            "grid_id": scope.get("grid_id"),
+        }
+    if op_id == "curve_diagnostics":
+        slot_raw = facts.get("peak_slot") or facts.get("drop_slot") or facts.get("rise_slot")
+        if slot_raw is None:
+            return None
+        try:
+            slot = int(slot_raw)
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= slot <= 96:
+            return None
+        return {
+            "page": "history",
+            "date": date_val,
+            "slot": slot,
+            "metric": "charge_load_kw",
+            "mode": "grid",
+            "focus": scope.get("district"),
+            "street": scope.get("street"),
+            "grid_id": scope.get("grid_id"),
+        }
+    if op_id == "fault_missing":
+        fw = facts.get("fault_window")
+        if not isinstance(fw, (list, tuple)) or not fw:
+            return None
+        try:
+            slot = int(fw[0])
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= slot <= 96:
+            return None
+        top_d = (facts.get("district_ranking") or [{}])[0].get("district")
+        return {
+            "page": "history",
+            "date": date_val,
+            "slot": slot,
+            "metric": "charge_load_kw",
+            "mode": "grid",
+            "focus": top_d or scope.get("district"),
+            "street": scope.get("street"),
+            "grid_id": scope.get("grid_id"),
         }
     return None
 
@@ -1015,7 +1171,7 @@ def verify_and_build_output(
             "certified": certified,
         }
 
-        analysis_map_spec = _build_analysis_map_spec(op_id, facts, window, scope)
+        analysis_map_spec = _build_analysis_map_spec(op_id, facts, window, scope, metric=metric)
         return ChatOutput(
             result_id=result_id,
             title=title,
@@ -1269,6 +1425,8 @@ def verify_and_build_output(
         rows=clean_rows,
         query_method=query_method,
         metric_hint=str(primary_metric or metric or ""),
+        facts=facts,
+        goal=goal,
     )
 
     if sem_raw.get("correction"):

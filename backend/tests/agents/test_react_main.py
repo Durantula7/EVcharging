@@ -263,7 +263,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
                      "rows": [{"district": "浦东新区", "pile_count": 100}, {"district": "杨浦区", "pile_count": 80}]}
     assert verify_and_build_output({"role": "query", "task_id": "t2"}, finding=None, relevant_evidence={"ev2": ev_range_pile})["map_spec"] is None
 
-    # 3. Compare -> map_spec is None; T09 compare defaults mark="table" with bar alternatives
+    # 3. Compare -> exact pile_count map_spec; T09 compare defaults mark="table" with bar alternatives
     ev_cmp = {
         "evidence_id": "ev3", "task_id": "t3", "status": "ok", "strategy": "semantic",
         "expected_source": "mysql", "actual_source": "cpw_app.ads_district_supply", "engine": "mysql",
@@ -273,11 +273,43 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
         "rows": [{"district": "浦东新区", "pile_count": 17754}, {"district": "杨浦区", "pile_count": 4939}],
     }
     out_cmp = verify_and_build_output({"role": "query", "task_id": "t3"}, finding=None, relevant_evidence={"ev3": ev_cmp})
-    assert out_cmp["map_spec"] is None
+    assert out_cmp["map_spec"]["metric"] == "pile_count" and out_cmp["map_spec"]["focus"] is None
     assert out_cmp["chart_spec"]["mark"] == "table"
     assert "bar_horizontal" in out_cmp["chart_spec"]["alternatives"]
 
-    # 4. T08 multi-day extreme date link points to extreme_date (2026-09-02), not rows[0] (2026-09-01)
+    # 3b. Threshold filter count & unsupported metric (missing_rate) & daily veh_count -> map_spec strictly None
+    ev_filter = {
+        "evidence_id": "ev3f", "task_id": "t3f", "status": "ok", "strategy": "semantic",
+        "expected_source": "mysql", "actual_source": "cpw_app.ads_grid_heatmap", "engine": "mysql",
+        "metric": "grid_count", "unit": "个", "scope": {}, "window": {"date": "2026-09-07"},
+        "semantic": {"query_spec": {"intent": "filter", "metric": "load_ratio", "op": ">", "threshold": 0.01, "count_of": "grid_id"}},
+        "rows": [{"grid_count": 50}],
+    }
+    assert verify_and_build_output({"role": "query", "task_id": "t3f"}, finding=None, relevant_evidence={"ev3f": ev_filter})["map_spec"] is None
+    ev_veh_day = {
+        "evidence_id": "ev3v", "task_id": "t3v", "status": "ok", "strategy": "semantic",
+        "expected_source": "mysql", "actual_source": "cpw_app.dws_panel", "engine": "mysql",
+        "metric": "veh_count", "unit": "辆", "scope": {}, "window": {"date": "2026-09-07"},
+        "semantic": {"query_spec": {"intent": "aggregate", "metric": "veh_count", "group_by": []}},
+        "rows": [{"veh_count": 171360}],
+    }
+    assert verify_and_build_output({"role": "query", "task_id": "t3v"}, finding=None, relevant_evidence={"ev3v": ev_veh_day})["map_spec"] is None
+
+    # 3c. Single-region single-slot scalar (杨浦区 2026-09-07 18:00 历史负荷) -> exact slot=73 map_spec focused on 杨浦区
+    ev_yp_slot = {
+        "evidence_id": "ev3y", "task_id": "t3y", "status": "ok", "strategy": "semantic",
+        "expected_source": "mysql", "actual_source": "cpw_app.dws_panel", "engine": "mysql",
+        "metric": "charge_load_kw", "unit": "kW", "scope": {"district": "杨浦区"}, "window": {"date": "2026-09-07", "slot": 73},
+        "semantic": {"query_spec": {"intent": "aggregate", "metric": "charge_load_kw", "district": "杨浦区", "date": "2026-09-07", "slot": 73, "group_by": []}},
+        "rows": [{"charge_load_kw": 8254.3}],
+    }
+    out_yp_slot = verify_and_build_output({"role": "query", "task_id": "t3y"}, finding=None, relevant_evidence={"ev3y": ev_yp_slot})
+    assert out_yp_slot["map_spec"] == {
+        "page": "history", "date": "2026-09-07", "date_range": None, "slot": 73,
+        "metric": "charge_load_kw", "mode": "grid", "focus": "杨浦区", "street": None, "grid_id": None,
+    }
+
+    # 4. T08 multi-day extreme date link & map_spec point to extreme_date (2026-09-02), not rows[0] (2026-09-01)
     ev_days = {
         "evidence_id": "ev4", "task_id": "t4", "status": "ok", "strategy": "semantic",
         "expected_source": "mysql", "actual_source": "cpw_app.ads_kpi", "engine": "mysql",
@@ -293,9 +325,9 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     out_days = verify_and_build_output({"role": "query", "task_id": "t4", "question": "哪天充电量最高"}, finding=None, relevant_evidence={"ev4": ev_days})
     assert out_days["facts"]["extreme_date"] == "2026-09-02"
     assert out_days["link"]["date"] == "2026-09-02"
-    assert out_days["map_spec"] is None
+    assert out_days["map_spec"]["date"] == "2026-09-02" and out_days["map_spec"]["date_range"] is None
 
-    # 5. Multi-day (date, slot) single-row & multi-row ranking
+    # 5. Multi-day (date, slot) single-row & multi-row ranking -> maps exact extreme (date, slot)
     ev_ds1 = {
         "evidence_id": "ev5", "task_id": "t5", "status": "ok", "strategy": "semantic",
         "expected_source": "mysql", "actual_source": "cpw_app.dws_panel", "engine": "mysql",
@@ -309,6 +341,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     assert out_ds1["chart"]["rows"][0]["label"] == "2026-09-07 18:00"
     assert out_ds1["facts"]["complete_day"] is False and out_ds1["facts"]["slot_count"] == 1
     assert out_ds1["link"]["date"] == "2026-09-07" and out_ds1["link"]["slot"] == 73
+    assert out_ds1["map_spec"]["date"] == "2026-09-07" and out_ds1["map_spec"]["slot"] == 73
 
     ev_ds3 = {**ev_ds1, "semantic": {"query_spec": {**ev_ds1["semantic"]["query_spec"], "top_n": 2}},
               "rows": [{"date": "2026-09-07", "slot": 73, "charge_load_kw": 204550.6},
@@ -318,7 +351,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     assert "color" not in out_ds3["chart_spec"]["encoding"]
     assert out_ds3["chart"]["rows"][0]["label"] == "2026-09-07 18:00"
 
-    # 6. A2/A3 Forecast multi-measure single row prefers predicted_kw & avoids single_value=actual_kw
+    # 6. A2/A3 Forecast multi-measure single row prefers predicted_kw & emits /forecast/heatmap map_spec
     ev_fc = {
         "evidence_id": "ev6", "task_id": "t6", "status": "ok", "strategy": "tool_lookup",
         "expected_source": "forecast", "actual_source": "cpw_app.ads_forecast", "engine": "forecast",
@@ -330,7 +363,7 @@ def test_wave4_map_spec_matrix_engine_and_contract_v2():
     assert "single_value" not in out_fc["facts"]
     assert out_fc["facts"]["predicted_kw"] == 175000.0 and out_fc["facts"]["actual_kw"] == 170906.0
     assert out_fc["link"]["metric"] == "predicted_charge_load_kw"
-    assert out_fc["map_spec"] is None
+    assert out_fc["map_spec"]["page"] == "forecast" and out_fc["map_spec"]["slot"] == 73
 
 
 def test_wave4_branch_a_map_spec_and_concise_title():
@@ -341,7 +374,13 @@ def test_wave4_branch_a_map_spec_and_concise_title():
     assert _build_analysis_map_spec("supply_gap", {"method": "energy", "top_grid": "1_1", "top_district": "浦东新区"}, {"date": "2026-09-07"}, {})["metric"] == "energy_kwh"
     assert _build_analysis_map_spec("forecast_risk", {"horizon": 4}, {"date": "2026-09-07", "slot": 73, "horizon": 4}, {}) is None
     assert _build_analysis_map_spec("forecast_risk", {"horizon": 1}, {"date": "2026-09-07", "slot": 73, "horizon": 1}, {})["page"] == "forecast"
-    assert _build_analysis_map_spec("period_compare", {}, {"date": "2026-09-07", "slot": 73}, {}) is None
+    pc_map = _build_analysis_map_spec("period_compare", {}, {"date": "2026-09-07", "slot": 31}, {"district": "杨浦区", "street": "长海路街道"}, metric="charge_load_kw")
+    assert pc_map == {
+        "page": "history", "date": "2026-09-07", "slot": 31, "metric": "charge_load_kw",
+        "mode": "grid", "focus": "杨浦区", "street": "长海路街道", "grid_id": None,
+    }
+    mc_map = _build_analysis_map_spec("multi_compare", {"mode": "current"}, {"date": "2026-09-07", "slot": 31}, {"district": "杨浦区", "street": "长海路街道"}, metric="charge_load_kw")
+    assert mc_map == pc_map
 
     title = _concise_query_title(
         "请帮我查询 2026-09-01 到 2026-09-07 期间浦东新区各个街道的累计充电量排名前五名并按降序输出",

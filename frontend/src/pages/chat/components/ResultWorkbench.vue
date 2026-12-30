@@ -221,7 +221,7 @@ const initialTab = (): EvidenceTab => {
   if (activeMark.value === 'table') {
     return activeMapSpec.value ? 'map' : 'evidence';
   }
-  if (output.link?.grid_id && output.chart_type === 'single' && activeMapSpec.value) {
+  if (activeMark.value === 'kpi' && activeMapSpec.value) {
     return 'map';
   }
   return 'table';

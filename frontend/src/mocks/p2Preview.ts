@@ -26,6 +26,16 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
     }));
     outputs.push({
       ...item('main', '街道全天负荷', 0, '长海路街道全天 96 个时段，缺测时段保留空白。'),
+      map_spec: {
+        page: 'history',
+        date,
+        slot: 73,
+        metric: 'charge_load_kw',
+        mode: 'grid',
+        focus: scope.focus ?? null,
+        street: scope.street ?? null,
+        grid_id: null,
+      },
       table: {columns: [{key: 'slot', label: '时段', role: 'time'},
         {key: 'charge_load_kw', label: '充电负荷', role: 'measure', unit: 'kW'}], rows, row_count: rows.length},
       chart_spec: {title: '街道全天负荷', mark: 'line', unit: 'kW', encoding: {x: 'slot', y: 'charge_load_kw'}},
@@ -45,6 +55,16 @@ export function p2Preview(req: ChatTurnRequest, date: string, turnId: string): C
     outputs.push({
       ...item('comparison', title, 79, (common ? '固定两个共同网格，' : '按每日有记录的网格汇总，') +
         '19:30 的负荷较前五天同期' + direction + Math.abs(change).toFixed(2) + '%。'),
+      map_spec: {
+        page: 'history',
+        date,
+        slot: 79,
+        metric: 'charge_load_kw',
+        mode: 'grid',
+        focus: scope.focus ?? null,
+        street: scope.street ?? null,
+        grid_id: null,
+      },
       facts: {days: 5, current_kw: current, baseline_kw: baseline, change_pct: change, direction,
         common_count: common ? 2 : undefined},
       table: {columns: [{key: 'date', label: '日期', role: 'time'},
