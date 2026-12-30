@@ -10,7 +10,7 @@ from app.agents.conversation.delivery import DIRECTION, explicit_outputs, metric
 from app.agents.context import retrieve_relevant_tables
 from app.agents.data_agent.coverage import attach_coverage, validated_checks
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots
-from app.agents.query.conditions import OutsideCoverage, parse_source_policy, realtime_point
+from app.agents.query.conditions import OutsideCoverage, parse_source_policy, realtime_point, repair_observation_day
 from app.agents.query.executor import QueryExecutor
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
 from app.agents.runtime.execution import DataRequest, Scope
@@ -157,7 +157,8 @@ def _failure(args, reason, status="insufficient"):
             "semantic": {}, "sql": None}
 
 
-def _task(call: dict, request: DataRequest, conditions: dict, original: str, index: str) -> dict:
+def _task(call: dict, request: DataRequest, conditions: dict, original: str, index: str,
+          default_day: str | None = None) -> dict:
     if not isinstance(call, dict) or set(call) - {"checks"} != {"tool", "arguments"}:
         raise ValueError("数据工具只接收已声明的工具名与业务参数。")
     name, params = call["tool"], call["arguments"]
@@ -182,6 +183,11 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     location = Scope.model_validate({k: v for k, v in params.items() if k in _LOCATION and v is not None})
     spec = {key: value for key, value in params.items() if key != "lookup_type" and key not in _LOCATION}
     spec.update(location.model_dump(exclude_defaults=True))
+    if name == "query_standard_metric" and default_day:
+        day = repair_observation_day(spec.get("date"), spec.get("date_range"), default_day)
+        if day:
+            spec.pop("date_range", None)
+            spec["date"] = day
     # The singular entity requested by the user takes precedence over the
     # number of candidate rows the model proposed for a standard ranking.
     if name == "query_standard_metric" and spec.get("intent") == "ranking":
@@ -566,7 +572,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 }}, "data_plan")
                 if patch and isinstance(patch, dict) and set(patch) == {"tool","arguments"}:
                     call = patch
-            task = _task(call, request, confirmed, original, index)
+            task = _task(call, request, confirmed, original, index, cfg.get("default_day"))
             # Compatibility only. Non-object annotations cannot grant anything.
             raw = call.get("checks")
             bindings = validated_checks(raw, request.requirements) if (

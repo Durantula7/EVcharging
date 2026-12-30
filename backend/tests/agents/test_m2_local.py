@@ -320,3 +320,69 @@ async def test_custom_count_rejects_grouping_by_counted_key():
         bind_generated_sql("SELECT COUNT(DISTINCT grid_id) AS grid_count FROM ads_grid_heatmap "
                            "WHERE date='2026-09-04' AND load_ratio > 0.01 GROUP BY grid_id",
                            params, "负载率超过1%的网格数")
+
+
+@pytest.mark.parametrize("main_scope,plan_scope", [
+    ({"date_range": ["2025-01-01"] * 2}, {"date_range": ["2025-01-01"] * 2}),
+    ({}, {"date": "2024-03-15"}),
+    ({"date": "2024-12-01"}, {}),
+])
+async def test_undated_home_curve_uses_one_snapshot_day(sample, main_scope, plan_scope):
+    question = "全市全天充电负荷曲线"
+
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return dict(tool="query_standard_metric", arguments=dict(
+                metric="charge_load_kw", intent="time", group_by=["slot"], **plan_scope))
+        if payload["observations"]:
+            card = payload["observations"][-1]
+            return dict(action="answer", answer=card["answer"], refs=[card["result_id"]])
+        assert payload["history_calendar"]["default_day"] == "2026-09-07"
+        return dict(action="call", calls=[dict(tool="query_data", arguments=dict(
+            objective=question, scope=main_scope))])
+
+    agent = AgentOrchestrator(ports=sample, llm_client=LLMClient(enabled=False), decide=decide)
+    data = (await agent.handle_turn(ChatTurnRequest(
+        contract_version=2, session_id="home-curve", message=question,
+        context=dict(page="history", district="杨浦区", metric="charge_load_kw")))).data
+    assert data.status == "answered" and not data.unmet, data.answer
+    card, = data.outputs
+    assert data.primary_result_id == card.result_id and card.status == "ok"
+    assert card.window["date"] == "2026-09-07" and card.table.row_count == 96
+    assert data.usage.reads == 1 and data.usage.tool_calls == 1
+    assert "超出" not in data.answer
+
+
+async def test_home_curve_explicit_outside_date_is_not_replaced(sample):
+    async def decide(*args):
+        pytest.fail("User-specified unsupported dates must be rejected before any call")
+
+    agent = AgentOrchestrator(ports=sample, llm_client=LLMClient(enabled=False), decide=decide)
+    data = (await agent.handle_turn(ChatTurnRequest(
+        contract_version=2, session_id="home-outside", message="2025-01-01 全市全天充电负荷曲线",
+        context=dict(page="history", date="2026-09-07")))).data
+    assert not data.outputs and not sample.calls and not data.usage.calls
+    assert "2025-01-01" in data.answer and "超出" in data.answer
+
+
+async def test_home_curve_followup_keeps_confirmed_day(sample):
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return dict(tool="query_standard_metric", arguments=dict(
+                metric="charge_load_kw", intent="time", group_by=["slot"]))
+        if payload["observations"]:
+            card = payload["observations"][-1]
+            return dict(action="answer", answer=card["answer"], refs=[card["result_id"]])
+        assert payload["history_calendar"]["default_day"] is None
+        day = payload["scope_hints"].get("date") or payload["conditions"]["date"]
+        return dict(action="call", calls=[dict(tool="query_data", arguments=dict(
+            objective=payload["question"], scope=dict(date=day)))])
+
+    agent = AgentOrchestrator(ports=sample, llm_client=LLMClient(enabled=False), decide=decide)
+    for question in ("9月3日全市全天充电负荷曲线", "同一天的全市充电负荷再画一次"):
+        data = (await agent.handle_turn(ChatTurnRequest(
+            contract_version=2, session_id="curve-day", message=question,
+            context=dict(page="history", date="2026-09-07")))).data
+        assert data.status == "answered" and not data.unmet, data.answer
+        card, = data.outputs
+        assert card.window["date"] == "2026-09-03" and card.table.row_count == 96

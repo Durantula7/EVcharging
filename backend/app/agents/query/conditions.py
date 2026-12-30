@@ -74,6 +74,34 @@ def _date(value: Any) -> str:
     return value
 
 
+def default_observation_day(question: str, slots: ExtractedSlots, page_day: str | None) -> str | None:
+    """Only an unanchored first question may use the snapshot's single-day default."""
+    if (slots.data_date or slots.date_range or slots.date_out_of_range or _PERIOD.search(question)
+            or re.search(r"[年月周号]|[今昨明前后][天日]|同期|最近|过去|实时|最新", question)):
+        return None
+    if page_day and not (VALID_DATE_MIN <= page_day <= VALID_DATE_MAX and len(page_day) == 10):
+        return None
+    return page_day or VALID_DATE_MAX
+
+
+def repair_observation_day(day, bounds, default_day: str | None) -> str | None:
+    """Repair only impossible model-supplied singletons, never a real interval or an in-snapshot day."""
+    if not default_day:
+        return None
+    if bounds is not None:
+        if day is not None or not isinstance(bounds, list) or len(bounds) != 2 or bounds[0] != bounds[1]:
+            return None
+        day = bounds[0]
+    if not isinstance(day, str) or len(day) != 10:
+        return None
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            return None
+    except ValueError:
+        return None
+    return default_day if not VALID_DATE_MIN <= day <= VALID_DATE_MAX else None
+
+
 def _district(value: Any) -> str:
     district = normalize_district(value) if isinstance(value, str) else None
     if not district:

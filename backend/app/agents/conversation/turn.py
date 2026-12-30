@@ -29,7 +29,10 @@ from app.agents.evidence.report import _format_value, verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
 from app.agents.query.sql import static_dimensions
-from app.agents.query.conditions import CITY_NAMES, OutsideCoverage, _bind_excerpt, parse_source_policy, realtime_point
+from app.agents.query.conditions import (
+    CITY_NAMES, OutsideCoverage, _bind_excerpt, default_observation_day, repair_observation_day,
+    parse_source_policy, realtime_point,
+)
 from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.tools import build_default_tool_registry
@@ -294,6 +297,7 @@ class Turn:
         self.clarify = None
         self.boundary = False
         self.context = {}
+        self.default_day = None
         self.policy = SourceConstraint()
 
     def stage(self, call_id, actor, title, status, detail=""):
@@ -428,6 +432,14 @@ class Turn:
             source = self._source(spec.source, name=name, spec=spec)
             if self.no_reads and (name == "query_data" or not spec.references):
                 raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
+            default_day = None
+            if name == "query_data" and self.default_day and not spec.references and not self.offline:
+                scope = spec.scope
+                day = repair_observation_day(scope.date, scope.date_range, self.default_day)
+                if day:
+                    spec.scope = scope.model_copy(update={"date": day, "date_range": None})
+                if not spec.scope.date_range:
+                    default_day = spec.scope.date or self.default_day
             if (name == "query_data" and spec.scope.date_range and not self.history.messages
                     and not self.history.context and not spec.references and not self.goals
                     and not (q_slots.data_date or q_slots.date_range or q_slots.date_out_of_range)
@@ -561,6 +573,7 @@ class Turn:
             conditions = dict(self.context)
             if name == "query_data":
                 args.update(task_id=call_id, turn_id=self.b.policy.turn_id)
+                cfg["default_day"] = default_day
                 receipts = await run_data(args, cfg)
                 parts = []
                 if self.offline and not conditions:
@@ -791,6 +804,8 @@ class Turn:
             )
             self.boundary = True
             return
+        if not (h.messages or h.focus or h.conditions or h.rounds):
+            self.default_day = default_observation_day(h.question, slots, h.context.get("date"))
         hints = {k:v for k,v in {
             "date":slots.data_date, "date_range":slots.date_range, "slot":slots.slot,
             "slot_window":slots.slot_window, "district":slots.district, "street":slots.street,
@@ -805,6 +820,8 @@ class Turn:
                 self.stage(cid,"main","核对问题和证据","running")
                 payload = dict(h.payload(), question=normalize_calendar_day(h.question),
                                no_reads=self.no_reads, scope_hints=hints,
+                               history_calendar=dict(coverage=[VALID_DATE_MIN, VALID_DATE_MAX],
+                                                     default_day=self.default_day),
                                remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"])
                 if self.guard_notes:
                     payload["notes"] = list(self.guard_notes)

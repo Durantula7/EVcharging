@@ -110,7 +110,8 @@ def functions():
             scope = props["scope"]["properties"]
             # This action has no realtime or forecast executor.
             props["source"]["properties"]["required"]["enum"] = ["mysql", "hive", "hbase"]
-            scope["date_range"]["description"] = "观测数据的起止两天，静态属性分组不填"
+            scope["date"]["description"] = "明确或已确认的观测日。未指定日期的单日查询省略，由系统使用 history_calendar.default_day"
+            scope["date_range"]["description"] = "仅多日观测的起止日期。单日、静态属性分组不填"
             scope["slot_window"]["description"] = "仅连续多段的 [首段, 末段]，每段 15 分钟"
         if k in ("compare_realtime_load", "analyze_forecast_risk", "diagnose_fault_window"):
             scope = props["scope"]["properties"]
