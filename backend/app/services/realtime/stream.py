@@ -69,7 +69,10 @@ class StreamCursor:
         stamp, _, expected = stamp.partition("/")
         end_window = _local(stamp) if signal == "finished" else None
         count = int(expected) if end_window and expected else None
-        finished = end_window is not None and end_window in final and (count is None or len(final) == count)
+        # Runs may contain selected dates/slots. Check their terminal window,
+        # not contiguity, and never count a later marker as a missing earlier one.
+        finished = (end_window is not None and max(final, default=None) == end_window
+                    and (count is None or len(final) == count))
         return cls(run_id, _local(hb.get("last_update")), final, partial, frozenset(markers["pile"]),
                    finished, end_window, count)
 

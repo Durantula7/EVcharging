@@ -183,6 +183,8 @@ def test_complete_timeline_does_not_prove_grid_coverage():
     ("改成整日盲测呢？", 73),
     ("切换到盲测，看19:00。", 77),
     ("切换到整日盲测，给我全天曲线。", 0),
+    ("切换到盲测，给我每个时段的预测。", 0),
+    ("切换到盲测，给我96个时段的预测。", 0),
 ])
 async def test_forecast_mode_is_independent_of_time_window(follow, expected):
     async def decide(system, payload, purpose):
@@ -203,3 +205,40 @@ async def test_forecast_mode_is_independent_of_time_window(follow, expected):
     assert output.link.experiment == "blind" and output.link.street == "长海路街道"
     assert output.link.slot == expected
     assert output.facts["forecast_context"]["target_slots"] == ([expected] if expected else list(range(1,97)))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verb,planned", [("分别查", [73, 77]), ("对比", [73, 77]), ("分别查", [73])])
+async def test_change_forecast_mode_preserves_each_requested_point(verb, planned):
+    async def decide(system, payload, purpose):
+        if obs := payload["observations"]:
+            if "切换" in payload["question"]:
+                assert bool(payload["missing_outputs"]) == (len(planned) == 1)
+            return summarize(obs)  # The draft deliberately includes only one of the requested points.
+        first = "滚动" in payload["question"]
+        return dict(action="call", calls=[dict(tool="analyze_forecast_risk", arguments=dict(
+            objective=f"查询第{slot}段预测负荷", method="series", experiment="rolling" if first else "blind",
+            scope=dict(district="杨浦区", street="长海路街道", date="2026-09-07", slot=slot)))
+            for slot in ([73] if first else planned)])
+
+    runner = agent(SamplePorts(), decide)
+    first = (await runner.handle_turn(req("按滚动预测查长海路街道9月7日18:00的充电负荷"))).data
+    assert first.outputs[0].link.slot == 73
+    data = (await runner.handle_turn(req(f"切换到盲测，{verb}18:00和19:00的预测负荷"))).data
+    assert {(o.link.experiment, o.link.slot) for o in data.outputs if o.link} == {("blind", x) for x in planned}
+    assert data.usage.reads == len(planned)
+    if len(planned) == 1:
+        assert data.status == "partial" and "19:00" in " ".join(data.unmet)
+    else:
+        assert data.status == "answered" and all(data.answer.count(t) == 1 for t in ("18:00", "19:00"))
+
+
+def test_reworded_forecast_points_do_not_duplicate_paired_values():
+    from app.agents.conversation.delivery import Output, complete_reply
+
+    facts = {Output("predicted_kw", "forecast", (("slot", t),)): f"{h}:00 配对小计 {v} kW，全量 {v+1} kW。"
+             for t, h, v in [(73, 18, 100), (77, 19, 200)]}
+    answer = "盲测结果：\n\n18:00 约 100 kW\n19:00 约 200 kW\n\n配对样本与全量口径不同。"
+    result = complete_reply(answer, facts)
+    assert all(result.count(v) == 1 for v in ("100 kW", "200 kW", "101 kW", "201 kW"))
+    assert "配对样本与全量口径不同" in result

@@ -5,6 +5,8 @@ import math
 import re
 from decimal import Decimal
 
+from app.agents.lexicon import point_slots
+
 
 def forecast_mode_edit(history, slots) -> dict:
     """An experiment is independent of the observation time. Bind only an
@@ -20,6 +22,7 @@ def forecast_mode_edit(history, slots) -> dict:
             or conditions.get("method") != "series" or not window.get("slot")):
         return {}
     if (slots.date_range or slots.slot_window
+            or (not slots.slot and (slots.time_explicit or re.search(r"\d+\s*个时段", text)))
             or slots.data_date or slots.district or slots.street or slots.grid_id
             or any(term in text.replace("整日盲测", "") for term in ("全市", "全天", "全日", "整日", "曲线", "最新"))):
         return {}
@@ -27,7 +30,14 @@ def forecast_mode_edit(history, slots) -> dict:
     if experiment == window.get("experiment"):
         return {}
     scope = {key: conditions[key] for key in ("district", "street", "grid_id") if conditions.get(key)}
-    return dict(experiment=experiment, scope=dict(scope, date=window["date"], slot=slots.slot or window["slot"]))
+    scope["date"] = window["date"]
+    points = point_slots(text)
+    if points is None:
+        return {}
+    points = points or (window["slot"],)
+    if len(points) == 1:
+        scope["slot"] = points[0]
+    return dict(experiment=experiment, scope=scope, points=points)
 
 
 def asks_for_accuracy_comparison(question: str) -> bool:

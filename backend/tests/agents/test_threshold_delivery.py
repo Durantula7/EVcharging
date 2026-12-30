@@ -93,10 +93,14 @@ def test_rewording_does_not_drop_total_or_pair_across_clauses():
     assert {g.op for g in explicit_outputs("9月1日至7日车流量总共多少，最高和最低时段是哪些？")} == {
         "sum", "argmax", "argmin"}
     assert extract_slots("负载率超过1%但不高于50%").threshold is None
+    goals = explicit_outputs(PREFIX + "大于1%且小于2%的网格数量有多少？")
+    assert len(goals) == 1 and len(goals[0].predicates) == 2
+    assert len(explicit_outputs("有多少个网格的负载率超过1%且低于2%？")[0].predicates) == 2
 
 
 @pytest.mark.anyio
-async def test_edit_keeps_measured_quantity_not_count_column(grids):
+@pytest.mark.parametrize("follow", ["改成不低于1%呢？", "改成不低于1%的网格有几个？"])
+async def test_edit_keeps_measured_quantity_not_count_column(grids, follow):
     async def decide(system, payload, purpose):
         first = payload["question"].startswith(PREFIX)
         if purpose == "data_plan":
@@ -109,7 +113,7 @@ async def test_edit_keeps_measured_quantity_not_count_column(grids):
         return dict(action="call", calls=[dict(tool="query_data", arguments=dict(objective=payload["question"]))])
 
     agent = AgentOrchestrator(ports=grids, llm_client=LLMClient(enabled=False), decide=decide)
-    for q, n in [(PREFIX + "超过1%的网格有几个？", 3), ("改成不低于1%呢？", 4)]:
+    for q, n in [(PREFIX + "超过1%的网格有几个？", 3), (follow, 4)]:
         data = (await agent.handle_turn(ChatTurnRequest(contract_version=2, session_id="change", message=q))).data
         assert data.status == "answered" and f"{n} 个" in data.answer and "负载率" in data.answer
 
@@ -123,3 +127,30 @@ async def test_two_named_counts_and_unresolved_union(grids):
     grids.calls.clear()
     data = await ask(grids, PREFIX + "低于1%或高于50%的网格有几个？", [("<", .01)])
     assert data.status != "answered" and not grids.calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("text", ["超过1%的网格有几个，低于2%的有几个？", "超过1%和低于2%的网格各多少个？"])
+async def test_two_questions_with_opposite_directions_are_not_an_interval(grids, text):
+    data = await ask(grids, PREFIX + text, [(">", .01), ("<", .02)])
+    assert data.status == "answered" and len(data.outputs) == 2, data.answer
+    assert "超过 1% 的网格数为 3 个" in data.answer
+    assert "低于 2% 的网格数为 2 个" in data.answer
+
+
+@pytest.mark.anyio
+async def test_explicit_percent_has_the_same_units_in_single_and_multi_counts(grids):
+    data = await ask(grids, BOTH, [(">", 1), (">=", 1)])
+    assert data.status == "answered" and len(data.outputs) == 2, data.answer
+    assert "超过 1% 的网格数为 3 个" in data.answer
+    assert "不低于 1% 的网格数为 4 个" in data.answer
+
+
+@pytest.mark.anyio
+async def test_percent_conversion_does_not_weaken_bound_check(grids):
+    data = await ask(grids, PREFIX + "超过1%且不高于50%的网格有几个？", [("<=", 50)])
+    assert data.status == "answered" and "2 个" in data.answer
+    grids.calls.clear()
+    for question, proposed in [("超过0.01", 1), ("超过1%", .02)]:
+        data = await ask(grids, PREFIX + question + "的网格有几个？", [(">", proposed)])
+        assert data.status != "answered" and not grids.calls

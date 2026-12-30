@@ -138,7 +138,8 @@ class Decisions:
     async def __call__(self, system, payload, purpose):
         b = self.budget
         main = purpose == "main"
-        if not self.available or not b.reserve_model(main):
+        # A final interpretation uses the main decision budget but exposes no tools.
+        if not self.available or not b.reserve_model(main or purpose == "interpretation"):
             return None
         try:
             async with asyncio.timeout_at(min(b.deadline, time.monotonic()+self.client.timeout_sec)):

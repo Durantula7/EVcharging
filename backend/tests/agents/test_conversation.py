@@ -44,7 +44,7 @@ async def test_model_cannot_forge_execution_context(override):
     assert r.data.outputs[0].status=="rejected"
 
 
-@pytest.mark.parametrize("message",["先别查，讨论原因。","不要查询数据库。","别重新取数。","为什么不用 HBase？"])
+@pytest.mark.parametrize("message",["先别查，讨论原因。","这部分别查。","分别讨论，别查数据。","不要查询数据库。","别重新取数。","为什么不用 HBase？"])
 async def test_no_read_even_on_wrong_decision(message):
     async def decide(system, payload, purpose):
         assert purpose=="main"

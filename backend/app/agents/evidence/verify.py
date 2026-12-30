@@ -1383,9 +1383,13 @@ def checked_reply_detail(
                          or any(name in sentence for name in (*_DISTRICT_SHORT_TO_FULL, *STATIC_STREET_TO_DISTRICT))
                          or any((o.get("facts") or {}).get("intent") == "ranking" for o in usable))
         measured = re.search(r"查到|实测|数据显示|本项目实际|实际(?:下降|增长|上升|为)", sentence)
-        if (summary_only and set(mentioned_metrics(sentence)) - measured_metrics
-                and (measured or not (_HYPOTHESIS.search(sentence) or re.search(
-                    r"可能|推测|无法|不能|不足以|还需|需要|未查|建议|可以|是否", sentence)))):
+        # A caveat in a later clause cannot qualify a claim already made.
+        if summary_only and any(
+            set(mentioned_metrics(clause)) - measured_metrics
+            and (measured or not (_HYPOTHESIS.search(clause) or re.search(
+                r"可能|推测|无法|不能|不足以|还需|需要|需补|未查|未涉及|建议|可以|是否", clause)))
+            for clause in re.split(r"[，,；;]", sentence)
+        ):
             rejected = True
             continue
         if not claim or (_HYPOTHESIS.search(sentence) and not measured):

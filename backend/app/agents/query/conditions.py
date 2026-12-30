@@ -9,7 +9,8 @@ from datetime import date, timedelta
 from typing import Any, Callable
 
 from app.agents.lexicon import (
-    MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, coordinated_grid_ids, extract_slots,
+    MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, comparisons,
+    coordinated_grid_ids, extract_slots, negation_context, percentage_values,
 )
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
@@ -195,7 +196,7 @@ def parse_source_policy(text: str) -> dict[str, Any]:
     end, negative = 0, False
     for match in _SOURCE_NAME.finditer(text):
         prefix = text[end:match.start()].strip()
-        negative = bool(_NEGATIVE_SOURCE.search(prefix) or _NEGATIVE_SUFFIX.search(text[match.end():])
+        negative = bool(_NEGATIVE_SOURCE.search(negation_context(prefix)) or _NEGATIVE_SUFFIX.search(text[match.end():])
                         or (negative and prefix in {"、", "和", "或", "以及", "/", "及"}))
         (excluded if negative else required).add(match.group().lower())
         end = match.end()
@@ -278,7 +279,7 @@ def _series_interval(c: dict[str, Any], original: str, explicit_range: bool) -> 
 
 def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
     """Separate independent requests, sharing coordinates only within a coordinated list."""
-    if re.search(r"若|如果|或|不[查要用看]|别[查看]|无需", original):
+    if re.search(r"若|如果|或|不[查要用看]|别[查看]|无需", negation_context(original)):
         return []
     result = []
     for sentence in re.split(r"[？?；;。！!]", original):
@@ -379,6 +380,16 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
     original = str(task.get("original_question") or task.get("question") or "")
     if not original:
         return
+    # Normalize before selecting a clause or an interval. An exact decimal
+    # match wins, and a bare ratio never authorizes a percent conversion.
+    if c.get("metric") in ("load_ratio", "missing_rate") and "threshold" in c:
+        op, value = c.get("op"), c["threshold"]
+        pairs = comparisons(original)
+        if (op, value) not in pairs:
+            for ratio in percentage_values(original):
+                if (op, ratio) in pairs and math.isclose(value / 100, ratio):
+                    c["threshold"] = ratio
+                    break
     text, raw = _bind_excerpt(original, c)
     if raw.date_out_of_range:
         raise OutsideCoverage("原问日期超出数据覆盖范围。")
@@ -422,10 +433,6 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
             c["op"], c["threshold"] = selected[0]
         else:
             op, value = selected[0]
-            if (raw.metric in ("load_ratio", "missing_rate") and proposed[1] is not None
-                    and proposed[1] != value and math.isclose(proposed[1] / 100, value)
-                    and ("%" in text or "％" in text or "百分之" in text)):
-                c["threshold"] = value
             put("threshold", value)
             put("op", op)
         if raw.count_of == "grid_id":

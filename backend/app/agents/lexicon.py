@@ -157,9 +157,30 @@ def _extract_date(question: str) -> tuple[str | None, str | None]:
     return None, parsed
 
 
+def negation_context(text: str) -> str:
+    """Disambiguate 分别查 from 别查 for guards only. Never rewrite the user message."""
+    return re.sub(r"(?<!部)分别", "各自", text)
+
+
+def _normalize_hours(question: str) -> str:
+    return re.sub(r"(?<=\d)时(?!段|间|钟|区|序)", "点", question)
+
+
+def point_slots(question: str) -> tuple[int, ...] | None:
+    """Use the same clock parser for each explicit point, without expanding ranges."""
+    question = _normalize_hours(question)
+    matches = sorted((m for pattern in (_SLOT_SINGLE_RE, _HHMM_SINGLE_RE, _HOUR_SINGLE_RE)
+                      for m in pattern.finditer(question)), key=lambda m: m.start())
+    if any(not re.fullmatch(r"\s*(?:以及|[和与及、，,])\s*", question[a.end():b.start()])
+           for a, b in zip(matches, matches[1:])):
+        return None  # Corrections, alternatives and independent clauses are not a list.
+    points = [_extract_time_slots(m[0])[0] for m in matches]
+    return tuple(dict.fromkeys(points)) if all(points) else None
+
+
 def _extract_time_slots(question: str) -> tuple[int | None, tuple[int, int] | None, bool]:
     """Return `(slot, slot_window, time_explicit)`."""
-    question = re.sub(r"(?<=\d)时(?!段|间|钟|区|序)", "点", question)
+    question = _normalize_hours(question)
     # 1. Explicit slot range: slot 69-80
     m_sr = _SLOT_RANGE_RE.search(question)
     if m_sr:
@@ -270,6 +291,11 @@ def _percentage(match: re.Match) -> float | None:
     return None
 
 
+def percentage_values(text: str) -> set[float]:
+    return {value for pattern in (_PERCENT_RE, _SPOKEN_PERCENT_RE) for match in pattern.finditer(text)
+            if (value := _percentage(match)) is not None}
+
+
 def comparisons(text: str) -> tuple[Predicate, ...]:
     """Match the longest operator *at each position*, with its adjacent amount only."""
     pairs = []
@@ -297,9 +323,14 @@ def comparisons(text: str) -> tuple[Predicate, ...]:
 def comparison_groups(text: str) -> tuple[tuple[Predicate, ...], ...]:
     """One group per requested count. A bounded interval has two conjunctive predicates."""
     pairs = comparisons(text)
-    if len(pairs) == 2 and {op[0] for op, _ in pairs} == {"<", ">"} and not re.search(
-            r"分别|各有|各是|[？?；;]|或", text.rstrip("？?；;。 ")):
-        return (tuple(sorted(pairs, reverse=True)),)
+    if len(pairs) == 2 and {op[0] for op, _ in pairs} == {"<", ">"}:
+        # Two independent count questions can share a metric. Words like
+        # “数量有多少” in a single question still describe one count.
+        markers = list(_OPERATOR.finditer(text))
+        separate = (_COUNT_QUESTION_RE.search(text[markers[0].end():markers[-1].start()])
+                    or re.search(r"分别|各(?:有|是|多少|几)|[？?；;]|或", text.rstrip("？?；;。 ")))
+        if not separate:
+            return (tuple(sorted(pairs, reverse=True)),)
     return tuple((pair,) for pair in pairs)
 
 

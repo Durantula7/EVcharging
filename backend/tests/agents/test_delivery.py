@@ -1,6 +1,6 @@
 """No LLM or external database. Exercise the entire two-Agent handoff and v2 response."""
 import pytest
-from app.agents.conversation.delivery import explicit_outputs
+from app.agents.conversation.delivery import complete_reply, explicit_outputs
 from app.agents.local_ports import SamplePorts
 from app.agents.llm import LLMClient
 from app.agents.orchestrator import AgentOrchestrator
@@ -16,6 +16,28 @@ def test_only_explicit_independent_obligations():
     for text in ("只查车流量最高时段，不用最低", "车流最高或最低任选", "若车流总量下降才查最高"):
         assert not explicit_outputs(text)
     assert len(explicit_outputs("比较车流量与充电车辆数")) == 2
+    assert len(explicit_outputs("分别查车流量和充电车辆数")) == 2
+    assert {g.op for g in explicit_outputs("全市车流量分别查最高和最低时段")} == {"argmax", "argmin"}
+
+
+@pytest.mark.parametrize("peak_day", [4, 5])
+def test_statistics_repair_replaces_uncertain_lines_without_duplicating_or_losing_analysis(peak_day):
+    total, high, low = explicit_outputs(Q)
+    scope = "全市 2026-09-01 至 2026-09-07 车流量"
+    facts = {
+        total: scope + "合计 123,456 辆（未跨时段去重）。",
+        high: scope + "最高时段为 2026-09-04 18:00（第 73 段）9,876 辆。",
+        low: scope + "最低时段为 2026-09-05 02:30（第 11 段）654 辆。",
+    }
+    draft = ("2026年9月1日至9月7日，全市车流量合计 123,456 辆。\n"
+             f"- 最高时段：9月{peak_day}日 18:00（第73段），9,876 辆\n"
+             "- 最低时段：9月5日 02:30（第11段），654 辆\n"
+             "建议按工作日和周末分别比较。")
+    final = complete_reply(draft, facts)
+    assert all(final.count(num) == 1 for num in ("123,456", "9,876", "654"))
+    assert "2026-09-04 18:00" in final and "9月5日 18:00" not in final
+    assert "建议按工作日和周末分别比较。" in final
+    assert complete_reply(final, facts) == final
 
 
 @pytest.mark.anyio
@@ -364,6 +386,9 @@ def test_single_metric_window_summary_does_not_establish_another_indicators_tren
     verified, rejected, _ = checked_reply_detail(
         "车流高峰意味着充电负荷远高于凌晨。仅凭车流无法判断充电负荷。", cards, ["s"])
     assert rejected and "远高于" not in verified and "无法判断" in verified
+    verified, rejected, _ = checked_reply_detail(
+        "车流量存在峰谷，说明充电负荷分布不均，若做排班评估需要分时。建议再查充电负荷。", cards, ["s"])
+    assert rejected and "分布不均" not in verified and "建议再查" in verified
 
 
 @pytest.mark.anyio
@@ -412,3 +437,43 @@ def test_replay_provenance_does_not_hide_historical_comparison_sources(kind,stat
     assert freshness["window_kind"] == kind and freshness["stream_state"] == state
     assert freshness["source_tables"] == ["cpw_app.rt_grid_15min","cpw_app.dws_panel","cpw_app.dim_grid"]
     assert freshness["badge"] == ("实时流" if state == "running" else "回看")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("repair", ["ok", "unsupported", "call", "no_request", "exhausted"])
+async def test_rejected_interpretation_never_disappears_behind_completed_statistics(repair):
+    question = Q if repair == "no_request" else Q + "能从中分析出什么？"
+    attempts = 0
+    interpretation = "极值只能定位单个时段。建议逐日核对曲线，判断高峰是否持续出现。"
+
+    async def decide(system, payload, purpose):
+        nonlocal attempts
+        if purpose == "data_plan":
+            return dict(tool="query_standard_metric", arguments=dict(metric="veh_count",
+                        group_by=["date", "slot"], stats=["sum", "argmax", "argmin"]))
+        obs = payload["observations"]
+        if not obs:
+            return dict(action="call", calls=[dict(tool="query_data", arguments=dict(
+                objective="统计全市车流量及峰谷", scope={"date_range": DAYS}))])
+        attempts += 1
+        draft = "数据显示充电负荷增长了999999%。"
+        if attempts == 2:
+            assert purpose == "interpretation" and payload["no_reads"] and payload["remaining_reads"] == 0
+            if repair == "call":
+                return dict(action="call", calls=[dict(tool="query_data", arguments=dict(objective="再查负荷"))])
+            return dict(answer=interpretation if repair == "ok" else draft)
+        return dict(action="answer", refs=[o["result_id"] for o in obs], answer=draft)
+
+    runner = AgentOrchestrator(ports=SamplePorts(), llm_client=LLMClient(enabled=False), decide=decide)
+    if repair == "exhausted":
+        runner.settings = runner.settings.model_copy(update={"chat_max_decisions": 2})
+    data = (await runner.handle_turn(ChatTurnRequest(contract_version=2, session_id="interpret", message=question))).data
+    assert attempts == (1 if repair in ("no_request", "exhausted") else 2)
+    assert data.usage.reads == 1 and len(data.outputs) == 3 and "999999%" not in data.answer
+    assert all(term in data.answer for term in ("合计", "最高", "最低"))
+    if repair in ("call", "unsupported", "exhausted"):
+        assert data.status == "partial" and "分析" in " ".join(data.unmet)
+    else:
+        assert data.status == "answered"
+        if repair == "ok":
+            assert interpretation in data.answer

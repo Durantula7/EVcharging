@@ -119,7 +119,8 @@ def test_legacy_feed_keeps_review_and_cannot_claim_success_by_timeout():
 def test_end_marker_stops_heartbeat_timer_but_does_not_attest_missing_windows():
     end = SECOND.replace(tzinfo=SHANGHAI_TZ) + timedelta(minutes=15)
     done = signal(finish_marker(int(end.timestamp() * 1000), 2))
-    for windows in ([], [marker(FIRST)], [marker(SECOND)]):
+    for windows in ([], [marker(FIRST)], [marker(SECOND)],
+                    [marker(SECOND), marker(SECOND + timedelta(minutes=15))]):
         cursor = StreamCursor.read([done, *windows])
         for seconds, expected in ((9, "pending"), (61, "overdue")):
             conn = cursor.connection(NOW + timedelta(seconds=seconds), 8)

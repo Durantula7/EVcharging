@@ -10,7 +10,8 @@ from datetime import date
 import math
 import re
 
-from app.agents.lexicon import comparison_groups, extract_slots
+from app.agents.chart import slot_to_time_label
+from app.agents.lexicon import comparison_groups, extract_slots, negation_context
 from app.agents.semantic.dsl import describe_bounds, threshold_scope
 from app.agents.query.conditions import scoped_sections
 from app.agents.semantic.metrics import METRIC_REGISTRY, TIME_ADDITIVE
@@ -37,6 +38,7 @@ def operations(text: str) -> tuple[str, ...]:
                       lambda m: m.group().replace("或", "和"), text)
     if "或" in text:
         return ()
+    text = negation_context(text)
     result = []
     for op, terms in TERMS.items():
         for token in terms:
@@ -68,6 +70,9 @@ class Output:
         scope = dict(self.scope)
         area = scope.get("grid_id") or scope.get("street") or scope.get("district") or ""
         when = scope.get("date") or "至".join(scope.get("date_range", ()))
+        if self.op == "forecast":
+            mode = "盲测" if scope["experiment"] == "blind" else "滚动"
+            return f"{area}{when} {slot_to_time_label(scope['slot'])} 的{mode}预测负荷"
         if scope.get("slot"):
             when += f"第{scope['slot']}段"
         channel = {"realtime":"实时", "history":"历史"}.get(scope.get("channel"), "")
@@ -119,7 +124,8 @@ def explicit_outputs(question: str) -> tuple[Output, ...]:
     if len(keys) == 1 and len(ops) > 1:
         slots = extract_slots(question)
         return tuple(Output.bound(keys[0], op, question, slots) for op in ops)
-    if len(keys) > 1 and not ops and not any(x in question for x in
+    guards = negation_context(question)
+    if len(keys) > 1 and not ops and not any(x in guards for x in
             ("如果", "若", "或", "不要", "不查", "不用", "不看", "别看", "别查", "无需",
              "预测", "规则", "原因", "异常", "阈值", "超过", "低于")):
         if (any(x in question for x in ("和", "与", "及", "、", "分别", "同时"))
@@ -162,6 +168,19 @@ def prove(goal: Output, card: dict) -> str | None:
     if table.get("truncated") or not card.get("evidence_ids") or window.get("stale"):
         return None
     required = dict(goal.scope)
+    if goal.op == "forecast":
+        context = facts.get("forecast_context") or {}
+        target = {k: required[k] for k in ("date", "slot", "experiment")}
+        area = {k: v for k, v in required.items() if k not in target}
+        if (card.get("status") != "ok" or facts.get("primary_metric") != goal.metric
+                or context.get("target_slots") != [target["slot"]]
+                or any(context.get(k) != v or window.get(k) != v for k, v in target.items())):
+            return None
+        for ev in card.get("evidence", []):
+            if (ev.get("evidence_id") in card["evidence_ids"] and ev.get("certified")
+                    and ev.get("metric") == goal.metric and ev.get("scope") == area and ev.get("window") == window):
+                return card["answer"]
+        return None
     channel = (facts.get("data_freshness") or {}).get("channel")
     if required.get("channel") and channel != required["channel"]:
         return None
@@ -293,10 +312,19 @@ def _complete_stats(answer, facts):
                 else:
                     extra.append(statement)
             continue
+        # An unverified date/slot must not survive alongside its correction.
+        # Replace a standalone statistic, retaining other sentences and analysis.
+        metric = METRIC_REGISTRY[goal.metric]
+        measured = re.compile(r"\d\s*" + re.escape(metric.unit) + r"(?![a-zA-Z])") if metric.unit else None
+        target = next((i for i, line in enumerate(parts) if measured
+                       and operations(first := line.partition("。")[0]) == (goal.op,)
+                       and len(measured.findall(first)) == 1), None)
+        if target is not None:
+            parts[target] = statement + parts[target].partition("。")[2]
+            continue
         # A rejected numerical sentence can leave its heading alone. Fill
         # that gap in place, without replacing surrounding analysis.
         if goal.op == "sum":
-            metric = METRIC_REGISTRY[goal.metric]
             heading = next((i for i, line in enumerate(parts) if metric.label in line
                             and operations(line) == ("sum",) and metric.unit not in line
                             and not re.search(r"[。！？]", line)), None)
@@ -311,6 +339,13 @@ def complete_reply(answer, facts):
     # Normalized evidence text is sufficient. Preserve the model's analysis;
     # never assume that citing a card means that its requested value is visible.
     lines = list(dict.fromkeys(facts.values()))
+    if facts and all(g.op == "forecast" for g in facts):
+        # Publish one paired/full breakdown per requested point, in request
+        # order. A second phrasing of the measurements can mix denominators.
+        commentary = [part for part in answer.split("\n\n") if part.strip()
+                      and not part.rstrip().endswith((":", "："))
+                      and not re.search(r"kW|\d{1,2}[:：]\d{2}", part, re.I)]
+        return "\n".join([*lines, *commentary])
     if facts and all(g.predicates for g in facts):
         # Equal counts do not make different comparisons interchangeable.
         return "\n".join(lines)
