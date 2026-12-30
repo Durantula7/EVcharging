@@ -21,10 +21,30 @@
 - 调整旧断言：Hive 超时上限从 10 秒改为配置值（`test_dual_runtime.py`、`test_p2_adapters.py`）；显式 Hive 超时现在返回可确认切换的 `clarify`（`test_conversation.py`）；实时旧窗浏览接受 `review` 视图状态（`test_realtime_api.py`）。
 - 本地回归：`backend/tests/agents` 703 passed（新增 5 项）、`backend/tests/realtime` 27 passed、`backend/tests/forecast backend/tests/history tests/test_p2_release_gates.py` 30 passed；`compileall` 通过。
 
-## 3. 环境前提与未关闭事项
+## 3. 真实 Hive / HBase 联验（2026-12-30 晚）
 
-- **真实 Hive/HBase 联验**仍需启动对应容器/集群（`docker compose --profile hive/hbase ...`），运行 `python -m app.agents.hive.probe` 与健康检查；当前环境这两个服务均未运行，因此测试使用 SamplePorts/mock 与单元替身。
-- `cpw:grid_15min` 默认不装载以保持脚本轻量；需要网格分时/历史点查时执行：
-  `.\\.venv\\Scripts\\python.exe infra\\etl\\load_hbase.py --with-grid-15min`（或加 `--grid-15min-grid 125_120` 只装单网格）。
+Hive/HBase 容器之前只是处于 `Exited` 状态（镜像、卷与数据都在）：
+
+```powershell
+docker compose --profile hive --profile hbase up -d
+```
+
+启动后实际联验结果：
+
+- `/api/v1/health`：`hive connected=true`（`127.0.0.1:10010 reachable (HiveServer2 NOSASL)`）。`hbase` 探针在 `db_mgr` 初始化时缓存，后端进程需重启后才会显示 `connected=true`；直连 Thrift 9090 已正常。
+- `python -m app.agents.hive.probe`：`connected=true`、`read_only_verified=true`、`missing_tables_count=0`（18 个 `cpw_app` 视图都在；6 项列差异为视图兼容提示）。
+- 真实 Hive（经 `AgentPorts` 与编排器固定决策）：
+  - `SELECT COUNT(*) FROM cpw_app.dim_grid` = 28,110，约 14.9 秒；7 天 `dws_panel` 全市车流量合计 139,209,436 辆次（Hive 约 13.9–22.8 秒，trace `engine=hive`、`source=HiveServer2 cpw_app.dws_panel`）；9/1 单日 20,832,904 辆（12.38 秒）。
+  - 以前 10 秒硬上限下这些查询必然 `TIMEOUT`；本次 30 秒 Hive 预算调整后真实查询成功。
+- 真实 HBase（Thrift 9090）：
+  - 现有表 `cpw:grid_latest`（125_120 一条）、`cpw:street_daily`（长海路街道一条）、`cpw:street_15min`（96 段）读取正常。
+  - 使用本分支新增参数执行 `load_hbase.py --with-grid-15min --grid-15min-grid 125_120` 创建并装载 `cpw:grid_15min`（672 行 = 7 天 × 96 段）。
+  - `AgentPorts.grid_scan("125_120","2026-09-02",slot=79)` 返回 1 行（`charge_load_kw=143.8`）；同日全天下缀扫描返回 96 行。
+  - 经编排器固定决策：单网格最新快照命中 `hbase_lookup / engine=hbase / source=HBase cpw:grid_latest`（73.12 kW）；单网格 2026-09-02 19:30 命中 `hbase_lookup / engine=hbase / source=HBase cpw:grid_15min`（143.80 kW，约 0.07 秒）。
+
+## 4. 环境前提与未关闭事项
+
+- 本次真实联验已覆盖 Hive 探针、Hive 聚合查询与 HBase 现有表 + 新 `grid_15min` 点查/曲线；`cpw:grid_15min` 只装载了 `125_120` 作为联验样本，完整网格装载使用 `load_hbase.py --with-grid-15min`（3,360,000 行，耗时较长）。
+- 若 `/api/v1/health` 仍显示 hbase 未连接，重启后端进程即可刷新启动时缓存的 `hbase_ready`。
 - D11 按用户确认忽略（不新增零 LLM 快路径，不影响结果正确性）。
 - D04 的人工签核、Q26 缺字段样例（保留 partial，另有正例）、H2 舍入差异（495,763.025 → .03 与旧清单 .02）不在本次代码修改范围。
