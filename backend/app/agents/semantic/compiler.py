@@ -18,7 +18,10 @@ from app.agents.guard import validate_sql_ast
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS
 from app.agents.semantic.dsl import FilterSpec, MeasureFilterSpec, QuerySpec
-from app.agents.semantic.metrics import METRIC_REGISTRY, SNAPSHOT_METRICS, TIME_ADDITIVE, PANEL_MISSING_COUNT, get_metric_sql_expr
+from app.agents.semantic.metrics import (
+    METRIC_REGISTRY, SNAPSHOT_METRICS, TIME_ADDITIVE, TRAFFIC_METRICS, PANEL_MISSING_COUNT,
+    get_metric_sql_expr, panel_observation,
+)
 from app.agents.semantic.router import RouteDecision, route_query
 
 
@@ -134,13 +137,15 @@ def _reduce_windows(
 ) -> exp.Select:
     """The inner row is a region's date/slot total, never an individual grid."""
     dimensions = list(dict.fromkeys([*groups, "date", "slot"]))
-    value = query.expressions[-1].copy()
-    query.set("expressions", [*by, value])
+    value = query.expressions[len(groups)].copy()
+    counts = query.expressions[len(groups) + 1:]
+    query.set("expressions", [*by, value, *counts])
     query.set("group", exp.Group(expressions=[c.copy() for c in by]))
+    count_sums = [exp.alias_(exp.Sum(this=exp.column(c.alias, table="w")), c.alias) for c in counts]
     if window_summary:
         # One canonical statement for all requested reductions. Only the two winning
         # windows cross the row limit. Both directions break ties chronologically.
-        query.set("expressions", [*by, exp.alias_(value.unalias().copy(), "reading")])
+        query.set("expressions", [*by, exp.alias_(value.unalias().copy(), "reading"), *counts])
         total = "SUM(w.reading) OVER()" if metric in TIME_ADDITIVE else "NULL"
         ranked_query = sqlglot.parse_one(f"""
             SELECT w.date, w.slot, w.reading, {total} AS _total,
@@ -150,14 +155,19 @@ def _reduce_windows(
                    ROW_NUMBER() OVER(ORDER BY w.reading ASC, w.date, w.slot) AS _lo
             WHERE w.reading IS NOT NULL
         """, read="mysql").from_(query.subquery("w"))
+        # Count cells over all windows, including those not returned as extrema.
+        for c in count_sums:
+            ranked_query = ranked_query.select(exp.alias_(exp.Window(this=c.this), c.alias), copy=False)
         return (exp.select("z.date", "z.slot", "z.reading", "z._total", "z._observed_windows",
-                           "z._ties", "z._hi", "z._lo").from_(ranked_query.subquery("z"))
+                           "z._ties", "z._hi", "z._lo", *(exp.column(c.alias, table="z") for c in counts))
+                .from_(ranked_query.subquery("z"))
                 .where("z._hi = 1 OR z._lo = 1").limit(2))
     col = exp.column(metric, table="w")
     if ranked or (metric == "peak_load_kw" and not groups):
         fields = groups if ranked else dimensions
         outer = exp.select(
             *[exp.column(g, table="w") for g in fields], col,
+            *(exp.column(c.alias, table="w") for c in counts),
             exp.alias_(exp.Window(this=exp.Count(this=exp.Star()), partition_by=[col.copy()]), "_ties"),
             exp.alias_(exp.Window(this=exp.Count(this=exp.Star())), "_observed_windows"),
         ).from_(query.subquery("w")).where(col.is_(exp.Null()).not_())
@@ -166,7 +176,7 @@ def _reduce_windows(
         return outer
     op = exp.Max if metric == "peak_load_kw" else exp.Avg if metric.startswith("avg_") else exp.Sum
     keys = [exp.column(g, table="w") for g in groups]
-    outer = exp.select(*keys, exp.alias_(op(this=col), metric),
+    outer = exp.select(*keys, exp.alias_(op(this=col), metric), *count_sums,
                        exp.alias_(exp.Count(this=col.copy()), "_observed_windows")).from_(query.subquery("w"))
     return outer.group_by(*keys) if keys else outer
 
@@ -257,8 +267,13 @@ def compile_queryspec(
         projections.append(_col_expr(g, primary, secondary))
 
     expressions = {m: get_metric_sql_expr(m, primary, aggregated=decision.aggregated) for m in eff_metrics}
-    if primary == "dws_panel" and metric in {"avg_veh_count", "avg_charging_veh_count", "avg_charge_load_kw"}:
-        expressions[metric] = "SUM(" + metric.removeprefix("avg_") + ")"
+    if primary == "dws_panel" and len(eff_metrics) == 1 and not spec.measure_filters:
+        raw_metric = metric.removeprefix("avg_")
+        if metric.startswith("avg_"):
+            expressions[metric] = f"SUM({panel_observation(raw_metric)})"
+        if raw_metric in TRAFFIC_METRICS:
+            expressions["_observed_grid_slots"] = f"COUNT({panel_observation(raw_metric)})"
+            expressions["_total_grid_slots"] = "COUNT(*)"
     if metric == "avg_charge_load_kw" and decision.aggregated and primary.startswith("ads_"):
         valid = "valid_slots > 0" if primary == "ads_grid_heatmap" else "energy_kwh IS NOT NULL"
         expressions["_observed_days"] = f"COUNT(DISTINCT CASE WHEN {valid} THEN date END)"
@@ -311,6 +326,8 @@ def compile_queryspec(
 
     for flt in filters:
         where_preds.append(_compile_filter(flt, primary, secondary, next_param))
+    if primary == "ads_grid_heatmap" and metric.removeprefix("avg_") in TRAFFIC_METRICS and spec.intent == "ranking":
+        where_preds.append(_col_expr(metric, primary, secondary).is_(exp.Null()).not_())
 
     locked_order = None
     if spec.street_keys:

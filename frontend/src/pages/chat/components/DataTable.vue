@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { format, timeLabel, type ChartSpec, type ResultTable, type TableColumn } from '@/api/models';
+import { timeLabel, type ChartSpec, type ResultTable, type TableColumn } from '@/api/models';
+import { formatMeasure } from '../charting/format';
 import StateView from '@/components/ui/StateView.vue';
 import { isRatioUnit } from '../charting/compat';
 import { applyViewTransform, type ChartViewConfig } from '../charting/transform';
@@ -25,7 +26,7 @@ function formatCell(val: unknown, col: TableColumn): string {
     return val ? `${timeLabel(val)}（第 ${val} 段）` : '全天';
   }
   if (typeof val === 'number') {
-    return format(val, col.unit || '', 2);
+    return formatMeasure(val, col.unit);
   }
   return String(val);
 }

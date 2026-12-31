@@ -10,6 +10,9 @@ from typing import Any, Literal, NotRequired, Protocol, Sequence, TypedDict
 
 from app.schemas.common import MetaMode
 
+# History.valid checks ports.version before reusing any archived receipt.
+SOURCE_SEMANTICS_VERSION = "grid-quality-and-population-v1"
+
 SqlEngine = Literal["hive", "mysql"]
 RealtimeReadKind = Literal["overview", "timeseries", "alerts", "rules", "completed"]
 ForecastReadKind = Literal["overview", "series", "heatmap", "grid", "alerts", "rules", "published"]
@@ -99,6 +102,8 @@ class LocalDataSourcePorts:
       when HBase is wired later the same signatures remain.
     - `realtime_read` delegates to RealtimeService read-only methods.
     """
+
+    version = SOURCE_SEMANTICS_VERSION
 
     def __init__(self, settings: Any = None) -> None:
         from app.config import get_settings

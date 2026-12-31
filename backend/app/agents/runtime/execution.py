@@ -41,7 +41,11 @@ class SourceConstraint(ClosedInput):
         return self
 
     def allowed(self) -> frozenset[str]:
-        return (frozenset([self.required]) if self.required else ALL_SOURCES) - set(self.exclude)
+        excluded = set(self.exclude)
+        if "mysql" in excluded:
+            # Both service channels read MySQL under their own logical labels.
+            excluded.update(("realtime", "forecast"))
+        return (frozenset([self.required]) if self.required else ALL_SOURCES) - excluded
 
 
 class Reference(ClosedInput):

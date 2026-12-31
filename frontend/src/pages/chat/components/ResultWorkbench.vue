@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
-  format,
   timeLabel,
   type Card,
   type ChartMark,
@@ -18,7 +17,8 @@ import { useDismissible } from '@/composables/useDismissible';
 import { selectedLocation, type MapSelection } from '@/stores/dashboard';
 import { provenanceBadge } from '../evidence';
 import { humanizeClockText } from '../charting/clockFormat';
-import { getMarkCompatibility, resolveDefaultMark } from '../charting/compat';
+import { formatMeasure } from '../charting/format';
+import { getMarkCompatibility, isRatioUnit, resolveDefaultMark } from '../charting/compat';
 import { exportChartPng, exportTableCsv } from '../charting/export';
 import {
   computeKpiHighlights,
@@ -370,8 +370,8 @@ const overviewItems = computed<WelcomeOverviewItem[]>(() =>
     return {
       key,
       label,
-      value: card ? format(card.value, card.unit, 0) : '—',
-      unit: card?.unit && card.unit !== 'ratio' ? card.unit : '',
+      value: card ? formatMeasure(card.value, card.unit, 0) : '—',
+      unit: card?.unit && !isRatioUnit(card.unit) ? card.unit : '',
       formula: card?.formula || '',
     };
   }),

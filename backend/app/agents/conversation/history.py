@@ -5,6 +5,7 @@ import math
 import time
 from copy import deepcopy
 
+from app.agents.formatting import display_decimal
 from app.agents.chart import slot_to_time_label
 from app.agents.conversation.pending_offer import valid_offer
 from app.agents.storage import get_chat_history_store
@@ -26,7 +27,7 @@ def _round_compact(value):
     if isinstance(value, float):
         if not math.isfinite(value):
             return None
-        return round(value, 4) if 0 < abs(value) < 1 else round(value, 2)
+        return float(display_decimal(value, 4 if 0 < abs(value) < 1 else 2))
     if isinstance(value, dict):
         return {k: _round_compact(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -110,6 +111,12 @@ class History:
 
     def visible(self, result_id):
         return self.valid(result_id) and set(self.index[result_id]["sources"]) <= self.allowed
+
+    def check_selection(self, result_ids):
+        selected = self.request.focus_ref
+        prior = set(result_ids) - self.cards.keys()
+        if selected and prior and selected.result_id not in prior:
+            raise ValueError("引用的历史结果与所选卡片不一致，请核实引用。")
 
     def card(self, result_id):
         if not self.valid(result_id):
@@ -217,7 +224,7 @@ class History:
         facts = card.get("facts") or {}
         if not fact:
             changes = [k for k in ("drop", "rise")
-                       if facts.get(k+"_kw") and f"{abs(facts[k+'_kw']):.2f}" in text.replace(",","")]
+                       if facts.get(k+"_kw") and f"{display_decimal(abs(facts[k+'_kw'])):.2f}" in text.replace(",","")]
             if len(changes)==1:
                 fact = changes[0]
         if fact not in ("drop", "rise") or not facts.get(fact+"_slot"):
@@ -231,7 +238,7 @@ class History:
             return
         label = "最大回落" if fact == "drop" else "最大上升"
         self.event = dict(result_id=ref, kind=fact, date=facts.get("date"), start=start, end=end,
-                          summary=f"{label}在 {start} 至 {end}，变化量为 {delta:+,.2f} kW。",
+                          summary=f"{label}在 {start} 至 {end}，变化量为 {display_decimal(delta):+,.2f} kW。",
                           limitations=card["limitations"])
 
     def payload(self):

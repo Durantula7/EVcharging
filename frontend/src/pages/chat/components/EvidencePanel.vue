@@ -51,7 +51,12 @@ const checks = computed(() => props.result.checks || []);
 const isUncertified = computed(() => isUncertifiedResult(props.result));
 
 const summaryCountText = computed(() => {
-  if (traceList.value.length) return traceList.value.length + ' 次读取';
+  const executed = traceList.value.filter(t => t.status !== 'skipped');
+  if (executed.length && executed.every(t => t.read_id)) {
+    return new Set(executed.map(t => t.read_id)).size + ' 次读取';
+  }
+  // Older traces and skipped steps do not prove a physical read.
+  if (traceList.value.length) return traceList.value.length + ' 条执行记录';
   if (sqlText.value || semantic.value) return '展开详情';
   return props.mockEnabled ? '本地查询' : '无查询语句';
 });
@@ -199,7 +204,7 @@ onUnmounted(() => {
     <section v-for="e in result.evidence" :key="e.evidence_id" class="ev-card scope-evidence">
       <div class="ev-card-head">
         <h4>{{ e.actual_source }} · {{ provenanceBadge(result, e.mode, e.expected_source) || '来源未知' }}</h4>
-        <span>请求 {{ engineNames[e.engine ?? e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
+        <span>请求 {{ engineNames[e.expected_source] ?? e.expected_source }} {{ e.unit }}</span>
       </div>
       <p>{{ windowLabel(e) }}</p>
       <dl>

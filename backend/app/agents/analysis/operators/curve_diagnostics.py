@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from math import fsum
 
+from app.agents.formatting import display_decimal
 from app.agents.analysis.operators._common import (
     check_evidence_basics_for_verify, safe_float, slot_to_time_label,
 )
@@ -276,39 +277,39 @@ def curve_summary(facts):
     """Only use values independently recomputed by the curve operator."""
     clock = slot_to_time_label
     parts = [f"{facts['date']} {clock(facts['slot_from'])}–{clock(facts['slot_to'])}，"
-             f"{facts['observed_slots']} 个有效时段平均负荷 {facts['mean_kw']:,.2f} kW"]
+             f"{facts['observed_slots']} 个有效时段平均负荷 {display_decimal(facts['mean_kw']):,.2f} kW"]
     if "paired_slots" in facts:
         baseline = f"{'、'.join(facts['baseline_dates'])} 同期"
         if "baseline_mean_kw" in facts:
             pct = facts["change_pct"]
             if pct is None:
-                comparison = f"基准均值为零，差值 {facts['mean_gap_kw']:+,.2f} kW，不计变化率"
+                comparison = f"基准均值为零，差值 {display_decimal(facts['mean_gap_kw']):+,.2f} kW，不计变化率"
             elif pct == 0:
                 comparison = "按两位小数计算变化率为 0.00%"
             else:
-                comparison = f"目标日{'上升' if pct > 0 else '下降'} {abs(pct):.2f}%"
-            parts.append(f"{baseline}均值 {facts['baseline_mean_kw']:,.2f} kW，{comparison}")
+                comparison = f"目标日{'上升' if pct > 0 else '下降'} {display_decimal(abs(pct)):.2f}%"
+            parts.append(f"{baseline}均值 {display_decimal(facts['baseline_mean_kw']):,.2f} kW，{comparison}")
         else:
             parts.append(f"{baseline}因缺测仅对齐 {facts['paired_slots']}/{facts['expected_slots']} 段，不计算全窗口变化率")
         if "largest_gap_slot" in facts:
             parts.append(f"已对齐时段中绝对差最大在 {clock(facts['largest_gap_slot'])}，"
-                         f"目标日 {facts['gap_current_kw']:,.2f} kW，基准 {facts['gap_baseline_kw']:,.2f} kW，"
-                         f"相差 {facts['largest_gap_kw']:+,.2f} kW")
+                         f"目标日 {display_decimal(facts['gap_current_kw']):,.2f} kW，基准 {display_decimal(facts['gap_baseline_kw']):,.2f} kW，"
+                         f"相差 {display_decimal(facts['largest_gap_kw']):+,.2f} kW")
     if "peak_kw" in facts:
-        parts.append(f"峰值 {clock(facts['peak_slot'])} {facts['peak_kw']:,.2f} kW，"
-                     f"谷值 {clock(facts['trough_slot'])} {facts['trough_kw']:,.2f} kW")
+        parts.append(f"峰值 {clock(facts['peak_slot'])} {display_decimal(facts['peak_kw']):,.2f} kW，"
+                     f"谷值 {clock(facts['trough_slot'])} {display_decimal(facts['trough_kw']):,.2f} kW")
     for key, label in (("rise", "最大上升"), ("drop", "最大回落")):
         slot = facts.get(key + "_slot")
         if not slot:
             continue
         pct = facts[key + "_pct"]
-        rate = f"{pct:+.2f}%" if pct is not None else "前值为零，不计变化率"
+        rate = f"{display_decimal(pct):+.2f}%" if pct is not None else "前值为零，不计变化率"
         text = (f"相邻时段{label}在 {clock(slot-1)}–{clock(slot)}，"
-                f"{facts[key + '_from_kw']:,.2f}→{facts[key + '_to_kw']:,.2f} kW"
-                f"（{facts[key + '_kw']:+,.2f} kW，{rate}）")
+                f"{display_decimal(facts[key + '_from_kw']):,.2f}→{display_decimal(facts[key + '_to_kw']):,.2f} kW"
+                f"（{display_decimal(facts[key + '_kw']):+,.2f} kW，{rate}）")
         ref = facts.get("baseline_" + key + "_delta_kw")
         if ref is not None:
-            text += f"，基准同期变化 {ref:+,.2f} kW"
+            text += f"，基准同期变化 {display_decimal(ref):+,.2f} kW"
         parts.append(text)
     if facts["missing_slots"]:
         parts.append(f"目标日缺测 {len(facts['missing_slots'])} 个时段")

@@ -106,10 +106,18 @@ export function readDescription(trace: ChatTraceStep) {
   if (trace.status === 'skipped') return trace.summary;
   if (trace.status === 'failed') return '读取未成功 · ' + trace.summary;
   const p = trace.params ?? {};
-  if (trace.tool === 'hbase_lookup') {
-    const key = p.grid_id || [p.district, p.street, p.date].filter(Boolean).join('|');
-    return (p.lookup_type === 'street_15min' ? '按街道和日期扫描 96 个时段' : '按业务主键读取快照') +
-      (key ? ' · ' + key : '');
+  if (trace.tool === 'hbase_lookup' && (!trace.engine || trace.engine === 'hbase')) {
+    const scope = [p.grid_id || p.district, p.street, p.date].filter(Boolean);
+    const slot = typeof p.slot === 'number' ? p.slot : null;
+    if (slot) scope.push(`${timeLabel(slot)}（第 ${slot} 段）`);
+    const labels: Record<string, string> = {
+      grid_15min: slot ? '网格分时点查' : '按网格和日期扫描分时记录',
+      grid_latest: '读取网格最新日快照',
+      street_15min: '按街道和日期扫描分时记录',
+      street_daily: '读取街道日汇总',
+    };
+    const label = labels[String(p.lookup_type)];
+    if (label) return [label, ...scope, p.rowkey || p.row_prefix].filter(Boolean).join(' · ');
   }
   if (trace.tool === 'realtime_stats' && p.query === 'completed') return '读取指定范围内最近一个已完成的 15 分钟窗口，排除未结束的窗口。';
   if (trace.tool === 'forecast_lookup' && p.query === 'published') return '读取已发布的' +

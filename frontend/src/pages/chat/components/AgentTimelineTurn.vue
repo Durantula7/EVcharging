@@ -44,6 +44,9 @@ const emit = defineEmits<{
 
 const manualExpanded = ref(false);
 const progress = computed(() => props.turn.result.progress);
+const reads = computed(() => Array.from(new Map(
+  (props.turn.result.read_log ?? []).map(read => [read.read_id, read]),
+).values()));
 const runtimeNote = computed(() => progress.value.find(p => p.actor === 'runtime' && p.status === 'ok')?.title);
 const visibleOutputs = computed(() => displayOutputs(props.turn));
 const selected = computed(() => projectOutput(props.turn));
@@ -181,9 +184,9 @@ function onToggleFavorite() {
 
         <p v-if="modelSummary" class="model-summary">{{ modelSummary }}</p>
         <StageProgress :progress="progress" :stages="turn.result.usage?.stages" />
-        <details v-if="turn.result.read_log?.length" class="read-log">
-          <summary>本轮实际读取 {{ turn.result.read_log.length }} 次</summary>
-          <div v-for="read in turn.result.read_log" :key="read.read_id">
+        <details v-if="reads.length" class="read-log">
+          <summary>本轮实际读取 {{ reads.length }} 次</summary>
+          <div v-for="read in reads" :key="read.read_id">
             <b>{{ read.read_id }} · {{ engineNames[read.engine] ?? read.engine }}</b>
             {{ read.source }} · {{ readStatus[read.status] ?? read.status }}
             <span v-if="read.row_count != null"> · {{ read.row_count }} 行</span>

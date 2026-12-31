@@ -6,12 +6,37 @@ so SQL execution never emits NaN/Inf.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # Spatial additivity (MetricDef.additive) does not authorize summing repeated
 # snapshots or kW readings over time. Count metrics here denote visits.
 SNAPSHOT_METRICS = frozenset({"pile_count", "capacity_kw", "piled_grid_count"})
 TIME_ADDITIVE = frozenset({"veh_count", "charging_veh_count", "energy_kwh"})
+TRAFFIC_METRICS = frozenset({"veh_count", "charging_veh_count"})
+DAILY_TRAFFIC_METRICS = frozenset({"avg_veh_count", "avg_charging_veh_count"})
+ALL_GRID_TRAFFIC_UNAVAILABLE = (
+    "现有分时车流数据只覆盖有桩网格，无法核算包含无桩网格的全量车流。可查询全网格日均车流榜。"
+)
+
+
+def requires_all_grid_traffic(text: str) -> bool:
+    """A full-population flow total cannot be inferred from per-grid daily means."""
+    if not re.search(r"车流|车辆|车次|充电车|veh_count", text):
+        return False
+    scope = re.sub(r"[\s,，]", "", text)
+    scope = re.sub(r"(?:不含|不包括|不包含|排除|剔除)(?:所有)?无桩(?:网格|格)?", "", scope)
+    if not re.search(r"无桩|没有充电桩|全(?:部|量)?网格|所有网格|28110个?(?:网格|格)", scope):
+        return False
+    # Each grid has its own daily snapshot, including grids without charging assets.
+    daily_grid = re.search(r"日均|日平均|平均每日|avg_(?:charging_)?veh_count", scope)
+    return not daily_grid or bool(re.search(r"分时|时段|累计|合计|总量|实时", scope))
+
+
+def panel_observation(field: str) -> str:
+    """Select a measurement and its own flag from the controlled panel, independently of other sides."""
+    flag = "missing_vehicle" if field in TRAFFIC_METRICS else "missing_power"
+    return f"CASE WHEN {flag} = 0 THEN {field} END"
 
 PANEL_MISSING_COUNT = "SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN 0 ELSE 1 END)"
 _PANEL_MISSING_RATE = PANEL_MISSING_COUNT + " * 1.0 / NULLIF(COUNT(*), 0)"
@@ -151,7 +176,6 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
             "ads_district_supply": "SUM(energy_kwh)",
             "ads_street_daily": "SUM(energy_kwh)",
             "ads_grid_heatmap": "SUM(CASE WHEN valid_slots > 0 THEN energy_kwh END)",
-            "dws_panel": "SUM(charge_load_kw) * 0.25",
         },
     ),
     "charge_load_kw": MetricDef(
@@ -162,11 +186,6 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         ratio_display=False,
         formula="SUM(charge_load_kw)",
         table_exprs={
-            "dws_panel": "SUM(charge_load_kw)",
-            "rt_grid_15min": "SUM(charge_load_kw)",
-            "ads_forecast": "SUM(charge_load)",
-        },
-        agg_table_exprs={
             "dws_panel": "SUM(charge_load_kw)",
             "rt_grid_15min": "SUM(charge_load_kw)",
             "ads_forecast": "SUM(charge_load)",
@@ -191,7 +210,6 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
                                 " / NULLIF(COUNT(DISTINCT CASE WHEN valid_slots > 0 THEN date END), 0)",
             **{table: "SUM(energy_kwh) / NULLIF(24.0 * COUNT(DISTINCT CASE WHEN energy_kwh IS NOT NULL THEN date END), 0)"
                for table in ("ads_kpi", "ads_district_supply", "ads_street_daily")},
-            "dws_panel": "AVG(charge_load_kw)",
         },
     ),
     "peak_load_kw": MetricDef(
@@ -207,7 +225,6 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         },
         agg_table_exprs={
             "ads_kpi": "MAX(peak_load_kw)",
-            "dws_panel": "SUM(charge_load_kw)",
         },
     ),
     "load_ratio": MetricDef(
@@ -241,11 +258,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         ratio_display=False,
         formula="SUM(veh_count)",
         table_exprs={
-            "dws_panel": "SUM(veh_count)",
-            "rt_grid_15min": "SUM(veh_count)",
-        },
-        agg_table_exprs={
-            "dws_panel": "SUM(veh_count)",
+            "dws_panel": f"SUM({panel_observation('veh_count')})",
             "rt_grid_15min": "SUM(veh_count)",
         },
     ),
@@ -258,11 +271,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         formula="AVG(每个有效时段的车流合计)",
         table_exprs={
             "ads_grid_heatmap": "avg_veh_count",
-            "dws_panel": "AVG(veh_count)",
-        },
-        agg_table_exprs={
-            "ads_grid_heatmap": "SUM(avg_veh_count)",
-            "dws_panel": "AVG(veh_count)",
+            "dws_panel": f"AVG({panel_observation('veh_count')})",
         },
     ),
     "charging_veh_count": MetricDef(
@@ -273,12 +282,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         ratio_display=False,
         formula="SUM(charging_veh_count)",
         table_exprs={
-            "dws_panel": "SUM(charging_veh_count)",
-            "rt_grid_15min": "SUM(charging_veh_count)",
-            "ads_forecast": "SUM(predicted_charging_veh_count)",
-        },
-        agg_table_exprs={
-            "dws_panel": "SUM(charging_veh_count)",
+            "dws_panel": f"SUM({panel_observation('charging_veh_count')})",
             "rt_grid_15min": "SUM(charging_veh_count)",
             "ads_forecast": "SUM(predicted_charging_veh_count)",
         },
@@ -292,11 +296,7 @@ METRIC_REGISTRY: dict[str, MetricDef] = {
         formula="AVG(每个有效时段的充电车合计)",
         table_exprs={
             "ads_grid_heatmap": "avg_charging_veh_count",
-            "dws_panel": "AVG(charging_veh_count)",
-        },
-        agg_table_exprs={
-            "ads_grid_heatmap": "SUM(avg_charging_veh_count)",
-            "dws_panel": "AVG(charging_veh_count)",
+            "dws_panel": f"AVG({panel_observation('charging_veh_count')})",
         },
     ),
     "gap_score": MetricDef(

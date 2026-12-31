@@ -9,6 +9,7 @@ import {
   type TableColumn,
 } from '@/api/models';
 import { humanizeClockText } from '../charting/clockFormat';
+import { formatMeasure } from '../charting/format';
 import { isRatioUnit, resolvePrimaryMeasure } from '../charting/compat';
 import { normalizeSpec } from '../charting/spec';
 
@@ -109,33 +110,15 @@ const hasContent = computed(
   () => hasMultiOutputs.value || effectiveTable.value.rows.length > 0 || Boolean(statusNote.value),
 );
 
-function isPercentDirectUnit(unit?: string): boolean {
-  if (!unit) return false;
-  const u = unit.trim().toLowerCase();
-  return u === '%' || u === 'pct' || u === 'percent';
-}
-
 function formatMeasureValue(val: unknown, unit = ''): { valueText: string; unitText: string } {
   if (val === null || val === undefined || val === '') {
     return { valueText: '—', unitText: '' };
   }
   const u = unit.trim();
-  if (typeof val === 'number' && Number.isFinite(val)) {
-    if (u.toLowerCase() === 'ratio') {
-      return { valueText: `${(val * 100).toFixed(2)}%`, unitText: '' };
-    }
-    if (isPercentDirectUnit(u)) {
-      return {
-        valueText: `${val.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}%`,
-        unitText: '',
-      };
-    }
-    return {
-      valueText: val.toLocaleString('zh-CN', { maximumFractionDigits: 2 }),
-      unitText: u,
-    };
-  }
-  return { valueText: String(val), unitText: isRatioUnit(u) || isPercentDirectUnit(u) ? '' : u };
+  return {
+    valueText: typeof val === 'number' ? formatMeasure(val, u) : String(val),
+    unitText: isRatioUnit(u) ? '' : u,
+  };
 }
 
 function formatCell(val: unknown, col: TableColumn): string {
@@ -161,7 +144,7 @@ function cellTitle(val: unknown, col: TableColumn): string | undefined {
 
 function headerUnit(col: TableColumn): string {
   const u = col.unit?.trim() || '';
-  return isRatioUnit(u) || isPercentDirectUnit(u) ? '%' : u;
+  return isRatioUnit(u) ? '%' : u;
 }
 
 const singleKpi = computed(() => {

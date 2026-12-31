@@ -10,6 +10,7 @@ from datetime import date
 import math
 import re
 
+from app.agents.formatting import display_decimal
 from app.agents.chart import slot_to_time_label
 from app.agents.lexicon import comparison_groups, extract_slots, negation_context
 from app.agents.semantic.dsl import describe_bounds, threshold_scope
@@ -248,7 +249,7 @@ def prove(goal: Output, card: dict) -> str | None:
     if goal.op == "sum":
         if key not in TIME_ADDITIVE:
             return None
-        return f"{goal.label} {math.fsum(r[key] for r in rows):,.2f} {definition.unit}。"
+        return f"{goal.label} {display_decimal(math.fsum(r[key] for r in rows)):,.2f} {definition.unit}。"
     choose = max if goal.op == "argmax" else min
     best = choose(rows, key=lambda r: r[key])
     count = sum(r[key] == best[key] for r in rows)

@@ -32,7 +32,7 @@ from app.agents.runtime.execution import sql_timeout
 from app.agents.semantic.catalog import TABLE_CATALOG
 from app.agents.semantic.compiler import compile_queryspec
 from app.agents.semantic.dsl import QuerySpec
-from app.agents.semantic.metrics import METRIC_REGISTRY, get_metric
+from app.agents.semantic.metrics import METRIC_REGISTRY, TRAFFIC_METRICS, get_metric
 from app.agents.semantic.parser import parse_rule_based
 from app.agents.settings import AgentSettings, get_agent_settings
 from app.agents.tools import (
@@ -44,6 +44,7 @@ from app.agents.tools import (
     resolve_sql_tool,
 )
 from app.schemas.common import SHANGHAI_TZ
+from app.data_sources.hbase_repo import GRID_QUALITY_FLAGS
 
 ENGINES: dict[str, str] = {
     "realtime_stats": "realtime",
@@ -1944,7 +1945,8 @@ def _validate_grid_curve(
     missing = [n for n in range(1, 97) if by_slot.get(n, {}).get("charge_load_kw") is None]
     if len(missing) == 96:
         raise ValueError("该网格全天负荷均缺测，无法展示曲线。")
-    missing_power = sum(int(r.get("missing_power") or 0) for r in rows)
+    missing_power = sum(r.get("missing_power") == 1 for r in rows)
+    unknown_flags = sum(r.get("missing_power") not in (0, 1) for r in rows)
     coverage.update({
         "rows": len(rows), "时段数": len(rows), "图表时段数": 96,
         "无负荷记录的时段": missing, "missing_count": missing_power,
@@ -1953,8 +1955,11 @@ def _validate_grid_curve(
         limitations.append(f"有 {len(missing)} 个时段无负荷记录，已保留空值，未按零填充。")
     if missing_power:
         limitations.append(f"该网格有 {missing_power} 个时段网侧缺测。")
-    if not any("missing_power" in r for r in rows):
-        limitations.append("来源未提供缺测标记，时段齐全不代表该网格观测完整。")
+    if unknown_flags:
+        limitations.append(f"{unknown_flags} 个时段缺少有效缺测标记，未当作实测。")
+    if len(rows) < 96:
+        coverage["missing_keys"] = 96 - len(rows)
+        limitations.append(f"有 {96 - len(rows)} 个时段未返回对应记录，不能推断为实测缺测。")
     filled: list[dict[str, Any]] = []
     for slot_num in range(1, 97):
         if slot_num in by_slot:
@@ -1994,6 +1999,11 @@ def _project_window_summary(rows: list[dict], spec: dict, window: dict) -> list[
                 or sum(int(r["_ties"]) for r in rows) > observed))):
         raise ValueError("峰谷时段或并列数量与有效时段数不一致。")
     result = {"_observed_windows": observed}
+    for key in ("_observed_grid_slots", "_total_grid_slots"):
+        if key in first:
+            if any(r.get(key) != first[key] for r in rows):
+                raise ValueError("峰谷时段的网格样本数不一致。")
+            result[key] = first[key]
     if spec["intent"] == "aggregate":
         if first["_total"] is None:
             raise ValueError("没有可核实的累计值。")
@@ -2011,6 +2021,17 @@ def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, l
     days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days + 1 if all(dates) else 1
     first, last = window.get("slot_window") or (1, 96)
     span = 1 if window.get("slot") else last - first + 1
+    if any("_observed_grid_slots" in r or "_total_grid_slots" in r for r in rows):
+        observed = total = 0
+        for row in rows:
+            valid, count = int(row.pop("_observed_grid_slots")), int(row.pop("_total_grid_slots"))
+            if not 0 <= valid <= count:
+                raise ValueError("车流有效样本数与网格时段数不符。")
+            observed += valid
+            total += count
+        coverage.update(observed_grid_slots=observed, total_grid_slots=total)
+        if observed < total:
+            limitations.append("车流仅统计有效观测，缺测格窗未按零计算。")
     ties = [int(row.pop("_ties")) for row in rows if "_ties" in row]
     if ties:
         coverage["tie_count"] = ties[0]
@@ -2242,8 +2263,14 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                                 or str(rows[0].get("date") or "")[:10] != target_date
                                 or (slot_req is not None and int(rows[0].get("slot") or 0) != int(slot_req))):
                             raise ValueError("HBase 网格点查的日期、时段或网格编号与请求不一致。")
+                        flag = GRID_QUALITY_FLAGS.get(metric)
+                        if flag and rows[0].get(flag) not in (0, 1):
+                            raise ValueError("该网格时段的缺测标记无效，无法核实观测值。")
+                        if metric in TRAFFIC_METRICS:
+                            coverage.update(observed_grid_slots=int(rows[0].get(metric) is not None), total_grid_slots=1)
                         if rows[0].get(metric) is None:
                             coverage["missing_point"] = True
+                            coverage.update(grid_count=1, observed_count=0, missing_count=1)
                             rows = []
                             status = "empty"
                             limitations.append("该范围没有有效测量值，未按零计算。")
@@ -2359,6 +2386,9 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
             error_code = "INVALID_RESULT"
             rows = []
 
+    if status == "empty" and not rows and goal in {"grid_curve", "grid_15min"} and not coverage.get("missing_point"):
+        coverage["missing_key"] = True
+        error = "未查到对应网格的分时记录，无法确认该范围是否已装载。"
     if status == "empty" and not error:
         error = {
             "forecast": "目标时段尚未发布预测，无法判断过载或排队风险。",
@@ -2374,6 +2404,19 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
 
     actual_source = str(res.get("source") or state.get("actual_source") or "未执行")
     mode = str(res.get("mode") or ("placeholder" if res.get("placeholder") else "real"))
+    if metric.removeprefix("avg_") in TRAFFIC_METRICS:
+        tables = set(semantic_summary.get("tables") or [])
+        if tables & {"dws_panel", "rt_grid_15min"}:
+            note = "按所选范围内的有桩网格统计" if scope else "统计范围为全市有桩网格"
+            semantic_summary.update(
+                population_scope="piled_grids",
+                population_note=note + ("。" if mode == "mock" else "（全市共 5,000 格）。"),
+            )
+        elif "ads_grid_heatmap" in tables:
+            semantic_summary.update(
+                population_scope="all_grids",
+                population_note="采用全网格日快照口径。" if mode == "mock" else "采用全市 28,110 网格日快照口径。",
+            )
     data_time = res.get("data_time") or window.get("date") or slots.get("data_date")
     if res.get("hive_fallback_used"):
         limitations.append("Hive 当前不可达，已自动回退至 MySQL 读取。")

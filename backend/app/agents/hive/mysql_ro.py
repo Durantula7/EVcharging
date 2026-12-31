@@ -36,6 +36,7 @@ from app.data_sources.mysql_repo import (
     is_mysql_missing_table_error,
 )
 from app.data_sources.ports import (
+    SOURCE_SEMANTICS_VERSION,
     ForecastReadKind,
     PortQueryResult,
     RealtimeReadKind,
@@ -174,6 +175,8 @@ def _extract_tables_label(sql: str) -> str:
 
 class AgentPorts:
     """Concrete read-only `DataSourcePorts` implementation for Role C Agents."""
+
+    version = SOURCE_SEMANTICS_VERSION
 
     def __init__(self, settings: AgentSettings | None = None) -> None:
         self.settings = settings or get_agent_settings()
@@ -457,10 +460,9 @@ class AgentPorts:
                     raise DataSourceUnavailableError("HBase 行键与网格日期不一致")
                 if slot is not None and int(row.get("slot") or 0) != int(slot):
                     raise DataSourceUnavailableError("HBase 行键与网格时段不一致")
-                item = dict(row)
-                item.setdefault("grid_id", gid)
-                item.setdefault("date", day)
-                rows.append(item)
+                if row.get("rowkey") != f"{gid}|{day}|{int(row.get('slot') or 0):02d}":
+                    raise DataSourceUnavailableError("HBase 行键与网格数据不一致")
+                rows.append(row)
             rows.sort(key=lambda r: int(r.get("slot") or 0))
         except (TimeoutError, socket.timeout) as exc:
             raise DataSourceTimeoutError("HBase 网格点查超时") from exc

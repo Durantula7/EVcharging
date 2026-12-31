@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { format, type Card, type Overview } from '@/api/models';
+import type { Card, Overview } from '@/api/models';
+import { formatMeasure } from './charting/format';
+import { isRatioUnit } from './charting/compat';
 import { useAsyncResource } from '@/composables/useAsyncResource';
 import { useDismissible } from '@/composables/useDismissible';
 import {
@@ -600,8 +602,8 @@ watch(
                 <div v-for="[key, label] in stats" :key="key" :title="summary[key]?.formula">
                   <dt>{{ label }}</dt>
                   <dd>
-                    {{ format(summary[key]?.value, summary[key]?.unit, 0) }}
-                    <small v-if="summary[key]?.unit && summary[key].unit !== 'ratio'">
+                    {{ formatMeasure(summary[key]?.value, summary[key]?.unit, 0) }}
+                    <small v-if="summary[key]?.unit && !isRatioUnit(summary[key].unit)">
                       {{ summary[key].unit }}
                     </small>
                   </dd>

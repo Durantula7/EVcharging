@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { format, timeLabel, type ChartSpec, type ResultTable } from '@/api/models';
+import { timeLabel, type ChartSpec, type ResultTable } from '@/api/models';
+import { formatMeasure } from '../charting/format';
 import { isRatioUnit } from '../charting/compat';
 import type { ChartViewConfig } from '../charting/transform';
 
@@ -37,7 +38,7 @@ const rawValue = computed(() => {
 
 function formatCell(val: unknown, unit = ''): string {
   if (val === null || val === undefined) return '—';
-  if (typeof val === 'number') return format(val, unit, 2);
+  if (typeof val === 'number') return formatMeasure(val, unit);
   return String(val);
 }
 

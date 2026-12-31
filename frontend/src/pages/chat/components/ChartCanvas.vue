@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
-import { format, type ChartSpec, type ResultTable } from '@/api/models';
+import type { ChartSpec, ResultTable } from '@/api/models';
+import { formatMeasure } from '../charting/format';
 import { useEChart } from '@/composables/useEChart';
 import { buildEChartsOption } from '../charting/echartsOption';
 import { applyViewTransform, type ChartViewConfig } from '../charting/transform';
@@ -38,11 +39,6 @@ const xLabel = computed(() => {
   if (!transformed.value.xField) return '类别';
   return props.table.columns.find((c) => c.key === transformed.value.xField)?.label ?? transformed.value.xField;
 });
-
-function formatSeriesCell(val: number | null | undefined, unit: string): string {
-  if (val === null || val === undefined) return '—';
-  return format(val, unit, 2);
-}
 
 function handleChartClick(params: unknown) {
   const p = params as { data?: { rawRow?: Record<string, unknown> }; dataIndex?: number; seriesName?: string };
@@ -137,7 +133,7 @@ defineExpose({
         <tr v-for="(row, rIdx) in transformed.rows" :key="rIdx">
           <td>{{ transformed.categories[rIdx] }}</td>
           <td v-for="s in transformed.series" :key="s.field">
-            {{ formatSeriesCell(s.values[rIdx], s.unit) }}
+            {{ formatMeasure(s.values[rIdx], s.unit) }}
           </td>
         </tr>
       </tbody>

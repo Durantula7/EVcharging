@@ -19,12 +19,16 @@ def shortcut(history, no_reads):
         previous = history.index[history.focus]["conditions"]
     focus = history.focus if history.visible(history.focus) else None
     if no_reads and re.search("曲线|回落",q):
-        curves = [rid for rid,meta in history.index.items() if history.visible(rid)
-                  and meta["tool"] == "query_data" and meta["conditions"].get("metric") == "charge_load_kw"
-                  and len((history.card(rid).get("table") or {}).get("rows",[])) >= 2]
-        if curves:
+        candidates = [focus] if history.request.focus_ref else reversed(history.index)
+        for rid in candidates:
+            if not history.visible(rid):
+                continue
+            meta = history.index[rid]
+            if (meta["tool"] != "query_data" or meta["conditions"].get("metric") != "charge_load_kw"
+                    or len((history.card(rid).get("table") or {}).get("rows", [])) < 2):
+                continue
             args = dict(objective=q, method="changes" if "回落" in q else "overview",
-                        references=[dict(result_id=curves[-1],use="curve")])
+                        references=[dict(result_id=rid,use="curve")])
             return dict(action="call",calls=[dict(tool="analyze_curve",arguments=args)]), {}
         return dict(action="boundary",answer="没有可复用的负荷曲线，本次未新增读取。")
     if no_reads or re.search("为什么不用|解释.*结果|总结一下|写成|改写|它发生在几点", q):

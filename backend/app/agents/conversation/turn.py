@@ -9,8 +9,10 @@ import time
 
 from pydantic import ValidationError
 
+from app.agents.formatting import display_decimal
 from app.agents.business import BUSINESS_GUIDE, run_business
 from app.agents.business.contracts import MODELS
+from app.agents.conversation.binding import TurnBounds, UnsupportedGoal
 from app.agents.conversation.delivery import TERMS, Output, audit, complete_reply, explicit_outputs, metrics
 from app.agents.conversation.forecast_comparison import compare_forecast_errors, forecast_mode_edit, requested_point_comparison
 from app.agents.conversation.history import History
@@ -27,13 +29,12 @@ from app.agents.chart import slot_to_time_label
 from app.agents.evidence.verify import _CURVE_CLAIM, checked_reply_detail, has_empirical_claim
 from app.agents.evidence.report import _format_value, verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
-from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, negation_context, normalize_calendar_day
+from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
 from app.agents.query.sql import static_dimensions
 from app.agents.query.conditions import (
-    CITY_NAMES, OutsideCoverage, _bind_excerpt, default_observation_day, repair_observation_day,
-    parse_source_policy, realtime_point,
+    OutsideCoverage, _bind_excerpt, default_observation_day, repair_observation_day, realtime_point,
 )
-from app.agents.runtime.execution import AuthorizedPorts, DataRequest, SourceConstraint, new_id
+from app.agents.runtime.execution import AuthorizedPorts, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.semantic.dsl import describe_bounds
 from app.agents.tools import build_default_tool_registry
@@ -44,7 +45,6 @@ INTERPRETATION = ("分析", "解释", "建议", "为什么")
 TITLES = {"query_data":"查询业务数据", "compare_realtime_load":"对比负荷与同期",
           "analyze_forecast_risk":"核对预测风险", "diagnose_fault_window":"核对故障与缺测",
           "analyze_supply_gap":"评估供需", "analyze_curve":"分析已有曲线"}
-NO_READ = re.compile(r"(?:先别|不要|不用|无需|禁止|别|停止|不再|不)(?:再|重|重新|去|另|新|额外|继续|访问数据库|新增)*(?:查(?:询)?(?!看)|读|取数|调库|访问数据)|只(?:根据|基于|用)(?:刚才|上次|已有|现有|上述)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
 
 
 _TRANSIENT_PRE_EXEC_CODES = frozenset({
@@ -134,6 +134,8 @@ def _disclose_measurement_basis(answer: str, cards: list[dict]) -> str:
     for card in cards:
         facts = card["facts"]
         spec = (card.get("semantic") or {}).get("query_spec") or {}
+        if (note := facts.get("population_note")) and note not in answer:
+            additions.append(note + "。")
         dimension = facts.get("tie_dimension")
         if dimension and facts.get("tie_count", 0) > 1:
             rows = (card.get("table") or {}).get("rows") or []
@@ -155,7 +157,7 @@ def _disclose_measurement_basis(answer: str, cards: list[dict]) -> str:
                                  ("observed_current_value", "observed_baseline_value"))
                     if not all(x.replace(",", "") in answer.replace(",", "") for x in (now,base)):
                         pct = facts.get("observed_change_pct")
-                        change = f"，变化 {pct:+.2f}%" if pct is not None else ""
+                        change = f"，变化 {display_decimal(pct):+.2f}%" if pct is not None else ""
                         additions.append(f"按各日有记录的网格合计，观测值 {now}，同期均值 {base}{change}。")
             elif "按各日有记录的网格合计" not in answer:
                 additions.append("统计口径为按各日有记录的网格合计。")
@@ -277,9 +279,8 @@ class Turn:
         self.history = History(request, budget, owner.ports)
         self.decide = Decisions(owner, budget)
         self.offline = not self.decide.available
-        restrictions = re.sub(r"(?:不要|别|不用|不|禁止|无需)(?:查询?|读取?)\s*(?:hbase|mysql|hive)",
-                              "", negation_context(self.history.question), flags=re.I)
-        self.no_reads = bool(NO_READ.search(restrictions))
+        self.bounds = TurnBounds(self.history.question, owner.street_cache)
+        self.no_reads = self.bounds.no_reads
         self.progress = {}
         self.seen = set()
         self.inflight = set()
@@ -321,13 +322,13 @@ class Turn:
     def clarify_with(self, text):
         self.clarify = DECISION.validate_python(question_for_user(text)).clarify
 
-    def _source(self, source, *, name: str = "", spec=None):
-        if self.policy.required and source.required and self.policy.required != source.required:
+    def _source(self, source, policy, *, name: str = "", spec=None):
+        if policy.required and source.required and policy.required != source.required:
             raise PermissionError("工具选择与指定来源冲突。")
-        req = self.policy.required or source.required
+        req = policy.required or source.required
         # Strip model-invented required=hive/hbase when the user did not request them
         # (preserve HBase only for street/grid point lookups, and never touch exclude).
-        if not self.policy.required and req in ("hive", "hbase"):
+        if not policy.required and req in ("hive", "hbase"):
             allow_hbase_point = (
                 name == "query_data"
                 and req == "hbase"
@@ -337,7 +338,7 @@ class Turn:
             if not allow_hbase_point:
                 req = None
         return SourceConstraint(required=req,
-                                exclude=sorted(set(self.policy.exclude) | set(source.exclude)))
+                                 exclude=sorted(set(policy.exclude) | set(source.exclude)))
 
     def add_result(self, card, evidence, name, conditions, ports=None, references=()):
         self.b.check()
@@ -439,9 +440,22 @@ class Turn:
         invocation = dict(pending.get("invocation") or {})
         arguments = dict(invocation.get("arguments") or {})
         arguments["source"] = {"required": "mysql", "exclude": ["hive"]}
-        await self.execute(Invocation(tool=str(invocation.get("tool") or "query_data"), arguments=arguments), 0)
+        await self.dispatch([Invocation(tool=str(invocation.get("tool") or "query_data"), arguments=arguments)])
 
-    async def execute(self, invocation, position):
+    async def dispatch(self, calls):
+        # Bind against the same pre-dispatch history. An invalid sibling has a
+        # rejection receipt of its own and never prevents valid siblings running.
+        prepared = []
+        for invocation in calls:
+            try:
+                prepared.append(self.bounds.bind(invocation, self.history, self.policy))
+            except (PermissionError, ValueError) as exc:
+                prepared.append(exc)
+        async with asyncio.TaskGroup() as group:
+            for position, (invocation, goal) in enumerate(zip(calls, prepared, strict=True)):
+                group.create_task(self.execute(invocation, position, goal))
+
+    async def execute(self, invocation, position, goal):
         name, args = invocation.tool, invocation.arguments
         call_id = new_id()
         title = TITLES.get(name, "工具校验")
@@ -451,34 +465,23 @@ class Turn:
         owns = False
         repair = None
         try:
-            # A city label is just a scope alias, never a way to drop a local constraint.
-            scope = args.get("scope")
-            if (isinstance(scope, dict) and isinstance(scope.get("city"), str)
-                    and scope["city"].strip().lower() in CITY_NAMES and not scope.get("district")):
-                scope = dict(scope)
-                scope["district"] = scope.pop("city").strip()
-                args = {**args, "scope": scope}
-            spec = MODELS.get(name, DataRequest).model_validate(args)
+            if isinstance(goal, Exception):
+                raise goal
+            spec, question, q_slots = goal.request, goal.question, goal.slots
             fallback_invocation = {
                 "tool": "query_data" if name == "query_data" else name,
                 "arguments": spec.model_dump(mode="json", exclude_unset=True, exclude={"references"}),
             }
-            question = self.history.question
-            q_slots = extract_slots(question, street_cache=self.owner.street_cache)
             if self.goals and name in ("compare_realtime_load", "query_data") and realtime_point(question, q_slots):
                 question, q_slots = _bind_excerpt(question, {
                     "channel": "realtime", "metric": getattr(spec, "metric", None) or q_slots.metric,
                     **spec.scope.model_dump(exclude_defaults=True)
                 })
-            if spec.scope.district.lower() in CITY_NAMES:
-                if q_slots.district or q_slots.street or q_slots.grid_id or spec.scope.grid_id or spec.scope.street:
-                    raise ValueError("全市请求与局部查询范围冲突，请核实地区。")
-                spec.scope.district = ""
             live_metric = realtime_point(question, q_slots)
             if name == "query_data" and live_metric and len(metrics(self.history.question)) == 1:
                 # Resolve an incompatible tool, never a permission. Preserve the
                 # user's actual source policy, exclusions and confirmed scope.
-                if self.no_reads or spec.references or "realtime" not in self.policy.allowed():
+                if self.no_reads or spec.references or "realtime" not in goal.source.allowed():
                     raise PermissionError("该读数要求实时来源，当前授权或引用无法满足。")
                 name = "compare_realtime_load"
                 source = spec.source.model_dump(exclude={"required"})
@@ -487,9 +490,7 @@ class Turn:
                 actor, title = "tool", TITLES[name]
                 self.stage(new_id(), "runtime", "实时来源约束降级", "ok", "改用实时窗口读取，未访问历史表。")
             self.b.reserve_tool(name)
-            source = self._source(spec.source, name=name, spec=spec)
-            if self.no_reads and (name == "query_data" or not spec.references):
-                raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
+            source = self._source(spec.source, goal.source, name=name, spec=spec)
             default_day = None
             if name == "query_data" and self.default_day and not spec.references and not self.offline:
                 scope = spec.scope
@@ -525,13 +526,13 @@ class Turn:
                 if (active and not q_slots.metric and (q_slots.district or q_slots.street or q_slots.grid_id)
                         and not any(w in self.history.question for w in ("滚动", "盲测", "日前", "模式", "实验"))):
                     spec.experiment = active
-            if name == "diagnose_fault_window":
-                original = q_slots
-                local = (original.district or original.street or original.grid_id or spec.scope.district
-                         or spec.scope.street or spec.scope.grid_id)
-                if local and not self.history.confirmed_city:
+            if name == "diagnose_fault_window" and not self.history.confirmed_city:
+                if spec.scope.district or spec.scope.street or spec.scope.grid_id:
                     self.history.pending_city = {k: v for k, v in spec.model_dump(exclude_unset=True).items()
-                                                 if k in {"baseline_days", "baseline_start", "baseline_end", "source"}}
+                                                 if k in {"baseline_days", "baseline_start", "baseline_end"}}
+                    self.history.pending_city["scope"] = spec.scope.model_dump(
+                        include={"date", "slot_window"}, exclude_none=True)
+                    self.history.pending_city["source"] = source.model_dump()
                     self.clarify = ClarifyPayload(
                         question="目前故障窗口诊断仅覆盖全市。是否改查全市？",
                         reason="局部范围需要单独授权扩大", slot="fault_scope",
@@ -540,13 +541,6 @@ class Turn:
                     )
                     self.stage(call_id, actor, title, "skipped", "等待确认，未扩大范围")
                     return
-            # Guard 2: Citywide explicit question must not leak a local district/street/grid filter.
-            if (
-                re.search(r"全市|全上海", self.history.question)
-                and not (q_slots.district or q_slots.street or q_slots.grid_id)
-                and (spec.scope.district or spec.scope.street or spec.scope.grid_id)
-            ):
-                raise ValueError("原问明确查询全市范围，不能附带局部行政区、街镇或网格筛选。")
             # Guard 3: Clock-only historical question without realtime/comparison cues must not call
             # compare_realtime_load; fixed historical date comparisons must not use window_mode='latest'.
             if name == "compare_realtime_load":
@@ -627,7 +621,7 @@ class Turn:
             args = spec.model_dump(exclude_unset=True)
             if "scope" in args:
                 args["scope"] = {k:v for k,v in args["scope"].items() if v not in (None,"")}
-            args.update(source=source.model_dump(), original_question=self.delegation_question or self.history.question,
+            args.update(source=source.model_dump(), original_question=self.delegation_question or goal.question,
                         resolved_refs=refs, context=self.context)
             ports = AuthorizedPorts(self.owner.ports, self.b, source, call_id, read=not self.no_reads)
             cfg = dict(budget=self.b, ports=ports, tools=build_default_tool_registry(ports=ports),
@@ -708,7 +702,7 @@ class Turn:
                 if receipt in self.receipts:
                     continue
                 self.receipts.add(receipt)
-                if (name == "query_data" and self.policy.required == "hive" and not self.no_reads
+                if (name == "query_data" and goal.source.required == "hive" and not self.no_reads
                         and first.get("expected_source") == "hive" and first.get("status") in ("unavailable", "timeout")
                         and card["status"] in ("unavailable", "timeout")):
                     self.source_fallback = {
@@ -772,7 +766,14 @@ class Turn:
                     message += "请修正字段 " + "、".join(names)[:100]
             else:
                 message = str(exc)[:240]
-            status = "rejected"
+            if isinstance(exc, UnsupportedGoal):
+                if message in self.unmet:
+                    self.stage(call_id, actor, title, "skipped", message)
+                    return
+                self.boundary = True
+                status = "unsupported"
+            else:
+                status = "rejected"
             if name == "compare_realtime_load" and "实时" in message and "不符" in message:
                 raw_scope = args.get("scope") if isinstance(args, dict) and isinstance(args.get("scope"), dict) else {}
                 self.realtime_mismatch.append((
@@ -820,7 +821,7 @@ class Turn:
             await self._resume_source_switch()
             return
         try:
-            self.policy = SourceConstraint.model_validate(parse_source_policy(h.question))
+            self.policy = self.bounds.source_policy()
             # Requiring the same source is an explicit user decision. A simple
             # date follow-up may retain exclusions but never pins a prior engine.
             if (self.policy == SourceConstraint() and h.focus and h.visible(h.focus)
@@ -845,11 +846,14 @@ class Turn:
             if h.request.resume.choice_id != "city":
                 self.answer = "已保留原范围，未读取全市数据。"
                 return
-            original = extract_slots(h.pause["original_message"], street_cache=self.owner.street_cache)
-            scope = {k: v for k, v in {"date":original.data_date,"slot_window":list(original.slot_window or [])}.items() if v}
+            pending = dict(h.pause["pending_city"])
+            if "scope" not in pending:  # A pause created by an older v2 host.
+                original = extract_slots(h.pause["original_message"], street_cache=self.owner.street_cache)
+                pending["scope"] = {k: v for k, v in {
+                    "date": original.data_date, "slot_window": list(original.slot_window or [])}.items() if v}
             h.confirmed_city = True
-            await self.execute(Invocation(tool="diagnose_fault_window",
-                               arguments={**h.pause["pending_city"], "objective":"经用户确认查全市故障窗口", "scope":scope}), 0)
+            await self.dispatch([Invocation(tool="diagnose_fault_window",
+                                 arguments={**pending, "objective":"经用户确认查全市故障窗口"})])
             return
         # Minimal server-side PendingOffer short-reply handler (0 LLM)
         active_offer = valid_offer(h.pending_offer)
@@ -863,14 +867,14 @@ class Turn:
                 h.allowed = self.policy.allowed() & self.b.policy.sources
                 offer_refs = active_offer.arguments.get("references") or []
                 if all(h.visible(r.get("result_id")) for r in offer_refs if isinstance(r, dict)):
-                    await self.execute(Invocation(tool=active_offer.tool, arguments=dict(active_offer.arguments)), 0)
+                    await self.dispatch([Invocation(tool=active_offer.tool, arguments=dict(active_offer.arguments))])
                     return
                 self.answer, self.boundary = "原比对窗口已失效或与当前来源限制不符，请重新查询。", True
                 return
             self.answer = "请说明您想查询的具体区域、日期和指标，例如「浦东新区 9 月 7 日充电量前 5 街道」。"
             return
 
-        slots = extract_slots(h.question,street_cache=self.owner.street_cache)
+        slots = self.bounds.slots
         if (slots.data_date or slots.date_range) and not self.no_reads and not self.goals and not any(
                 t in h.question for t in ("最新", "实时", "重新", "刷新", "预测")):
             reused = h.reuse_fixed_history()
@@ -1016,6 +1020,7 @@ class Turn:
                 try:
                     # Failed current actions can be mentioned as gaps, never as factual evidence.
                     usable = [k for k in action.refs if k not in h.cards or h.valid(k)]
+                    h.check_selection(usable)
                     refs = [h.card(k) for k in usable]
                     if any(not set(h.index[k]["sources"]) <= self.policy.allowed() for k in usable):
                         raise ValueError("引用与指定来源不符")
@@ -1078,9 +1083,7 @@ class Turn:
                     h.select_event(h.focus, self.answer, action.focus_fact)
                 return
             before = len(h.cards)
-            async with asyncio.TaskGroup() as group:
-                for position, invocation in enumerate(action.calls):
-                    group.create_task(self.execute(invocation,position))
+            await self.dispatch(action.calls)
             # Preserve completion order for streaming, choose focus by request order.
             # Never let an empty result overwrite an existing valid focus or conditions.
             accepted = [k for k in list(h.cards)[before:] if h.valid(k)]
@@ -1091,7 +1094,7 @@ class Turn:
                     h.conditions = h.index[h.focus]["conditions"]
             elif accepted and not h.focus:
                 h.focus = min(accepted, key=lambda k: self.order[k])
-            if self.clarify or self.offline or len(h.cards) == before:
+            if self.boundary or self.clarify or self.offline or len(h.cards) == before:
                 return
             if (not self.goals and len(action.calls) == 1 and len(h.cards) == 1
                     and not self.unmet and not self.transient_cards

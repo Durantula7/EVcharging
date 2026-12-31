@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+from app.agents.formatting import display_decimal
 import json
 import math
 import re
@@ -17,25 +19,38 @@ from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS, STATIC_STREET_TO_
 
 register_builtin_operators()
 
-_UNIT_RE_PATTERN = r"kWh|kW|MWh|MW|%|根|辆|台|万千瓦时|万千瓦|万kWh|万kW|万度|兆瓦时|兆瓦|千瓦时|千瓦|度电|度"
-_SCALED_UNIT_SPEC: dict[str, tuple[str, float]] = {
-    "MW": ("kW", 1000.0),
-    "兆瓦": ("kW", 1000.0),
-    "万千瓦": ("kW", 10000.0),
-    "万kW": ("kW", 10000.0),
-    "千瓦": ("kW", 1.0),
-    "MWh": ("kWh", 1000.0),
-    "兆瓦时": ("kWh", 1000.0),
-    "万千瓦时": ("kWh", 10000.0),
-    "万kWh": ("kWh", 10000.0),
-    "万度": ("kWh", 10000.0),
-    "千瓦时": ("kWh", 1.0),
-    "度电": ("kWh", 1.0),
-    "度": ("kWh", 1.0),
+# The claim detector and the verifier must recognize exactly the same units.
+_SCALED_UNIT_SPEC = {
+    prefix + spelling: (base, multiplier * scale)
+    for base, spellings, multiplier in (
+        ("kW", ("kW", "千瓦"), 1), ("kWh", ("kWh", "千瓦时", "度", "度电"), 1),
+        ("kW", ("MW", "兆瓦"), 1000), ("kWh", ("MWh", "兆瓦时"), 1000),
+        ("辆", ("辆",), 1), ("根", ("根",), 1), ("台", ("台",), 1),
+    )
+    for spelling in spellings
+    for prefix, scale in (("", 1), ("万", 10_000), ("亿", 100_000_000))
+    if prefix or spelling != base
 }
-_SCALED_QTY_RE = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?)\s*(万千瓦时|万千瓦|万kWh|万kW|万度|MWh|MW|兆瓦时|兆瓦|千瓦时|千瓦|度电|度)(?![A-Za-z])"
-)
+_SCALED_UNITS = "|".join(sorted(_SCALED_UNIT_SPEC, key=len, reverse=True))
+_UNIT_RE_PATTERN = _SCALED_UNITS + r"|kWh|kW|%|根|辆|台"
+_SCALED_QTY_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(" + _SCALED_UNITS + r")(?![A-Za-z])")
+
+
+def _normalize_units(text: str) -> str:
+    return re.sub(r"(?<=\d)\s*([万亿])\s*(?=\S)", r"\1", text)
+
+
+def _display_matches(raw: str, actual: float, scale: int) -> bool:
+    """Check the displayed precision in its own unit, including exact half ties."""
+    if (float(raw) == 0) != (actual == 0) or len(raw) > 24:
+        return False
+    shown = Decimal(raw)
+    try:
+        return (Decimal(str(actual)) / scale).quantize(shown, rounding=ROUND_HALF_UP) == shown
+    except InvalidOperation:
+        return False
+
+
 _DISTRICT_SHORT_TO_FULL: dict[str, str] = {
     d.removesuffix("新区").removesuffix("区"): d for d in SHANGHAI_DISTRICTS
 }
@@ -51,8 +66,7 @@ _DATE_RANGE_HDR_RE = re.compile(
 def _round_half_up(value: float, ndigits: int) -> float:
     if not math.isfinite(value):
         return value
-    q = Decimal("1") if ndigits == 0 else Decimal("1." + "0" * ndigits)
-    return float(Decimal(str(value)).quantize(q, rounding=ROUND_HALF_UP))
+    return float(display_decimal(value, ndigits))
 
 
 def has_non_finite(obj: Any) -> bool:
@@ -282,10 +296,10 @@ def _collect_fact_quantities(obj: Any, out_q: set[tuple[float, str]], out_nums: 
                     ("pile_count", "根"),
                     ("veh_count", "辆"),
                     ("_pct", "%"),
-                    ("_rate", "%"),
+                    ("_rate", "%"), ("load_ratio", "%"),
                 ):
                     if k.endswith(suffix):
-                        val = fv * 100.0 if (suffix == "_rate" and abs(fv) <= 1.0) else fv
+                        val = fv * 100.0 if (suffix in ("_rate", "load_ratio") and abs(fv) <= 1.0) else fv
                         out_q.add((val, label))
                         out_nums.add(val)
                         out_nums.add(_round_half_up(val, 2))
@@ -323,17 +337,7 @@ def _verify_scaled_quantities(
         if base_unit not in allowed_units:
             return False, set(), set(), set()
         val = float(raw_num)
-        converted = val * factor
-        # Anti-zeroing: a rounded 0 cannot represent a non-zero reading
-        base_candidates = [v for v, u in allowed_q if u == base_unit]
-        if not base_candidates:
-            return False, set(), set(), set()
-        if val == 0 and not any(abs(v) < 1e-9 for v in base_candidates):
-            return False, set(), set(), set()
-        decimals = len(raw_num.partition(".")[2]) if "." in raw_num else 0
-        # Allow half-ULP rounding in the displayed scaled unit plus small float epsilon
-        tol = (0.505 * (10.0 ** (-decimals)) * factor) + 0.0051
-        if not any(abs(converted - cand) <= tol for cand in base_candidates):
+        if not any(u == base_unit and _display_matches(raw_num, v, factor) for v, u in allowed_q):
             return False, set(), set(), set()
         valid_nums.add(val)
         valid_q.add((val, scaled_unit))
@@ -477,12 +481,12 @@ def grounded_answer(
         if not _curve_claim(text, clean_facts):
             return False
         draft += " 15 分钟 " + " ".join(
-            f"{v:+.2f}{'%' if k.endswith('_pct') else ' kW'}" for k, v in clean_facts.items()
+            f"{display_decimal(v):+.2f}{'%' if k.endswith('_pct') else ' kW'}" for k, v in clean_facts.items()
             if k.endswith(("_kw", "_pct")) and isinstance(v, (float, int))
         )
     delta = clean_facts.get("delta_value")
     if isinstance(delta, (float, int)) and unit in {"kW", "kWh"}:
-        draft += f" {delta:+.2f} {unit}"
+        draft += f" {display_decimal(delta):+.2f} {unit}"
     support = draft + json.dumps([clean_rows, clean_facts, clean_slots], ensure_ascii=False, default=str)
 
     # 1. No ungrounded Shanghai district or street names
@@ -519,6 +523,7 @@ def grounded_answer(
         return False
 
     # 4. Unit consistency & build allowed quantities/numbers
+    text = _normalize_units(text)
     clean = re.sub(r"6\s*关\s*AST", "AST", text).replace(",", "").replace("，", " ")
     allowed_units = set(re.findall(_UNIT_RE_PATTERN, draft + " " + (unit or "")))
     if any(isinstance(row, dict) and any(k.endswith("_kw") for k in row) for row in clean_rows):
@@ -536,39 +541,13 @@ def grounded_answer(
         }
 
     supported = _numbers(support)
-    supported.update(round(n, 2) for n in list(supported))
     supported.update(_round_half_up(n, 2) for n in list(supported))
 
     allowed_q = _quantities(draft)
     extra_signed: set[str] = set()
-    _collect_fact_quantities(clean_facts, allowed_q, supported, extra_signed)
+    for source in (clean_facts, clean_rows):
+        _collect_fact_quantities(source, allowed_q, supported, extra_signed)
     allowed_units.update(u for _, u in allowed_q)
-    for row in clean_rows:
-        if not isinstance(row, dict):
-            continue
-        for key, value in row.items():
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                continue
-            fv = float(value)
-            for suffix, label in (
-                ("_kw", "kW"),
-                ("_kwh", "kWh"),
-                ("pile_count", "根"),
-                ("veh_count", "辆"),
-                ("_pct", "%"),
-            ):
-                if key.endswith(suffix):
-                    allowed_q.add((fv, label))
-                    if key in ("error_kw", "delta_kw", "delta_kwh") and fv > 0:
-                        extra_signed.add(f"+{fv:g}")
-                        extra_signed.add(f"+{_round_half_up(fv, 2):.2f}")
-                        extra_signed.add(f"+{_round_half_up(fv, 2):g}")
-            if key in ("load_ratio", "missing_rate", "missing_power_rate"):
-                pct_val = fv * 100.0 if abs(fv) <= 1.0 else fv
-                allowed_q.add((pct_val, "%"))
-                supported.add(pct_val)
-                supported.add(_round_half_up(pct_val, 2))
-                allowed_units.add("%")
 
     # Add threshold value (both decimal and percentage form) if present in slots
     if clean_slots.get("threshold") is not None:
@@ -622,7 +601,7 @@ def grounded_answer(
             return False
 
     # 7. Exact (number, unit) pairing preservation
-    allowed_q_expanded = allowed_q | {(round(n, 2), u) for n, u in allowed_q} | {(_round_half_up(n, 2), u) for n, u in allowed_q}
+    allowed_q_expanded = allowed_q | {(_round_half_up(n, 2), u) for n, u in allowed_q}
     if not _quantities(clean) <= allowed_q_expanded:
         return False
 
@@ -633,17 +612,12 @@ def grounded_answer(
         except (TypeError, ValueError):
             return False
         if claimed:
-            direct_hit = any(math.isclose(n, expected_val, abs_tol=0.0051) for n in claimed)
-            scaled_hit = False
-            if not direct_hit and not curve and unit in ("kW", "kWh"):
-                for m in _SCALED_QTY_RE.finditer(clean):
-                    bu, fac = _SCALED_UNIT_SPEC[m.group(2)]
-                    if bu == unit:
-                        decimals = len(m.group(1).partition(".")[2]) if "." in m.group(1) else 0
-                        tol = (0.505 * (10.0 ** (-decimals)) * fac) + 0.0051
-                        if abs(float(m.group(1)) * fac - expected_val) <= tol:
-                            scaled_hit = True
-                            break
+            direct_hit = expected_val in claimed or _round_half_up(expected_val, 2) in claimed
+            scaled_hit = any(
+                base == unit and _display_matches(m[1], expected_val, scale)
+                for m in _SCALED_QTY_RE.finditer(clean)
+                for base, scale in [_SCALED_UNIT_SPEC[m[2]]]
+            )
             if not (direct_hit or scaled_hit):
                 return False
 
@@ -667,11 +641,10 @@ def grounded_answer(
         ):
             if isinstance(r0.get(fkey), (int, float)) and not isinstance(r0.get(fkey), bool):
                 exp_v = float(r0[fkey])
-                for m in re.finditer(r"(?:" + flabel + r")[^\d。，；]{0,8}(\d+(?:\.\d+)?)\s*(kW(?!h)|MW|兆瓦|万千瓦)", roles):
-                    fac = _SCALED_UNIT_SPEC.get(m.group(2), ("kW", 1.0))[1]
-                    decimals = len(m.group(1).partition(".")[2]) if "." in m.group(1) else 0
-                    tol = (0.505 * (10.0 ** (-decimals)) * fac) + 0.0051 if fac > 1.0 else 0.0051
-                    if abs(float(m.group(1)) * fac - exp_v) > tol:
+                pattern = r"(?:" + flabel + r")[^\d。，；]{0,8}(\d+(?:\.\d+)?)\s*(" + _UNIT_RE_PATTERN + ")"
+                for m in re.finditer(pattern, roles):
+                    base, scale = _SCALED_UNIT_SPEC.get(m[2], (m[2], 1))
+                    if base != "kW" or not _display_matches(m[1], exp_v, scale):
                         return False
 
     # A number appearing elsewhere in the same output is not evidence for a different role.
@@ -736,15 +709,12 @@ def grounded_answer(
                 continue
             if key == "district" and row.get("street"):
                 continue
-            frag_q = _quantities(fragment)
-            if not frag_q:
-                continue
-            for n, u in frag_q:
-                if u in _SCALED_UNIT_SPEC:
-                    _, fac = _SCALED_UNIT_SPEC[u]
-                    if not any(abs(n * fac - v) <= 0.505 * fac + 0.0051 for v in values):
-                        return False
-                elif values and not any(math.isclose(n, v, abs_tol=.0051) for v in row_values):
+            for match in _SCALED_QTY_RE.finditer(fragment):
+                _, scale = _SCALED_UNIT_SPEC[match[2]]
+                if not any(_display_matches(match[1], v, scale) for v in values):
+                    return False
+            for n, u in _quantities(fragment):
+                if u not in _SCALED_UNIT_SPEC and values and n not in row_values:
                     return False
 
     return True
@@ -919,10 +889,7 @@ def _claim_numbers(text: str) -> list[tuple[float, float]]:
         _, fac = _SCALED_UNIT_SPEC[m.group(2)]
         results.append((float(m.group(1).replace(",", "")), fac))
         return " "
-    t_clean = re.sub(
-        r"(?<![\d.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万千瓦时|万千瓦|万kWh|万kW|万度|MWh|MW|兆瓦时|兆瓦|千瓦时|千瓦|度电|度)(?![A-Za-z])",
-        _capture_scaled, t,
-    )
+    t_clean = _SCALED_QTY_RE.sub(_capture_scaled, _normalize_units(t).replace(",", ""))
     for raw in re.findall(r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?", t_clean):
         results.append((float(raw.replace(",", "")), 1.0))
     return results
@@ -1182,7 +1149,7 @@ _CURVE_CLAIM = re.compile(r"\d+\s*条(?:网格(?:记录)?|记录)缺测|缺测\s
 
 
 def has_empirical_claim(sentence: str) -> bool:
-    if _CLAIM_PRIMARY.search(sentence) or _CURVE_CLAIM.search(sentence):
+    if _CLAIM_PRIMARY.search(_normalize_units(sentence)) or _CURVE_CLAIM.search(sentence):
         return True
     # Strip pure time-span phrases like "前5天" so honest refusals ("实测负荷与前5天同期暂无法获取")
     # are not mistaken for fabricated numeric readings.
@@ -1315,6 +1282,16 @@ def _output_ids(out: dict[str, Any]) -> set[str]:
     return ids
 
 
+def _supports_provenance(text: str, outputs: list[dict]) -> bool:
+    sources = [source for out in outputs for source in out.get("sources") or ()]
+    if not sources:
+        return True
+    if re.search(r"真实(?:业务|数据|实测)|现场实测|实时实况", text) and all(s.get("mode") != "real" for s in sources):
+        return False
+    named = re.findall(r"(?:来源(?:为|是)?|来自|取自|经由|使用|通过|基于)[\s:：]*(mysql|hive|hbase)", text, re.I)
+    return {s.lower() for s in named} <= {s.get("source_type") for s in sources}
+
+
 def checked_reply_detail(
     text: str, outputs: list[dict[str, Any]], refs: list[str], *, user_messages: list[str] | None = None,
 ) -> tuple[str, bool, set[str]]:
@@ -1361,7 +1338,7 @@ def checked_reply_detail(
         if incomplete_curve and re.search(r"(?:无|没有|不存在)缺测|(?:数据|覆盖)(?:齐全|完整)", sentence):
             rejected = True
             continue
-        if "<think>" in sentence or "</think>" in sentence:
+        if "<think>" in sentence or "</think>" in sentence or not _supports_provenance(sentence, usable):
             rejected = True
             continue
         list_idx, stripped_body = _extract_list_prefix(sentence)
@@ -1392,7 +1369,7 @@ def checked_reply_detail(
         ):
             rejected = True
             continue
-        if not claim or (_HYPOTHESIS.search(sentence) and not measured):
+        if not claim or (_HYPOTHESIS.search(sentence) and not measured and not re.search(r"全市|本市|本区|该网格|本次|该街道", sentence)):
             if list_idx is not None:
                 expected_outline_idx = list_idx + 1 if list_idx == expected_outline_idx else 1
             kept_parts.append((sentence, sep))
@@ -1407,6 +1384,8 @@ def checked_reply_detail(
         pieces = piece_split_re.split(sentence)
 
         def matches(piece: str, out: dict[str, Any], is_first_piece: bool) -> bool:
+            if not _supports_provenance(piece, [out]):
+                return False
             draft = out.get("answer") or ""
             rows = (out.get("table") or {}).get("rows") or out.get("rows") or []
             facts = out.get("facts") or {}

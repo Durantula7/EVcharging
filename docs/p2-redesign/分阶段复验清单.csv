@@ -59,7 +59,7 @@ REG-G4,M1,P0,按列和业务含义给中文标签与单位。网格数、缺测�
 REG-G5,M1,P1,诊断含“均值基线”时无横幅，真实预测降级即使未写该词也显示，分别注入正反例。,verified,Edge+受控响应,docs/p2-redesign/m1/验收结果.md G5,
 REG-G6,M1,P2,缺失时段留空，折线断开。故障红区仅覆盖对应日期第 69–80 段。,verified,Edge+实库,docs/p2-redesign/m1/验收结果.md G6,
 REG-H1,M1,P0,"浦东街道电量 Top 5 首位张江镇 41,174.03 kWh，点街道聚焦，取消后恢复。",verified,在线+Edge+实库,docs/p2-redesign/m1/验收结果.md H1,
-REG-H2,M1,P0,"七日空间排名首位桃浦镇 495,763.02 kWh，地图请求保留起止日和全天范围。",partial,在线+Edge+实库复算,docs/p2-redesign/m1/验收结果.md H2,
+REG-H2,M1,P0,"七日空间排名首位桃浦镇 495,763.03 kWh，地图请求保留起止日和全天范围。",partial,在线+Edge+实库复算,docs/p2-redesign/m1/验收结果.md H2,
 REG-H3,M1,P0,政策冲突。按原清单，非空间区间汇总、阈值计数、全市车流、纯时段极值均无地图。当前第 1、4 类不符。,verified,在线+实库+Edge,docs/p2-redesign/m1/验收结果.md H3,
 REG-H4,M1,P1,快切地图和明细，切至无地图卡后无残影，旧请求不能覆盖新结果。,verified,Edge+实库,docs/p2-redesign/m1/验收结果.md H4,
 REG-H5,M1,P2,区间热力图正确回显起止日，缺一端或叠加分时参数返回 422。,verified,Edge+实库复算,docs/p2-redesign/m1/验收结果.md H5,

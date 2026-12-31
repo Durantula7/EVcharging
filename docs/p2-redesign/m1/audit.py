@@ -142,7 +142,7 @@ def inspect(name):
         if case=="F4":
             check(facts and (facts[0].get("overload_count"),facts[0].get("queue_count"))==(0,1),"风险计数")
         if case=="H2":
-            contains("桃浦镇","495,763.02")
+            contains("桃浦镇","495,763.03")
         if notes:
             print(key,*notes)
         yield [name, case, step, row["question"], row.get("model") or "未启用", row["http"],status,

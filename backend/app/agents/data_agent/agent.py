@@ -15,7 +15,10 @@ from app.agents.query.executor import QueryExecutor
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
 from app.agents.runtime.execution import DataRequest, Scope
 from app.agents.semantic.catalog import TABLE_CATALOG
-from app.agents.semantic.metrics import SNAPSHOT_METRICS, TIME_ADDITIVE, get_metric, metric_capabilities
+from app.agents.semantic.metrics import (
+    ALL_GRID_TRAFFIC_UNAVAILABLE, SNAPSHOT_METRICS, TIME_ADDITIVE,
+    get_metric, metric_capabilities, requires_all_grid_traffic,
+)
 from app.agents.semantic.parser import parse_rule_based
 
 _SYSTEM = """你是数据查询子 Agent。原问用于理解语义，只做当前 objective 委派的部分。conditions 条件、范围和授权不可改。
@@ -524,6 +527,10 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         original = str(args.get("original_question") or request.objective)
         if _FORBIDDEN_OBJECT_RE.search(original) or _FORBIDDEN_OBJECT_RE.search(request.objective):
             return [_failure(args, "仅允许授权业务数据的只读查询。", "rejected")]
+        if requires_all_grid_traffic(request.objective) or (
+            requires_all_grid_traffic(original) and len(metrics(original)) <= 1
+        ):
+            return [_failure(args, ALL_GRID_TRAFFIC_UNAVAILABLE, "out_of_range")]
         if realtime_point(original, extract_slots(original)) and len(metrics(original)) == 1:
             return [_failure(args, "实时窗口读数只能通过实时业务工具获取，不能由历史离线表替代。", "out_of_range")]
         policy = parse_source_policy(original)

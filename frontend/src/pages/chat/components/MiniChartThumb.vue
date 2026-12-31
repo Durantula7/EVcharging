@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue';
-import { format, type ChartMark, type ChartSpec, type ResultTable } from '@/api/models';
+import type { ChartMark, ChartSpec, ResultTable } from '@/api/models';
+import { formatDecimal, formatMeasure } from '../charting/format';
 import { isRatioUnit, MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { applyViewTransform, type ChartViewConfig } from '../charting/transform';
 
@@ -273,14 +274,14 @@ const kpiDisplay = computed(() => {
   let unitText = unit && !isRatioUnit(unit) ? unit : '';
 
   if (isRatioUnit(unit)) {
-    valueText = format(rawVal, 'ratio');
+    valueText = formatMeasure(rawVal, unit);
     unitText = '';
   } else if (Math.abs(rawVal) >= 1_000_000) {
-    valueText = `${(rawVal / 10_000).toFixed(1)}万`;
+    valueText = `${formatDecimal(rawVal / 10_000, 1, true)}万`;
   } else if (Math.abs(rawVal) >= 100_000) {
-    valueText = `${(rawVal / 10_000).toFixed(2)}万`;
+    valueText = `${formatDecimal(rawVal / 10_000, 2, true)}万`;
   } else {
-    valueText = format(rawVal, unit, Math.abs(rawVal) >= 100 ? 1 : 2);
+    valueText = formatMeasure(rawVal, unit, Math.abs(rawVal) >= 100 ? 1 : 2);
   }
 
   const fontSize = valueText.length > 8 ? 12 : valueText.length > 6 ? 14 : 16;

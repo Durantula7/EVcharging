@@ -108,6 +108,7 @@ async def collect(app, body):
 
 async def run(cases, options, db):
     from app.agents import llm
+    from app.agents.data_agent import agent as planner
     from app.agents.hive.mysql_ro import AgentPorts
     from app.agents.hive.warehouse import close_all_hive_pools
     from app.agents.orchestrator import get_default_orchestrator
@@ -165,9 +166,11 @@ async def run(cases, options, db):
     options.out.parent.mkdir(parents=True, exist_ok=True)
     try:
         with (options.out.open("x", encoding="utf-8") as out, patch.object(llm, "_count_request", count_request),
-              patch.object(AsyncCompletions, "create", capture)):
+              patch.object(AsyncCompletions, "create", capture),
+              patch.object(planner, "_local", wraps=planner._local) as local_plan):
             for n, case in enumerate(cases, 1):
                 calls = []
+                local_plan.reset_mock()
                 group = n if options.independent else case.get("session", "default")
                 row = dict(id=case.get("id", n), session=group, question=case["question"], commit=revision,
                            backend_dirty=bool(changed),
@@ -184,7 +187,8 @@ async def run(cases, options, db):
                 stages = [c["stage"] for c in calls]
                 genuine = bool(calls) and all((c["model"] or "").startswith("deepseek-") for c in calls)
                 online |= genuine and "main" in stages
-                degraded = bool(usage.get("failures") or (calls and not genuine)
+                row["local_plans"] = local_plan.call_count
+                degraded = bool(local_plan.called or usage.get("failures") or (calls and not genuine)
                                 or llm.FALLBACK_NOTICE in data.get("answer", ""))
                 live = genuine and not degraded
                 modes = {s["mode"] for c in data.get("outputs", []) for s in c.get("sources", [])}

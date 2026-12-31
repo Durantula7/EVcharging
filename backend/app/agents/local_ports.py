@@ -16,6 +16,7 @@ from typing import Any
 
 from app.agents.hive.mysql_ro import DataSourceTimeoutError, SqlExecutionError
 from app.agents.semantic.dimensions import STATIC_STREET_TO_DISTRICT
+from app.data_sources.ports import SOURCE_SEMANTICS_VERSION
 
 STREETS = ("长海路街道", "张江镇", "桃浦镇", "新泾镇", "天平路街道", "五角场街道",
            "静安寺街道", "七宝镇", "大场镇", "南翔镇", "南京东路街道", "外滩街道")
@@ -130,6 +131,7 @@ def _dataset() -> bytes:
 
 class SamplePorts:
     mode = "mock"
+    version = SOURCE_SEMANTICS_VERSION
 
     def __init__(self, scenario: str = "normal", delays: dict[str, float] | None = None):
         self.scenario = scenario
@@ -292,6 +294,8 @@ class SamplePorts:
 
 class DevelopmentPorts:
     """Choose each port at startup, never retry a failed real query against samples."""
+
+    version = SOURCE_SEMANTICS_VERSION
 
     def __init__(self, settings):
         from app.agents.hive.mysql_ro import AgentPorts

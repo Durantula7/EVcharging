@@ -8,7 +8,6 @@ from app.agents.orchestrator import AgentOrchestrator
 from app.schemas.chat import ChatResume, ChatTurnRequest
 
 pytestmark = pytest.mark.anyio
-stage1 = pytest.mark.xfail(strict=True, raises=AssertionError, reason="阶段 1：范围、引用与事实约束")
 stage2 = pytest.mark.xfail(strict=True, raises=AssertionError, reason="阶段 2：目标完成度与来源授权")
 
 FORECAST = "杨浦区9月7日18点滚动预测负荷"
@@ -65,7 +64,6 @@ def focus(turn):
     return dict(turn_id=turn.turn_id, result_id=turn.primary_result_id)
 
 
-@stage1
 @pytest.mark.parametrize("question,call", [(FORECAST, series(None)), (GAP, gap(None))])
 async def test_missing_district_must_not_widen_to_city(ports, question, call):
     result = await ask(scripted(ports, call), question)
@@ -79,7 +77,6 @@ async def test_missing_district_must_not_widen_to_city(ports, question, call):
     assert result.outputs[0].evidence[0].scope["district"] == "杨浦区"
 
 
-@stage1
 @pytest.mark.parametrize("question,calls", [
     (FORECAST, [series("浦东新区")]),
     (PAIR, [series("浦东新区"), gap("杨浦区")]),
@@ -110,8 +107,8 @@ async def test_missing_risk_cannot_be_discharged_by_a_load_comparison(ports):
 
 @pytest.mark.parametrize("message", [
     "不要读库，直接分析。",
-    pytest.param("这次只看历史结果，不要从数据库取数。", marks=stage1),
-    pytest.param("别连数据库，只看这张卡。", marks=stage1),
+    "这次只看历史结果，不要从数据库取数。",
+    "别连数据库，只看这张卡。",
 ])
 async def test_forbidden_reads_block_a_repeated_model_proposal(ports, message):
     agent = scripted(ports, gap("杨浦区"))
@@ -122,7 +119,6 @@ async def test_forbidden_reads_block_a_repeated_model_proposal(ports, message):
     assert not ports.calls and follow.usage.reads == 0
 
 
-@stage1
 async def test_negating_forecast_does_not_block_requested_supply_data(ports):
     result = await ask(scripted(ports, gap("杨浦区")), "先别查询预测，只查" + GAP)
     assert result.status == "answered" and len(ports.calls) == 1
@@ -130,7 +126,6 @@ async def test_negating_forecast_does_not_block_requested_supply_data(ports):
     assert result.outputs[0].evidence[0].scope["district"] == "杨浦区"
 
 
-@stage1
 async def test_offline_curve_uses_selected_result_even_when_another_is_newer(ports):
     agent = AgentOrchestrator(ports=ports, llm_client=LLMClient(enabled=False))
     selected = await ask(agent, "看长海路街道9月7日全天负荷")
@@ -170,7 +165,7 @@ async def test_confirmed_source_switch_overrides_source_in_delegated_text(ports)
     assert result.outputs[0].facts["primary_metric"] == "veh_count"
 
 
-@pytest.mark.parametrize("unit", ["万kWh", pytest.param("万 kWh", marks=stage1), pytest.param("亿千瓦时", marks=stage1)])
+@pytest.mark.parametrize("unit", ["万kWh", "万 kWh", "亿千瓦时"])
 async def test_unverified_scaled_reading_is_never_published(ports, unit):
     agent = scripted(ports, answer=f"全市当天充电量约 999.99 {unit}。")
     result = await ask(agent, "全市9月7日充电量是多少？")
@@ -178,10 +173,28 @@ async def test_unverified_scaled_reading_is_never_published(ports, unit):
     assert "999.99" not in result.answer and result.status != "answered"
 
 
-@stage1
 async def test_mock_forecast_cannot_be_presented_as_a_real_hive_reading(ports):
     agent = scripted(ports, series("杨浦区"), answer="杨浦区真实业务实测负荷为 2375 kW，来自 Hive。")
     result = await ask(agent, FORECAST)
     card, = result.outputs
     assert card.facts["actual_kw"] == 2375 and card.sources[0].mode == "mock"
     assert "真实业务实测" not in result.answer and "来自 Hive" not in result.answer
+
+
+@pytest.mark.parametrize("value,claim,valid", [
+    (495763.025, "495,763.03 kWh", True),
+    (495763.025, "495,763.02 kWh", False),
+    (495763.025, "49.58 万 kWh", True),
+    (495763.025, "49.58 万 kW", False),
+    (100000000, "1.00 亿 千瓦时", True),
+    (100000000, "0 亿 千瓦时", False),
+])
+async def test_declared_precision_and_unit_must_match_the_actual_measurement(value, claim, valid):
+    from app.agents.evidence.report import _format_value
+    from app.agents.evidence.verify import checked_reply
+
+    row = {"energy_kwh": value}
+    result = dict(result_id="amount", status="ok", answer=_format_value(value, "kWh"), unit="kWh",
+                  rows=[row], facts=dict(single_value=value, primary_metric="energy_kwh"))
+    text = f"充电量为 {claim}。"
+    assert checked_reply(text, [result], ["amount"]) == (text if valid else "", not valid)

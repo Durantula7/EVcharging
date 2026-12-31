@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import csv
+from decimal import Decimal, ROUND_HALF_UP
 import math
 import sqlite3
 import sys
@@ -230,7 +231,7 @@ def verify(repo, mysql):
     for label, count, criteria, expected in [
         ("REG-H1", 5, dict(district="浦东新区", date=DAY),
          [("张江镇", 41174.03), ("高桥镇", 33063.38), ("三林镇", 29742.85), ("康桥镇", 27354.73), ("高东镇", 25599.28)]),
-        ("REG-H2", 10, dict(date_range=WEEK), [("桃浦镇", 495763.02), ("长海路街道", 466909.95)]),
+        ("REG-H2", 10, dict(date_range=WEEK), [("桃浦镇", 495763.03), ("长海路街道", 466909.95)]),
     ]:
         ranking = query("energy_kwh", **criteria, group_by=["district", "street"], intent="ranking", top_n=count)
         check(label + " size", len(ranking), count)
@@ -246,7 +247,11 @@ def verify(repo, mysql):
             check(f"{label} map rank {n + 1}", sums[key], float(r["energy_kwh"]), .0051)
             if n < len(expected):
                 check(f"{label} name {n + 1}", key[1], expected[n][0])
-                check(f"{label} kWh {n + 1}", r["energy_kwh"], expected[n][1], .0051)
+                # Independently check cents as displayed. Raw map totals are compared above.
+                raw = r["energy_kwh"]
+                stable = round(raw, 8) if isinstance(raw, float) else raw
+                shown = Decimal(str(stable)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                check(f"{label} kWh {n + 1}", shown, Decimal(str(expected[n][1])))
     if mysql:
         verify_live_metrics(repo, check)
     print(f"Checked {checks}, failed {len(errors)}")

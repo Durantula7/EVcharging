@@ -6,6 +6,7 @@ import {
   type ResultTable,
 } from '@/api/models';
 import { isAdditiveUnit, isRatioUnit } from './compat';
+import { formatDecimal, formatMeasure } from './format';
 import type { ChartViewConfig } from './transform';
 
 export function isUncertifiedResult(res: ResultViewData | null | undefined): boolean {
@@ -25,12 +26,8 @@ export function extractBaselineFallbackNote(res: ResultViewData | null | undefin
 export function formatKpiMetric(val: number, unit?: string): string {
   if (!Number.isFinite(val)) return '—';
   const trimmed = (unit || '').trim();
-  if (isRatioUnit(trimmed)) {
-    const pct = trimmed.toLowerCase() === 'ratio' ? val * 100 : val;
-    return `${pct.toFixed(2)}%`;
-  }
-  const formatted = val.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
-  return trimmed ? `${formatted} ${trimmed}` : formatted;
+  const formatted = formatMeasure(val, trimmed);
+  return trimmed && !isRatioUnit(trimmed) ? `${formatted} ${trimmed}` : formatted;
 }
 
 export function formatKpiSub(sub?: string): string {
@@ -98,19 +95,19 @@ export function computeKpiHighlights(input: {
   }
   if (item && facts && typeof facts.days === 'number' && typeof facts.current_kw === 'number' &&
       typeof facts.baseline_kw === 'number') {
-    const kw = (n: number) => n.toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' kW';
+    const kw = (n: number) => formatKpiMetric(n, 'kW');
     const pct = facts.change_pct;
     return [
       {label: facts.common_count ? `共同网格 · ${facts.common_count} 个` : '目标时段负荷', value: kw(facts.current_kw)},
       {label: `前 ${facts.days} 天同期均值`, value: kw(facts.baseline_kw)},
-      {label: '相对变化', value: typeof pct === 'number' ? `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%` : facts.baseline_kw === 0 ? '基线为零' : '无法计算'},
+      {label: '相对变化', value: typeof pct === 'number' ? `${pct > 0 ? '+' : ''}${formatMeasure(pct, '%')}` : facts.baseline_kw === 0 ? '基线为零' : '无法计算'},
     ];
   }
   if (item && facts && typeof facts.grid_count === 'number' && typeof facts.overload_count === 'number' &&
       typeof facts.threshold === 'number') {
     return [
       {label: '预测覆盖', value: `${facts.grid_count} 个网格`},
-      {label: '过载阈值', value: `> ${Number((facts.threshold * 100).toFixed(2))}%`},
+      {label: '过载阈值', value: `> ${formatDecimal(facts.threshold * 100)}%`},
       {label: item.window?.horizon === 1 ? '过载网格' : '过载网格时段', value: String(facts.overload_count)},
     ];
   }
@@ -311,7 +308,7 @@ export function computeKpiHighlights(input: {
       peakToAvg !== null
         ? {
             label: partialSlots ? '当前峰均比' : '峰均比',
-            value: `${peakToAvg.toFixed(1)}×`,
+            value: `${formatDecimal(peakToAvg, 1, true)}×`,
             sub: isPeriodSeries ? '' : ratioSub,
           }
         : {
@@ -337,7 +334,7 @@ export function computeKpiHighlights(input: {
     additive && sorted.length >= 3 && sum > 0
       ? {
           label: '前 3 占比',
-          value: `${((sorted.slice(0, 3).reduce((acc, item) => acc + item.val, 0) / sum) * 100).toFixed(1)}%`,
+          value: `${formatDecimal((sorted.slice(0, 3).reduce((acc, item) => acc + item.val, 0) / sum) * 100, 1, true)}%`,
           sub: `共 ${sorted.length} 项`,
         }
       : {

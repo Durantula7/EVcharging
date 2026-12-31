@@ -19,6 +19,9 @@ import { getMarkCompatibility } from '../src/pages/chat/charting/compat';
 import { applyViewTransform } from '../src/pages/chat/charting/transform';
 import { buildEChartsOption } from '../src/pages/chat/charting/echartsOption';
 import { buildCsvContent } from '../src/pages/chat/charting/export';
+import { formatMeasure } from '../src/pages/chat/charting/format';
+import { formatKpiMetric } from '../src/pages/chat/charting/highlights';
+import { readDescription } from '../src/pages/chat/evidence';
 import { WARM_THEME_COLORS } from '../src/pages/chat/charting/theme';
 import AgentPausePanel from '../src/pages/chat/components/AgentPausePanel.vue';
 import AgentTimelineTurn from '../src/pages/chat/components/AgentTimelineTurn.vue';
@@ -396,6 +399,51 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
     expect(csv).toContain('0.0876543');
   });
 
+  it('renders decimal half-up across tables, KPIs and chart labels without rounding exported evidence', async () => {
+    const table: ResultTable = {
+      columns: [
+        {key: 'street', label: '街道', role: 'dimension'},
+        {key: 'energy_kwh', label: '充电量', role: 'measure', unit: 'kWh'},
+      ],
+      rows: [{street: '桃浦镇', energy_kwh: 495763.025}, {street: '张江镇', energy_kwh: 41174.025}],
+      row_count: 2,
+    };
+    const spec: ChartSpec = {mark: 'bar_horizontal', encoding: {x:'street', y:'energy_kwh'}, unit:'kWh'};
+    const DataTable = (await import('@/pages/chat/components/DataTable.vue')).default;
+    const InlineTable = (await import('@/pages/chat/components/InlineCompactTable.vue')).default;
+    for (const Table of [DataTable, InlineTable]) {
+      const root = document.createElement('div');
+      const app = createApp(Table, {table, spec});
+      app.mount(root);
+      try {
+        expect(root.textContent).toContain('495,763.03');
+        expect(root.textContent).toContain('41,174.03');
+      } finally { app.unmount(); }
+    }
+    const chart = buildEChartsOption({table, spec});
+    const bars = chart.series as Array<{label: {formatter: (p: {value: number}) => string}}>;
+    expect(bars[0].label.formatter({value: 61436.47499999995})).toBe('61,436.48');
+    expect(formatKpiMetric(61436.4749, 'kWh')).toBe('61,436.47 kWh');
+    expect(formatKpiMetric(-1.005, 'kW')).toBe('-1.01 kW');
+    expect(formatMeasure(0.01005, 'ratio')).toBe('1.01%');
+    expect(formatMeasure(1.005, '%')).toBe('1.01%');
+    expect(formatMeasure(-0.0001)).toBe('0');
+    expect(formatMeasure(null)).toBe('—');
+    expect(buildCsvContent(table)).toContain('495763.025');
+  });
+
+  it('distinguishes HBase grid point, day scan and daily snapshot in evidence', () => {
+    const trace = {tool:'hbase_lookup', engine:'hbase', summary:'读取记录'};
+    const params = {lookup_type:'grid_15min', grid_id:'125_120', date:'2026-09-07'};
+    const point = readDescription({...trace, params:{...params, slot:73}});
+    expect(point).toContain('分时点查');
+    expect(point).toContain('18:00');
+    expect(point).toContain('125_120');
+    expect(readDescription({...trace, params})).toContain('扫描分时');
+    expect(readDescription({...trace, params:{lookup_type:'grid_latest'}})).toContain('日快照');
+    expect(readDescription({...trace, params, engine:'mysql'})).toBe(trace.summary);
+  });
+
   it('plots the verified baseline only for the matching date and power axes', () => {
     const table: ResultTable = {
       columns: [
@@ -709,6 +757,7 @@ describe('问数交互', () => {
        source:'cpw_app.dws_panel', duration_ms:4, row_count:2, cache_hits:1, sql:'SELECT 1'},
     ] });
     data.progress[1].duration_ms = 9;
+    data.read_log!.push({...data.read_log![0]});
     for (const o of data.outputs) o.trace = [{read_id:'r1', tool:'sql_query', engine:'mysql', step:1,
       strategy:'semantic', status:'ok', summary:'查表', elapsed_ms:4}];
     const app = createApp(AgentTimelineTurn, {turn:node('log','sess-1',data)});
@@ -992,7 +1041,11 @@ describe('问数交互', () => {
         answer: 'ok',
         link: null,
         sources: [{ name: 'cpw_app.ads_kpi', mode: 'real' }],
-        trace: [{ tool: 'sql_query', engine: 'mysql', sql: 'SELECT 1', summary: 'ok' }],
+        trace: [
+          { tool: 'sql_query', engine: 'mysql', sql: 'SELECT 1', summary: 'ok', read_id: 'r1' },
+          { tool: 'sql_query', engine: 'mysql', summary: '同一读取的另一项统计', read_id: 'r1' },
+          { tool: 'sql_query', engine: 'mysql', summary: '复用旧会话', status: 'skipped', read_id: 'r2' },
+        ],
         evidence: [{
           evidence_id: 'e1', expected_source: 'hive', actual_source: 'cpw_app.ads_kpi', engine: 'mysql',
           mode: 'real', scope: {}, window: {}, coverage: {},
@@ -1002,6 +1055,8 @@ describe('问数交互', () => {
     appEv.mount(rootEv);
     try {
       expect(rootEv.textContent).toContain('MySQL');
+      expect(rootEv.textContent).toContain('请求 Hive');
+      expect(rootEv.textContent).toContain('执行日志 · 1 次读取');
       expect(rootEv.textContent).not.toContain('sql_query');
     } finally {
       appEv.unmount();
@@ -1020,6 +1075,7 @@ describe('问数交互', () => {
       appLegacy.mount(rootLegacy);
       try {
         expect(rootLegacy.textContent).toContain('SQL 查询');
+        expect(rootLegacy.textContent).toContain('1 条执行记录');
         expect(rootLegacy.textContent).not.toContain(tool);
       } finally {
         appLegacy.unmount();

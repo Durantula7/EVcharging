@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS
 from app.agents.semantic.dsl import QuerySpec
+from app.agents.semantic.metrics import DAILY_TRAFFIC_METRICS
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,22 @@ def route_query(spec: QuerySpec) -> RouteDecision:
             grain="pile_type",
             requires_date=False,
             aggregated=True,
+        )
+
+    # A daily mean per individual grid is already materialised, including unpiled
+    # grids. A regional mean must first sum each simultaneous observed window.
+    grid_daily = (
+        has_grid and bool(all_metrics) and all_metrics <= DAILY_TRAFFIC_METRICS
+        and not has_slot and spec.threshold_scope != "any_slot"
+        and (not is_multi_date_filter or has_date_group)
+    )
+    if grid_daily:
+        return RouteDecision(
+            table="ads_grid_heatmap",
+            join_table="dim_grid" if has_district or has_street else None,
+            join_on=("grid_id", "grid_id") if has_district or has_street else None,
+            grain="grid", requires_date=not has_date_group and not has_date_filter,
+            aggregated=False,
         )
 
     # 2. 15-minute slot grain -> dws_panel (joined with dim_grid for district/street)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from app.agents.formatting import display_decimal
 import math
 import re
 from typing import Any
@@ -53,22 +53,11 @@ def _format_value(val: Any, unit: str) -> str:
         num = float(val)
     except (TypeError, ValueError):
         return str(val)
-    if unit == "kWh":
-        # Floating-point SUM can land a few ulps below an exact half cent.
-        # Stabilize the display only, retaining full precision in evidence.
-        amount = Decimal(str(round(num, 8))) if isinstance(val, float) else Decimal(str(val))
-        return f"{amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f} kWh"
-    if unit == "ratio":
-        return f"{num * 100:.2f}%"
-    if unit == "%":
-        return f"{num:.2f}%"
-    if unit in ("根", "个", "条", "辆", "座"):
-        if abs(num - round(num)) < 1e-6:
-            return f"{int(round(num)):,} {unit}"
-        return f"{num:,.2f} {unit}"
-    if unit:
-        return f"{num:,.2f} {unit}" if abs(num - round(num)) >= 1e-4 else f"{int(round(num)):,} {unit}"
-    return f"{num:,.2f}" if abs(num - round(num)) >= 1e-4 else f"{int(round(num)):,}"
+    if unit in ("ratio", "%"):
+        return f"{display_decimal(val, percent=unit == 'ratio'):.2f}%"
+    integer = unit != "kWh" and abs(num - round(num)) < 1e-6
+    number = f"{int(round(num)):,}" if integer else f"{display_decimal(val):,.2f}"
+    return f"{number} {unit}".rstrip()
 
 
 def _as_dict(val: Any) -> dict[str, Any]:
@@ -85,7 +74,10 @@ def _build_lightweight_evidence(ev_dict: dict[str, Any], *, rows_ref: str = "") 
         mode=str(ev_dict.get("mode") or "real"),  # type: ignore[arg-type]
         scope=_as_dict(ev_dict.get("scope")),
         window=_as_dict(ev_dict.get("window")),
-        coverage=_as_dict(ev_dict.get("coverage")),
+        coverage={**_as_dict(ev_dict.get("coverage")), **{
+            k: v for k, v in _as_dict(ev_dict.get("semantic")).items()
+            if k in ("population_scope", "population_note")
+        }},
         unit=str(ev_dict.get("unit") or ""),
         metric=str(ev_dict.get("metric") or ""),
         strategy=str(ev_dict.get("strategy") or ""),
@@ -123,11 +115,11 @@ def _describe_analysis(
         pct = facts.get("change_pct")
         if pct is None:
             delta_v = float(facts.get("delta_value") or 0.0)
-            relative = f"相差 {delta_v:+,.2f} {unit}，基线为零，无法计算变化率".strip()
+            relative = f"相差 {display_decimal(delta_v):+,.2f} {unit}，基线为零，无法计算变化率".strip()
         elif facts.get("direction") == "持平":
             relative = "持平"
         else:
-            relative = f"{facts.get('direction')} {abs(float(pct)):.2f}%"
+            relative = f"{facts.get('direction')} {display_decimal(abs(float(pct))):.2f}%"
         text = f"{prefix}，{sample}，{mlabel}为 {cur_txt}，比前 {facts.get('days')} 天同期均值 {base_txt} {relative}。"
         if common_only and facts.get("direction_diverged"):
             text += "与按各日观测汇总的方向不同，不能据此认定真实需求变化。"
@@ -172,12 +164,12 @@ def _describe_analysis(
         if facts.get("actual_window_avg_kw") is not None and facts.get("baseline_window_avg_kw") is not None:
             dev_kw = float(facts.get("window_deviation_kw") or 0.0)
             dev_pct = facts.get("window_deviation_pct")
-            pct_s = f"（{dev_pct:+.2f}%）" if dev_pct is not None else ""
+            pct_s = f"（{display_decimal(dev_pct):+.2f}%）" if dev_pct is not None else ""
             baseline = (f"{facts['baseline_start']} 至 {facts['baseline_end']} 同期"
                         if facts.get("baseline_start") else "基准期")
             parts.append(
-                f"全市观测平均负荷为 {facts['actual_window_avg_kw']:,.2f} kW，"
-                f"{baseline}均值为 {facts['baseline_window_avg_kw']:,.2f} kW，偏差 {dev_kw:+,.2f} kW{pct_s}。"
+                f"全市观测平均负荷为 {display_decimal(facts['actual_window_avg_kw']):,.2f} kW，"
+                f"{baseline}均值为 {display_decimal(facts['baseline_window_avg_kw']):,.2f} kW，偏差 {display_decimal(dev_kw):+,.2f} kW{pct_s}。"
             )
         if facts.get("fault_window_missing_power") is not None:
             miss_n = int(facts["fault_window_missing_power"])
@@ -185,12 +177,12 @@ def _describe_analysis(
             full_pct = facts.get("full_grid_missing_rate_pct")
             rate_desc = []
             if piled_pct is not None:
-                rate_desc.append(f"有桩网格缺测率 {piled_pct:.2f}%")
+                rate_desc.append(f"有桩网格缺测率 {display_decimal(piled_pct):.2f}%")
             if full_pct is not None:
-                rate_desc.append(f"按有桩缺测数除以全量网格时点数 {full_pct:.2f}%")
+                rate_desc.append(f"按有桩缺测数除以全量网格时点数 {display_decimal(full_pct):.2f}%")
             observed = facts.get("full_observed_missing_rate_pct")
             if observed is not None:
-                rate_desc.append(f"全量网格实际缺测率 {observed:.2f}%")
+                rate_desc.append(f"全量网格实际缺测率 {display_decimal(observed):.2f}%")
             extra = f"（{'，'.join(rate_desc)}）" if rate_desc else ""
             parts.append(f"窗口内网侧累计缺测 {miss_n:,} 条{extra}。")
             if miss_n and facts.get("baseline_start"):
@@ -198,7 +190,7 @@ def _describe_analysis(
         if facts.get("dual_capacity"):
             dc = facts["dual_capacity"]
             parts.append(
-                f"额定容量双口径：全量桩 {dc['all_capacity_kw']:,.2f} kW，正常桩 {dc['normal_capacity_kw']:,.2f} kW，相差 {dc['capacity_diff_pct']:.2f}%。"
+                f"额定容量双口径：全量桩 {display_decimal(dc['all_capacity_kw']):,.2f} kW，正常桩 {display_decimal(dc['normal_capacity_kw']):,.2f} kW，相差 {display_decimal(dc['capacity_diff_pct']):.2f}%。"
             )
         if facts.get("district_ranking") and facts["district_ranking"][0]["missing_power_count"]:
             top_d = [f"{d['district']}({d['missing_power_count']:,} 条)" for d in facts["district_ranking"][:3] if d["missing_power_count"]]
@@ -208,11 +200,11 @@ def _describe_analysis(
     if operator_id == "supply_gap":
         if facts.get("method") == "energy" and facts.get("top_energy_kwh") is not None:
             return (f"按电量初筛有桩网格，首位为 {facts['top_grid']}，"
-                    f"{facts['top_energy_kwh']:,.2f} kWh。仅按电量排序，不能据此判定扩容需求。")
+                    f"{display_decimal(facts['top_energy_kwh']):,.2f} kWh。仅按电量排序，不能据此判定扩容需求。")
         parts = ["榜单内的供需缺口与空闲桩诊断结果："]
         if facts.get("top_grid") and facts.get("top_gap_score") is not None:
             parts.append(
-                f"缺口得分最高的候选网格为 {facts.get('top_district', '')}{facts.get('top_street', '')} {facts['top_grid']}（得分 {facts['top_gap_score']:.2f}），共识别 {facts.get('high_gap_count', 0)} 个高缺口网格。"
+                f"缺口得分最高的候选网格为 {facts.get('top_district', '')}{facts.get('top_street', '')} {facts['top_grid']}（得分 {display_decimal(facts['top_gap_score']):.2f}），共识别 {facts.get('high_gap_count', 0)} 个高缺口网格。"
             )
         if facts.get("district_summary"):
             ds = [
@@ -225,7 +217,7 @@ def _describe_analysis(
         if facts.get("idle_candidates"):
             ic = facts["idle_candidates"][0]
             parts.append(
-                f"有桩闲置候选首位为 {ic['grid_id']}（{ic.get('district', '')}{ic.get('street', '')}，闲置得分 {ic['idle_score']:.2f}，{ic['pile_count']} 根桩）。"
+                f"有桩闲置候选首位为 {ic['grid_id']}（{ic.get('district', '')}{ic.get('street', '')}，闲置得分 {display_decimal(ic['idle_score']):.2f}，{ic['pile_count']} 根桩）。"
             )
         return "".join(parts)
 
@@ -244,7 +236,7 @@ def _describe_analysis(
         f"极差 {_format_value(facts.get('spread'), unit)}。"
     )
     if facts.get("max_to_min_ratio") is not None:
-        text += f"最大值约为最小值的 {facts['max_to_min_ratio']:.2f} 倍。"
+        text += f"最大值约为最小值的 {display_decimal(facts['max_to_min_ratio']):.2f} 倍。"
     return text
 
 
@@ -362,7 +354,7 @@ def _describe_query_output(
                 if first.get("forecast_total_kw") is not None:
                     detail += f"全量预测总量 {_format_value(first['forecast_total_kw'], 'kW')}。"
                 if pairs:
-                    detail += f"实测 {_format_value(first.get('actual_kw'), 'kW')}，预测减实测为 {float(first['error_kw']):+,.2f} kW。"
+                    detail += f"实测 {_format_value(first.get('actual_kw'), 'kW')}，预测减实测为 {display_decimal(float(first['error_kw'])):+,.2f} kW。"
                 return detail
             if pairs:
                 worst = max(pairs, key=lambda r: abs(float(r["error_kw"])))
@@ -370,8 +362,8 @@ def _describe_query_output(
                 w_slot = worst.get("slot") or worst.get("target_slot")
                 w_lbl = slot_to_time_label(int(w_slot)) if w_slot is not None else ""
                 return (
-                    f"{name} {date_txt}预测与实测对比：{len(pairs)} 个有效时段的平均绝对误差为 {mean_err:,.2f} kW，"
-                    f"最大偏差出现在 {w_lbl}，预测减实测为 {float(worst['error_kw']):+,.2f} kW。"
+                    f"{name} {date_txt}预测与实测对比：{len(pairs)} 个有效时段的平均绝对误差为 {display_decimal(mean_err):,.2f} kW，"
+                    f"最大偏差出现在 {w_lbl}，预测减实测为 {display_decimal(float(worst['error_kw'])):+,.2f} kW。"
                 )
         return f"{name} {date_txt}共查询到 {len(rows)} 条预测记录。"
 
@@ -1156,7 +1148,7 @@ def _build_output(
         chart_type, legacy_c = legacy_chart(table, spec)
         answer = _describe_analysis(op_id, facts, window, scope, unit, metric)
         if op_id == "supply_gap" and metric == "gap_score":
-            ranked = [f"{r['grid_id']}（{r['gap_score']:.2f}）" for r in table["rows"][:10]
+            ranked = [f"{r['grid_id']}（{display_decimal(r['gap_score']):.2f}）" for r in table["rows"][:10]
                       if r.get("grid_id") and isinstance(r.get("gap_score"), (int, float))]
             if ranked:
                 answer += "按缺口得分排序为" + "、".join(ranked) + "。仅供初筛，扩容前仍需核实接电容量、用地与利用率。"
@@ -1487,6 +1479,14 @@ def _build_output(
     if ev.get("truncated") or (ev.get("coverage") or {}).get("truncated"):
         table["truncated"] = True
     answer = _describe_query_output(task, ev, clean_rows, table, spec, facts)
+    if note := sem_raw.get("population_note"):
+        coverage = _as_dict(ev.get("coverage"))
+        observed, total = coverage.get("observed_grid_slots"), coverage.get("total_grid_slots")
+        if observed is not None and total:
+            note = f"{note.rstrip('。')}，有效格窗 {observed:,}/{total:,}。"
+        note = note.rstrip("。")
+        facts.update(population_scope=sem_raw["population_scope"], population_note=note)
+        answer = f"{answer.rstrip('。')}（{note}）。"
     requested = sem_raw.get("requested_top_n")
     if (strategy == "model_sql" and type(requested) is int and len(clean_rows) < requested
             and not table.get("truncated") and not facts.get("shortfall")):

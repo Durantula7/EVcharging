@@ -26,6 +26,7 @@ from app.agents.chart import sanitize_rows, sanitize_value
 from app.agents.guard import validate_sql_ast
 from app.agents.lexicon import hour_to_slot
 from app.agents.runtime.execution import sql_timeout
+from app.data_sources.hbase_repo import normalize_grid_observation
 from app.agents.settings import get_agent_settings
 from app.data_sources.mysql_repo import (
     FORECAST_MISSING_TABLE_NOTE,
@@ -597,6 +598,8 @@ class HBaseLookupTool(BaseAgentTool):
 
         rows = sanitize_rows(list(res.get("rows") or []))
         source = str(res.get("source") or "hbase_lookup")
+        if lookup_type == "grid_15min":
+            rows = [normalize_grid_observation(row) for row in rows]
         fallback_used = ("回退" in source) or ("mysql" in source.lower()) or ("fallback" in source.lower())
         if params.get("require_hbase") and (fallback_used or ("hbase" not in source.lower() and res.get("mode") != "mock")):
             return {"rows": [], "status": "unavailable", "source": source, "error": "未取得指定 HBase 数据"}

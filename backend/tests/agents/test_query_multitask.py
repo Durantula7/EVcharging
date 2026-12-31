@@ -224,20 +224,36 @@ def test_metric_and_user_source_win_over_hbase_curve_routing(ports):
 ])
 def test_range_curves_at_district_and_street_grain(ports, where, keys, metric, measure):
     interval = ["2026-09-04", DAY]
+    if metric == "veh_count":
+        # Keep a nonzero legacy payload at a missing sample, and a real zero beside it.
+        ports.db.execute("PRAGMA query_only=OFF")
+        with ports.db:
+            ports.db.execute("UPDATE dws_panel SET missing_vehicle=1 WHERE grid_id='100_122' AND date=? AND slot=73", (DAY,))
+            ports.db.execute("UPDATE dws_panel SET veh_count=0 WHERE grid_id='101_122' AND date=? AND slot=73", (DAY,))
+        ports.db.execute("PRAGMA query_only=ON")
     original = f"{where}9月7日17:00至20:00的{measure}曲线，和前三天同期比一比"
     spec = {"metric": metric, "intent": "time", "date_range": interval, "group_by": ["date", "slot"]}
     result = execute(ports, f"{where}的分时{measure}曲线", original_question=original, query_spec=spec)
     assert result["status"] == "ok", result["error"]
     expression = {"charge_load_kw": "SUM(CASE WHEN missing_power=0 THEN charge_load_kw END)",
-                  "missing_rate": "SUM(missing_power)*1.0/COUNT(*)", "veh_count": "SUM(veh_count)"}[metric]
+                  "missing_rate": "SUM(missing_power)*1.0/COUNT(*)",
+                  "veh_count": "SUM(CASE WHEN missing_vehicle=0 THEN veh_count END)"}[metric]
     coverage = ", COUNT(*) grid_count, SUM(missing_power) missing_count" if metric == "charge_load_kw" else ""
-    sql = (f"SELECT date,slot,{expression} {metric}{coverage} FROM dws_panel JOIN dim_grid USING(grid_id) "
-           "WHERE date BETWEEN ? AND ? AND slot BETWEEN 69 AND 80 AND district=? "
-           + ("AND street=? " if len(keys) == 2 else "") + "GROUP BY date,slot ORDER BY date,slot")
+    scope = ("FROM dws_panel JOIN dim_grid USING(grid_id) WHERE date BETWEEN ? AND ? "
+             "AND slot BETWEEN 69 AND 80 AND district=? " + ("AND street=? " if len(keys) == 2 else ""))
+    sql = f"SELECT date,slot,{expression} {metric}{coverage} {scope}GROUP BY date,slot ORDER BY date,slot"
     expected = ports._rows(sql, (*interval, *keys))
     assert result["window"] == {"date_range": interval, "slot_window": [69, 80]}
     assert len(expected) == 48 and result["rows"] == expected
-    assert ports._rows(result["sql"]) == expected
+    replay = ports._rows(result["sql"])
+    if metric == "veh_count":
+        # Read receipts preserve sample counts without exposing them as plotted metrics.
+        assert [{k: row[k] for k in ("date", "slot", metric)} for row in replay] == expected
+        total = ports.db.execute("SELECT COUNT(*) " + scope, (*interval, *keys)).fetchone()[0]
+        assert sum(row["_total_grid_slots"] for row in replay) == result["coverage"]["total_grid_slots"] == total
+        assert sum(row["_observed_grid_slots"] for row in replay) == result["coverage"]["observed_grid_slots"] == total - 1
+    else:
+        assert replay == expected
     assert "ORDER BY" in result["sql"]
     if metric == "charge_load_kw":
         from app.agents.evidence.report import verify_and_build_output

@@ -26,7 +26,8 @@ import {
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { timeLabel, type ChartHighlight, type ChartSpec, type ResultTable } from '@/api/models';
-import { resolveDefaultMark } from './compat';
+import { isRatioUnit, resolveDefaultMark } from './compat';
+import { formatDecimal } from './format';
 import { applyViewTransform, type ChartViewConfig } from './transform';
 import {
   APPLE_FONT_SANS,
@@ -77,11 +78,6 @@ function isRawRatio(unit?: string | null): boolean {
   return unit?.trim().toLowerCase() === 'ratio';
 }
 
-function isPercentUnit(unit?: string | null): boolean {
-  const u = unit?.trim().toLowerCase();
-  return u === 'ratio' || u === '%' || u === 'percent' || u === 'pct';
-}
-
 function scaleForDisplay(val: number | null, unit?: string | null): number | null {
   if (val === null || !Number.isFinite(val)) return null;
   return isRawRatio(unit) ? val * 100 : val;
@@ -89,19 +85,19 @@ function scaleForDisplay(val: number | null, unit?: string | null): number | nul
 
 function formatDisplayNumber(val: number | null | undefined, unit?: string | null, digits = 2): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '—';
-  if (isPercentUnit(unit)) {
-    return val.toFixed(digits) + '%';
+  if (isRatioUnit(unit)) {
+    return formatDecimal(val, digits, true) + '%';
   }
-  const formatted = val.toLocaleString('zh-CN', { maximumFractionDigits: digits });
+  const formatted = formatDecimal(val, digits);
   return unit ? `${formatted} ${unit}` : formatted;
 }
 
 function formatAxisNumber(val: number, unit?: string | null): string {
   if (!Number.isFinite(val)) return '—';
-  if (isPercentUnit(unit)) {
-    return `${val.toFixed(Math.abs(val) < 10 ? 1 : 0)}%`;
+  if (isRatioUnit(unit)) {
+    return formatDecimal(val, Math.abs(val) < 10 ? 1 : 0, true) + '%';
   }
-  return val.toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+  return formatDecimal(val, 1);
 }
 
 function hexToRgba(hexColor: string, alpha: number): string {
@@ -496,7 +492,7 @@ export function buildEChartsOption({
         color: WARM_THEME_COLORS.ink,
         fontSize: 11,
         formatter: ({value}) => formatDisplayNumber(
-          typeof value === 'number' ? value : null, isPercentUnit(s.unit) ? s.unit : '',
+          typeof value === 'number' ? value : null, isRatioUnit(s.unit) ? s.unit : '',
         ),
       },
       itemStyle: {

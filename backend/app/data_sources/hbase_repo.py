@@ -12,26 +12,39 @@ When HBase is disabled/unreachable callers fall back to MySQL and keep an honest
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-NUMERIC_FIELDS = {
-    "slot", "num_vehicle", "num_charging", "charge_load", "station_load", "pv_gen",
-    "pile_cnt", "pile_occupied", "capacity_kw", "energy_kwh", "pile_count", "load_ratio",
-    "load_avg", "load_peak", "veh_day", "chg_day", "piles", "avg_charge_load_kw",
-    "avg_veh_count", "avg_charging_veh_count", "valid_slots", "lng", "lat", "veh", "chg",
+GRID_QUALITY_FLAGS = {
+    "charge_load_kw": "missing_power", "station_load_kw": "missing_power",
+    "pv_gen_kw": "missing_power", "energy_kwh": "missing_power", "load_ratio": "missing_power",
+    "veh_count": "missing_vehicle", "charging_veh_count": "missing_vehicle",
+    "pile_occupied": "missing_pile",
 }
 STRING_FIELDS = {"district", "street", "date", "grid_id", "xzq_name", "jd_name"}
+
+
+def normalize_grid_observation(row: dict[str, Any]) -> dict[str, Any]:
+    """Legacy grid_15min writes NULL as zero. Only a valid flag can attest a reading."""
+    return {
+        key: None if key in GRID_QUALITY_FLAGS and row.get(GRID_QUALITY_FLAGS[key]) != 0 else value
+        for key, value in row.items()
+    }
 
 
 def _decode_value(field: str, raw: bytes | str) -> Any:
     s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
     if field in STRING_FIELDS:
         return s
+    if not s.strip():
+        return None
     try:
         f = float(s)
+        if not math.isfinite(f):
+            return None
         return int(f) if field in {"slot", "pile_cnt", "pile_count", "valid_slots", "piles"} and f.is_integer() else f
     except ValueError:
-        return s
+        return None
 
 
 def _decode_row(row: dict[bytes, bytes]) -> dict[str, Any]:
@@ -97,6 +110,11 @@ class HBaseRepository:
         rows: list[dict[str, Any]] = []
         for key, data in table.scan(row_prefix=prefix.encode("utf-8")):
             item = _decode_row(data)
+            if item.get("pile_cnt") == 0:
+                # The original loader padded streets outside the panel with 96 synthetic zeros.
+                for field in ("charge_load", "station_load", "pv_gen", "num_vehicle", "num_charging", "pile_occupied"):
+                    if field in item:
+                        item[field] = None
             item["rowkey"] = key.decode("utf-8") if isinstance(key, bytes) else str(key)
             rows.append(item)
         rows.sort(key=lambda r: int(r.get("slot") or 0))
@@ -117,6 +135,10 @@ class HBaseRepository:
         if not data:
             return []
         item = _decode_row(data)
+        if item.get("valid_slots") == 0:
+            for field in ("charge_load", "avg_charge_load_kw", "energy_kwh", "load_ratio"):
+                if field in item:
+                    item[field] = None
         item["grid_id"] = str(grid_id)
         item["rowkey"] = str(grid_id)
         return [item]
@@ -129,13 +151,13 @@ class HBaseRepository:
             data = table.row(rowkey)
             if not data:
                 return []
-            item = _decode_row(data)
-            item.update(grid_id=str(grid_id), rowkey=rowkey.decode("utf-8"))
+            item = normalize_grid_observation(_decode_row(data))
+            item["rowkey"] = rowkey.decode("utf-8")
             return [item]
         prefix = f"{grid_id}|{data_date}|".encode("utf-8")
         rows = []
         for key, data in table.scan(row_prefix=prefix):
-            item = _decode_row(data)
+            item = normalize_grid_observation(_decode_row(data))
             item["rowkey"] = key.decode("utf-8") if isinstance(key, bytes) else str(key)
             rows.append(item)
         rows.sort(key=lambda r: int(r.get("slot") or 0))

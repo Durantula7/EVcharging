@@ -5,6 +5,7 @@ import math
 from collections import defaultdict
 from typing import Any
 
+from app.agents.formatting import display_decimal
 from app.agents.analysis.operators._common import (
     check_evidence_basics_for_verify,
     safe_float,
@@ -475,8 +476,8 @@ class FaultMissingOperator(BaseAnalysisOperator):
             facts["capacity_diff_kw"] = dual_cap["capacity_diff_kw"]
             facts["capacity_diff_pct"] = dual_cap["capacity_diff_pct"]
             limitations.append(
-                f"额定容量存在双口径：全量桩 {dual_cap['all_capacity_kw']:,.2f} kW 与正常桩 "
-                f"{dual_cap['normal_capacity_kw']:,.2f} kW 相差 {dual_cap['capacity_diff_pct']:.2f}%，"
+                f"额定容量存在双口径：全量桩 {display_decimal(dual_cap['all_capacity_kw']):,.2f} kW 与正常桩 "
+                f"{display_decimal(dual_cap['normal_capacity_kw']):,.2f} kW 相差 {display_decimal(dual_cap['capacity_diff_pct']):.2f}%，"
                 "引用负载率时须明确所采用容量口径。"
             )
 
