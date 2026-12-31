@@ -682,10 +682,16 @@ function Ensure-HBase {
         }
     }
     Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "up", "-d", "--build", "hbase") -Label "构建并启动 evcharging-hbase"
+    $restartedHBase = $false
     $healthy = $false
     for ($i = 0; $i -lt 120; $i++) {
         $state = Get-ContainerState "evcharging-hbase"
         if ($state -eq "running|healthy") { $healthy = $true; break }
+        if ($state -eq "running|unhealthy" -and -not $restartedHBase) {
+            Write-WarnMsg "evcharging-hbase 运行但 HMaster/MiniZK 未就绪，重启容器后重试..."
+            Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "restart", "hbase") -Label "重启 evcharging-hbase"
+            $restartedHBase = $true
+        }
         Start-Sleep -Seconds 2
     }
     if (-not $healthy) {
@@ -693,7 +699,22 @@ function Ensure-HBase {
     }
     Write-Ok "evcharging-hbase 正在运行且 healthy"
 
-    $counts = Get-HBaseCounts
+    try {
+        $counts = Get-HBaseCounts
+    } catch {
+        if ($restartedHBase) { throw }
+        Write-WarnMsg "HBase master/ZooKeeper 未响应，重启容器后重试一次..."
+        Invoke-Checked -Exe "docker" -Arguments @("compose", "--profile", "hbase", "restart", "hbase") -Label "重启 evcharging-hbase"
+        $restartedHBase = $true
+        $healthy = $false
+        for ($i = 0; $i -lt 120; $i++) {
+            $state = Get-ContainerState "evcharging-hbase"
+            if ($state -eq "running|healthy") { $healthy = $true; break }
+            Start-Sleep -Seconds 2
+        }
+        if (-not $healthy) { throw }
+        $counts = Get-HBaseCounts
+    }
     $problems = Get-HBaseProblems -Counts $counts
     if ($problems.Count -gt 0) {
         Write-Step "HBase 数据不完整，执行 infra\etl\load_hbase.py 灌入全部 7 天数据"

@@ -95,8 +95,9 @@ def test_verification_uses_a_separate_read_only_connection_with_timeout(source, 
     host.probe(source)
     if source == "mysql":
         assert connect.call_args.kwargs["user"] == host.get_settings().mysql_ro_user
-        assert connect.call_args.kwargs["read_timeout"] == 10
-        assert "MAX_EXECUTION_TIME(10000)" in connect.return_value.cursor.return_value.execute.call_args.args[0]
+        assert connect.call_args.kwargs["read_timeout"] == host.MYSQL_COVERAGE_TIMEOUT_SEC + 10
+        assert (f"MAX_EXECUTION_TIME({host.MYSQL_COVERAGE_TIMEOUT_SEC * 1000})"
+                in connect.return_value.cursor.return_value.execute.call_args.args[0])
     else:
         cfg = get_agent_settings()
         timeout = max(int(cfg.hive_query_timeout_sec or 30), host.HIVE_COVERAGE_TIMEOUT_SEC)

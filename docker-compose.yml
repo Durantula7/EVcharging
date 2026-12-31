@@ -139,11 +139,12 @@ services:
     volumes:
       - hbase_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090' || exit 1"]
+      # Thrift 9090 can stay open after HMaster/MiniZK exit; require the master UI too.
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/16010 && exec 4<>/dev/tcp/127.0.0.1/9090' || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 30
-      start_period: 40s
+      retries: 12
+      start_period: 60s
 
   # ---------------------------------------------------------------------------
   # Full pseudo-distributed Hadoop cluster (3.4.1 HDFS + YARN) for Hive on Tez

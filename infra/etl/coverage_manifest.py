@@ -45,6 +45,10 @@ def source_snapshot_id(root=None):
 
 # Coverage verification is a host-side batch check, not a user query budget.
 HIVE_COVERAGE_TIMEOUT_SEC = 300
+# Spark JDBC rewrites of the ADS tables can leave MySQL/InnoDB flushing dirty
+# pages while setup re-verifies the full 3.36M-row dws_panel panel. The user
+# query budget stays 10s; only this host-side audit gets a generous timeout.
+MYSQL_COVERAGE_TIMEOUT_SEC = 120
 # Keep the host-side history audit small enough to run alongside the other local services.
 HIVE_PROBE_SETTINGS = (
     "SET hive.tez.auto.reducer.parallelism=false",
@@ -134,7 +138,8 @@ def probe(source):
         import pymysql
         client = pymysql.connect(host=s.mysql_host, port=s.mysql_port, database=s.mysql_database,
                                  user=s.mysql_ro_user, password=s.mysql_ro_password,
-                                 connect_timeout=5, read_timeout=10, charset="utf8mb4")
+                                 connect_timeout=5,
+                                 read_timeout=MYSQL_COVERAGE_TIMEOUT_SEC + 10, charset="utf8mb4")
     elif source == "hive":
         from app.agents.hive.warehouse import _connect
         from app.agents.settings import get_agent_settings
@@ -153,7 +158,11 @@ def probe(source):
 
         def fetch(sql):
             if source == "mysql":
-                sql = sql.replace("SELECT ", "SELECT /*+ MAX_EXECUTION_TIME(10000) */ ", 1)
+                sql = sql.replace(
+                    "SELECT ",
+                    f"SELECT /*+ MAX_EXECUTION_TIME({MYSQL_COVERAGE_TIMEOUT_SEC * 1000}) */ ",
+                    1,
+                )
             cur.execute(sql)
             return cur.fetchall()
         return sql_tables(fetch, source=source)
