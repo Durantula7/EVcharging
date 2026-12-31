@@ -219,27 +219,35 @@ def run_suite(*, start: str, end: str, warmups: int, runs: int, timeout_s: float
             samples: dict[str, list[float]] = {"mysql": [], "hive": []}
             walls: dict[str, list[float]] = {"mysql": [], "hive": []}
             errors: dict[str, list[str]] = {"mysql": [], "hive": []}
+            warmup_results: dict[str, list[float]] = {"mysql": [], "hive": []}
+            warmup_errors: dict[str, list[str]] = {"mysql": [], "hive": []}
             seen_rows: dict[str, list[list[dict[str, Any]]]] = {"mysql": [], "hive": []}
 
-            def execute(engine: str) -> None:
+            def execute(engine: str, *, measure: bool = True) -> None:
+                target_errors = errors if measure else warmup_errors
                 try:
                     if engine == "mysql":
                         rows, elapsed, wall = read_mysql(settings, query, timeout_s)
                     else:
                         rows, elapsed, wall = read_hive_bench(settings, query, timeout_s, pool)
-                    samples[engine].append(round(elapsed, 2))
-                    walls[engine].append(round(wall, 2))
-                    seen_rows[engine].append(rows)
+                    if measure:
+                        samples[engine].append(round(elapsed, 2))
+                        walls[engine].append(round(wall, 2))
+                        seen_rows[engine].append(rows)
+                    else:
+                        warmup_results[engine].append(round(elapsed, 2))
                 except Exception as exc:  # keep the rest of the matrix measurable
-                    errors[engine].append(f"{type(exc).__name__}: {str(exc)[:200]}")
+                    target_errors[engine].append(f"{type(exc).__name__}: {str(exc)[:200]}")
 
+            # Warm-up runs establish sessions/connections and are never included
+            # in median/P95 statistics.
             for _ in range(max(0, warmups)):
-                execute("mysql")
-                execute("hive")
+                execute("mysql", measure=False)
+                execute("hive", measure=False)
             for run_index in range(max(1, runs)):
                 order = ("mysql", "hive") if run_index % 2 == 0 else ("hive", "mysql")
                 for engine in order:
-                    execute(engine)
+                    execute(engine, measure=True)
 
             matched = bool(seen_rows["mysql"] and seen_rows["hive"]
                            and _rows_equal(seen_rows["mysql"][0], seen_rows["hive"][0]))
@@ -249,6 +257,7 @@ def run_suite(*, start: str, end: str, warmups: int, runs: int, timeout_s: float
                 "id": query.id, "description": query.description, "sql": query.sql,
                 "params": query.params, "limit": query.limit, "matched": matched,
                 "winner": winner, "engines": summary,
+                "warmup_ms": warmup_results, "warmup_errors": warmup_errors,
             }
             report["queries"].append(item)
             print(f"[{query.id}] MySQL={summary['mysql']['median_ms']}ms "
@@ -257,6 +266,8 @@ def run_suite(*, start: str, end: str, warmups: int, runs: int, timeout_s: float
             for engine in ("mysql", "hive"):
                 if summary[engine]["errors"]:
                     print(f"  {engine} errors: {summary[engine]['errors']}", flush=True)
+                if warmup_errors[engine]:
+                    print(f"  {engine} warmup errors: {warmup_errors[engine]}", flush=True)
     finally:
         pool.close()
     report["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
