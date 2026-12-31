@@ -271,7 +271,9 @@ class GoldenT07CompilerTests(unittest.TestCase):
             ),
             (
                 "18点全市充电负荷是多少？",
-                "SELECT SUM(charge_load_kw) AS charge_load_kw FROM dws_panel WHERE date = :p1 AND slot = :p2",
+                "SELECT SUM(CASE WHEN missing_power = 0 THEN charge_load_kw END) AS charge_load_kw, "
+                "COUNT(CASE WHEN missing_power = 0 THEN charge_load_kw END) AS _observed_grid_slots, "
+                "COUNT(*) AS _total_grid_slots FROM dws_panel WHERE date = :p1 AND slot = :p2",
                 {"p1": "2026-09-07", "p2": 73},
             ),
             (

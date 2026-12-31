@@ -248,6 +248,13 @@ def test_fixed_point_projects_its_own_dimensions_and_plain_stock_stays_scalar(po
     ev = ask(ports, "9月7日18:00杨浦区负荷是多少？", "charge_load_kw", group_by=["date", "slot"])
     assert len(ev["rows"]) == 1
     assert set(ev["rows"][0]) == {"date", "slot", "district", "charge_load_kw"}
+    n, valid = ports.db.execute(
+        "SELECT COUNT(*),COUNT(CASE WHEN missing_power=0 THEN charge_load_kw END) "
+        "FROM dws_panel JOIN dim_grid USING(grid_id) WHERE district=? AND date=? AND slot=?",
+        ("杨浦区", DAY, 73),
+    ).fetchone()
+    assert ev["coverage"]["observed_count"] == valid
+    assert ev["coverage"]["expected_count"] == n
     street = ask(ports, "9月7日18时长海路街道充电负荷是多少？", "charge_load_kw")
     row = street["rows"][0]
     assert (row["date"], row["slot"], row["district"], row["street"]) == (DAY, 73, "杨浦区", "长海路街道")

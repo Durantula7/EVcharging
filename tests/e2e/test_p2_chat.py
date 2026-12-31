@@ -15,6 +15,8 @@ from uuid import uuid4
 
 import pytest
 
+from scripts.p2_live_deepseek import stream_matches
+
 pytestmark = [
     pytest.mark.e2e,
     pytest.mark.skipif(os.getenv("P2_E2E") != "1", reason="set P2_E2E=1 to launch Vite, API and Chromium"),
@@ -156,16 +158,13 @@ def _ask(page, text, *, online_case=None, live=False):
     r = response.value
     assert r.ok and "ndjson" in r.headers["content-type"]
     events = [json.loads(line) for line in r.body().decode().splitlines() if line]
-    assert [e["type"] for e in events if e["type"] in ("final", "error")] == ["final"]
-    assert events[0]["type"] == "start" and events[0]["contract_version"] == 2
-    assert all(e["type"] in {"start","progress","heartbeat","result","final"} for e in events)
-    assert all(e[key] == events[0][key] for key in ("session_id","turn_id","request_id") for e in events)
     req = r.request.post_data_json
-    assert req["contract_version"] == 2 and req["session_id"] == events[0]["session_id"]
+    assert stream_matches(events, req, r.headers.get("x-request-id"))
+    assert req["contract_version"] == 2
     assert set(req) <= {"session_id","client_turn_id","message","context","focus_ref","contract_version"}
     assert 8 <= len(req["client_turn_id"]) <= 80
-    ids = {o["result_id"] for o in events[-1]["data"]["outputs"]}
-    assert all(e["output"]["result_id"] in ids for e in events if e["type"] == "result")
+    if live:
+        assert events[-1]["meta"]["mode"] == "real" and not events[-1]["meta"].get("placeholder")
     page.wait_for_function("window.replyTiming.done !== undefined")
     if os.getenv("P2_SCREENSHOTS"):
         Path(os.environ["P2_SCREENSHOTS"]).mkdir(parents=True,exist_ok=True)
@@ -179,7 +178,7 @@ def _ask(page, text, *, online_case=None, live=False):
         file = "live-timings.ndjson" if live else "sample-timings.ndjson"
         with (Path(os.environ["P2_SCREENSHOTS"]) / file).open("a", encoding="utf-8") as out:
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return r.request.post_data_json, events[-1]["data"]
+    return req, events[-1]["data"]
 
 
 def _saved_turns(history, session_id):
@@ -281,7 +280,9 @@ def test_p2_hive_switch(services):
                     assert req["followup" if mixed else "resume"] == {"turn_id":first["turn_id"], "choice_id":choice}
                     assert ("client_turn_id" in req) == mixed and "focus_ref" not in req
                     assert ("resume" in req) != mixed and req["message"] == option["label"]
-                    result = json.loads(response.value.body().decode().splitlines()[-1])["data"]
+                    events = [json.loads(line) for line in response.value.body().splitlines() if line]
+                    assert stream_matches(events, req, response.value.headers.get("x-request-id"))
+                    result = events[-1]["data"]
                     assert (result["turn_id"] != first["turn_id"]) == mixed
                     assert result["status"] == "answered"
                     if action == "confirm":
@@ -301,6 +302,19 @@ def test_p2_hive_switch(services):
                 expect(panel).to_have_count(0)
         finally:
             browser.close()
+
+
+def _verified_models(history, data, offset=0):
+    usage = data["usage"]
+    assert {"main", "data_plan"} <= set(usage["stages"]) and not usage["failures"]
+    lines = history.with_suffix(".models").read_text(encoding="utf-8").splitlines()
+    models = [json.loads(line) for line in lines[offset:]]
+    assert len(models) == usage["calls"] == len(usage["stages"])
+    assert all(m.startswith("deepseek-") for m in models)
+    assert all(not card["facts"].get("data_fallback") for card in data["outputs"])
+    assert all(s["mode"] == "real" for c in data["outputs"] for s in c["sources"] + c["evidence"])
+    assert _saved_turns(history, data["session_id"]) == [data]
+    return models
 
 
 @pytest.mark.parametrize("services", ["live_deepseek"], indirect=True)
@@ -325,15 +339,11 @@ def test_p2_live_deepseek_mysql(services):
             expect(page.get_by_label("输入问题")).to_be_visible(timeout=30000)
             _, data = _ask(page, "上海市总共有多少根充电桩", live=True)
             assert data["status"] == "answered" and not data["unmet"]
-            usage = data["usage"]
-            assert {"main", "data_plan"} <= set(usage["stages"]) and not usage["failures"]
-            models = [json.loads(line) for line in history.with_suffix(".models").read_text(encoding="utf-8").splitlines()]
-            assert len(models) == usage["calls"] and all(m.startswith("deepseek-") for m in models)
+            models = _verified_models(history, data)
             assert [(r["engine"], r["status"]) for r in data["read_log"]] == [("mysql", "ok")]
             card, = data["outputs"]
-            assert card["status"] == "ok" and card["sources"] and all(s["mode"] == "real" for s in card["sources"])
+            assert card["status"] == "ok" and card["sources"]
             assert card["table"]["rows"] == [{"pile_count": expected}]
-            assert _saved_turns(history, data["session_id"]) == [data]
             answer = page.get_by_test_id("turn-full-answer")
             expect(answer).to_be_visible()
             assert str(expected) in answer.inner_text().replace(",", "")
@@ -345,7 +355,7 @@ def test_p2_live_deepseek_mysql(services):
             expect(page.locator(".ev-read > b")).to_contain_text("MySQL")
             expect(page.locator(".ev-read > .sql-code")).to_have_text(trace["sql"])
             _shot(page, "live-deepseek-mysql")
-            print("DeepSeek / MySQL", dict(models=models, stages=usage["stages"], piles=expected,
+            print("DeepSeek / MySQL", dict(models=models, stages=data["usage"]["stages"], piles=expected,
                                          timing_ms=page.evaluate("window.replyTiming")), flush=True)
             page.reload()
             expect(answer).to_be_visible()
@@ -356,6 +366,9 @@ def test_p2_live_deepseek_mysql(services):
             # connector. The comparison must keep the single real MySQL receipt.
             page.get_by_label("新对话", exact=True).click()
             _, pair = _ask(page, "用 MySQL 和 Hive 对账，9月7日全市18点的充电负荷是否一致？", live=True)
+            pair_models = _verified_models(history, pair, offset=len(models))
+            print("DeepSeek / Hive disabled", dict(models=pair_models, stages=pair["usage"]["stages"],
+                                                   timing_ms=page.evaluate("window.replyTiming")), flush=True)
             assert pair["status"] == "partial" and pair["usage"]["reads"] == 1
             assert [r["engine"] for r in pair["read_log"]] == ["mysql"]
             receipts = {o["trace"][0]["engine"]: o for o in pair["outputs"]}

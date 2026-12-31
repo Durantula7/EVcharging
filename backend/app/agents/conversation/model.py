@@ -29,6 +29,7 @@ class Call(ClosedInput):
 class Answer(ClosedInput):
     action: Literal["answer", "boundary"]
     answer: str = Field(min_length=1, max_length=3000)
+    verification: str = Field(default="", max_length=600)
     focus_fact: Literal["rise", "drop", "peak", "trough"] | None = None
     refs: list[str] = Field(default_factory=list, max_length=20)
     unmet: list[str] = Field(default_factory=list, max_length=12)
@@ -102,7 +103,7 @@ def functions():
     for k,v in schemas.items():
         parameters = compact_schema(v)
         # The wire surface excludes host bookkeeping. Archived decisions can still replay.
-        for internal in ("requirements", "pending_offer", "return_direct", "checks", "unmet"):
+        for internal in ("requirements", "pending_offer", "return_direct", "checks", "unmet", "verification"):
             parameters["properties"].pop(internal, None)
         # Expose only the dimensions/reference roles accepted by the action.
         props = parameters["properties"]
@@ -138,8 +139,7 @@ class Decisions:
     async def __call__(self, system, payload, purpose):
         b = self.budget
         main = purpose == "main"
-        # A final interpretation uses the main decision budget but exposes no tools.
-        if not self.available or not b.reserve_model(main or purpose == "interpretation"):
+        if not self.available or not b.reserve_model(main):
             return None
         try:
             async with asyncio.timeout_at(min(b.deadline, time.monotonic()+self.client.timeout_sec)):
@@ -152,9 +152,23 @@ class Decisions:
                 client = self.client.get_async_client()
                 options = dict(model=self.client.model, messages=messages, temperature=0,
                                max_tokens=1500, **llm._json_options(self.client))
+                if main:
+                    tools = functions()
+                    if payload.get("presentation"):
+                        answer = next(t["function"] for t in tools if t["function"]["name"] == "answer")
+                        answer["description"] = payload["presentation"]
+                        schema = answer["parameters"]
+                        schema["properties"].update(
+                            answer={"type":"string", "description":"引用结果的关键读数。"},
+                            interpretation={"type":"string", "description":"仅一句可能的解释，明确是假设。不要重复读数、排序、地名。"},
+                            verification={"type":"string", "description":"一句说明如何验证上述假设的具体建议。"},
+                        )
+                        schema["required"].extend(["interpretation", "verification"])
+                    if payload.get("no_reads"):
+                        allowed = {"answer"} if payload.get("answer_only") else {"answer", "clarify", "analyze_curve"}
+                        tools = [tool for tool in tools if tool["function"]["name"] in allowed]
                 if main and self.native:
                     try:
-                        tools = functions()
                         llm._count_request(purpose)
                         result = await client.chat.completions.create(**options, tools=tools, tool_choice="required")
                         llm._count_tokens(result)
@@ -192,7 +206,7 @@ class Decisions:
                         return None
                 if main:
                     messages[0]["content"] += "\n工具与决策 JSON Schema：" + json.dumps(
-                        functions(), ensure_ascii=False) + (
+                        tools, ensure_ascii=False) + (
                         '\n返回 {"action":"call","calls":[{"tool":"...","arguments":{}}]}，'
                         '或返回 answer / clarify 函数的参数并包含 action。')
                 llm._count_request(purpose)

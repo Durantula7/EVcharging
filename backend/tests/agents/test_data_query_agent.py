@@ -198,7 +198,7 @@ SQL = ("SELECT build_year, SUM(rated_power_kw) AS capacity_kw FROM dim_pile_info
        "WHERE build_year > 0 GROUP BY build_year ORDER BY capacity_kw DESC LIMIT 1")
 
 
-def test_prefetched_schema_and_verified_grouped_ranking_requirements(db):
+def test_only_sql_generation_gets_table_candidates_and_grouped_ranking_is_verified(db):
     plan = {**action("submit_read_query", metric="capacity_kw", group_by=["build_year"],
                      top_n=1, direction="DESC"),
             "checks": [{"id": "a", "kind": "grouped", "field": "build_year"},
@@ -208,7 +208,12 @@ def test_prefetched_schema_and_verified_grouped_ranking_requirements(db):
     decide = AsyncMock(side_effect=[plan, {"sql": SQL}])
     ev = asyncio.run(run_data(req, {"ports": db, "decide": decide}))[0]
     payload = decide.await_args_list[0].args[1]
-    assert "build_year" in payload["candidate_schema"]["dim_pile_info"]["columns"]
+    assert {"candidate_schema", "source", "sources"}.isdisjoint(payload)
+    assert "lookup_hbase" not in decide.await_args_list[0].args[0]
+    assert payload["available_tools"] == ["query_standard_metric", "submit_read_query"]
+    sql_system, sql_context, purpose = decide.await_args_list[1].args
+    assert purpose == "sql" and "dim_pile_info" in sql_context["candidate_tables"]
+    assert "build_year" in sql_system
     assert "build_year" not in payload["standard_dimensions"]
     assert ev["semantic"]["group_by"] == ["build_year"]
     assert ev["semantic"]["aggregates"]["capacity_kw"]["operation"] == "SUM"

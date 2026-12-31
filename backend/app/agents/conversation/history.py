@@ -249,7 +249,8 @@ class History:
         offer = valid_offer(self.pending_offer)
         out = dict(question=self.question, recent=recent, summary=self.summary, focus_event=event,
                    conditions=self.conditions, page_defaults=self.context,
-                   focus=compact(self.card(self.focus)) if self.visible(self.focus) else None,
+                   focus=({"result_id": self.focus} if self.focus in self.cards else compact(self.card(self.focus)))
+                   if self.visible(self.focus) else None,
                    results={k:{field:v[field] for field in ("tool","title","status","window","conditions")}
                             for k,v in self.index.items() if self.visible(k)},
                    observations=[compact(c) for c in self.cards.values()])

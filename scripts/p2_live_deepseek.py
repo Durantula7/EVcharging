@@ -3,7 +3,10 @@
 python -B -X utf8 scripts/p2_live_deepseek.py --env-file ../.env --out tmp/live.jsonl "首问" "追问"
 Use --independent to start a new session per question, or --input with JSONL rows
 {"session":"A","id":"A1","question":"...","context":{}}. Optional focus:[1,1] selects
-the first result of the first request in A. resume:"switch_mysql" resumes the prior turn.
+the first result of the first request in A. resume:"switch_mysql" resumes the prior turn,
+followup:"switch_mysql" starts a new one. Specify required_stages:["main","data_plan"] for
+a dual-model check, or [] for an expected host-only action. Repeated stages are counted.
+Default: require main except for explicit confirmations and verified historical reuse.
 The exit code checks collection integrity, not business correctness. Inspect each data
 payload against an independent reference. ASGI send timings exclude network and UI.
 """
@@ -18,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,10 +30,8 @@ from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
-from openai.resources.chat.completions import AsyncCompletions
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "backend"), str(ROOT)]
 
 
 def elapsed(start):
@@ -50,7 +51,35 @@ def request_for(case, sid, history):
     for kind in ("resume", "followup"):
         if kind in case:
             body[kind] = dict(turn_id=history[-1]["turn_id"], choice_id=case[kind])
+    if "resume" in body:
+        del body["client_turn_id"]
     return body
+
+
+def stream_matches(events, body, request_id):
+    if not events or events[0].get("type") != "start" or events[-1].get("type") != "final":
+        return False
+    first, final = events[0], events[-1]
+    data = final["data"]
+    if (first.get("contract_version") != 2 or data.get("contract_version") != 2
+            or not request_id or request_id != final["meta"]["request_id"]
+            or body["session_id"] != data["session_id"] or not data["turn_id"]):
+        return False
+    if body.get("resume") and body["resume"]["turn_id"] != data["turn_id"]:
+        return False
+    if body.get("followup") and body["followup"]["turn_id"] == data["turn_id"]:
+        return False
+    if any(e["type"] not in {"progress", "heartbeat", "result"} for e in events[1:-1]):
+        return False
+    if any(e["request_id"] != request_id or e["session_id"] != data["session_id"]
+           or e["turn_id"] != data["turn_id"] for e in events):
+        return False
+    # Execution order can differ from display order. Both lists must identify
+    # the same complete cards, including failed attempts shown to the client.
+    streamed = [e["output"] for e in events if e["type"] == "result"]
+    published = {card["result_id"]: card for card in streamed if card.get("result_id")}
+    final_cards = {card["result_id"]: card for card in data["outputs"] if card.get("result_id")}
+    return len(streamed) == len(published) == len(data["outputs"]) and published == final_cards
 
 
 async def collect(app, body):
@@ -80,6 +109,8 @@ async def collect(app, body):
         if response.status_code != 200:
             record["error"] = response.json().get("error", {}).get("code")
             return record
+        if buffer.strip():
+            times.append(elapsed(started))
         events = [json.loads(line) for line in response.content.splitlines() if line.strip()]
         types = [event["type"] for event in events]
         if (not events or types[0] != "start" or types[-1] != "final"
@@ -88,26 +119,60 @@ async def collect(app, body):
             return record
         final = events[-1]
         data = final["data"]
-        identities = ("session_id", "turn_id", "request_id")
-        valid = all(all(e[k] == final[k] for k in identities) for e in events)
-        final_cards = {c["result_id"]: c for c in data["outputs"]}
-        valid &= (types.count("start") == 1 and len(final_cards) == len(data["outputs"])
-                  and final["request_id"] == final["meta"]["request_id"] and data["contract_version"] == 2)
-        valid &= all(final_cards.get(e["output"]["result_id"]) == e["output"] for e in events
-                     if e["type"] == "result" and e["output"]["status"] in {"ok", "partial", "empty"})
+        valid = stream_matches(events, body, response.headers.get("X-Request-Id"))
         timeline = [dict(type=e["type"], ms=ms, result_id=e.get("output", {}).get("result_id"),
                          status=e.get("output", {}).get("status")) for e, ms in zip(events, times, strict=True)]
         first = next((e["ms"] for e in timeline if e["type"] == "result" and e["status"] == "ok"), None)
         detail = await http.get("/api/v1/chat/sessions/" + body["session_id"])
         saved = detail.json()["data"]["session"]["turns"]
         record.update(data=data, meta=final["meta"], events=timeline, first_card_ms=first,
-                      stream_ok=valid and data["turn_id"] == final["turn_id"]
-                      and data["session_id"] == body["session_id"] == final["session_id"],
+                      stream_ok=valid,
                       persisted=any(t["turn_id"] == data["turn_id"] and t["result"] == data for t in saved))
         return record
 
 
+def observe_turn(row, case, history, local_plans, fallback_notice):
+    """Check collection and provenance only. Even flawless collection can contain a wrong answer."""
+    data = row.get("data") or {}
+    usage = data.get("usage") or {}
+    cards, reads = data.get("outputs", []), data.get("read_log", [])
+    calls = row["calls"]
+    stages = [c["stage"] for c in calls]
+    matched = usage.get("stages") == stages and usage.get("calls") == len(calls)
+    read_ids = [r.get("read_id") for r in reads]
+    reads_ok = usage.get("reads", 0) == len(read_ids) == len(set(read_ids)) and all(read_ids)
+    genuine = bool(calls) and all((c.get("model") or "").startswith("deepseek-")
+                                  and c.get("finish") in {"stop", "tool_calls"} and not c.get("error") for c in calls)
+    prior = {(t["turn_id"], c["result_id"]) for t in history for c in t.get("outputs", []) if c.get("status") == "ok"}
+    links = [(c.get("facts") or {}).get("reused_from") or {} for c in cards]
+    reuse = bool(cards and not reads and all((r.get("turn_id"), r.get("result_id")) in prior for r in links))
+    confirmation = next((k for k in ("resume", "followup") if row.get("request", {}).get(k)), None)
+    required = case.get("required_stages", [] if confirmation or reuse else ["main"])
+    missing = list((Counter(required) - Counter(stages)).elements())
+    path = confirmation or ("history_reuse" if reuse else
+                            "main_and_data" if {"main", "data_plan"} <= set(stages) else
+                            "main_only" if "main" in stages else "other_model" if calls else "host_only")
+    modes = {source.get("mode") or "unknown" for card in cards for key in ("sources", "evidence")
+             for source in card.get(key, [])}
+    meta = row.get("meta", {})
+    fallbacks = [c["result_id"] for c in cards if (c.get("facts") or {}).get("data_fallback")]
+    degraded = bool(local_plans or usage.get("failures") or (calls and not genuine)
+                    or fallback_notice in data.get("answer", "") or fallbacks)
+    sources_ok = (modes <= {"real", "replay"} and meta.get("mode") in {"real", "replay"}
+                  and all(c.get("sources") or c.get("evidence") for c in cards if c.get("status") == "ok")
+                  and not meta.get("placeholder"))
+    ok = bool(row.get("stream_ok") and row.get("persisted") and matched and not missing
+              and not degraded and sources_ok and reads_ok)
+    return dict(local_plans=local_plans, degraded=degraded, deepseek=genuine and matched and not degraded,
+                status=data.get("status"), source_modes=sorted(modes), engines=[r["engine"] for r in reads],
+                model_path=path, required_stages=required, missing_stages=missing, data_fallbacks=fallbacks,
+                usage_matches=matched, reads_ok=reads_ok, sources_ok=sources_ok, collection_ok=ok)
+
+
 async def run(cases, options, db):
+    from openai.resources.chat.completions import AsyncCompletions
+
+    sys.path[:0] = [str(ROOT / "backend"), str(ROOT)]
     from app.agents import llm
     from app.agents.data_agent import agent as planner
     from app.agents.hive.mysql_ro import AgentPorts
@@ -182,28 +247,18 @@ async def run(cases, options, db):
                     row.update(await collect(app, body))
                 except Exception as exc:
                     row["error"] = type(exc).__name__
-                data = row.get("data", {})
-                history[group].append(data)
-                usage = data.get("usage", {})
+                row.update(observe_turn(row, case, history[group], local_plan.call_count, llm.FALLBACK_NOTICE))
+                history[group].append(row.get("data", {}))
                 stages = [c["stage"] for c in calls]
-                genuine = bool(calls) and all((c["model"] or "").startswith("deepseek-") for c in calls)
-                online |= genuine and "main" in stages
-                row["local_plans"] = local_plan.call_count
-                degraded = bool(local_plan.called or usage.get("failures") or (calls and not genuine)
-                                or llm.FALLBACK_NOTICE in data.get("answer", ""))
-                live = genuine and not degraded
-                modes = {s["mode"] for c in data.get("outputs", []) for s in c.get("sources", [])}
-                row.update(degraded=degraded, deepseek=live, status=data.get("status"), source_modes=sorted(modes),
-                           engines=[r["engine"] for r in data.get("read_log", [])])
-                valid &= bool(row.get("stream_ok") and row.get("persisted") and not degraded
-                              and not modes.intersection({"mock", "placeholder"})
-                              and usage.get("stages") == stages and usage.get("calls") == len(calls))
+                online |= row["deepseek"] and "main" in stages
+                valid &= row["collection_ok"]
                 text = json.dumps(row, ensure_ascii=False)
                 for secret in secrets:
                     text = text.replace(secret, "[REDACTED]")
                 out.write(text + "\n")
                 out.flush()
-                print(n, row.get("error") or row["status"], "DeepSeek", live, stages, row["engines"],
+                print(n, row.get("error") or row["status"], "DeepSeek", row["deepseek"], stages, row["engines"],
+                      "collection", row["collection_ok"], row["model_path"],
                       "first/ms", row.get("first_card_ms"), row.get("ms"), "saved", row.get("persisted"), flush=True)
                 if any(c.get("http") in (401, 402, 403) for c in calls):
                     break
@@ -230,6 +285,10 @@ def main():
              if options.input else [{"question": q} for q in options.questions])
     if not cases or any(not isinstance(c.get("question"), str) or not c["question"].strip() for c in cases):
         parser.error("Each case requires a nonempty question.")
+    for case in cases:
+        stages = case.get("required_stages", [])
+        if not isinstance(stages, list) or not all(isinstance(s, str) and s.strip() for s in stages):
+            parser.error("required_stages must be a list of nonempty stage names.")
     with tempfile.TemporaryDirectory(prefix="p2-live-") as folder:
         db = Path(folder).resolve() / "isolated.db"
         os.environ["CHAT_HISTORY_DB_PATH"] = str(db)

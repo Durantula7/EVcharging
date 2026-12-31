@@ -348,14 +348,25 @@ def _describe_query_output(
                 experiment = first.get("experiment") or window.get("experiment")
                 method = "15 分钟滚动预测" if experiment == "rolling" else "整日盲测预测" if experiment == "blind" else ""
                 detail = f"{name} {date_txt}{t_lbl} {method}"
-                if first.get("valid_count") is not None and first.get("expected_count") is not None:
-                    detail += f"配对网格小计（{first['valid_count']}/{first['expected_count']} 个网格），"
-                detail += f"预测负荷 {_format_value(pred, 'kW')}。"
-                if first.get("forecast_total_kw") is not None:
-                    detail += f"全量预测总量 {_format_value(first['forecast_total_kw'], 'kW')}。"
+                valid, total = first.get("valid_count"), first.get("expected_count")
+                full = first.get("forecast_total_kw")
+                if valid == 0:
+                    value = full if full is not None else pred
+                    return (f"{detail}，全量预测总量 {_format_value(value, 'kW')}。"
+                            "没有可配对的实测网格，无法计算预测偏差。")
+                if valid is not None and total:
+                    detail += f"，配对网格小计（{valid:,}/{total:,} 个网格），"
+                detail += f"预测负荷 {_format_value(pred, 'kW')}"
                 if pairs:
-                    detail += f"实测 {_format_value(first.get('actual_kw'), 'kW')}，预测减实测为 {display_decimal(float(first['error_kw'])):+,.2f} kW。"
-                return detail
+                    delta = display_decimal(first["error_kw"])
+                    detail += f"，实测 {_format_value(first['actual_kw'], 'kW')}，预测减实测为 {delta:+,.2f} kW"
+                    if delta:
+                        detail += "（预测偏高）" if delta > 0 else "（预测偏低）"
+                if full is not None and (valid != total or full != pred):
+                    detail += f"。全量预测总量 {_format_value(full, 'kW')}"
+                if valid is not None and total and valid < total:
+                    detail += "。全量预测与配对实测的网格范围不同，不能直接比较"
+                return detail + "。"
             if pairs:
                 worst = max(pairs, key=lambda r: abs(float(r["error_kw"])))
                 mean_err = sum(abs(float(r["error_kw"])) for r in pairs) / len(pairs)
@@ -1315,6 +1326,19 @@ def _build_output(
     goal = str(task.get("goal") or "")
     curve_facts = {}
     metric = str(ev.get("metric") or "")
+    is_forecast_src = ev.get("expected_source") == "forecast"
+    if rows_ok and is_forecast_src:
+        for row in clean_rows:
+            if row.get("error_kw") is None:
+                continue
+            pred = row.get("predicted_kw", row.get("predicted_charge_load_kw"))
+            actual, delta = row.get("actual_kw"), row["error_kw"]
+            if (not all(type(v) in (int, float) for v in (pred, actual, delta))
+                    or row.get("valid_count") == 0 or row.get("paired_predicted_kw", pred) != pred
+                    or not math.isclose(pred - actual, delta, abs_tol=1e-8)):
+                checks.append(dict(name="paired_error", passed=False, detail="无法核实同一批网格的预测与实测差值。"))
+                rows_ok = False
+                break
     if (rows_ok and len(clean_rows) == 96 and (metric == "charge_load_kw" or
             (not metric and goal == "curve" and "charge_load_kw" in clean_rows[0]))
             and {r.get("slot") for r in clean_rows} == set(range(1, 97))
@@ -1400,7 +1424,6 @@ def _build_output(
     if mark_hint is None and conditions.get("intent") == "compare" and len(clean_rows) >= 2:
         mark_hint = "table"
 
-    is_forecast_src = str(ev.get("expected_source") or "") == "forecast"
     if is_forecast_src and "predicted_kw" in clean_rows[0]:
         y_field: str | None = "predicted_kw"
     elif is_forecast_src and "predicted_charge_load_kw" in clean_rows[0]:
@@ -1454,13 +1477,11 @@ def _build_output(
         facts["primary_metric"] = primary_metric
         if len(clean_rows) == 1:
             row0 = clean_rows[0]
-            forecast_measure_keys = [
-                k for k in ("predicted_kw", "predicted_charge_load_kw", "actual_kw", "error_kw", "forecast_total_kw")
-                if row0.get(k) is not None
-            ]
-            if is_forecast_src and len(forecast_measure_keys) >= 2:
-                for fk in forecast_measure_keys:
-                    facts[fk] = row0[fk]
+            if is_forecast_src and primary_metric in ("predicted_kw", "predicted_charge_load_kw"):
+                facts.update({key: row0[key] for key in (
+                    primary_metric, "actual_kw", "error_kw", "forecast_total_kw", "paired_predicted_kw",
+                    "valid_count", "expected_count",
+                ) if row0.get(key) is not None})
             else:
                 facts["single_value"] = row0.get(primary_metric)
         elif not curve_facts and (goal == "curve" or complete_day) and slot_values:
@@ -1479,8 +1500,15 @@ def _build_output(
     if ev.get("truncated") or (ev.get("coverage") or {}).get("truncated"):
         table["truncated"] = True
     answer = _describe_query_output(task, ev, clean_rows, table, spec, facts)
+    coverage = _as_dict(ev.get("coverage"))
+    observed, total = coverage.get("observed_count"), coverage.get("expected_count")
+    if (primary_metric == "charge_load_kw" and not is_forecast_src and window.get("slot") and len(clean_rows) == 1
+            and type(observed) is int and type(total) is int and 0 < observed <= total):
+        facts.update(observed_count=observed, expected_count=total)
+        answer = f"{answer.rstrip('。')}，实测合计覆盖 {observed:,}/{total:,} 个网格。"
+        if observed < total:
+            answer += "缺测网格未按零计。"
     if note := sem_raw.get("population_note"):
-        coverage = _as_dict(ev.get("coverage"))
         observed, total = coverage.get("observed_grid_slots"), coverage.get("total_grid_slots")
         if observed is not None and total:
             note = f"{note.rstrip('。')}，有效格窗 {observed:,}/{total:,}。"

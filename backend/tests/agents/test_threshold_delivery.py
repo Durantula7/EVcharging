@@ -99,7 +99,7 @@ def test_rewording_does_not_drop_total_or_pair_across_clauses():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("follow", ["改成不低于1%呢？", "改成不低于1%的网格有几个？"])
+@pytest.mark.parametrize("follow", ["改成不低于1%呢？", "改成不低于1%的网格有几个？", "刚才临界值没算，这回改成不低于的。"])
 async def test_edit_keeps_measured_quantity_not_count_column(grids, follow):
     async def decide(system, payload, purpose):
         first = payload["question"].startswith(PREFIX)

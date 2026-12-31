@@ -24,9 +24,7 @@ METRIC_SYNONYMS: tuple[tuple[str, str], ...] = (
     ("最大负荷", "peak_load_kw"),
     ("尖峰负荷", "peak_load_kw"),
     ("有桩网格数", "piled_grid_count"),
-    ("有桩网格", "piled_grid_count"),
     ("有桩格数", "piled_grid_count"),
-    ("有桩格", "piled_grid_count"),
     ("供需缺口", "gap_score"),
     ("缺口得分", "gap_score"),
     ("缺口", "gap_score"),
@@ -34,7 +32,6 @@ METRIC_SYNONYMS: tuple[tuple[str, str], ...] = (
     ("闲置", "idle_score"),
     ("缺测率", "missing_rate"),
     ("缺失率", "missing_rate"),
-    ("缺测", "missing_rate"),
     ("负载率", "load_ratio"),
     ("利用率", "load_ratio"),
     ("日充电量", "energy_kwh"),
@@ -299,13 +296,28 @@ __all__ = [
 ]
 
 
-def mentioned_metrics(text: str) -> tuple[str, ...]:
-    from app.agents.semantic.metrics import METRIC_REGISTRY
+_LABELS = sorted(METRIC_SYNONYMS, key=lambda pair: -len(pair[0]))
+_PILED_GRID = r"有桩(?:的)?网?格"
+_PILED_COUNT = re.compile(
+    rf"(?:多少|几)个?{_PILED_GRID}|{_PILED_GRID}(?:的)?(?:总?数|个数|(?:共有|有|共)?(?:多少|几)(?:个|(?=\W|$)))"
+)
 
-    # Longest non-overlapping labels, so 充电车辆数 is not also 车辆数.
+
+def mentioned_metrics(text: str) -> tuple[str, ...]:
+    """A population or data-quality qualifier alone does not request another measure."""
     found = {}
-    for label, key in sorted(METRIC_SYNONYMS, key=lambda pair: -len(pair[0])):
-        if key in METRIC_REGISTRY and label in text:
+    count = _PILED_COUNT.search(text)
+    if count:
+        found["piled_grid_count"] = count.start()
+        text = _PILED_COUNT.sub(lambda m: " " * len(m[0]), text)
+    # Longest non-overlapping labels, so 充电车辆数 is not also 车辆数.
+    for label, key in _LABELS:
+        if label in text:
             found.setdefault(key, text.index(label))
             text = text.replace(label, " " * len(label))
+    if not found:
+        if "缺测" in text:
+            return ("missing_rate",)
+        if re.search(_PILED_GRID, text):
+            return ("piled_grid_count",)
     return tuple(sorted(found, key=found.get))

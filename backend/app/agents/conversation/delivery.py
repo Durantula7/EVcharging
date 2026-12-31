@@ -86,6 +86,7 @@ def operations(text: str) -> tuple[str, ...]:
     if "或" in text:
         return ()
     text = negation_context(text)
+    text = re.sub(r"峰谷(?=各|分别|时段|时刻|时间|在|点)", "峰值和谷值", text)
     result = []
     for op, terms in TERMS.items():
         for token in terms:

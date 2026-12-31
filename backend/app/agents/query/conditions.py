@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from app.agents.lexicon import (
     MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, comparisons,
-    coordinated_grid_ids, extract_slots, negation_context, percentage_values,
+    coordinated_grid_ids, extract_slots, negation_context, percentage_values, point_slots,
 )
 from app.agents.runtime.execution import SourceConstraint
 from app.agents.semantic.catalog import TABLE_COLUMNS
@@ -19,7 +19,7 @@ from app.agents.semantic.dsl import (
     ALLOWED_GROUP_BY_FIELDS, FilterSpec, MeasureFilterSpec, OrderSpec, QuerySpec, threshold_scope,
 )
 from app.agents.semantic.metrics import get_metric
-from app.agents.semantic.synonyms import FILTER_OP_SYNONYMS, parse_chinese_or_arabic_int
+from app.agents.semantic.synonyms import FILTER_OP_SYNONYMS, mentioned_metrics, parse_chinese_or_arabic_int
 
 CITY_NAMES = {"上海市", "全市", "上海", "city", "all", "shanghai"}
 _SOURCES = {"auto", "mysql", "hive", "hbase", "realtime", "forecast"}
@@ -318,6 +318,7 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
     if re.search(r"若|如果|或|不[查要用看]|别[查看]|无需", negation_context(original)):
         return []
     result = []
+    named = mentioned_metrics(original)
     for sentence in re.split(r"[？?；;。！!]", original):
         if not sentence.strip():
             continue
@@ -327,10 +328,10 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
         for sep in re.finditer(r"以及|[和与及、，,]", sentence):
             left = sentence[start:sep.start()].strip()
             before = extract_slots(left)
-            if not before.metric:
+            if before.metric not in named:
                 continue
             after = extract_slots(sentence[sep.end():])
-            if not after.metric:
+            if after.metric not in named:
                 continue
             # Counting grids passing a cutoff is a reduction of the preceding
             # measure, not a second request for the total grid inventory.
@@ -367,7 +368,7 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
                 # A list of IDs at the same historical instant is a set of
                 # separate observations. Bind the read to exactly one member.
                 grids = coordinated_grid_ids(text)
-                if (len(grids) > 1 and item.data_date and item.slot
+                if (len(grids) > 1 and item.data_date and item.slot and point_slots(text) in ((), (item.slot,))
                         and item.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh")
                         and not re.search(r"预测|实时|最新|同期|合计|总计|总和|一共|加起来|合并|排除|除了", text)):
                     result.extend((text, replace(item, grid_id=grid)) for grid in grids)
@@ -474,6 +475,10 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
         if raw.count_of == "grid_id":
             put("count_of", raw.count_of)
         c["threshold_scope"] = threshold_scope(text)
+    elif ({"threshold", "op"} & c.keys()) - (task.get("extra_params") or {}).keys():
+        raise ValueError("原问未指定比较条件，不能增加筛选阈值。")
+    elif c.get("count_of") and not (raw.count_of or (task.get("extra_params") or {}).get("count_of")):
+        raise ValueError("原问未请求计数，不能用对象数量替代指标。")
     if c.get("direction"):
         _check_direction(c["direction"], text)
     if c.get("intent") == "ranking" and raw.top_n and not _PRIOR_DAYS.search(text):
@@ -481,8 +486,7 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
     # A single metric may be one of several goals sharing these coordinates.
     counted = raw.metric == "grid_count" and c.get("count_of") == "grid_id" and "threshold" in c
     if raw.metric and c.get("metric") and raw.metric != c["metric"] and not raw.metric_ambiguous and not counted:
-        mentioned = {extract_slots(p).metric for p in re.split(r"[、，,；;和与及]", text)}
-        if c["metric"] not in mentioned and not (
+        if c["metric"] not in mentioned_metrics(text) and not (
             raw.metric == "peak_load_kw" and c["metric"] == "charge_load_kw"
             and c.get("group_by") in (["slot"], ["date", "slot"]) and c.get("direction") != "ASC"
         ):

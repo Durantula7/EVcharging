@@ -28,6 +28,7 @@ from app.agents.semantic.synonyms import (
     METRIC_SYNONYMS,
     TIME_EXPLICIT_QUALIFIERS,
     TIME_WINDOW_KEYWORDS,
+    mentioned_metrics,
     parse_chinese_or_arabic_int,
 )
 
@@ -334,15 +335,6 @@ def comparison_groups(text: str) -> tuple[tuple[Predicate, ...], ...]:
     return tuple((pair,) for pair in pairs)
 
 
-def _extract_op_and_threshold(question: str) -> tuple[str | None, float | None]:
-    pairs = comparisons(question)
-    if len(pairs) == 1:
-        return pairs[0]
-    if not pairs and (match := _OPERATOR.search(question)):
-        return _OPS[match[0]], None
-    return None, None
-
-
 def coordinated_grid_ids(text: str) -> tuple[str, ...]:
     """Only adjacent grid names share a predicate. Never combine separate clauses."""
     matches = list(_GRID_ID_RE.finditer(text))
@@ -421,28 +413,25 @@ def extract_slots(
     slots.top_n = _extract_top_n(re.sub(r"前\s*[一二两三四五六七八九十0-9]+\s*天", "", question))
 
     # 7. Threshold & operator
-    op, threshold = _extract_op_and_threshold(question)
-    slots.op = op
-    slots.threshold = threshold
+    pairs = comparisons(question)
+    if len(pairs) == 1:
+        slots.op, slots.threshold = pairs[0]
+    elif not pairs and (match := _OPERATOR.search(question)):
+        slots.op = _OPS[match[0]]
 
     # 8. Metric & count_of resolution
-    matched_metric: str | None = None
-    for phrase, mkey in METRIC_SYNONYMS:
-        if phrase in question:
-            matched_metric = mkey
-            break
-    slots.metric = matched_metric
-
+    named = mentioned_metrics(question)
+    slots.metric = next((key for _, key in METRIC_SYNONYMS if key in named), None)
     is_count_q = bool(_COUNT_QUESTION_RE.search(question))
-    if "有桩网格" in question or "有桩格" in question or "有桩的网格" in question:
+    if slots.metric == "piled_grid_count":
         slots.count_of = "grid_id"
-        if slots.metric in (None, "grid_count"):
-            slots.metric = "piled_grid_count"
-    elif is_count_q and ("网格" in question or "格数" in question):
+    elif is_count_q and (pairs or slots.metric in (None, "grid_count")) and (
+        "网格" in question or "格数" in question
+    ):
         slots.count_of = "grid_id"
         if slots.metric is None:
             slots.metric = "grid_count"
-    elif is_count_q and ("充电桩" in question or "桩" in question):
+    elif is_count_q and slots.metric in (None, "pile_count") and "桩" in question:
         slots.count_of = "pile_id"
         if slots.metric is None:
             slots.metric = "pile_count"

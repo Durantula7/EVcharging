@@ -34,6 +34,14 @@ _SCALED_UNIT_SPEC = {
 _SCALED_UNITS = "|".join(sorted(_SCALED_UNIT_SPEC, key=len, reverse=True))
 _UNIT_RE_PATTERN = _SCALED_UNITS + r"|kWh|kW|%|根|辆|台"
 _SCALED_QTY_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(" + _SCALED_UNITS + r")(?![A-Za-z])")
+_QUANTITY = re.compile(r"(?<![\d.])([+−-]?\d+(?:\.\d+)?)\s*(" + _UNIT_RE_PATTERN + r")(?![A-Za-z])")
+_BIAS = re.compile(r"(预测|实测)(?:值|负荷)?(?:比(?:预测|实测)(?:值|负荷)?)?(偏高|偏低|高于|低于|与实测相同)")
+_ROLE = re.compile(
+    r"(?P<error_kw>预测(?:值|负荷)?(?:减去?|[−-])实测)|(?P<forecast_total_kw>全量预测|全网格预测)"
+    r"|(?P<predicted_kw>预测)|(?P<actual_kw>实测|实际)"
+    r"|(?P<current_value>当前|本期|本次|这次|目标日|最新(?:窗口)?)"
+    r"|(?P<baseline_value>基准|基线|同期均值|历史均值|平均值|均值)"
+)
 
 
 def _normalize_units(text: str) -> str:
@@ -42,6 +50,7 @@ def _normalize_units(text: str) -> str:
 
 def _display_matches(raw: str, actual: float, scale: int) -> bool:
     """Check the displayed precision in its own unit, including exact half ties."""
+    raw = raw.replace("−", "-")
     if (float(raw) == 0) != (actual == 0) or len(raw) > 24:
         return False
     shown = Decimal(raw)
@@ -299,7 +308,7 @@ def _collect_fact_quantities(obj: Any, out_q: set[tuple[float, str]], out_nums: 
                     ("_rate", "%"), ("load_ratio", "%"),
                 ):
                     if k.endswith(suffix):
-                        val = fv * 100.0 if (suffix in ("_rate", "load_ratio") and abs(fv) <= 1.0) else fv
+                        val = fv * 100.0 if suffix in ("_rate", "load_ratio") else fv
                         out_q.add((val, label))
                         out_nums.add(val)
                         out_nums.add(_round_half_up(val, 2))
@@ -322,49 +331,48 @@ def _collect_fact_quantities(obj: Any, out_q: set[tuple[float, str]], out_nums: 
             _collect_fact_quantities(item, out_q, out_nums, out_signed)
 
 
-def _verify_scaled_quantities(
-    clean: str,
-    allowed_units: set[str],
-    allowed_q: set[tuple[float, str]],
-) -> tuple[bool, set[float], set[tuple[float, str]], set[str]]:
-    """Fail-closed validation of legal physical unit conversions (MW/万千瓦↔kW, MWh/万度↔kWh)."""
-    valid_nums: set[float] = set()
-    valid_q: set[tuple[float, str]] = set()
-    valid_units: set[str] = set()
-    for match in _SCALED_QTY_RE.finditer(clean):
-        raw_num, scaled_unit = match.group(1), match.group(2)
-        base_unit, factor = _SCALED_UNIT_SPEC[scaled_unit]
-        if base_unit not in allowed_units:
-            return False, set(), set(), set()
-        val = float(raw_num)
-        if not any(u == base_unit and _display_matches(raw_num, v, factor) for v, u in allowed_q):
-            return False, set(), set(), set()
-        valid_nums.add(val)
-        valid_q.add((val, scaled_unit))
-        valid_units.add(scaled_unit)
-    return True, valid_nums, valid_q, valid_units
-
-
-def _add_large_power_energy_variants(
-    base_q: set[tuple[float, str]],
-    target_q: set[tuple[float, str]],
-    target_nums: set[float],
-) -> None:
-    """Allow conservative rounded display variants ONLY for large float kW/kWh values (never counts/%/single_value/curves)."""
-    for val, u in list(base_q):
-        if u not in ("kW", "kWh"):
+def _check_readings(text, rows, facts, unit, quantities, supported):
+    """Resolve each displayed measurement to its own role before converting units."""
+    row = rows[0] if len(rows) == 1 else {}
+    forecast = "predicted_kw" in row or "predicted_charge_load_kw" in row
+    if forecast:
+        for subject, direction in _BIAS.findall(text):
+            delta = row.get("error_kw")
+            if type(delta) not in (int, float):
+                return False
+            sign = 1 if direction in ("偏高", "高于") else 0 if direction == "与实测相同" else -1
+            if ((delta > 0) - (delta < 0)) != (sign if subject == "预测" else -sign):
+                return False
+    elif _BIAS.search(text):
+        return False
+    valid = facts.get("observed_count", facts.get("valid_count", row.get("valid_count")))
+    total = facts.get("expected_count", row.get("expected_count"))
+    if total and any((int(a), int(b)) != (valid, total)
+                     for a, b in re.findall(r"(\d+)\s*/\s*(\d+)\s*个?网格", text)):
+        return False
+    original = tuple(quantities)
+    for m in _QUANTITY.finditer(text):
+        raw, spelling = m[1].replace("−", "-"), m[2]
+        base, scale = _SCALED_UNIT_SPEC.get(spelling, (spelling, 1))
+        if base not in ("kW", "kWh") and scale == 1:
             continue
-        r2 = _round_half_up(val, 2)
-        target_q.add((r2, u))
-        target_nums.add(r2)
-        if abs(val) >= 100.0:
-            r1 = _round_half_up(val, 1)
-            target_q.add((r1, u))
-            target_nums.add(r1)
-        if abs(val) >= 1000.0:
-            r0 = _round_half_up(val, 0)
-            target_q.add((r0, u))
-            target_nums.add(r0)
+        candidates = [n for n, u in original if u == base]
+        label = re.split(r"[\d，。；\n]", text[max(0, m.start()-18):m.start()])[-1]
+        roles = list(_ROLE.finditer(label))
+        role = roles[-1].lastgroup if roles else None
+        if role in ("current_value", "baseline_value") and role in facts:
+            candidates = [facts[role]] if unit == base else []
+        elif role and role.endswith("_kw") and (forecast or role != "actual_kw"):
+            value = row.get(role, row.get("predicted_charge_load_kw") if role == "predicted_kw" else None)
+            candidates = [value] if base == "kW" else []
+        elif facts.get("single_value") is not None and base == unit:
+            candidates = [facts["single_value"]]
+        if not any(type(n) in (float, int) and _display_matches(raw, n, scale) for n in candidates):
+            return False
+        displayed = abs(float(raw))
+        quantities.add((displayed, spelling))
+        supported.add(displayed)
+    return True
 
 
 def _extract_signed_tokens(text: str) -> set[str]:
@@ -567,19 +575,10 @@ def grounded_answer(
     if not _check_two_district_comparison(clean, clean_rows, unit, allowed_q, supported):
         return False
 
-    # Large power/energy rounding variants (strictly excluded for counts, %, single_value, and curves)
     has_single_value = len(clean_rows) == 1 and clean_facts.get("single_value") is not None
-    if not curve and not has_single_value:
-        _add_large_power_energy_variants(set(allowed_q), allowed_q, supported)
-
-    # Fail-closed scaled unit verification (MW/兆瓦/万千瓦↔kW, MWh/万度↔kWh), excluded for curves
-    if not curve and _SCALED_QTY_RE.search(clean):
-        scaled_ok, s_nums, s_q, s_units = _verify_scaled_quantities(clean, allowed_units, allowed_q)
-        if not scaled_ok:
-            return False
-        supported.update(s_nums)
-        allowed_q.update(s_q)
-        allowed_units.update(s_units)
+    if not curve and not _check_readings(clean, clean_rows, clean_facts, unit, allowed_q, supported):
+        return False
+    allowed_units.update(u for _, u in allowed_q)
 
     if not set(re.findall(_UNIT_RE_PATTERN, clean)) <= allowed_units:
         return False
@@ -594,6 +593,14 @@ def grounded_answer(
     for pattern in (r"\d{4}-\d{2}-\d{2}", r"\d{1,2}:\d{2}", r"\d+_\d+"):
         if not set(re.findall(pattern, clean)) <= set(re.findall(pattern, support_flat)):
             return False
+    if day := clean_slots.get("date"):
+        observed_dates = [day, *(clean_facts.get("baseline_dates") or ())]
+        for month, number in re.findall(r"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", clean):
+            if not any(str(d).endswith(f"-{int(month):02d}-{int(number):02d}") for d in observed_dates):
+                return False
+    if slot := clean_slots.get("slot"):
+        if any(int(n) != slot for n in re.findall(r"第\s*(\d+)\s*段", clean)):
+            return False
     signed_claimed = _extract_signed_tokens(clean)
     if signed_claimed:
         signed_supported = _extract_signed_tokens(support_flat) | extra_signed
@@ -605,59 +612,22 @@ def grounded_answer(
     if not _quantities(clean) <= allowed_q_expanded:
         return False
 
-    # 8. Single-value preservation & forecast actual_kw/predicted_kw role binding
+    # 8. Single-value preservation
     if has_single_value:
         try:
-            expected_val = float(clean_facts["single_value"]) * (100 if unit in ("%", "ratio") else 1)
+            expected_val = float(clean_facts["single_value"]) * (100 if unit == "ratio" else 1)
         except (TypeError, ValueError):
             return False
         if claimed:
             direct_hit = expected_val in claimed or _round_half_up(expected_val, 2) in claimed
             scaled_hit = any(
                 base == unit and _display_matches(m[1], expected_val, scale)
-                for m in _SCALED_QTY_RE.finditer(clean)
-                for base, scale in [_SCALED_UNIT_SPEC[m[2]]]
+                for m in _QUANTITY.finditer(clean)
+                for base, scale in [_SCALED_UNIT_SPEC.get(m[2], (m[2], 1))]
             )
             if not (direct_hit or scaled_hit):
                 return False
 
-    # Forecast single-row role binding: prevent swapping predicted_kw and actual_kw
-    if len(clean_rows) == 1 and isinstance(clean_rows[0], dict):
-        r0 = clean_rows[0]
-        roles = clean
-        # Validate derived quantities against their own column before matching
-        # simple prediction/observation roles, including the sign of the error.
-        for key, label in (("error_kw", r"预测(?:值|负荷)?(?:减去?|[−-])实测(?:值|负荷)?"),
-                           ("forecast_total_kw", r"全量预测(?:负荷|总量)?")):
-            if isinstance(r0.get(key), (int, float)):
-                pattern = label + r"[为是约\s：:]*([+−-]?\d+(?:\.\d+)?)\s*kW(?!h)"
-                for match in re.finditer(pattern, roles):
-                    if abs(float(match[1].replace("−","-")) - float(r0[key])) > 0.0051:
-                        return False
-                roles = re.sub(pattern, "", roles)
-        for fkey, flabel in (
-            ("predicted_kw", r"预测(?:负荷|功率|值)?"),
-            ("actual_kw", r"实测(?:负荷|功率|值)?|实际(?:负荷|功率|值)?"),
-        ):
-            if isinstance(r0.get(fkey), (int, float)) and not isinstance(r0.get(fkey), bool):
-                exp_v = float(r0[fkey])
-                pattern = r"(?:" + flabel + r")[^\d。，；]{0,8}(\d+(?:\.\d+)?)\s*(" + _UNIT_RE_PATTERN + ")"
-                for m in re.finditer(pattern, roles):
-                    base, scale = _SCALED_UNIT_SPEC.get(m[2], (m[2], 1))
-                    if base != "kW" or not _display_matches(m[1], exp_v, scale):
-                        return False
-
-    # A number appearing elsewhere in the same output is not evidence for a different role.
-    for field, label in (("current_value", r"当前|本期|本次|这次|目标日|最新(?:窗口)?"),
-                         ("baseline_value", r"基准|基线|同期均值|历史均值|平均值|均值")):
-        if clean_facts.get(field) is None:
-            continue
-        for match in re.finditer(r"(?:" + label + r")[^\d。，；]{0,10}(\d+(?:\.\d+)?)\s*(kWh|kW|%)", clean):
-            if match[2] == "%" and unit not in ("%", "ratio"):
-                continue
-            expected = float(clean_facts[field]) * (100 if unit == "ratio" else 1)
-            if not math.isclose(float(match[1]), expected, abs_tol=0.0051):
-                return False
     if not curve and clean_facts.get("change_pct") is not None:
         expected = clean_facts["change_pct"]
         for word, pct in re.findall(r"(" + _UP + "|" + _DOWN + r")(?:了|约)?\s*(\d+(?:\.\d+)?)%", clean):
@@ -1149,7 +1119,7 @@ _CURVE_CLAIM = re.compile(r"\d+\s*条(?:网格(?:记录)?|记录)缺测|缺测\s
 
 
 def has_empirical_claim(sentence: str) -> bool:
-    if _CLAIM_PRIMARY.search(_normalize_units(sentence)) or _CURVE_CLAIM.search(sentence):
+    if _CLAIM_PRIMARY.search(_normalize_units(sentence)) or _CURVE_CLAIM.search(sentence) or _BIAS.search(sentence):
         return True
     # Strip pure time-span phrases like "前5天" so honest refusals ("实测负荷与前5天同期暂无法获取")
     # are not mistaken for fabricated numeric readings.
@@ -1320,7 +1290,13 @@ def checked_reply_detail(
     matched_refs: set[str] = set()
     expected_outline_idx = 1
     # A row for every time slot does not imply a reading from every grid.
-    incomplete_curve = any((o.get("facts") or {}).get("complete_coverage") is False for o in usable)
+    def partial_sample(out):
+        facts = out.get("facts") or {}
+        sample = facts.get("forecast_context") or facts
+        count, total = sample.get("observed_count", sample.get("valid_count")), sample.get("expected_count")
+        return facts.get("complete_coverage") is False or (type(count) is type(total) is int and count < total)
+
+    incomplete = any(partial_sample(o) for o in usable)
 
     # A time-window statistic supports conclusions only about its measured
     # indicator. Keep explicit caveats and hypotheses, not cross-metric claims.
@@ -1335,7 +1311,10 @@ def checked_reply_detail(
                 prev_s, prev_sep = kept_parts[-1]
                 kept_parts[-1] = (prev_s, prev_sep + sep)
             continue
-        if incomplete_curve and re.search(r"(?:无|没有|不存在)缺测|(?:数据|覆盖)(?:齐全|完整)", sentence):
+        if incomplete and re.search(r"(?:无|没有|不存在)缺测|(?:数据|覆盖|样本)(?:齐全|完整|完全一致)", sentence):
+            rejected = True
+            continue
+        if (incomplete and "全量" in sentence and re.search(r"(?<!不)(?:可|可以)直接(?:对比|比较)", sentence)):
             rejected = True
             continue
         if "<think>" in sentence or "</think>" in sentence or not _supports_provenance(sentence, usable):
@@ -1401,13 +1380,13 @@ def checked_reply_detail(
             count = re.search(r"(\d+)\s*个共同网格", piece)
             if count and int(count[1]) != facts.get("common_count"):
                 return False
+            unit = (out.get("chart_spec") or {}).get("unit") or facts.get("unit") or out.get("unit") or ""
             if (facts.get("common_only") and facts.get("unit") == "kW" and facts.get("observed_change_pct") is not None
                     and re.search(r"各日|每日|每天|全样本|原口径", piece) and "共同" not in piece):
                 facts = {k.removeprefix("observed_"): v for k, v in facts.items() if k.startswith("observed_")}
                 rows = []
                 draft = (f"{facts['current_value']} kW，比基线 {facts['baseline_value']} kW "
                          f"{facts['direction']} {abs(facts['change_pct'])}%。")
-            unit = (out.get("chart_spec") or {}).get("unit") or facts.get("unit") or out.get("unit") or ""
             spec = out.get("query_spec") or (out.get("semantic") or {}).get("query_spec") or {}
 
             # Strip & verify leading list numbering (1./2./1）/①)
@@ -1466,7 +1445,7 @@ def checked_reply_detail(
                 claim_text = claim_text.replace(rm.group(0), "", 1)
 
             win = out.get("window") or {}
-            ctx_slots = {**scope, **{k: win[k] for k in ("date", "date_range") if win.get(k)}}
+            ctx_slots = {**scope, **{k: win[k] for k in ("date", "date_range", "slot") if win.get(k)}}
             if spec.get("threshold") is not None:
                 ctx_slots["threshold"] = spec["threshold"]
             if not grounded_answer(claim_text, draft, rows, facts, ctx_slots, unit):

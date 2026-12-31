@@ -232,8 +232,8 @@ def compile_queryspec(
     # A fixed place at a fixed instant is one observation with identifying
     # dimensions. Project the actual keys without turning an unscoped KPI
     # into a time series or registering extra requested grouping dimensions.
+    fixed = {f.field for f in spec.filters if f.op == "="}
     if primary == "dws_panel" and spec.date and spec.slot and not spec.count_of and not spec.measure_filters:
-        fixed = {f.field for f in spec.filters if f.op == "="}
         places = [g for g in ("district", "street", "grid_id") if g in fixed]
         if fixed & {"street", "district"} and set(group_cols) <= set(places) and spec.intent in ("aggregate", "time"):
             group_cols = ["date", "slot", *places]
@@ -271,7 +271,12 @@ def compile_queryspec(
         raw_metric = metric.removeprefix("avg_")
         if metric.startswith("avg_"):
             expressions[metric] = f"SUM({panel_observation(raw_metric)})"
-        if raw_metric in TRAFFIC_METRICS:
+        point_load = (metric == "charge_load_kw" and spec.date and spec.slot
+                      and spec.intent in ("aggregate", "time") and "grid_id" not in fixed
+                      and set(group_cols) <= fixed | {"date", "slot"})
+        if point_load:
+            expressions[metric] = f"SUM({panel_observation(metric)})"
+        if raw_metric in TRAFFIC_METRICS or point_load:
             expressions["_observed_grid_slots"] = f"COUNT({panel_observation(raw_metric)})"
             expressions["_total_grid_slots"] = "COUNT(*)"
     if metric == "avg_charge_load_kw" and decision.aggregated and primary.startswith("ads_"):

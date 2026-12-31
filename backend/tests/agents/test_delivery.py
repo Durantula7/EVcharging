@@ -10,6 +10,18 @@ Q = "9月1日到9月7日，全市车流量总量是多少？最高和最低时�
 DAYS = ["2026-09-01", "2026-09-07"]
 
 
+def test_reporting_never_separates_a_rejected_hypothesis_from_its_qualifier():
+    from app.agents.conversation.turn import _commentary
+    premise = "假设如下，①上报滞后；②样本不齐；③少数网格造成偏差。"
+    note = "建议按共同网格复核。"
+    assert _commentary(premise + note, "③少数网格造成偏差。" + note) == ""
+    ranking = "这些区的负荷偏差最大。"
+    assert _commentary(ranking + note, ranking + note) == ""
+    counts = "请复核 36 个缺测网格。"
+    assert _commentary(counts, counts) == ""
+    assert _commentary(premise, premise) == premise
+
+
 def test_only_explicit_independent_obligations():
     assert [g.op for g in explicit_outputs(Q)] == ["sum", "argmax", "argmin"]
     assert [g.op for g in explicit_outputs("用电量峰值与谷值在哪一刻")] == ["argmax","argmin"]
@@ -458,10 +470,10 @@ async def test_rejected_interpretation_never_disappears_behind_completed_statist
         attempts += 1
         draft = "数据显示充电负荷增长了999999%。"
         if attempts == 2:
-            assert purpose == "interpretation" and payload["no_reads"] and payload["remaining_reads"] == 0
+            assert purpose == "main" and payload["answer_only"] and payload["no_reads"] and payload["remaining_reads"] == 0
             if repair == "call":
                 return dict(action="call", calls=[dict(tool="query_data", arguments=dict(objective="再查负荷"))])
-            return dict(answer=interpretation if repair == "ok" else draft)
+            return dict(action="answer", refs=[o["result_id"] for o in obs], answer=interpretation if repair == "ok" else draft)
         return dict(action="answer", refs=[o["result_id"] for o in obs], answer=draft)
 
     runner = AgentOrchestrator(ports=SamplePorts(), llm_client=LLMClient(enabled=False), decide=decide)

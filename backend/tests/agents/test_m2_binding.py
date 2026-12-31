@@ -11,6 +11,7 @@ from app.agents.llm import LLMClient
 from app.agents.local_ports import SamplePorts
 from app.agents.orchestrator import AgentOrchestrator
 from app.agents.semantic.dsl import threshold_scope
+from app.agents.semantic.synonyms import mentioned_metrics
 from app.schemas.chat import ChatTurnRequest
 
 
@@ -48,7 +49,56 @@ def test_explicit_daily_scope_and_mismatched_threshold(ports):
     assert not ports.calls and ev["status"] != "ok"
 
 
+def test_population_qualifies_traffic_but_does_not_authorize_a_positive_grid_count(ports):
+    q = "查9月7日全市有桩网格车流量，只用 Hive。"
+    assert mentioned_metrics(q) == ("veh_count",) and not extract_slots(q).count_of
+    for plan in (dict(metric="piled_grid_count"), dict(metric="veh_count", count_of="grid_id"),
+                 dict(metric="veh_count", intent="filter", op=">", threshold=0, count_of="grid_id")):
+        assert read(ports, q, **plan)["status"] != "ok" and not ports.calls
+    ev = read(ports, q, metric="veh_count", intent="aggregate")
+    assert ev["actual_source"] == "mock.hive" and ev["rows"] == [{"veh_count": 171360}]
+    assert "HAVING" not in ev["sql"] and "DISTINCT" not in ev["sql"]
+
+
+def test_period_stats_accept_equivalent_aggregate_intent(ports):
+    q = "9月1日至7日上海有桩网格车流累计多少，峰谷各在何时，给运营人员一句建议。"
+    stats = ["sum", "argmax", "argmin"]
+    assert [g.op for g in explicit_outputs(q)] == stats
+    plan = dict(tool="query_standard_metric", arguments=dict(metric="veh_count", intent="aggregate", stats=stats))
+    total, high, low = asyncio.run(run_data({"objective": q}, {"ports": ports, "decide": AsyncMock(return_value=plan)}))
+    assert total["rows"] == [{"veh_count": 1199520}]
+    for item in [high, low]:
+        assert item["rows"] == [{"date": "2026-09-01", "slot": 1, "veh_count": 1785}]
+        assert item["coverage"]["observed_windows"] == 7 * 96
+
+
+@pytest.mark.parametrize("inventory", ["有桩网格数", "有多少个有桩网格", "有桩网格的总数"])
+def test_explicit_inventory_and_traffic_are_independent_measures(ports, inventory):
+    q = f"9月7日上海{inventory}，车流量是多少？"
+    assert [g.metric for g in explicit_outputs(q)] == ["piled_grid_count", "veh_count"]
+    assert read(ports, q, metric="piled_grid_count")["rows"] == [{"piled_grid_count": 51}]
+    assert read(ports, q, metric="veh_count")["rows"] == [{"veh_count": 171360}]
+
+
 GRID_QUESTION = "9月2日19:30，网格134_122与网格100_122的充电负荷分别是多少？"
+
+
+@pytest.mark.parametrize("bound", ["100_122", "138_122", "112_122"])
+def test_scope_projects_exact_same_instant_grid_list_without_widening(ports, bound):
+    q = "9月7日19点30分网格100_122和138_122的充电负荷各是多少？请区分缺测和零。"
+    assert mentioned_metrics(q) == ("charge_load_kw",)
+    grids = ["100_122", "138_122"]
+    req = dict(objective=f"查询网格{bound}的负荷", original_question=q, scope=dict(grid_id=bound))
+    plan = dict(tool="query_standard_metric", arguments=dict(metric="charge_load_kw", grid_id=grids, intent="compare"))
+    ev, = asyncio.run(run_data(req, dict(ports=ports, decide=AsyncMock(return_value=plan))))
+    if bound not in grids:
+        assert not ports.calls and ev["status"] != "ok"
+        return
+    assert len(ports.calls) == 1 and ev["scope"]["grid_id"] == bound and ev["window"]["slot"] == 79
+    if bound == "100_122":
+        assert ev["rows"] == [{"charge_load_kw": 0}]
+    else:
+        assert ev["status"] == "empty" and ev["coverage"]["missing_point"]
 
 
 def test_grid_list_binds_only_requested_grid_and_window(ports):

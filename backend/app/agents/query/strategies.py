@@ -1828,7 +1828,7 @@ def _project_window_summary(rows: list[dict], spec: dict, window: dict) -> list[
     return [result]
 
 
-def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, limitations: list) -> None:
+def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, limitations: list, metric) -> None:
     """Move compiler-owned counts into the receipt, out of user metric columns."""
     dates = window.get("date_range") or [window.get("date")] * 2
     days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days + 1 if all(dates) else 1
@@ -1839,12 +1839,15 @@ def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, l
         for row in rows:
             valid, count = int(row.pop("_observed_grid_slots")), int(row.pop("_total_grid_slots"))
             if not 0 <= valid <= count:
-                raise ValueError("车流有效样本数与网格时段数不符。")
+                raise ValueError("有效样本数与网格时段数不符。")
             observed += valid
             total += count
-        coverage.update(observed_grid_slots=observed, total_grid_slots=total)
-        if observed < total:
-            limitations.append("车流仅统计有效观测，缺测格窗未按零计算。")
+        if metric == "charge_load_kw":
+            coverage.update(observed_count=observed, expected_count=total, missing_count=total - observed)
+        else:
+            coverage.update(observed_grid_slots=observed, total_grid_slots=total)
+            if observed < total:
+                limitations.append("车流仅统计有效观测，缺测格窗未按零计算。")
     ties = [int(row.pop("_ties")) for row in rows if "_ties" in row]
     if ties:
         coverage["tie_count"] = ties[0]
@@ -1939,7 +1942,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     coverage["read_rows"] = len(rows)
                     rows = _project_window_summary(rows, semantic_summary["query_spec"], window)
                     coverage["rows"] = len(rows)
-                _record_aggregate_coverage(rows, window, coverage, limitations)
+                _record_aggregate_coverage(rows, window, coverage, limitations, metric)
             if semantic_summary.get("include_ties"):
                 rows = [dict(row) for row in rows]
                 totals = {int(row.pop("_ties", 0)) for row in rows}

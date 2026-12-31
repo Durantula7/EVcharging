@@ -70,12 +70,10 @@ async def test_only_verified_complete_tie_is_described_as_tied(verified, expecte
 
 
 async def test_repeat_source_applies_without_repeating_a_dropped_measure(sample):
-    policies = []
-
     async def decide(system, payload, purpose):
         followup = "照旧" in payload["question"]
         if purpose == "data_plan":
-            policies.append(payload.get("source") or {})
+            assert {"source", "sources"}.isdisjoint(payload)
             return dict(tool="query_standard_metric", arguments=dict(
                 metric="charging_veh_count" if followup else "charge_load_kw", intent="aggregate"))
         if not payload["observations"]:
@@ -90,7 +88,6 @@ async def test_repeat_source_applies_without_repeating_a_dropped_measure(sample)
         req = ChatTurnRequest(contract_version=2, session_id="reuse-source", message=text)
         data = (await agent.handle_turn(req)).data
         assert data.status == "answered", data.answer
-    assert [p.get("required") for p in policies] == ["mysql", "mysql"]
     assert data.outputs[0].facts["primary_metric"] == "charging_veh_count"
     assert data.outputs[0].facts["single_value"] == 0
     assert [e["port"] for e in sample.calls] == ["mysql", "mysql"]
