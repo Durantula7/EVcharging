@@ -370,13 +370,42 @@ def _series_interval(c: dict[str, Any], original: str, explicit_range: bool) -> 
         raise ValueError("分时曲线超过 500 行，请缩小日期或时段范围。")
 
 
-def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
-    """Separate independent requests, sharing coordinates only within a coordinated list."""
-    if re.search(r"若|如果|或|不[查要用看]|别[查看]|无需", negation_context(original)):
-        return []
-    result = []
+# These labels only associate explicit conditions with a proposed action. They
+# never select a tool, make a read, or decide whether a model should be used.
+READ_DENIAL = re.compile(
+    r"(?:先别|不要|不用|无需|禁止|别|停止|不再|不)\s*(?:再|重新?|去|另|新|额外|继续)*"
+    r"(?:从\s*(?:数据库|库里?)\s*)?(?:查询|查(?!看|询)|读取|读(?!取)|取数|调库|访问数据|连(?:接)?(?:数据库|库))"
+    r"(?!\s*(?:hbase|mysql|hive))", re.I)
+_SUBJECTS = {
+    "analyze_forecast_risk": re.compile(r"预测|盲测|风险|过载|排队"),
+    "analyze_supply_gap": re.compile(r"供需|缺口|扩容|闲置"),
+    "diagnose_fault_window": re.compile(r"故障|异常"),
+    "compare_realtime_load": re.compile(r"实时|最新|同期"),
+}
+
+
+def subject(text):
+    names = [name for name, pattern in _SUBJECTS.items() if pattern.search(text)]
+    if "analyze_forecast_risk" in names and "compare_realtime_load" in names and "实时" not in text:
+        names.remove("compare_realtime_load")  # A latest forecast still refers to the forecast channel.
+    if len(names) == 1:
+        return names[0]
+    if not names and ("历史" in text or mentioned_metrics(text)):
+        return "query_data"
+    return None
+
+
+def coordinates(slots):
+    fields = dict(district=slots.district, street=slots.street, grid_id=slots.grid_id,
+                  date=slots.data_date, slot=slots.slot, date_range=list(slots.date_range or ()),
+                  slot_window=list(slots.slot_window or ()))
+    return {k: v for k, v in fields.items() if v}
+
+
+def clauses(original: str, street_cache=None):
+    """Split named requests once. Only coordinated measures inherit a preceding scope."""
     named = mentioned_metrics(original)
-    for sentence in re.split(r"[？?；;。！!]", original):
+    for sentence in re.split(r"[？?；;。！!+＋\n]|同时", original):
         if not sentence.strip():
             continue
         # Only cut between two named measures. Keep a date prefix, a street
@@ -384,18 +413,19 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
         start, pieces = 0, []
         for sep in re.finditer(r"以及|[和与及、，,]", sentence):
             left = sentence[start:sep.start()].strip()
-            before = extract_slots(left)
-            if before.metric not in named:
-                continue
-            after = extract_slots(sentence[sep.end():])
-            if after.metric not in named:
-                continue
+            right = sentence[sep.end():]
+            a, b = subject(left), subject(right)
+            before, after = extract_slots(left, street_cache=street_cache), extract_slots(right, street_cache=street_cache)
+            independent = a and b and (a != b or a != "query_data")
+            if not independent and not (before.metric in named and after.metric in named):
+                if sep[0] not in "，," or not READ_DENIAL.search(sentence):
+                    continue
             # Counting grids passing a cutoff is a reduction of the preceding
             # measure, not a second request for the total grid inventory.
             if (after.metric == "grid_count" and not (after.data_date or after.date_range)
                     and comparison_groups(sentence[start:])):
                 continue
-            street, _ = get_default_street_cache().match_in_text(sentence[start:])
+            street, _ = (street_cache or get_default_street_cache()).match_in_text(sentence[start:])
             if street and street in sentence[start:]:
                 pos = sentence.index(street, start)
                 if pos <= sep.start() < pos + len(street):
@@ -405,10 +435,11 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
         pieces.append(sentence[start:].strip())
         prior = None
         for text in pieces:
-            item = extract_slots(text)
-            if not item.metric:
+            if not text:
                 continue
-            if prior and not (item.data_date or item.date_range or item.date_out_of_range):
+            item = extract_slots(text, street_cache=street_cache)
+            if (item.metric and prior and not (item.data_date or item.date_range or item.date_out_of_range)
+                    and subject(prior[0]) == subject(text)):
                 previous, anchor = prior
                 item.data_date, item.date_range = anchor.data_date, anchor.date_range
                 # A daily stock cannot inherit a 15-minute observation window.
@@ -420,23 +451,33 @@ def scoped_sections(original: str) -> list[tuple[str, ExtractedSlots]]:
                     item.street_candidates, item.compare_districts = anchor.street_candidates, anchor.compare_districts
                     if "全市" in previous:
                         text = "全市" + text
-            if item.data_date or item.date_range or item.slot or item.district or item.street or item.grid_id or "全市" in text:
-                prior = (text, item)
-                # A list of IDs at the same historical instant is a set of
-                # separate observations. Bind the read to exactly one member.
-                grids = coordinated_grid_ids(text)
-                if (len(grids) > 1 and item.data_date and item.slot and point_slots(text) in ((), (item.slot,))
-                        and item.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh")
-                        and not re.search(r"预测|实时|最新|同期|合计|总计|总和|一共|加起来|合并|排除|除了", text)):
-                    result.extend((text, replace(item, grid_id=grid)) for grid in grids)
-                else:
-                    result.append(prior)
+            if item.metric and (coordinates(item) or "全市" in text):
+                prior = text, item
+            yield text, item
+
+
+def scoped_sections(original: str, parts=None) -> list[tuple[str, ExtractedSlots]]:
+    if re.search(r"若|如果|或|不[查要用看]|别[查看]|无需", negation_context(original)):
+        return []
+    result = []
+    for text, item in clauses(original) if parts is None else parts:
+        if not item.metric or not (coordinates(item) or "全市" in text):
+            continue
+        # A list of IDs at the same historical instant is a set of
+        # separate observations. Bind the read to exactly one member.
+        grids = coordinated_grid_ids(text)
+        if (len(grids) > 1 and item.data_date and item.slot and point_slots(text) in ((), (item.slot,))
+                and item.metric in ("charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh")
+                and not re.search(r"预测|实时|最新|同期|合计|总计|总和|一共|加起来|合并|排除|除了", text)):
+            result.extend((text, replace(item, grid_id=grid)) for grid in grids)
+        else:
+            result.append((text, item))
     return result
 
 
-def _bind_excerpt(original: str, c: dict[str, Any]) -> tuple[str, ExtractedSlots]:
+def _bind_excerpt(original: str, c: dict[str, Any], sections=None) -> tuple[str, ExtractedSlots]:
     """Keep independent subquestions separate. Never borrow another goal's date or scope."""
-    scoped = scoped_sections(original)
+    scoped = scoped_sections(original) if sections is None else sections
     if len(scoped) > 1:
         candidates, exact = [], []
         area = {"district", "street", "grid_id"}
@@ -447,10 +488,7 @@ def _bind_excerpt(original: str, c: dict[str, Any]) -> tuple[str, ExtractedSlots
             if ("实时" in original and "历史" in original
                     and ("实时" in part) != (c.get("channel") == "realtime")):
                 continue
-            coords = dict(district=item.district, street=item.street, grid_id=item.grid_id,
-                          date=item.data_date, slot=item.slot, date_range=list(item.date_range or ()),
-                          slot_window=list(item.slot_window or ()))
-            coords = {k:v for k,v in coords.items() if v}
+            coords = coordinates(item)
             if "全市" in part and not area.intersection(coords) and area.intersection(requested):
                 continue
             if any(requested[k] != coords[k] for k in requested.keys() & coords.keys()):
@@ -469,7 +507,7 @@ def _bind_excerpt(original: str, c: dict[str, Any]) -> tuple[str, ExtractedSlots
     return original, extract_slots(original)
 
 
-def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable) -> None:
+def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable, sections) -> None:
     """Typed SQL actions are proposals. Check explicit user constraints before I/O."""
     original = str(task.get("original_question") or task.get("question") or "")
     if not original:
@@ -484,27 +522,22 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
                 if (op, ratio) in pairs and math.isclose(value / 100, ratio):
                     c["threshold"] = ratio
                     break
-    text, raw = _bind_excerpt(original, c)
+    text, raw = _bind_excerpt(original, c, sections)
     check_partition(text, c, task["action"])
     if c.get("partition_by") == ["district"] and not raw.district and c.get("district"):
         raise ValueError("各区排名不能缩小到单个行政区。")
     if raw.date_out_of_range:
         raise OutsideCoverage("原问日期超出数据覆盖范围。")
-    if raw.date_range:
-        put("date_range", list(raw.date_range))
-    else:
-        put("date", raw.data_date)
-    put("slot", raw.slot)
-    put("slot_window", raw.slot_window)
+    bound = coordinates(raw)
+    if raw.compare_districts:
+        bound.pop("district", None)
+    for key, value in bound.items():
+        put(key, raw.slot_window if key == "slot_window" else value)
     if raw.compare_districts:
         if c.get("district") and c["district"] not in raw.compare_districts:
             raise ValueError("查询地区不在原问比较范围内。")
         if not c.get("district"):
             put("compare_districts", raw.compare_districts)
-    else:
-        put("district", raw.district)
-    for key in ("street", "grid_id"):
-        put(key, getattr(raw, key))
     if "全市" in text and not (raw.district or raw.street or raw.grid_id) and any(
         k in c for k in ("district", "street", "grid_id", "compare_districts")
     ):
@@ -553,7 +586,7 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
             raise ValueError("查询指标 metric 与原问明确要求不一致。")
 
 
-def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Callable) -> dict[str, Any]:
+def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Callable, sections=None) -> dict[str, Any]:
     """One validated set of business conditions, shared by all four tool strategies."""
     structured = task.get("business") or task.get("action")
     question = "" if structured else str(task.get("question") or "")
@@ -668,7 +701,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
             put(key, value)
 
     if task.get("action") in ("query_standard_metric", "submit_read_query"):
-        _bind_user_conditions(task, conditions, put)
+        _bind_user_conditions(task, conditions, put, sections)
         # Resolve singletons after binding dates and grid IDs from either
         # the original question or the typed arguments. Preserve a NULL row.
         if (task["action"] == "query_standard_metric" and conditions.get("grid_id")
@@ -750,18 +783,11 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
     for parsed, text in (() if structured else ((raw, original), (slots, question))):
         if parsed.date_out_of_range:
             raise OutsideCoverage(f"请求日期 {parsed.date_out_of_range} 超出数据覆盖范围（{VALID_DATE_MIN} 至 {VALID_DATE_MAX}）。")
-        if parsed.date_range:
-            put("date_range", list(parsed.date_range))
-        else:
-            put("date", parsed.data_date)
-        put("slot", parsed.slot)
-        put("slot_window", parsed.slot_window)
+        for key, value in coordinates(parsed).items():
+            if key != "district" or not parsed.compare_districts:
+                put(key, parsed.slot_window if key == "slot_window" else value)
         if parsed.compare_districts:
             put("compare_districts", parsed.compare_districts)
-        else:
-            put("district", parsed.district)
-        put("street", parsed.street)
-        put("grid_id", parsed.grid_id)
         if not goal or goal in ("single", "ranking", "aggregate", "filter", "compare", "time", "query", "curve"):
             # A task may query one of several explicitly requested metrics.
             # Check complete phrases so 日均车流量 cannot become 车流量.

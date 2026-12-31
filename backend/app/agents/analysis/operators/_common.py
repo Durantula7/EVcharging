@@ -44,6 +44,14 @@ def safe_float(value: Any) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def matches_number(actual, expected, *, abs_tol=1e-3) -> bool:
+    """Compare to a recomputed value, preserving the difference between missing and zero."""
+    if expected is None:
+        return actual is None
+    value = safe_float(actual)
+    return value is not None and math.isclose(value, float(expected), abs_tol=abs_tol)
+
+
 def safe_int(value: Any) -> int | None:
     f = safe_float(value)
     if f is None:
@@ -124,19 +132,15 @@ def check_evidence_basics_for_verify(
         return False
     if "status" in finding and finding["status"] != "ok":
         return False
-    if has_non_finite(finding.get("rows")) or has_non_finite(finding.get("facts")):
+    rows, facts = finding.get("rows"), finding.get("facts")
+    if not isinstance(rows, list) or not rows or not isinstance(facts, dict):
         return False
-    for ev in evidence_map.values():
-        if not isinstance(ev, dict):
-            return False
-        if "status" in ev and ev["status"] != "ok":
-            return False
+    if any(not isinstance(row, dict) for row in rows) or has_non_finite(rows) or has_non_finite(facts):
+        return False
+    if any(not isinstance(ev, dict) or ev.get("status", "ok") != "ok" for ev in evidence_map.values()):
+        return False
     if "evidence_ids" in finding and finding["evidence_ids"] is not None:
-        expected_ids = {
-            str(e["evidence_id"])
-            for e in evidence_map.values()
-            if isinstance(e, dict) and e.get("evidence_id")
-        }
+        expected_ids = {str(e["evidence_id"]) for e in evidence_map.values() if e.get("evidence_id")}
         actual_ids = {str(eid) for eid in finding["evidence_ids"] if eid}
         if expected_ids and actual_ids != expected_ids:
             return False

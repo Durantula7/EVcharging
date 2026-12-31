@@ -69,6 +69,7 @@ class EvidenceRecord(TypedDict, total=False):
     traces: list[dict[str, Any]]
     method: str
     error_code: str
+    error_kind: str
 
 
 class QueryState(TypedDict, total=False):
@@ -85,6 +86,7 @@ class QueryState(TypedDict, total=False):
     repair_attempts: int
     error: str
     error_code: str
+    error_kind: str
     semantic_summary: dict[str, Any]
     evidence: EvidenceRecord | dict[str, Any]
     trace: list[dict[str, Any]]

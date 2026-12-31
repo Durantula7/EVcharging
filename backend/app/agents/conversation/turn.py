@@ -11,8 +11,7 @@ from pydantic import ValidationError
 
 from app.agents.formatting import display_decimal
 from app.agents.business import BUSINESS_GUIDE, run_business
-from app.agents.business.contracts import MODELS
-from app.agents.conversation.binding import TurnBounds
+from app.agents.conversation.binding import TurnBounds, historical_point
 from app.agents.conversation.delivery import Output, audit, complete_reply, explicit_outputs, metrics
 from app.agents.conversation.forecast_comparison import compare_forecast_errors, forecast_mode_edit, requested_point_comparison
 from app.agents.conversation.history import History
@@ -32,7 +31,7 @@ from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
 from app.agents.query.sql import static_dimensions
 from app.agents.query.conditions import (
-    OutsideCoverage, UnsupportedGoal, _bind_excerpt, default_observation_day, repair_observation_day, realtime_point, requested_partition,
+    OutsideCoverage, UnsupportedGoal, default_observation_day, repair_observation_day, realtime_point, requested_partition,
 )
 from app.agents.runtime.execution import AuthorizedPorts, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
@@ -295,7 +294,7 @@ class Turn:
         self.progress = {}
         self.seen = set()
         self.inflight = set()
-        self.goals = () if self.no_reads else explicit_outputs(self.history.question)
+        self.goals = () if self.no_reads else explicit_outputs(self.history.question, self.bounds.sections)
         self.order = {}
         self.receipts = set()
         self.unavailable = []
@@ -313,7 +312,6 @@ class Turn:
         self.context = {}
         self.default_day = None
         self.filter_context = {}
-        self.forecast_edit = {}
         self.source_fallback = {}
         self.pair_result = None
         self.delegation_question = None
@@ -487,7 +485,8 @@ class Turn:
                 group.create_task(self.execute(invocation, position, goal))
 
     async def execute(self, invocation, position, goal):
-        name, args = invocation.tool, invocation.arguments
+        name = invocation.tool if isinstance(goal, Exception) else goal.name
+        args = invocation.arguments
         call_id = new_id()
         title = TITLES.get(name, "工具校验")
         actor = "data" if name == "query_data" and not self.offline else "tool"
@@ -499,22 +498,7 @@ class Turn:
             if isinstance(goal, Exception):
                 raise goal
             spec, question, q_slots = goal.request, goal.question, goal.slots
-            if self.goals and name in ("compare_realtime_load", "query_data") and realtime_point(question, q_slots):
-                question, q_slots = _bind_excerpt(question, {
-                    "channel": "realtime", "metric": getattr(spec, "metric", None) or q_slots.metric,
-                    **spec.scope.model_dump(exclude_defaults=True)
-                })
-            live_metric = realtime_point(question, q_slots)
-            if name == "query_data" and live_metric and len(metrics(self.history.question)) == 1:
-                # Resolve an incompatible tool, never a permission. Preserve the
-                # user's actual source policy, exclusions and confirmed scope.
-                if self.no_reads or spec.references or "realtime" not in goal.source.allowed():
-                    raise PermissionError("该读数要求实时来源，当前授权或引用无法满足。")
-                name = "compare_realtime_load"
-                source = spec.source.model_dump(exclude={"required"})
-                spec = MODELS[name](objective=spec.objective, scope=spec.scope, metric=live_metric,
-                                    sample_policy="current", source=source)
-                actor, title = "tool", TITLES[name]
+            if name != invocation.tool:
                 self.stage(new_id(), "runtime", "实时来源约束降级", "ok", "改用实时窗口读取，未访问历史表。")
             self.b.reserve_tool(name)
             source = self._source(spec.source, goal.source)
@@ -542,21 +526,6 @@ class Turn:
                     repair = ("static_group", dimensions, frozenset(metrics(spec.objective)),
                               without_period.model_dump_json(), source.model_dump_json())
                 raise ValueError("委派的观测期超出覆盖范围。若原问只按静态属性分组，请省略观测日期后重试。")
-            if name == "analyze_forecast_risk":
-                if (self.forecast_edit and spec.experiment == self.forecast_edit["experiment"]
-                        and not spec.references and spec.method == "series" and spec.slot_role == "target"
-                        and not spec.scope.slot_window and not spec.scope.date_range):
-                    scope = self.forecast_edit["scope"]
-                    if "slot" not in scope:
-                        if spec.scope.slot not in self.forecast_edit["points"]:
-                            raise ValueError("请为每个指定的预测时点分别提供对应的目标时段。")
-                        scope = dict(scope, slot=spec.scope.slot)
-                    spec.scope = type(spec.scope).model_validate(scope)
-                # Changing a location on a forecast does not change experiments.
-                active = self.history.conditions.get("experiment")
-                if (active and not q_slots.metric and (q_slots.district or q_slots.street or q_slots.grid_id)
-                        and not any(w in self.history.question for w in ("滚动", "盲测", "日前", "模式", "实验"))):
-                    spec.experiment = active
             if name == "diagnose_fault_window" and not self.history.confirmed_city:
                 if spec.scope.district or spec.scope.street or spec.scope.grid_id:
                     self.history.pending_city = {k: v for k, v in spec.model_dump(exclude_unset=True).items()
@@ -572,64 +541,12 @@ class Turn:
                     )
                     self.stage(call_id, actor, title, "skipped", "等待确认，未扩大范围")
                     return
-            # Guard 3: Clock-only historical question without realtime/comparison cues must not call
-            # compare_realtime_load; fixed historical date comparisons must not use window_mode='latest'.
             if name == "compare_realtime_load":
-                if (spec.sample_policy == "common"
-                        and not is_short_affirm(self.history.question)
-                        and not any(x in self.history.question for x in ("共同", "都有记录", "交集", "固定样本", "同一批", "复算"))
-                        and self.history.conditions.get("sample_policy") != "common"):
-                    # The comparison population is a business choice. Offer
-                    # the intersection separately before reading extra details.
-                    spec.sample_policy = "daily"
-                    spec.check_coverage = False
-                if live_metric and not spec.references and len(metrics(self.history.question)) == 1:
-                    updates = {}
-                    for field in ("district","street","grid_id"):
-                        expected = getattr(q_slots, field)
-                        actual = getattr(spec.scope, field)
-                        if expected and actual and actual != expected:
-                            raise ValueError("查询地区与实时请求范围不一致。")
-                        if expected:
-                            updates[field] = expected
-                    spec.scope = spec.scope.model_copy(update=updates)
-                    spec.metric = live_metric
-                if ("最新" in question and not spec.references and not q_slots.slot
-                        and not q_slots.slot_window and not spec.scope.date_range and not spec.scope.slot_window):
-                    # Discard inherited time anchors, keeping geography and comparison policy.
-                    spec.scope = spec.scope.model_copy(update={"date":q_slots.data_date, "slot":None})
-                    spec.window_mode = "latest"
-                # An explicit, unambiguous clock is authoritative over a model-selected default.
-                if (q_slots.slot and "实时" in question and "最新" not in question
-                        and not spec.references and not spec.scope.slot_window and not spec.scope.date_range):
-                    if spec.scope.slot and spec.scope.slot != q_slots.slot:
-                        raise ValueError("实时窗口与原问时段不一致。")
-                    if spec.scope.date and q_slots.data_date and spec.scope.date != q_slots.data_date:
-                        raise ValueError("实时窗口与原问日期不一致。")
-                    spec.scope = spec.scope.model_copy(update={
-                        "slot": q_slots.slot, "date": q_slots.data_date or spec.scope.date,
-                    })
-                    spec.window_mode = "fixed"
-                is_clock_only = bool(
-                    q_slots.slot is not None
-                    or re.search(r"\d{1,2}\s*[:：点时]|第\s*\d+\s*段", self.history.question)
-                )
-                if (
-                    is_clock_only
-                    and not spec.references
-                    and not re.search(
-                        r"实时|最新|当前|刚完成|现在|此刻|同期|同一时段|前[一二三四五六七1-7][天日]|往常|过去|共同网格|共同样本|六天都有|对比|比较|各日|有效网格",
-                        self.history.question,
-                    )
-                ):
+                if not spec.references and historical_point(self.history.question, q_slots):
                     repair = self._repair_key(spec, source, spec.metric)
                     raise ValueError("原问未涉及实时窗口或同期比较，查询历史钟点请改用 query_data。")
-                if (
-                    spec.window_mode == "latest"
-                    and spec.scope.date
-                    and spec.scope.date != VALID_DATE_MAX
-                    and not re.search(r"最新|实时|刚完成|当前|现在|此刻", self.history.question)
-                ):
+                if (spec.window_mode == "latest" and spec.scope.date and spec.scope.date != VALID_DATE_MAX
+                        and not re.search(r"最新|实时|刚完成|当前|现在|此刻", self.history.question)):
                     raise ValueError("指定历史日期的同期比较不能使用 latest 实时锚点，请改用 window_mode='fixed'。")
             # Rephrasing a calculation does not justify re-running it with identical inputs.
             signature = spec.model_dump()
@@ -668,6 +585,8 @@ class Turn:
                 args.update(task_id=call_id, turn_id=self.b.policy.turn_id)
                 if self.filter_context and not refs:
                     args["context"] = {**self.context, **self.filter_context}
+                if args["original_question"] == self.bounds.text:
+                    cfg["sections"] = self.bounds.sections
                 cfg["default_day"] = default_day
                 cfg["reconcile_sources"] = self.bounds.pair
                 coverage = self.b.coverage if self.bounds.pair else None
@@ -926,12 +845,12 @@ class Turn:
             )
             self.boundary = True
             return
-        self.forecast_edit = forecast_mode_edit(h, slots) if not self.no_reads else {}
-        if len(self.forecast_edit.get("points", ())) > 1:
+        self.bounds.forecast_edit = forecast_mode_edit(h, slots) if not self.no_reads else {}
+        if len(self.bounds.forecast_edit.get("points", ())) > 1:
             # Use the same missing-output feedback and final proof check as other compound requests.
-            scope = dict(self.forecast_edit["scope"], experiment=self.forecast_edit["experiment"])
+            scope = dict(self.bounds.forecast_edit["scope"], experiment=self.bounds.forecast_edit["experiment"])
             self.goals += tuple(Output("predicted_kw", "forecast", tuple(dict(scope, slot=t).items()))
-                                for t in self.forecast_edit["points"])
+                                for t in self.bounds.forecast_edit["points"])
         # A threshold-only edit retains the measured quantity, not the COUNT output column.
         prior = h.conditions
         if (h.visible(h.focus) and prior.get("intent") == "filter" and prior.get("count_of") == "grid_id"
@@ -950,9 +869,9 @@ class Turn:
             "grid_id":slots.grid_id, "compare_districts":slots.compare_districts, "top_n":slots.top_n,
             "ambiguous_street":slots.street_candidates, "outside_history":slots.date_out_of_range,
         }.items() if v}
-        if self.forecast_edit:
+        if self.bounds.forecast_edit:
             hints.pop("slot", None)
-            hints.update(self.forecast_edit["scope"], experiment=self.forecast_edit["experiment"])
+            hints.update(self.bounds.forecast_edit["scope"], experiment=self.bounds.forecast_edit["experiment"])
         explain = INTERPRETATION.search(h.question)
         final_only = False
         for _ in range(self.b.settings.chat_max_decisions):

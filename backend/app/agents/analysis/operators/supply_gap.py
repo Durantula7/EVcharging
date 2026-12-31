@@ -9,7 +9,7 @@ from collections import defaultdict
 from typing import Any
 
 from app.agents.analysis.operators._common import (
-    check_evidence_basics_for_verify,
+    check_evidence_basics_for_verify, matches_number,
     safe_float,
     safe_int,
 )
@@ -329,17 +329,10 @@ class SupplyGapOperator(BaseAnalysisOperator):
             "chart_hint": chart_hint,
         }
 
-    def verify(
-        self,
-        finding: dict[str, Any],
-        evidence_map: dict[str, Any],
-    ) -> bool:
+    def verify(self, finding: dict[str, Any], evidence_map: dict[str, Any]) -> bool:
         if not check_evidence_basics_for_verify(finding, evidence_map):
             return False
-        rows = finding.get("rows")
-        facts = finding.get("facts")
-        if not isinstance(rows, list) or not rows or not isinstance(facts, dict):
-            return False
+        rows, facts = finding["rows"], finding["facts"]
 
         params: dict[str, Any] = {
             "high_gap_threshold": facts.get("high_gap_threshold", DEFAULT_HIGH_GAP_THRESHOLD),
@@ -360,30 +353,13 @@ class SupplyGapOperator(BaseAnalysisOperator):
         if len(rows) != len(exp_rows):
             return False
 
-        # Verify scalar facts
-        for k in (
-            "top_grid",
-            "candidate_count",
-            "total_gap_grids",
-            "high_gap_count",
-            "idle_candidate_count",
-            "zero_pile_gap_count",
-            "degeneracy_old_formula_detected",
-        ):
-            if facts.get(k) != exp_facts[k]:
-                return False
-
-        if exp_facts["top_gap_score"] is not None:
-            av = safe_float(facts.get("top_gap_score"))
-            if av is None or not math.isclose(av, exp_facts["top_gap_score"], abs_tol=1e-3):
-                return False
-
-        actual_zero_share = safe_float(facts.get("zero_pile_top_share_pct"))
-        if actual_zero_share is None or not math.isclose(
-            actual_zero_share,
-            exp_facts["zero_pile_top_share_pct"],
-            abs_tol=0.01,
-        ):
+        exact = ("top_grid", "candidate_count", "total_gap_grids", "high_gap_count",
+                 "idle_candidate_count", "zero_pile_gap_count", "degeneracy_old_formula_detected")
+        if any(facts.get(k) != exp_facts[k] for k in exact):
+            return False
+        if exp_facts["top_gap_score"] is not None and not matches_number(facts.get("top_gap_score"), exp_facts["top_gap_score"]):
+            return False
+        if not matches_number(facts.get("zero_pile_top_share_pct"), exp_facts["zero_pile_top_share_pct"], abs_tol=0.01):
             return False
 
         # Verify idle candidates strictly exclude zero-pile grids and match recomputed list
@@ -396,8 +372,7 @@ class SupplyGapOperator(BaseAnalysisOperator):
                 return False
             if ai.get("pile_count") != ei["pile_count"]:
                 return False
-            ais = safe_float(ai.get("idle_score"))
-            if ais is None or not math.isclose(ais, ei["idle_score"], abs_tol=1e-3):
+            if not matches_number(ai.get("idle_score"), ei["idle_score"]):
                 return False
 
         # Verify district summary
@@ -408,22 +383,15 @@ class SupplyGapOperator(BaseAnalysisOperator):
         for ad, ed in zip(actual_ds, exp_ds):
             if ad.get("district") != ed["district"] or ad.get("high_gap_grid_count") != ed["high_gap_grid_count"]:
                 return False
-            if ed.get("avg_gap_score") is not None:
-                adv = safe_float(ad.get("avg_gap_score"))
-                if adv is None or not math.isclose(adv, ed["avg_gap_score"], abs_tol=1e-3):
-                    return False
+            if ed.get("avg_gap_score") is not None and not matches_number(ad.get("avg_gap_score"), ed["avg_gap_score"]):
+                return False
 
-        # Verify output rows exact rank and score
-        for ar, er in zip(rows, exp_rows):
-            if ar.get("rank") != er.get("rank"):
+        scores = ("gap_score", "idle_score", "demand_score", "supply_score", "pressure_score")
+        for row, ref in zip(rows, exp_rows):
+            if any(row.get(k) != ref.get(k) for k in ("rank", "grid_id", "district")):
                 return False
-            if ar.get("grid_id") != er.get("grid_id") or ar.get("district") != er.get("district"):
+            if any(not matches_number(row.get(k), ref[k]) for k in scores if ref.get(k) is not None):
                 return False
-            for score_key in ("gap_score", "idle_score", "demand_score", "supply_score", "pressure_score"):
-                if score_key in er and er[score_key] is not None:
-                    av = safe_float(ar.get(score_key))
-                    if av is None or not math.isclose(av, er[score_key], abs_tol=1e-3):
-                        return False
         return True
 
 

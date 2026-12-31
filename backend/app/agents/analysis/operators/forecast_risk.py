@@ -10,7 +10,7 @@ from collections import defaultdict
 from typing import Any
 
 from app.agents.analysis.operators._common import (
-    check_evidence_basics_for_verify,
+    check_evidence_basics_for_verify, matches_number,
     safe_float,
     safe_int,
 )
@@ -365,17 +365,10 @@ class ForecastRiskOperator(BaseAnalysisOperator):
             },
         }
 
-    def verify(
-        self,
-        finding: dict[str, Any],
-        evidence_map: dict[str, Any],
-    ) -> bool:
+    def verify(self, finding: dict[str, Any], evidence_map: dict[str, Any]) -> bool:
         if not check_evidence_basics_for_verify(finding, evidence_map):
             return False
-        rows = finding.get("rows")
-        facts = finding.get("facts")
-        if not isinstance(rows, list) or not rows or not isinstance(facts, dict):
-            return False
+        rows, facts = finding["rows"], finding["facts"]
         try:
             forecast = _get_forecast_evidence(evidence_map)
         except ValueError:
@@ -464,12 +457,10 @@ class ForecastRiskOperator(BaseAnalysisOperator):
 
         actual_ov_by_slot = facts.get("overload_by_slot") or {}
         actual_q_by_slot = facts.get("queue_by_slot") or {}
-        for slot_str in set(ov_by_slot.keys()) | set(actual_ov_by_slot.keys()):
-            if set(actual_ov_by_slot.get(slot_str) or []) != ov_by_slot.get(slot_str, set()):
-                return False
-        for slot_str in set(q_by_slot.keys()) | set(actual_q_by_slot.keys()):
-            if set(actual_q_by_slot.get(slot_str) or []) != q_by_slot.get(slot_str, set()):
-                return False
+        for observed, expected in ((actual_ov_by_slot, ov_by_slot), (actual_q_by_slot, q_by_slot)):
+            for slot in observed.keys() | expected.keys():
+                if set(observed.get(slot) or []) != expected.get(slot, set()):
+                    return False
 
         seen_rows: set[tuple[int, str]] = set()
         for r in rows:
@@ -484,13 +475,9 @@ class ForecastRiskOperator(BaseAnalysisOperator):
                 return False
             if r.get("warning") != _warning_label(exp_risk, rule):
                 return False
-            if exp_load_pct is not None:
-                al = safe_float(r.get("load_pct"))
-                if al is None or not math.isclose(al, exp_load_pct, abs_tol=0.01):
-                    return False
-            if queue_enabled and exp_queue_pct is not None:
-                aq = safe_float(r.get("queue_pct"))
-                if aq is None or not math.isclose(aq, exp_queue_pct, abs_tol=0.01):
-                    return False
+            if exp_load_pct is not None and not matches_number(r.get("load_pct"), exp_load_pct, abs_tol=0.01):
+                return False
+            if queue_enabled and exp_queue_pct is not None and not matches_number(r.get("queue_pct"), exp_queue_pct, abs_tol=0.01):
+                return False
 
         return len(seen_rows) == len(expected_by_key)

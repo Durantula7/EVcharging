@@ -12,7 +12,7 @@ from app.agents.data_agent.coverage import attach_coverage, validated_checks
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots
 from app.agents.query.conditions import (
     OutsideCoverage, _bind_excerpt, check_partition, delegated_source, partition_groups, realtime_point,
-    repair_observation_day, requested_partition,
+    repair_observation_day, requested_partition, scoped_sections,
 )
 from app.agents.query.executor import QueryExecutor
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
@@ -161,7 +161,7 @@ def _failure(args, reason, status="insufficient"):
 
 
 def _task(call: dict, request: DataRequest, conditions: dict, original: str, index: str,
-          default_day: str | None = None) -> dict:
+          hints, goals, default_day: str | None = None) -> dict:
     if not isinstance(call, dict) or set(call) - {"checks"} != {"tool", "arguments"}:
         raise ValueError("数据工具只接收已声明的工具名与业务参数。")
     name, params = call["tool"], call["arguments"]
@@ -185,11 +185,11 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     if name == "query_standard_metric" and params.get("intent", "aggregate") in ("compare", "aggregate"):
         districts = params.get("compare_districts")
         if isinstance(params.get("district"), list) and districts is None:
-            if not params["district"] or params["district"] != extract_slots(original).compare_districts:
+            if not params["district"] or params["district"] != hints.compare_districts:
                 raise ValueError("地区列表与原问比较范围不一致。")
             params = dict(params)
             districts = params["compare_districts"] = params.pop("district")
-        if districts is not None and districts == extract_slots(original).compare_districts and districts:
+        if districts is not None and districts == hints.compare_districts and districts:
             if confirmed.get("district") in districts and params.get("group_by") in (None, [], ["district"]):
                 params = dict(params, intent="aggregate", group_by=["district"])
                 del params["compare_districts"]
@@ -208,7 +208,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     # The singular entity requested by the user takes precedence over the
     # number of candidate rows the model proposed for a standard ranking.
     if name == "query_standard_metric" and spec.get("intent") == "ranking" and not spec.get("partition_by"):
-        limit = extract_slots(original).top_n
+        limit = hints.top_n
         if limit == 1 and type(spec.get("top_n")) is int and 1 < spec["top_n"] <= 100:
             spec["top_n"] = limit
     # An interval total is not a seven-row trend. Resolve the requested
@@ -218,7 +218,6 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
             and not any(spec.get(k) for k in ("direction", "top_n", "op", "count_of"))
             and not re.search(r"每日|每天|逐日|各天|各日|按天|按日|走势|趋势|分别|哪天|哪一?日|曲线", original)):
         metric = spec.get("metric") or confirmed.get("metric")
-        goals = explicit_outputs(original)
         wants_sum = (any(g.op == "sum" for g in goals) and all(g.metric == metric for g in goals)
                      and len({g.scope for g in goals}) == 1 and "时段" in original)
         wants_ratio = metric == "load_ratio" and "日均负载率" in original and not re.search("最高|最低|排名", original)
@@ -232,7 +231,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     if (name == "query_standard_metric" and spec.get("intent") == "filter"
             and (spec.get("slot") or confirmed.get("slot")) and not spec.get("group_by")
             and {"threshold", "op", "count_of"}.isdisjoint(spec.keys() | confirmed.keys())
-            and extract_slots(original).threshold is None):
+            and hints.threshold is None):
         spec.pop("intent")
     if "street_keys" in confirmed:
         if name != "query_standard_metric" or any(
@@ -249,12 +248,12 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
             "requirements": [item.model_dump() for item in request.requirements]}
 
 
-def _local(request: DataRequest, confirmed: dict, original: str = "") -> dict:
+def _local(request: DataRequest, confirmed: dict, original: str, outputs) -> dict:
     # A failed plan must not change a self-contained question into the
     # main model's paraphrase. Use the objective only for a subtask/follow-up.
     keys = metrics(original)
     standalone = (len(keys) == 1 and not request.references and not request.requirements
-                  and not explicit_outputs(original) and confirmed.get("metric", keys[0]) == keys[0])
+                  and not outputs and confirmed.get("metric", keys[0]) == keys[0])
     values = local_conditions(original if standalone else request.objective)
     if confirmed.get("street_keys"):
         values = {k: v for k, v in values.items() if k in _SCOPE or k == "metric"}
@@ -368,7 +367,7 @@ def _expand_statistics(call, confirmed):
     return result
 
 
-def _reduce_intermediate_series(calls, confirmed, original, hints):
+def _reduce_intermediate_series(calls, confirmed, original, hints, outputs=None):
     """Push down an unrequested intermediate series for a scoped extrema query.
 
     Only reduce a plain time series. Leave explicit rankings, missing operators,
@@ -381,7 +380,9 @@ def _reduce_intermediate_series(calls, confirmed, original, hints):
     requested = operations(original)
     if not any(op in DIRECTION for op in requested) or len(metrics(original)) != 1:
         return calls
-    if len({g.scope for g in explicit_outputs(original)}) > 1:
+    if outputs is None:
+        outputs = explicit_outputs(original)
+    if len({g.scope for g in outputs}) > 1:
         return calls
     metric = hints.metric
     if not metric or ("sum" in requested and metric not in TIME_ADDITIVE):
@@ -430,7 +431,8 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             requires_all_grid_traffic(original) and len(metrics(original)) <= 1
         ):
             return [_failure(args, ALL_GRID_TRAFFIC_UNAVAILABLE, "out_of_range")]
-        if realtime_point(original, extract_slots(original)) and len(metrics(original)) == 1:
+        hints = extract_slots(original)
+        if realtime_point(original, hints) and len(metrics(original)) == 1:
             return [_failure(args, "实时窗口读数只能通过实时业务工具获取，不能由历史离线表替代。", "out_of_range")]
         request.source = delegated_source(original, request.source, cfg.get("bound_source"))
         confirmed = _reference_conditions(request, args.get("resolved_refs") or [])
@@ -440,12 +442,14 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                    "conditions": {k: v for k, v in confirmed.items() if k != "street_keys"},
                    "metrics": metric_capabilities(), "date_coverage": [VALID_DATE_MIN, VALID_DATE_MAX],
                    "standard_dimensions": _STANDARD_DIMENSIONS, "available_tools": ["query_standard_metric"]}
-        outputs = explicit_outputs(original)
+        sections = cfg.get("sections")
+        if sections is None:
+            sections = scoped_sections(original)
+        outputs = explicit_outputs(original, sections)
         multi = (len(outputs) > 1 and len({(x.metric, x.scope) for x in outputs}) == 1
                  and all(x.op in ("sum", "argmin", "argmax") for x in outputs))
         prompt = _SYSTEM + (_MULTI if multi else "")
         payload["allowed_argument_names"] = sorted(_CONDITIONS | ({"stats"} if multi else set()))
-        hints = extract_slots(original)
         if hints.compare_districts:
             payload["grouping"] = ("仅按已绑定单区汇总，不再填写地点。" if confirmed.get("district")
                                    else "多区比较用 compare_districts 数组和 group_by=['district']。")
@@ -479,7 +483,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             if plan is None and not steps:
                 if callable(decide) and (cfg.get("sql_budget") or {}).get("started"):
                     return [_failure(args, "未能继续核实自定义查询，已保留原统计口径。", "unavailable")]
-                plan = _local(request, confirmed, original)
+                plan = _local(request, confirmed, original, outputs)
                 if multi and plan.get("tool") == "query_standard_metric":
                     plan["arguments"] = {"metric": outputs[0].metric, "stats":[x.op for x in outputs],
                                          "group_by": ["date","slot"] if confirmed.get("date_range") else ["slot"]}
@@ -510,7 +514,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             params = call.get("arguments") if isinstance(call, dict) else None
             if isinstance(params, dict) and ("partition_by" in params or requested_partition(original)):
                 proposal = {**confirmed, **params}
-                excerpt, _ = _bind_excerpt(original, proposal)
+                excerpt, _ = _bind_excerpt(original, proposal, sections)
                 check_partition(excerpt, proposal, call.get("tool"))
             return _expand_points(call, confirmed, outputs)
 
@@ -533,7 +537,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                     replacements = []
                 expanded.extend(replacements or [str(exc)])
         if not request.requirements and not request.references:
-            expanded = _reduce_intermediate_series(expanded, confirmed, original, hints)
+            expanded = _reduce_intermediate_series(expanded, confirmed, original, hints, outputs)
         if cfg.get("reconcile_sources"):
             if (not expanded or not isinstance(expanded[0], dict)
                     or expanded[0].get("tool") != "query_standard_metric"
@@ -551,7 +555,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
 
     executor = QueryExecutor()
     cfg.setdefault("sql_budget", {"remaining": getattr(cfg.get("settings"), "chat_sql_budget", 2)})
-    runtime = {**cfg, "decide": limited_decide, "allowed_tables": tables, "can_repair": lambda: decisions < 3}
+    runtime = {**cfg, "sections": sections, "decide": limited_decide, "allowed_tables": tables, "can_repair": lambda: decisions < 3}
     # Keep separate goal receipts. Identical authorized SQL and parameters share
     # the existing per-turn read cache, never a new cache outside the policy.
     runtime["window_summary"] = (
@@ -581,7 +585,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 }}, "data_plan")
                 if patch and isinstance(patch, dict) and set(patch) == {"tool","arguments"}:
                     call = patch
-            task = _task(call, request, confirmed, original, index, cfg.get("default_day"))
+            task = _task(call, request, confirmed, original, index, hints, outputs, cfg.get("default_day"))
             # Compatibility only. Non-object annotations cannot grant anything.
             raw = call.get("checks")
             bindings = validated_checks(raw, request.requirements) if (

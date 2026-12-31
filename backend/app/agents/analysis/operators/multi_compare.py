@@ -101,10 +101,10 @@ class MultiCompareOperator(BaseAnalysisOperator):
     def verify(self, finding: dict[str, Any], evidence_map: dict[str, Any]) -> bool:
         if not check_evidence_basics_for_verify(finding, evidence_map):
             return False
-        facts = finding.get("facts") or {}
+        facts = finding["facts"]
         try:
             expected = self.compute(evidence_map, {"mode": facts.get("mode"), "metric": finding.get("metric")})
         except (AttributeError, KeyError, TypeError, ArithmeticError, ValueError):
             return False
-        return (finding["rows"] == expected["rows"] and isinstance(facts, dict)
+        return (finding["rows"] == expected["rows"]
                 and all(facts.get(k) == value for k, value in expected["facts"].items()))

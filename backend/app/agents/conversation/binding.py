@@ -1,65 +1,32 @@
 """Validate proposed actions against the user's explicit constraints, before dispatch."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
-from app.agents.business.contracts import MODELS
+from app.agents.business.contracts import MODELS, LoadComparison
+from app.agents.conversation.pending_offer import is_short_affirm
 from app.agents.conversation.delivery import delivered, triggered
 from app.agents.lexicon import ExtractedSlots, coordinated_grid_ids, extract_slots, negation_context, point_slots
-from app.agents.query.conditions import CITY_NAMES, UnsupportedGoal, check_partition, parse_source_policy
+from app.agents.query.conditions import (
+    CITY_NAMES, READ_DENIAL, UnsupportedGoal, check_partition, clauses, coordinates, parse_source_policy, realtime_point,
+    scoped_sections, subject,
+)
 from app.agents.runtime.execution import DataRequest, Scope, SourceConstraint
 from app.agents.semantic.dimensions import normalize_district
 from app.agents.semantic.metrics import ALL_GRID_TRAFFIC_UNAVAILABLE, TRAFFIC_METRICS, requires_all_grid_traffic
 from app.agents.semantic.synonyms import mentioned_metrics
 
 
-# These labels only associate explicit conditions with a proposed action. They
-# never select a tool, make a read, or decide whether a model should be used.
-_SUBJECTS = {
-    "analyze_forecast_risk": re.compile(r"预测|盲测|风险|过载|排队"),
-    "analyze_supply_gap": re.compile(r"供需|缺口|扩容|闲置"),
-    "diagnose_fault_window": re.compile(r"故障|异常"),
-    "compare_realtime_load": re.compile(r"实时|最新|同期"),
-}
 _REGION = ("district", "street", "grid_id")
-_READ_DENIAL = re.compile(
-    r"(?:先别|不要|不用|无需|禁止|别|停止|不再|不)\s*(?:再|重新?|去|另|新|额外|继续)*"
-    r"(?:从\s*(?:数据库|库里?)\s*)?(?:查询|查(?!看|询)|读取|读(?!取)|取数|调库|访问数据|连(?:接)?(?:数据库|库))"
-    r"(?!\s*(?:hbase|mysql|hive))", re.I)
 _EVIDENCE_ONLY = re.compile(
     r"(?:仅|只)(?:根据|基于|用|看|引用)(?:刚才|上次|已有|现有|上述|这张卡|历史结果)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
 _IF = re.compile(r"(?:如果|若|假如)([^，,。；;？?]{1,40}?)(?:[，,]|则|才|再)|(?:有差异|不一致)时")
 
 
-def _subject(text):
-    names = [name for name, pattern in _SUBJECTS.items() if pattern.search(text)]
-    if "analyze_forecast_risk" in names and "compare_realtime_load" in names and "实时" not in text:
-        names.remove("compare_realtime_load")  # A latest forecast still refers to the forecast channel.
-    if len(names) == 1:
-        return names[0]
-    if not names and ("历史" in text or mentioned_metrics(text)):
-        return "query_data"
-    return None
-
-
-def _parts(text):
-    for part in re.split(r"[，,。；;？?！!+＋\n]|以及|同时", text):
-        # Split conjunctions only between independently named business objects.
-        # A street name, a list of districts, or a list of hours stays intact.
-        start = 0
-        for sep in re.finditer(r"[和与及、]", part):
-            left = part[start:sep.start()]
-            a, b = _subject(left), _subject(part[sep.end():])
-            if a and b and (a != b or a != "query_data"):
-                yield left
-                start = sep.end()
-        if part[start:].strip():
-            yield part[start:]
-
-
 @dataclass(frozen=True)
 class BoundGoal:
+    name: str
     request: DataRequest
     question: str
     slots: ExtractedSlots
@@ -76,7 +43,7 @@ class _Target:
 class TurnBounds:
     def __init__(self, text, street_cache):
         self.text = text
-        self.street_cache = street_cache
+        self.forecast_edit = {}
         self.slots = extract_slots(text, street_cache=street_cache)
         self.no_reads = bool(_EVIDENCE_ONLY.search(text))
         self.denied = set()
@@ -84,27 +51,27 @@ class TurnBounds:
         condition = _IF.search(text)
         self.when = condition.group() if condition else ""
         tail = text[condition.end():].strip("，。？ ") if condition else ""
-        self.then = ("common" if "共同" in tail else _subject(tail)) if tail else None
-        for part in _parts(text):
-            denial = _READ_DENIAL.search(negation_context(part))
+        self.then = ("common" if "共同" in tail else subject(tail)) if tail else None
+        parts = list(clauses(text, street_cache))
+        self.sections = scoped_sections(text, parts)
+        for part, local in parts:
+            denial = READ_DENIAL.search(negation_context(part))
             if denial:
-                target = _subject(part[denial.end():])
+                target = subject(part[denial.end():])
                 if target and "库" not in part:
                     self.denied.add(target)
                 else:
                     self.no_reads = True
-            elif subject := _subject(part):
-                local = extract_slots(part, street_cache=street_cache)
+            elif name := subject(part):
                 # A metric alone can qualify the preceding request, as in
                 # "预测与实际负荷". Only an independently scoped query counts.
-                if subject == "query_data" and not (local.metric and (
+                if name == "query_data" and not (local.metric and (
                         "历史" in part or "全市" in part or local.district or local.grid_id
                         or local.data_date or local.date_range or local.slot or local.slot_window)):
                     continue
                 if not any(getattr(local, k) for k in _REGION) and "全市" not in part and not self.slots.compare_districts:
-                    for key in _REGION:
-                        setattr(local, key, getattr(self.slots, key))
-                self.parts.setdefault(subject, []).append(_Target(subject, part, local))
+                    local = replace(local, **{k: getattr(self.slots, k) for k in _REGION})
+                self.parts.setdefault(name, []).append(_Target(name, part, local))
         if self.denied and not self.parts:
             self.no_reads = True
         self.local_sources = {}
@@ -160,7 +127,7 @@ class TurnBounds:
         history.check_selection([r.result_id for r in spec.references])
         if self.no_reads and (name == "query_data" or not spec.references):
             raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
-        if name in self.denied or (name == "query_data" and _subject(spec.objective) in self.denied):
+        if name in self.denied or (name == "query_data" and subject(spec.objective) in self.denied):
             raise PermissionError("按本轮要求，未读取指定排除的业务数据。")
         if self.then and (self.then == name or self.then == getattr(spec, "sample_policy", None)):
             if not triggered(self.when, history.cards.values()):
@@ -190,9 +157,47 @@ class TurnBounds:
             other_metrics = set(mentioned_metrics(text)) - TRAFFIC_METRICS
             if not wanted or not wanted <= other_metrics or requires_all_grid_traffic(spec.objective):
                 raise UnsupportedGoal(ALL_GRID_TRAFFIC_UNAVAILABLE)
+        # Bind the channel once, before tool authorization and dispatch. An
+        # observation unambiguously identified as realtime cannot use historical SQL.
+        policy = self.local_sources.get(name, policy)
+        live = realtime_point(text, slots) if name in ("query_data", "compare_realtime_load") else None
+        if live and len(mentioned_metrics(self.text)) == 1:
+            if name == "query_data":
+                if spec.references or "realtime" not in policy.allowed() or "realtime" in spec.source.exclude:
+                    raise PermissionError("该读数要求实时来源，当前授权或引用无法满足。")
+                name = "compare_realtime_load"
+                spec = LoadComparison(objective=spec.objective, scope=spec.scope,
+                                      source=SourceConstraint(exclude=spec.source.exclude), metric=live)
+            elif not spec.references:
+                spec.metric = live
         if not history.confirmed_city:
             spec.scope = _scope(name, spec, text, slots)
-        return BoundGoal(spec, text, slots, self.local_sources.get(name, policy))
+        if name == "compare_realtime_load":
+            if (spec.sample_policy == "common" and history.conditions.get("sample_policy") != "common"
+                    and not is_short_affirm(self.text) and not re.search("共同|都有记录|交集|固定样本|同一批|复算", self.text)):
+                spec.sample_policy, spec.check_coverage = "daily", False
+            if not spec.references and not (spec.scope.slot_window or spec.scope.date_range):
+                if "最新" in text and not (slots.slot or slots.slot_window):
+                    spec.window_mode, spec.scope.date, spec.scope.slot = "latest", slots.data_date, None
+                elif slots.slot and "实时" in text and "最新" not in text:
+                    spec.window_mode = "fixed"
+        if name == "analyze_forecast_risk":
+            edit = self.forecast_edit
+            if (edit and spec.experiment == edit["experiment"] and not spec.references and spec.method == "series"
+                    and spec.slot_role == "target" and not (spec.scope.slot_window or spec.scope.date_range)):
+                slot = edit["scope"].get("slot", spec.scope.slot)
+                if slot not in edit["points"]:
+                    raise ValueError("请为每个指定的预测时点分别提供对应的目标时段。")
+                spec.scope = Scope.model_validate({**edit["scope"], "slot": slot})
+            elif (history.conditions.get("experiment") and not slots.metric and any(getattr(slots, k) for k in _REGION)
+                  and not re.search("滚动|盲测|日前|模式|实验", self.text)):
+                spec.experiment = history.conditions["experiment"]
+        return BoundGoal(name, spec, text, slots, policy)
+
+
+def historical_point(text, slots):
+    return (bool(slots.slot or re.search(r"\d{1,2}\s*[:：点时]|第\s*\d+\s*段", text))
+            and not re.search(r"实时|最新|当前|刚完成|现在|此刻|同期|同一时段|前[一二三四五六七1-7][天日]|往常|过去|共同网格|共同样本|六天都有|对比|比较|各日|有效网格", text))
 
 
 def _scope(name, spec, text, slots):
@@ -209,7 +214,7 @@ def _scope(name, spec, text, slots):
     if name == "query_data":
         return scope
     values = scope.model_dump(exclude_unset=True)
-    expected = {k: getattr(slots, k) for k in _REGION}
+    expected = {k: v for k, v in coordinates(slots).items() if k in _REGION or k == "date"}
     if scope.district:
         values["district"] = normalize_district(scope.district) or scope.district
     if slots.compare_districts:
@@ -221,8 +226,6 @@ def _scope(name, spec, text, slots):
         if scope.grid_id not in grids:
             raise ValueError("请将各业务目标分别对应到明确的网格。")
         expected["grid_id"] = scope.grid_id
-    if slots.data_date:
-        expected["date"] = slots.data_date
     if (name == "diagnose_fault_window" and slots.slot_window
             and (not scope.slot_window or extract_slots(text.replace("故障窗口", "")).slot_window)):
         # An unqualified named fault window is a default, not an explicit range.

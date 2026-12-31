@@ -6,7 +6,7 @@ from collections import defaultdict
 from typing import Any
 
 from app.agents.analysis.operators._common import (
-    check_evidence_basics_for_verify,
+    check_evidence_basics_for_verify, matches_number,
     metric_is_additive,
     metric_label,
     metric_unit,
@@ -404,85 +404,46 @@ class PeriodCompareOperator(BaseAnalysisOperator):
             "chart_hint": chart_hint,
         }
 
-    def verify(
-        self,
-        finding: dict[str, Any],
-        evidence_map: dict[str, Any],
-    ) -> bool:
+    def verify(self, finding: dict[str, Any], evidence_map: dict[str, Any]) -> bool:
         if not check_evidence_basics_for_verify(finding, evidence_map):
             return False
-        rows = finding.get("rows")
-        facts = finding.get("facts")
-        if not isinstance(rows, list) or not rows or not isinstance(facts, dict):
-            return False
+        rows, facts = finding["rows"], finding["facts"]
         if "history" not in evidence_map:
             return False
 
         metric = str(finding.get("metric") or facts.get("metric") or _resolve_metric(evidence_map, {}))
         common_only = bool(facts.get("common_only"))
         try:
-            recomputed = self.compute(
-                evidence_map,
-                {"metric": metric, "common_only": common_only},
-            )
+            expected = self.compute(evidence_map, {"metric": metric, "common_only": common_only})
         except (KeyError, TypeError, ArithmeticError, ValueError):
             return False
 
-        exp_rows = recomputed["rows"]
-        exp_facts = recomputed["facts"]
-        if len(rows) != len(exp_rows):
+        exp = expected["facts"]
+        if len(rows) != len(expected["rows"]):
             return False
-        for actual_row, exp_row in zip(rows, exp_rows):
-            if actual_row.get("date") != exp_row["date"]:
+        for row, ref in zip(rows, expected["rows"]):
+            if row.get("date") != ref["date"] or not matches_number(row.get(metric), ref[metric]):
                 return False
-            actual_v = safe_float(actual_row.get(metric))
-            if actual_v is None or not math.isclose(actual_v, exp_row[metric], abs_tol=1e-3):
-                return False
-            if common_only and actual_row.get("common_count") != exp_row["common_count"]:
+            if common_only and row.get("common_count") != ref["common_count"]:
                 return False
 
-        for key in ("baseline_value", "current_value", "delta_value"):
-            av = safe_float(facts.get(key))
-            if av is None or not math.isclose(av, exp_facts[key], abs_tol=1e-3):
-                return False
-        if "baseline_kw" in exp_facts:
-            for key in ("baseline_kw", "current_kw", "delta_kw"):
-                if key in facts:
-                    av = safe_float(facts.get(key))
-                    if av is None or not math.isclose(av, exp_facts[key], abs_tol=1e-3):
-                        return False
-
-        if exp_facts["change_pct"] is None:
-            if facts.get("change_pct") is not None:
-                return False
-        else:
-            av = safe_float(facts.get("change_pct"))
-            if av is None or not math.isclose(av, exp_facts["change_pct"], abs_tol=0.005001):
-                return False
-
-        if facts.get("direction") != exp_facts["direction"]:
+        if any(not matches_number(facts.get(k), exp[k]) for k in ("baseline_value", "current_value", "delta_value")):
             return False
-        if facts.get("days") != exp_facts["days"]:
+        if "baseline_kw" in exp and any(
+            not matches_number(facts[k], exp[k]) for k in ("baseline_kw", "current_kw", "delta_kw") if k in facts
+        ):
             return False
-        if any(facts.get(k) != exp_facts.get(k) for k in ("same_keys", "union_count")):
-            return False
-        if exp_facts["observed_counts"] and facts.get("observed_counts") != exp_facts["observed_counts"]:
-            return False
-        if bool(facts.get("direction_diverged")) != bool(exp_facts["direction_diverged"]):
-            return False
-
-        if common_only:
-            if facts.get("common_count") != exp_facts["common_count"]:
+        for key in ("change_pct", "observed_change_pct") if common_only else ("change_pct",):
+            if not matches_number(facts.get(key), exp[key], abs_tol=0.005001):
                 return False
-            if set(facts.get("common_grid_ids") or []) != set(exp_facts["common_grid_ids"]):
-                return False
-            if facts.get("observed_direction") != exp_facts["observed_direction"]:
-                return False
-            if exp_facts["observed_change_pct"] is None:
-                if facts.get("observed_change_pct") is not None:
-                    return False
-            else:
-                ov = safe_float(facts.get("observed_change_pct"))
-                if ov is None or not math.isclose(ov, exp_facts["observed_change_pct"], abs_tol=0.005001):
-                    return False
-        return True
+        if any(facts.get(k) != exp.get(k) for k in ("direction", "days", "same_keys", "union_count")):
+            return False
+        if exp["observed_counts"] and facts.get("observed_counts") != exp["observed_counts"]:
+            return False
+        if bool(facts.get("direction_diverged")) != bool(exp["direction_diverged"]):
+            return False
+        return not common_only or (
+            facts.get("common_count") == exp["common_count"]
+            and set(facts.get("common_grid_ids") or []) == set(exp["common_grid_ids"])
+            and facts.get("observed_direction") == exp["observed_direction"]
+        )

@@ -129,11 +129,12 @@ class Output:
         return f"{area}{when}{channel}{metric.label}{suffix}"
 
 
-def explicit_outputs(question: str) -> tuple[Output, ...]:
+def explicit_outputs(question: str, sections=None) -> tuple[Output, ...]:
     """Only *independently* recognizable co-requests are hard obligations."""
     keys, ops = metrics(question), operations(question)
     if keys and not any(t in question for t in ("预测","最新","同期")):
-        sections = scoped_sections(question)
+        if sections is None:
+            sections = scoped_sections(question)
         # Multiple boundaries can ask for separate counts or a single intersection.
         # Bind them to the user scope, independently of how many calls are proposed.
         groups = comparison_groups(question)

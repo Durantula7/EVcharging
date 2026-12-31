@@ -7,7 +7,7 @@ from typing import Any
 
 from app.agents.formatting import display_decimal
 from app.agents.analysis.operators._common import (
-    check_evidence_basics_for_verify,
+    check_evidence_basics_for_verify, matches_number,
     safe_float,
     safe_int,
     slot_to_time_label,
@@ -572,17 +572,10 @@ class FaultMissingOperator(BaseAnalysisOperator):
             "chart_hint": chart_hint,
         }
 
-    def verify(
-        self,
-        finding: dict[str, Any],
-        evidence_map: dict[str, Any],
-    ) -> bool:
+    def verify(self, finding: dict[str, Any], evidence_map: dict[str, Any]) -> bool:
         if not check_evidence_basics_for_verify(finding, evidence_map):
             return False
-        rows = finding.get("rows")
-        facts = finding.get("facts")
-        if not isinstance(rows, list) or not rows or not isinstance(facts, dict):
-            return False
+        rows, facts = finding["rows"], finding["facts"]
 
         fw = facts.get("fault_window")
         if not isinstance(fw, (list, tuple)) or len(fw) != 2:
@@ -604,57 +597,28 @@ class FaultMissingOperator(BaseAnalysisOperator):
         if len(rows) != len(exp_rows):
             return False
 
-        for key in ("date", "baseline_start", "baseline_end", "baseline_days", "fault_window_time"):
-            if facts.get(key) != exp_facts.get(key):
-                return False
-        # Verify exact numeric fields in facts
-        int_keys = (
-            "fault_window_missing_power",
-            "fault_window_total_positions",
-            "outside_window_missing_power",
-            "total_missing_power",
-            "peak_missing_slot",
-            "peak_missing_count",
-            "zero_value_count",
-            "positive_value_count",
-            "observed_valid_count",
-            "missing_value_count",
-            "peak_slot",
+        if any(facts.get(k) != exp_facts.get(k) for k in (
+            "date", "baseline_start", "baseline_end", "baseline_days", "fault_window_time",
+        )):
+            return False
+        counts = (
+            "fault_window_missing_power", "fault_window_total_positions", "outside_window_missing_power",
+            "total_missing_power", "peak_missing_slot", "peak_missing_count", "zero_value_count",
+            "positive_value_count", "observed_valid_count", "missing_value_count", "peak_slot",
         )
-        for k in int_keys:
-            if k in exp_facts and facts.get(k) != exp_facts[k]:
-                return False
+        if any(facts.get(k) != exp_facts[k] for k in counts if k in exp_facts):
+            return False
 
-        float_keys = (
-            "piled_missing_rate_pct",
-            "full_grid_missing_rate_pct",
-            "full_observed_missing_rate_pct",
-            "fault_window_piled_missing_rate",
-            "fault_window_piled_missing_rate_pct",
-            "fault_window_full_missing_rate",
-            "fault_window_full_missing_rate_pct",
-            "fault_window_missing_share_pct",
-            "actual_window_avg_kw",
-            "baseline_window_avg_kw",
-            "window_deviation_kw",
-            "window_deviation_pct",
-            "peak_kw",
-            "all_capacity_kw",
-            "normal_capacity_kw",
-            "capacity_diff_kw",
-            "capacity_diff_pct",
+        capacity = ("all_capacity_kw", "normal_capacity_kw", "capacity_diff_kw", "capacity_diff_pct")
+        measures = (
+            "piled_missing_rate_pct", "full_grid_missing_rate_pct", "full_observed_missing_rate_pct",
+            "fault_window_piled_missing_rate", "fault_window_piled_missing_rate_pct",
+            "fault_window_full_missing_rate", "fault_window_full_missing_rate_pct", "fault_window_missing_share_pct",
+            "actual_window_avg_kw", "baseline_window_avg_kw", "window_deviation_kw", "window_deviation_pct",
+            "peak_kw", *capacity,
         )
-        for k in float_keys:
-            if k in exp_facts:
-                ev = exp_facts[k]
-                av = facts.get(k)
-                if ev is None:
-                    if av is not None:
-                        return False
-                else:
-                    af = safe_float(av)
-                    if af is None or not math.isclose(af, float(ev), abs_tol=1e-2):
-                        return False
+        if any(not matches_number(facts.get(k), exp_facts[k], abs_tol=1e-2) for k in measures if k in exp_facts):
+            return False
 
         if "quality_metrics" in exp_facts:
             actual_qm = facts.get("quality_metrics") or []
@@ -662,32 +626,23 @@ class FaultMissingOperator(BaseAnalysisOperator):
             if len(actual_qm) != len(exp_qm):
                 return False
             for aq, eq in zip(actual_qm, exp_qm):
-                if aq.get("metric_key") != eq["metric_key"]:
+                if any(aq.get(k) != eq[k] for k in ("metric_key", "numerator", "denominator")):
                     return False
-                if aq.get("numerator") != eq["numerator"] or aq.get("denominator") != eq["denominator"]:
-                    return False
-                av = safe_float(aq.get("metric_value"))
-                if av is None or not math.isclose(av, eq["metric_value"], abs_tol=1e-5):
+                if not matches_number(aq.get("metric_value"), eq["metric_value"], abs_tol=1e-5):
                     return False
 
         if "dual_capacity" in exp_facts:
-            actual_dc = facts.get("dual_capacity")
-            exp_dc = exp_facts["dual_capacity"]
-            if not isinstance(actual_dc, dict):
+            actual = facts.get("dual_capacity")
+            if not isinstance(actual, dict) or any(
+                not matches_number(actual.get(k), exp_facts["dual_capacity"][k], abs_tol=1e-2) for k in capacity
+            ):
                 return False
-            for k in ("all_capacity_kw", "normal_capacity_kw", "capacity_diff_kw", "capacity_diff_pct"):
-                av = safe_float(actual_dc.get(k))
-                if av is None or not math.isclose(av, exp_dc[k], abs_tol=1e-2):
-                    return False
 
-        # Verify output rows match recomputed rows
-        for ar, er in zip(rows, exp_rows):
-            for k, ev in er.items():
-                av = ar.get(k)
-                if isinstance(ev, float):
-                    af = safe_float(av)
-                    if af is None or not math.isclose(af, ev, abs_tol=1e-3):
+        for row, expected_row in zip(rows, exp_rows):
+            for key, value in expected_row.items():
+                if isinstance(value, float):
+                    if not matches_number(row.get(key), value):
                         return False
-                elif av != ev:
+                elif row.get(key) != value:
                     return False
         return True
