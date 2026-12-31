@@ -42,9 +42,6 @@ from app.agents.tools import (
     BaseAgentTool,
     SQL_TOOL_NAME,
     build_default_tool_registry,
-    canonical_tool_name,
-    is_sql_tool,
-    resolve_sql_tool,
 )
 from app.schemas.common import SHANGHAI_TZ
 from app.data_sources.hbase_repo import GRID_QUALITY_FLAGS
@@ -53,7 +50,6 @@ ENGINES: dict[str, str] = {
     "realtime_stats": "realtime",
     "forecast_lookup": "forecast",
     "sql_query": "mysql",
-    "hive_query": "hive",
     "hbase_lookup": "hbase",
 }
 
@@ -893,7 +889,7 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
 
     # A point request describes a grain. Build the same validated specification
     # before choosing a key lookup or an equivalent SQL read.
-    lookup = extra.get("lookup_type") or {
+    lookup = {
         "grid_latest": "grid_latest", "street_daily": "street_daily", "grid_15min": "grid_15min",
         "grid_curve": "grid_15min", "curve": "street_15min",
     }.get(explicit_goal)
@@ -913,7 +909,7 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
         if lookup in ("street_15min", "grid_15min") and not slots.slot:
             extra.setdefault("group_by", ["slot"])
             extra.setdefault("intent", "time")
-        if (task.get("action") == "lookup_hbase" or source_hint == "hbase") and point_kind(extra) != lookup:
+        if source_hint == "hbase" and point_kind(extra) != lookup:
             return _finish_error("该点查不支持指定的范围、指标或时间粒度。", code="INVALID_TASK")
         structured = True
 
@@ -1097,7 +1093,7 @@ async def _execute_tool_with_budget(
     settings = _resolve_settings(configurable)
     eff_params = dict(params)
     engine = str(eff_params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
-    is_sql = is_sql_tool(tool_name)
+    is_sql = tool_name == SQL_TOOL_NAME
     budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s")) if is_sql else 10.0
     remaining = _remaining_seconds(configurable, default_budget=budget_cap)
     if remaining <= 0:
@@ -1106,7 +1102,7 @@ async def _execute_tool_with_budget(
     budget = min(budget_cap, remaining)
     if is_sql:
         eff_params["timeout_s"] = budget
-    tool = resolve_sql_tool(tools) if is_sql else tools.get(tool_name)
+    tool = tools.get(tool_name)
     if tool is None:
         return {"rows": [], "status": "unavailable", "engine": engine,
                 "error": f"未注册查询工具：{tool_name}", "elapsed_ms": 0.0}
@@ -1341,13 +1337,13 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     tools = _resolve_tools(configurable)
     task = state.get("task") or {}
     task_id = str(task.get("task_id") or "query")
-    tool_name = canonical_tool_name(state.get("tool_name") or SQL_TOOL_NAME)
+    tool_name = state.get("tool_name") or SQL_TOOL_NAME
     params = dict(state.get("params") or {})
     trace_list = list(state.get("trace") or [])
     summary = str(task.get("summary") or task.get("question") or tool_name)
 
     # Mandatory AST check before executing any SQL through sql_query
-    if is_sql_tool(tool_name):
+    if tool_name == SQL_TOOL_NAME:
         raw_sql = str(params.get("sql") or "")
         guard = validate_sql_ast(raw_sql, max_limit=int(params.get("limit") or 500))
         if (not guard.allowed or not guard.rewritten_sql
@@ -1376,7 +1372,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     rows = list(res.get("rows") or [])
     engine = str(res.get("engine") or params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
     expected_source = str(state.get("expected_source") or engine)
-    trace_strategy = "template" if (is_sql_tool(tool_name) and strategy != "fallback") else (
+    trace_strategy = "template" if (tool_name == SQL_TOOL_NAME and strategy != "fallback") else (
         "fallback" if strategy == "fallback" else "lookup"
     )
     trace_item = {
@@ -1922,7 +1918,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
     turn_id = str(state.get("turn_id") or "turn")
     question = str(task.get("question") or "").strip()
     strategy = str(state.get("strategy") or "fallback")
-    tool_name = canonical_tool_name(state.get("tool_name") or SQL_TOOL_NAME)
+    tool_name = state.get("tool_name") or SQL_TOOL_NAME
     goal = str(state.get("goal") or "")
     scope = _as_dict(state.get("scope"))
     window = _as_dict(state.get("window"))
@@ -2300,7 +2296,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
             "attempt": int(task.get("attempt") or 1),
             "tool": tool_name,
             "engine": actual_engine,
-            "strategy": "llm" if strategy == "model_sql" else ("fallback" if strategy == "fallback" else ("template" if is_sql_tool(tool_name) else "lookup")),
+            "strategy": "llm" if strategy == "model_sql" else ("fallback" if strategy == "fallback" else ("template" if tool_name == SQL_TOOL_NAME else "lookup")),
             "status": "skipped" if status == "out_of_range" else (status if status in ("ok", "empty") else "failed"),
             "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
             "row_count": len(rows),

@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Literal
-
-from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots
-from app.agents.semantic.compiler import compile_queryspec
+from app.agents.lexicon import ExtractedSlots
 from app.agents.semantic.dsl import (
     FilterSpec,
     MeasureFilterSpec,
@@ -16,8 +12,6 @@ from app.agents.semantic.dsl import (
     threshold_scope,
 )
 from app.agents.semantic.metrics import METRIC_REGISTRY
-
-ParseStrategy = Literal["template", "fallback"]
 
 _SPECIALIZED_CUES: tuple[str, ...] = (
     "为何异常",
@@ -236,16 +230,6 @@ def _has_unknown_ranking_entity(question: str) -> bool:
                 continue
             return True
     return False
-
-
-@dataclass(frozen=True)
-class ParseResult:
-    """Result of parsing natural language + extracted slots into a certified `QuerySpec`."""
-
-    spec: QuerySpec | None
-    confidence: float
-    strategy: ParseStrategy
-    reason: str = ""
 
 
 def _build_spatial_filters(slots: ExtractedSlots) -> list[FilterSpec]:
@@ -487,18 +471,4 @@ def parse_rule_based(
     return None, 0.25
 
 
-def parse_to_queryspec(question: str, slots: ExtractedSlots, *, default_date: str = VALID_DATE_MAX) -> ParseResult:
-    """Offline-only helper for golden compiler cases. Model calls are owned by the data agent."""
-    if slots.date_out_of_range:
-        return ParseResult(None, 0.0, "fallback", f"查询日期 {slots.date_out_of_range} 超出系统数据范围")
-    spec, confidence = parse_rule_based(question, slots, default_date=default_date)
-    if spec and confidence >= 0.7:
-        try:
-            compile_queryspec(spec, default_date=default_date)
-        except (ValueError, KeyError):
-            return ParseResult(None, 0.0, "fallback", "模板不能覆盖本次条件")
-        return ParseResult(spec, confidence, "template")
-    return ParseResult(spec, confidence, "fallback", "当前问题需进一步确认")
-
-
-__all__ = ["parse_rule_based", "parse_to_queryspec"]
+__all__ = ["parse_rule_based"]

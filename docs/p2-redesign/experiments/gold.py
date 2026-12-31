@@ -92,7 +92,7 @@ def inputs(n, q, parent):
     if n == 19:
         return query(TODAY, metric(FLOW), source={"required": "hive"})
     if n == 20:
-        lookup = {"tool": "lookup_hbase", "arguments": {"lookup_type": "street_15min", "metric": LOAD}}
+        lookup = metric(LOAD, intent="time", group_by=["slot"])
         return query({**TODAY, **ST}, lookup, source={"required": "hbase"})
     if n == 21:
         return business("analyze_curve", method="auto", references=[{"result_id": parent, "use": "curve"}])

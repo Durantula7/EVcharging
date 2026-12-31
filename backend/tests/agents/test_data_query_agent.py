@@ -175,15 +175,10 @@ def test_explicit_source_and_negation_cover_actual_reads(db):
     assert result["status"] == "insufficient" and not db.calls
 
 
-@pytest.mark.parametrize("method", ["query_standard_metric", "lookup_hbase"])
-def test_optional_blank_location_fields_keep_the_delegated_street_curve(db, method):
+def test_optional_blank_location_fields_keep_the_delegated_street_curve(db):
     req = {"objective": "把长海路街道七号全天每一刻钟的充电功率画成折线",
            "scope": {"district": "杨浦区", "street": "长海路街道", "date": DAY, "grid_id": ""}}
-    plan = action(method, district="", street="  ", grid_id="", metric="charge_load_kw")
-    if method == "lookup_hbase":
-        plan["arguments"]["lookup_type"] = "street_15min"
-    else:
-        plan["arguments"].update(intent="time", group_by=["slot"])
+    plan = action(district="", street="  ", grid_id="", metric="charge_load_kw", intent="time", group_by=["slot"])
     result, _ = run(db, req, plan)
     assert result["status"] == "ok", result["error"]
     assert result["scope"] == {"district": "杨浦区", "street": "长海路街道"}
@@ -209,7 +204,7 @@ def test_disabled_hbase_never_issues_its_own_mysql_read(db, source):
     authorized = AuthorizedPorts(physical, budget, SourceConstraint(**source), "read")
     req = {"objective": "街道日电量", "scope": {"district": "杨浦区", "street": "长海路街道", "date": DAY},
            "source": source}
-    ev, _ = run(authorized, req, action("lookup_hbase", lookup_type="street_daily"))
+    ev, _ = run(authorized, req, action(metric="energy_kwh"))
     if source:
         assert ev["status"] == "unavailable" and not db.calls
         if source.get("required") == "hbase":
@@ -512,7 +507,7 @@ def test_wave3_range_threshold_count_slot_ranking_ratio_norm_hbase_guard_and_cov
     # 3. HBase lookup rejected cleanly when district-level ranking has no street/grid_id (B4)
     b4_req = {"objective": "浦东新区9月7日充电量前五的街镇", "scope": {"district": "浦东新区", "date": DAY}}
     ev_b4, _ = run(db, b4_req, {"tool": "lookup_hbase", "arguments": {"lookup_type": "street_daily", "district": "浦东新区", "top_n": 5}})
-    assert ev_b4["status"] == "insufficient" and "query_standard_metric" in ev_b4["error"]
+    assert ev_b4["status"] == "insufficient" and "未授权" in ev_b4["error"]
 
     # 4. Single-row receipt cannot satisfy two distinct shared requirements (coverage.py hardening)
     one_row_req = {

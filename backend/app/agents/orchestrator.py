@@ -257,9 +257,3 @@ def get_default_orchestrator() -> AgentOrchestrator:
     if _DEFAULT_ORCHESTRATOR is None:
         _DEFAULT_ORCHESTRATOR = AgentOrchestrator()
     return _DEFAULT_ORCHESTRATOR
-
-
-def reset_default_orchestrator() -> None:
-    """Reset module-level singleton (intended for tests)."""
-    global _DEFAULT_ORCHESTRATOR
-    _DEFAULT_ORCHESTRATOR = None

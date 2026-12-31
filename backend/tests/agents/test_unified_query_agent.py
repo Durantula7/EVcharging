@@ -21,7 +21,7 @@ from app.agents.local_ports import DAY, SamplePorts  # noqa: E402
 from app.agents.query.executor import QueryExecutor  # noqa: E402
 from app.agents.query.sql import bind_generated_sql  # noqa: E402
 from app.agents.semantic.compiler import compile_queryspec  # noqa: E402
-from app.agents.semantic.parser import parse_rule_based, parse_to_queryspec  # noqa: E402
+from app.agents.semantic.parser import parse_rule_based  # noqa: E402
 from app.agents.settings import AgentSettings  # noqa: E402
 
 EVIDENCE_REQUIRED_KEYS = {
@@ -104,12 +104,6 @@ class TestSemanticParserFixes:
         assert any(f.field == "district" and f.op == "=" and f.value == "浦东新区" for f in spec.filters)
 
         async def run() -> None:
-            # Offline fallback preserves district='浦东新区'
-            res_offline = parse_to_queryspec(q, slots)
-            assert res_offline.strategy == "fallback"
-            assert res_offline.spec is not None
-            assert any(f.field == "district" and f.value == "浦东新区" for f in res_offline.spec.filters)
-
             from app.agents.data_agent import run_data
 
             gen = AsyncMock(return_value={"tool": "query_standard_metric", "arguments": {

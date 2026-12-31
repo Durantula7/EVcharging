@@ -145,25 +145,6 @@ def _derive_date_slot_from_window(window_start: Any) -> tuple[str | None, int | 
 
 
 SQL_TOOL_NAME = "sql_query"
-LEGACY_SQL_TOOL_NAME = "hive_query"
-SQL_TOOL_NAMES = (SQL_TOOL_NAME, LEGACY_SQL_TOOL_NAME)
-
-
-def canonical_tool_name(tool_name: str | None) -> str:
-    """Return the current name for legacy SQL tool references."""
-    name = str(tool_name or "")
-    return SQL_TOOL_NAME if name == LEGACY_SQL_TOOL_NAME else name
-
-
-def is_sql_tool(tool_name: str | None) -> bool:
-    return str(tool_name or "") in SQL_TOOL_NAMES
-
-
-def resolve_sql_tool(tools: Mapping[str, "BaseAgentTool"] | None) -> "BaseAgentTool | None":
-    """Resolve the controlled SQL tool from a new or legacy (hive_query) registry."""
-    if not tools:
-        return None
-    return tools.get(SQL_TOOL_NAME) or tools.get(LEGACY_SQL_TOOL_NAME)
 
 
 class BaseAgentTool(ABC):
@@ -1126,14 +1107,9 @@ __all__ = [
     "ForecastLookupTool",
     "HBaseLookupTool",
     "HiveQueryTool",
-    "LEGACY_SQL_TOOL_NAME",
     "RealtimeStatsTool",
     "SQL_TOOL_NAME",
-    "SQL_TOOL_NAMES",
     "SqlQueryTool",
     "ToolSourceStatus",
     "build_default_tool_registry",
-    "canonical_tool_name",
-    "is_sql_tool",
-    "resolve_sql_tool",
 ]

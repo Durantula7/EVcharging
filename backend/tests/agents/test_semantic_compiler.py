@@ -20,7 +20,7 @@ from app.agents.lexicon import extract_slots  # noqa: E402
 from app.agents.semantic.compiler import CompiledQuery, compile_queryspec  # noqa: E402
 from app.agents.semantic.dsl import FilterSpec, QuerySpec  # noqa: E402
 from app.agents.semantic.metrics import METRIC_REGISTRY, REQUIRED_METRIC_KEYS  # noqa: E402
-from app.agents.semantic.parser import parse_to_queryspec  # noqa: E402
+from app.agents.semantic.parser import parse_rule_based  # noqa: E402
 from app.agents.semantic.router import route_query  # noqa: E402
 from app.agents.semantic.dsl import IntentType  # noqa: E402
 from typing import get_args
@@ -137,22 +137,20 @@ class RouterTests(unittest.TestCase):
         )
         for q in questions:
             slots = extract_slots(q)
-            res = parse_to_queryspec(q, slots)
-            self.assertEqual(res.strategy, "template", f"Expected template for: {q}")
-            self.assertIsNotNone(res.spec)
-            compiled = compile_queryspec(res.spec)  # type: ignore[arg-type]
+            spec, confidence = parse_rule_based(q, slots)
+            self.assertGreaterEqual(confidence, 0.7, q)
+            assert spec is not None
+            compiled = compile_queryspec(spec)
             self.assertIn("dws_panel", compiled.tables)
             g1 = validate_sql_ast(compiled.sql)
             self.assertTrue(g1.allowed, f"Guard rejected sql for {q}: {g1.reason}")
             g2 = validate_sql_ast(compiled.display_sql)
             self.assertTrue(g2.allowed, f"Guard rejected display_sql for {q}: {g2.reason}")
 
-        miss_compiled = compile_queryspec(
-            parse_to_queryspec(
-                    "杨浦区的缺测率是多少？",
-                    extract_slots("杨浦区的缺测率是多少？"),
-            ).spec  # type: ignore[arg-type]
-        )
+        q = "杨浦区的缺测率是多少？"
+        spec, _ = parse_rule_based(q, extract_slots(q))
+        assert spec is not None
+        miss_compiled = compile_queryspec(spec)
         self.assertIn("NULLIF", miss_compiled.sql.upper())
         self.assertEqual(miss_compiled.tables, ["dws_panel", "dim_grid"])
 
@@ -183,13 +181,12 @@ class RouterTests(unittest.TestCase):
         slots_v = extract_slots(q_valley)
         self.assertTrue(slots_v.time_explicit)
         self.assertFalse(slots_v.metric_ambiguous)
-        res_v = parse_to_queryspec(q_valley, slots_v)
-        self.assertEqual(res_v.strategy, "template")
-        self.assertIsNotNone(res_v.spec)
-        assert res_v.spec is not None
-        self.assertEqual(res_v.spec.group_by, ["slot"])
-        self.assertEqual(res_v.spec.order.direction if res_v.spec.order else None, "ASC")
-        comp_v = compile_queryspec(res_v.spec)
+        res_v, confidence = parse_rule_based(q_valley, slots_v)
+        self.assertGreaterEqual(confidence, 0.7)
+        assert res_v is not None
+        self.assertEqual(res_v.group_by, ["slot"])
+        self.assertEqual(res_v.order.direction if res_v.order else None, "ASC")
+        comp_v = compile_queryspec(res_v)
         self.assertIn("GROUP BY `slot`", comp_v.sql)
         self.assertIn("ORDER BY `charge_load_kw` ASC", comp_v.sql)
         self.assertNotIn("CASE WHEN", comp_v.sql.upper())
@@ -198,13 +195,12 @@ class RouterTests(unittest.TestCase):
         q_missing = "9月7日浦东新区3,400条缺测主要集中在哪些时段？"
         slots_m = extract_slots(q_missing)
         self.assertTrue(slots_m.time_explicit)
-        res_m = parse_to_queryspec(q_missing, slots_m)
-        self.assertEqual(res_m.strategy, "template")
-        self.assertIsNotNone(res_m.spec)
-        assert res_m.spec is not None
-        self.assertEqual(res_m.spec.group_by, ["slot"])
-        self.assertEqual(res_m.spec.order.direction if res_m.spec.order else None, "DESC")
-        comp_m = compile_queryspec(res_m.spec)
+        res_m, confidence = parse_rule_based(q_missing, slots_m)
+        self.assertGreaterEqual(confidence, 0.7)
+        assert res_m is not None
+        self.assertEqual(res_m.group_by, ["slot"])
+        self.assertEqual(res_m.order.direction if res_m.order else None, "DESC")
+        comp_m = compile_queryspec(res_m)
         self.assertEqual(comp_m.tables, ["dws_panel", "dim_grid"])
         self.assertIn("GROUP BY `dws_panel`.`slot`", comp_m.sql)
         self.assertIn("ORDER BY `missing_rate` DESC", comp_m.sql)
@@ -212,29 +208,27 @@ class RouterTests(unittest.TestCase):
 
         # Ensure whole-day curve remains full 96-slot time intent (no LIMIT 10)
         q_curve = "网格 125_120 在 2026-09-07 全天各时段的充电负荷曲线是怎样的？"
-        res_c = parse_to_queryspec(q_curve, extract_slots(q_curve))
-        self.assertIsNotNone(res_c.spec)
-        assert res_c.spec is not None
-        self.assertEqual(res_c.spec.intent, "time")
-        self.assertEqual(res_c.spec.group_by, ["slot"])
-        self.assertIsNone(res_c.spec.limit)
+        res_c, _ = parse_rule_based(q_curve, extract_slots(q_curve))
+        assert res_c is not None
+        self.assertEqual(res_c.intent, "time")
+        self.assertEqual(res_c.group_by, ["slot"])
+        self.assertIsNone(res_c.limit)
 
         # Ensure spatial ranking mentioning "时段" still groups by district
         q_dist = "晚高峰时段充电负荷最高的5个区"
-        res_d = parse_to_queryspec(q_dist, extract_slots(q_dist))
-        self.assertIsNotNone(res_d.spec)
-        assert res_d.spec is not None
-        self.assertEqual(res_d.spec.group_by, ["district"])
-        self.assertEqual(res_d.spec.limit, 5)
+        res_d, _ = parse_rule_based(q_dist, extract_slots(q_dist))
+        assert res_d is not None
+        self.assertEqual(res_d.group_by, ["district"])
+        self.assertEqual(res_d.limit, 5)
 
 
 class GoldenT07CompilerTests(unittest.TestCase):
     def _compile_question(self, question: str) -> CompiledQuery:
         slots = extract_slots(question)
-        res = parse_to_queryspec(question, slots)
-        self.assertEqual(res.strategy, "template", f"Expected template for: {question}")
-        self.assertIsNotNone(res.spec)
-        return compile_queryspec(res.spec)  # type: ignore[arg-type]
+        spec, confidence = parse_rule_based(question, slots)
+        self.assertGreaterEqual(confidence, 0.7, question)
+        assert spec is not None
+        return compile_queryspec(spec)
 
     def test_all_9_t07_golden_sqls_and_guardrail_validation(self) -> None:
         cases = [
@@ -351,10 +345,9 @@ class ParserLLMAndFallbackTests(unittest.TestCase):
         ports.db.close()
 
         oor_q = "2026-09-08全市充电量"
-        res_oor = parse_to_queryspec(oor_q, extract_slots(oor_q))
-        self.assertEqual(res_oor.strategy, "fallback")
-        self.assertIsNone(res_oor.spec)
-        self.assertIn("2026-09-08", res_oor.reason)
+        slots = extract_slots(oor_q)
+        self.assertEqual(slots.date_out_of_range, "2026-09-08")
+        self.assertEqual(parse_rule_based(oor_q, slots), (None, 0.0))
 
 
 if __name__ == "__main__":

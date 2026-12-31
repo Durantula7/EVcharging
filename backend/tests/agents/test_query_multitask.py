@@ -217,7 +217,7 @@ def test_metric_and_user_source_win_over_hbase_curve_routing(ports):
 
 def test_direct_lookup_and_implicit_channels_obey_the_exclusions(ports):
     cases = [
-        ("不要查询 HBase，9月7日长海路街道全天负荷曲线", dict(extra_params={"lookup_type": "street_15min"}), "mysql"),
+        ("不要查询 HBase，9月7日长海路街道全天负荷曲线", dict(goal="curve", query_spec={"group_by": ["slot"]}), "mysql"),
         ("别查 MySQL，查最新负荷", dict(goal="latest"), None),
         ("不要走 MySQL，查9月7日杨浦区全天车流量曲线", dict(goal="curve", query_spec={"group_by": ["slot"]}), "hive"),
     ]

@@ -58,7 +58,7 @@ _SPEC_FIELDS = {
     "top_n", "source", "days", "horizon",
 }
 _TOOL_FIELDS = {
-    "require_hbase", "require_hive", "query", "lookup_type", "issued_before", "from_slot", "details_only",
+    "require_hbase", "require_hive", "query", "issued_before", "from_slot", "details_only",
     "goal", "fault_slot_from", "fault_slot_to", "baseline_start", "baseline_end", "high_gap_threshold",
     "experiment",
 }
@@ -667,7 +667,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 raise ValueError("查询开关必须为布尔值。")
             put(key, value)
 
-    if task.get("action") in ("query_standard_metric", "submit_read_query", "lookup_hbase"):
+    if task.get("action") in ("query_standard_metric", "submit_read_query"):
         _bind_user_conditions(task, conditions, put)
         # Resolve singletons after binding dates and grid IDs from either
         # the original question or the typed arguments. Preserve a NULL row.

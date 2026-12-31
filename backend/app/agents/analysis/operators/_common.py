@@ -31,75 +31,6 @@ METRIC_CATALOG: dict[str, tuple[str, str, bool]] = {
     "pv_gen_kw": ("光伏发电功率", "kW", True),
 }
 
-NON_METRIC_FIELDS: frozenset[str] = frozenset({
-    "date",
-    "data_date",
-    "target_date",
-    "slot",
-    "target_slot",
-    "p96",
-    "time_label",
-    "window_start",
-    "window_end",
-    "updated_at",
-    "issued_at",
-    "district",
-    "street",
-    "grid_id",
-    "station_id",
-    "pile_id",
-    "operator",
-    "pile_type",
-    "group_key",
-    "status",
-    "series",
-    "label",
-    "unit",
-    "mode",
-    "model_name",
-    "batch_id",
-    "source_table",
-    "metric_key",
-    "note",
-    "warning",
-    "risk",
-    "completed",
-    "stale",
-    "provisional",
-    "placeholder",
-    "observed_count",
-    "grid_count",
-    "record_count",
-    "missing_count",
-    "common_count",
-    "missing_power",
-    "missing_vehicle",
-    "missing_pile",
-    "missing",
-    "rank",
-    "lng",
-    "lat",
-    "horizon",
-})
-
-PREFERRED_METRIC_ORDER: tuple[str, ...] = (
-    "charge_load_kw",
-    "energy_kwh",
-    "veh_count",
-    "charging_veh_count",
-    "load_ratio",
-    "avg_charge_load_kw",
-    "peak_load_kw",
-    "pile_count",
-    "capacity_kw",
-    "gap_score",
-    "idle_score",
-    "avg_veh_count",
-    "avg_charging_veh_count",
-    "missing_rate",
-)
-
-
 def safe_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -175,39 +106,6 @@ def metric_is_additive(metric: str) -> bool:
     if metric.endswith(("_ratio", "_rate", "_pct", "_score")) or metric.startswith("avg_"):
         return False
     return True
-
-
-def detect_metric_from_rows(
-    rows: list[dict[str, Any]],
-    *,
-    preferred: str | None = None,
-) -> str | None:
-    """Infer the primary numeric metric column from rows."""
-    if preferred:
-        if any(preferred in r for r in rows):
-            return preferred
-        # Special case: energy_kwh derivable from 15-min charge_load_kw
-        if preferred == "energy_kwh" and any("charge_load_kw" in r for r in rows):
-            return preferred
-    if not rows:
-        return preferred
-    all_keys: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        for k in row.keys():
-            if k not in seen:
-                seen.add(k)
-                all_keys.append(k)
-    for key in PREFERRED_METRIC_ORDER:
-        if key in seen and any(safe_float(r.get(key)) is not None for r in rows):
-            return key
-    for key in all_keys:
-        if key in NON_METRIC_FIELDS:
-            continue
-        vals = [r.get(key) for r in rows if r.get(key) is not None]
-        if vals and all(safe_float(v) is not None for v in vals):
-            return key
-    return preferred
 
 
 def scope_label(scope: dict[str, Any] | None) -> str:

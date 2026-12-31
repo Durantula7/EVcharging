@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from app.agents.lexicon import VALID_DATE_MAX
 from app.agents.runtime.execution import ALL_SOURCES, SourceConstraint
-from app.agents.tools import is_sql_tool, resolve_sql_tool
+from app.agents.tools import SQL_TOOL_NAME
 from app.data_sources.coverage import snapshot
 
 
@@ -63,7 +63,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     constraint = SourceConstraint(required=task.get("required_source"), preferred=task.get("preferred_source"),
                                   exclude=task.get("exclude_sources") or [])
     allowed = constraint.allowed() & getattr(access, "sources", ALL_SOURCES)
-    if not is_sql_tool(plan["tool_name"]):
+    if plan["tool_name"] != SQL_TOOL_NAME:
         if plan["expected_source"] not in allowed:
             raise ValueError("当前来源限制不允许读取该业务窗口。")
         return
@@ -108,11 +108,11 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                            f"{engine} 缺少该范围的覆盖证明。")
                 continue
         if optional:
-            tool = tools.get("hbase_lookup") if engine == "hbase" else resolve_sql_tool(tools)
+            tool = tools.get("hbase_lookup" if engine == "hbase" else SQL_TOOL_NAME)
             if tool is None or tool.source_status(engine) not in ("ready", "mock"):
                 omitted = f"{engine} 当前不可用。"
                 continue
-        if omitted and (preferred or task.get("action") == "lookup_hbase" or history):
+        if omitted and (preferred or history):
             plan["source_note"] = f"{omitted}本次使用 {engine}。"
         if engine == "hbase":
             _point(plan, point)

@@ -221,23 +221,12 @@ def _describe_analysis(
             )
         return "".join(parts)
 
-    # multi_compare (current or multi-item comparison)
     if facts.get("mode") == "current":
         start = slot_to_time_label(int(window["slot"])) if window.get("slot") else ""
         prefix = f"{name} {window.get('date', '')} {start}".strip()
         return f"{prefix} 已完成窗口的实测{mlabel}为 {_format_value(facts.get('current_value'), unit)}。"
 
-    max_item = facts.get("max_item") or {}
-    min_item = facts.get("min_item") or {}
-    text = (
-        f"共对比 {facts.get('item_count', 0)} 项{mlabel}："
-        f"最高为 {max_item.get('label')}（{_format_value(max_item.get('value'), unit)}），"
-        f"最低为 {min_item.get('label')}（{_format_value(min_item.get('value'), unit)}），"
-        f"极差 {_format_value(facts.get('spread'), unit)}。"
-    )
-    if facts.get("max_to_min_ratio") is not None:
-        text += f"最大值约为最小值的 {display_decimal(facts['max_to_min_ratio']):.2f} 倍。"
-    return text
+    return ""
 
 
 def _describe_series(name, date_txt, interval, rows, metric, label, unit, facts, slot_window=None) -> str:

@@ -251,7 +251,7 @@ def test_hive_timeout_keeps_safe_specific_message():
     assert result["error"].startswith("Hive 查询超时") and result["elapsed_ms"] > 0
 
 
-def test_legacy_hive_query_state_and_registry_execute_as_canonical_sql_query():
+def test_retired_sql_alias_cannot_execute():
     import asyncio
 
     from app.agents.query.strategies import execute_or_generate_node
@@ -259,7 +259,7 @@ def test_legacy_hive_query_state_and_registry_execute_as_canonical_sql_query():
     from app.agents.tools import SqlQueryTool
 
     ports = SamplePorts()
-    legacy_tools = {"hive_query": SqlQueryTool(ports)}
+    tools = {"sql_query": SqlQueryTool(ports)}
     state = {
         "task": {
             "task_id": "legacy-1", "question": "legacy", "summary": "legacy",
@@ -272,8 +272,8 @@ def test_legacy_hive_query_state_and_registry_execute_as_canonical_sql_query():
     }
     out = asyncio.run(execute_or_generate_node(
         state,
-        {"configurable": {"tools": legacy_tools, "ports": ports, "settings": AgentSettings()}},
+        {"configurable": {"tools": tools, "ports": ports, "settings": AgentSettings()}},
     ))
-    assert out["tool_result"]["status"] == "ok"
-    assert out["trace"] and out["trace"][0]["tool"] == "sql_query"
-    assert out["trace"][0]["engine"] == "mysql"
+    assert out["tool_result"]["status"] == "unavailable"
+    assert not ports.calls
+    ports.db.close()

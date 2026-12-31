@@ -43,9 +43,7 @@ _SCOPE = set(Scope.model_fields)
 _CONDITIONS = _SCOPE | {
     "metric", "group_by", "partition_by", "intent", "top_n", "direction", "threshold", "op", "count_of", "compare_districts",
 }
-_LOOKUPS = {"street_15min": "curve", "street_daily": "street_daily", "grid_latest": "grid_latest",
-            "grid_15min": "grid_15min"}
-_READ = {"query_standard_metric", "lookup_hbase", "submit_read_query"}
+_READ = {"query_standard_metric", "submit_read_query"}
 
 
 def local_conditions(question: str) -> dict[str, Any]:
@@ -177,8 +175,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
                       and params.get("group_by") in (None, [], ["grid_id"]))
         if "street_keys" in conditions or grid_count:
             name = "query_standard_metric"
-    lookup = name == "lookup_hbase"
-    if params.keys() - (_CONDITIONS | ({"lookup_type"} if lookup else set())):
+    if params.keys() - _CONDITIONS:
         raise ValueError("查询计划含未声明的参数，未执行查询。")
     source = request.source.required
     excluded = request.source.exclude
@@ -199,7 +196,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     # Match DataRequest.scope's trimmed, empty-string defaults. Empty optional
     # location fields cannot erase an already bound district, street or grid.
     location = Scope.model_validate({k: v for k, v in params.items() if k in _LOCATION and v is not None})
-    spec = {key: value for key, value in params.items() if key != "lookup_type" and key not in _LOCATION}
+    spec = {key: value for key, value in params.items() if key not in _LOCATION}
     spec.update(location.model_dump(exclude_defaults=True))
     if spec.get("metric") == "grid_count" and confirmed.get("count_of") == "grid_id" and confirmed.get("metric"):
         spec["metric"] = confirmed["metric"]
@@ -237,26 +234,6 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
             and {"threshold", "op", "count_of"}.isdisjoint(spec.keys() | confirmed.keys())
             and extract_slots(original).threshold is None):
         spec.pop("intent")
-    if lookup:
-        kind = params.get("lookup_type")
-        if not isinstance(kind, str) or kind not in _LOOKUPS or "hbase" not in request.source.allowed():
-            raise ValueError("该点查类型或来源不在授权范围内。")
-        merged_lookup = {**confirmed, **spec}
-        if merged_lookup.get("intent") == "ranking" or merged_lookup.get("top_n") or merged_lookup.get("direction"):
-            raise ValueError("HBase 点查不支持排名统计，请改用 query_standard_metric。")
-        if kind == "grid_latest" and not merged_lookup.get("grid_id"):
-            raise ValueError("HBase 网格点查缺少 grid_id，请改用 query_standard_metric。")
-        if kind == "grid_15min":
-            if not merged_lookup.get("grid_id"):
-                raise ValueError("HBase 网格分时点查缺少 grid_id。")
-            if not merged_lookup.get("date"):
-                raise ValueError("HBase 网格分时点查缺少 date。")
-        if kind in ("street_15min", "street_daily") and not merged_lookup.get("street"):
-            raise ValueError("HBase 街道点查缺少 street 范围，请改用 query_standard_metric。")
-        confirmed["lookup_type"] = kind
-        goal = _LOOKUPS[kind]
-    else:
-        goal = ""
     if "street_keys" in confirmed:
         if name != "query_standard_metric" or any(
             c.get("top_n") or c.get("direction") or c.get("intent") == "ranking"
@@ -267,7 +244,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     if name == "query_standard_metric" and not (confirmed.get("metric") or spec.get("metric")):
         raise ValueError("标准查询缺少明确指标。")
     return {"task_id": index, "question": request.objective, "original_question": original, "action": name,
-            "query_spec": spec, "goal": goal, "extra_params": confirmed,
+            "query_spec": spec, "extra_params": confirmed,
             "required_source": source, "preferred_source": request.source.preferred, "exclude_sources": excluded,
             "requirements": [item.model_dump() for item in request.requirements]}
 
@@ -318,7 +295,7 @@ def _bound_point_calls(calls, bound, outputs):
     for call in calls:
         args = call.get("arguments") if isinstance(call, dict) else None
         if (not isinstance(args, dict) or set(call) != {"tool", "arguments"}
-                or call["tool"] not in ("query_standard_metric", "submit_read_query")
+                or call["tool"] not in _READ
                 or not isinstance(args.get("grid_id"), str) or args["grid_id"] not in goals
                 or args.get("metric") != goals[args["grid_id"]] or args.get("intent", "aggregate") != "aggregate"
                 or args.get("group_by") not in (None, [], ["grid_id"])
@@ -333,7 +310,7 @@ def _bound_point_calls(calls, bound, outputs):
 def _expand_points(call, confirmed, outputs):
     """A proposed list may only enumerate the exact user-bound point observations."""
     args = call.get("arguments") if isinstance(call, dict) else None
-    if (not isinstance(args, dict) or call.get("tool") not in ("query_standard_metric", "submit_read_query")):
+    if (not isinstance(args, dict) or call.get("tool") not in _READ):
         return _expand_statistics(call, confirmed)
     goals = [dict(g.scope) for g in outputs if g.metric == args.get("metric") and g.op == "value"]
     keys = args.get("grid_id")
@@ -593,14 +570,13 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             # Unknown arguments are rejected before any execution. A single corrected
             # proposal still goes through the same allowlist, source and scope checks.
             params = call.get("arguments") if isinstance(call, dict) else None
-            allowed = _CONDITIONS | ({"lookup_type"} if isinstance(call, dict) and call.get("tool") == "lookup_hbase" else set())
-            if (isinstance(params, dict) and params.keys() - allowed and decisions < 3 and callable(decide)
-                    and ((params.keys() - allowed) <= {"filter", "filters", "table", "aggregation"}
-                         or (call.get("tool") == "submit_read_query" and params.keys() - allowed == {"query"}))
+            if (isinstance(params, dict) and params.keys() - _CONDITIONS and decisions < 3 and callable(decide)
+                    and ((params.keys() - _CONDITIONS) <= {"filter", "filters", "table", "aggregation"}
+                         or (call.get("tool") == "submit_read_query" and params.keys() - _CONDITIONS == {"query"}))
                     and call.get("tool") in _READ and not request.requirements):
                 patch = await limited_decide(prompt, {**payload, "correction":{
-                    "unknown_fields": sorted(params.keys() - allowed),
-                    "tool":call["tool"], "accepted":{k:v for k,v in params.items() if k in allowed},
+                    "unknown_fields": sorted(params.keys() - _CONDITIONS),
+                    "tool":call["tool"], "accepted":{k:v for k,v in params.items() if k in _CONDITIONS},
                     "reason":"仅修正本项，用允许的平铺业务参数返回单个工具，不传 SQL、表名或嵌套筛选。"
                 }}, "data_plan")
                 if patch and isinstance(patch, dict) and set(patch) == {"tool","arguments"}:

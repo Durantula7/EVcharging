@@ -817,95 +817,9 @@ def test_supply_gap_ranking_idle_filtering_and_zero_pile_degradation_caveat():
 # ---------------------------------------------------------------------------
 
 
-def test_multi_compare_cross_district_cross_slot_non_additive_and_current():
+def test_current_summary_requires_one_completed_window():
     op = get_operator("multi_compare")
     assert op is not None
-
-    # A. Cross-district comparison across 2 separate evidence sets
-    two_dist_ev = {
-        "pudong": {
-            "evidence_id": "m.pd",
-            "scope": {"district": "浦东新区"},
-            "unit": "根",
-            "metric": "pile_count",
-            "status": "ok",
-            "rows": [{"district": "浦东新区", "pile_count": 12000}],
-        },
-        "yangpu": {
-            "evidence_id": "m.yp",
-            "scope": {"district": "杨浦区"},
-            "unit": "根",
-            "metric": "pile_count",
-            "status": "ok",
-            "rows": [{"district": "杨浦区", "pile_count": 3000}],
-        },
-    }
-    res_pair = op.compute(two_dist_ev, {})
-    f = res_pair["facts"]
-    assert f["mode"] == "compare"
-    assert f["dimension"] == "district"
-    assert f["total"] == 15000.0
-    assert f["mean"] == 7500.0
-    assert f["spread"] == 9000.0
-    assert f["max_to_min_ratio"] == 4.0
-    assert f["max_item"] == {"label": "浦东新区", "value": 12000.0}
-    assert f["min_item"] == {"label": "杨浦区", "value": 3000.0}
-    assert f["pairwise"]["diff"] == 9000.0
-    assert f["pairwise"]["diff_pct"] == 300.0
-    assert res_pair["rows"][0]["share_pct"] == 80.0
-    assert res_pair["rows"][1]["share_pct"] == 20.0
-    assert op.verify(res_pair, two_dist_ev) is True
-
-    # Tampered share / spread / rank caught
-    tampered = copy.deepcopy(res_pair)
-    tampered["rows"][0]["share_pct"] = 75.0
-    assert op.verify(tampered, two_dist_ev) is False
-
-    # B. Cross-slot comparison (chronological display, ranked by value)
-    slot_ev = {
-        "slots": {
-            "evidence_id": "m.slots",
-            "unit": "kW",
-            "metric": "charge_load_kw",
-            "status": "ok",
-            "rows": [
-                {"slot": 36, "charge_load_kw": 80000.0},
-                {"slot": 72, "charge_load_kw": 200000.0},
-                {"slot": 80, "charge_load_kw": 120000.0},
-            ],
-        }
-    }
-    res_slots = op.compute(slot_ev, {})
-    assert [r["slot"] for r in res_slots["rows"]] == [36, 72, 80]
-    assert [r["rank"] for r in res_slots["rows"]] == [3, 1, 2]
-    assert res_slots["chart_hint"]["mark"] == "line"
-    assert op.verify(res_slots, slot_ev) is True
-
-    # C. Non-additive metric (load_ratio) refuses summing total/share
-    ratio_ev = {
-        "districts": {
-            "evidence_id": "m.ratio",
-            "unit": "ratio",
-            "metric": "load_ratio",
-            "status": "ok",
-            "rows": [
-                {"district": "浦东新区", "load_ratio": 0.025},
-                {"district": "杨浦区", "load_ratio": 0.015},
-            ],
-        }
-    }
-    res_ratio = op.compute(ratio_ev, {})
-    assert res_ratio["facts"]["total"] is None
-    assert "share_pct" not in res_ratio["rows"][0]
-    assert op.verify(res_ratio, ratio_ev) is True
-
-    # D. Unit mismatch rejected
-    mismatch_ev = copy.deepcopy(two_dist_ev)
-    mismatch_ev["yangpu"]["unit"] = "kW"
-    with pytest.raises(ValueError, match="单位不一致"):
-        op.compute(mismatch_ev, {})
-
-    # E. Single completed-window "current" summary
     cur_ev = {
         "latest": {
             "evidence_id": "m.cur",
@@ -918,6 +832,10 @@ def test_multi_compare_cross_district_cross_slot_non_additive_and_current():
             "rows": [{"date": DAY, "slot": 79, "charge_load_kw": 4728.1, "observed_count": 37, "grid_count": 40}],
         }
     }
+    with pytest.raises(ValueError):
+        op.compute({**cur_ev, "other": cur_ev["latest"]}, {})
+    with pytest.raises(ValueError):
+        op.compute({"latest": dict(cur_ev["latest"], rows=cur_ev["latest"]["rows"] * 2)}, {})
     res_cur = op.compute(cur_ev, {"mode": "current"})
     assert res_cur["facts"]["mode"] == "current"
     assert res_cur["facts"]["current_value"] == 4728.1
