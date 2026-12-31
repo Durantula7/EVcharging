@@ -290,6 +290,7 @@ class ChatTurnData(BaseModel):
     progress: list[Progress] = Field(default_factory=list)
     elapsed_ms: float = 0
     follow_up_questions: list[str] = Field(default_factory=list)
+    reconciliation: dict[str, Any] | None = None
     archived: bool = False
 
 

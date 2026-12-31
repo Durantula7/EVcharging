@@ -1,14 +1,47 @@
 """Host-side coverage checks. A successful probe attests keys, never measurement values."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
 from app.config import get_settings
 from app.data_sources.coverage import DAYS, DIRECTORY, endpoints, snapshot
+
+def source_snapshot_id(root=None):
+    """Fingerprint the host raw-data snapshot shared by every historical loader.
+
+    Uses relative path, byte size and nanosecond mtime for each DIM/ODS file so
+    every process derives the same cheap provenance token without hashing 3 GB+
+    of CSV content. A changed file list or file metadata changes the token.
+    """
+    base = Path(root) if root is not None else Path(get_settings().resolved_raw_data_dir)
+    if not base.is_dir():
+        return None
+    rows = []
+    for sub in ("dim", "ods"):
+        folder = base / sub
+        if not folder.is_dir():
+            continue
+        for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            rows.append([path.relative_to(base).as_posix(), stat.st_size, stat.st_mtime_ns])
+    if not rows:
+        return None
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return "sha256:" + digest.hexdigest()
+
 
 # Coverage verification is a host-side batch check, not a user query budget.
 HIVE_COVERAGE_TIMEOUT_SEC = 300
@@ -126,11 +159,14 @@ def probe(source):
         return sql_tables(fetch, source=source)
 
 
-def publish(source, state, *, directory=DIRECTORY, batch=None, tables=None, spark_batch=None):
+def publish(source, state, *, directory=DIRECTORY, batch=None, tables=None, spark_batch=None, snapshot_id=None):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{source}.json"
     record = dict(version=1, source=source, endpoint=endpoints()[source], batch=batch or uuid4().hex,
                   state=state, checked_at=datetime.now(timezone.utc).isoformat(), tables=tables or {})
+    sid = snapshot_id if snapshot_id is not None else source_snapshot_id()
+    if sid:
+        record["snapshot_id"] = str(sid)
     if source == "mysql" and spark_batch and spark_batch == snapshot(directory).batch("hive", "ads_kpi"):
         record["spark_batch"] = spark_batch
     temp = path.with_suffix(f".{uuid4().hex}.tmp")
@@ -145,16 +181,20 @@ def publish(source, state, *, directory=DIRECTORY, batch=None, tables=None, spar
 
 
 @contextmanager
-def loading(source, directory=DIRECTORY, *, verify=True, spark_batch=None):
+def loading(source, directory=DIRECTORY, *, verify=True, spark_batch=None, snapshot_id=None):
     """Invalidate before any writes, then verify the actual persisted scope."""
-    batch = publish(source, "loading", directory=directory)
+    sid = snapshot_id if snapshot_id is not None else source_snapshot_id()
+    batch = publish(source, "loading", directory=directory, snapshot_id=sid)
     try:
         yield
         if not verify:
             return
+        if sid and source_snapshot_id() != sid:
+            raise RuntimeError("上游数据在装载期间发生变化，拒绝发布覆盖证明。")
         tables = probe(source)
     except BaseException:
-        publish(source, "failed", directory=directory, batch=batch)
+        publish(source, "failed", directory=directory, batch=batch, snapshot_id=sid)
         raise
-    publish(source, "verified", directory=directory, batch=batch, tables=tables, spark_batch=spark_batch)
+    publish(source, "verified", directory=directory, batch=batch, tables=tables, spark_batch=spark_batch,
+            snapshot_id=sid)
     print(f"[coverage] {source} batch={batch} days={ {k: len(v) for k, v in tables.items()} }", flush=True)

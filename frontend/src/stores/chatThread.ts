@@ -255,7 +255,10 @@ export function projectOutput(node: TurnNode, output = selectedOutput(node)): Pr
     ...node,
     date: output?.link?.date ?? node.date,
     view: output ? node.view?.outputs?.[output.result_id] : node.view,
-    result: output ?? { answer: node.result.answer, trace: [], sources: [], link: null },
+    result: {
+      ...(output ?? { answer: node.result.answer, trace: [], sources: [], link: null }),
+      ...(node.result.reconciliation ? { reconciliation: node.result.reconciliation } : {}),
+    },
   };
 }
 

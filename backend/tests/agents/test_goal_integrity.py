@@ -287,3 +287,19 @@ async def test_repaired_historical_point_drops_only_the_invalid_proposal(ports):
     assert data["status"] == "answered" and not data["unmet"], data["answer"]
     assert [e["output"] for e in events if e["type"] == "result"] == data["outputs"]
     assert len(data["outputs"]) == len(ports.calls) == 1
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_same_day_range_normalizes_matching_date_and_rejects_changed_day(ports, same):
+    question = "9月1号到9月1号全市车流量是多少"
+    model_date = "2026-09-01" if same else "2026-09-02"
+    call = proposal("query_data", question, scope={"date": model_date})
+    plan = dict(tool="query_standard_metric", arguments=dict(metric="veh_count", date=model_date))
+    result = await ask(scripted(ports, call, plan=plan), question)
+    if same:
+        assert result.status == "answered", result.answer
+        assert ports.calls and "不能将日期区间改写" not in result.answer
+        assert result.outputs[0].evidence[0].window["date"] == "2026-09-01"
+    else:
+        assert result.status != "answered" and not ports.calls
+        assert "不能将日期区间改写为单日查询" in result.answer

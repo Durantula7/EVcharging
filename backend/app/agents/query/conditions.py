@@ -823,6 +823,16 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         start = date.fromisoformat(anchor) - timedelta(days=conditions.get("days", 5))
         if conditions.pop("date_range") != [start.isoformat(), anchor]:
             raise ValueError("历史同期区间与基准日及比较天数不一致。")
+    if conditions.get("date_range"):
+        start, end = conditions["date_range"]
+        if start == end:
+            # "9月1号到9月1号" is semantically one day.  Accept a matching
+            # model-supplied date and normalize both representations instead
+            # of treating the duplicate date as a range-to-day rewrite.
+            if conditions.get("date") not in (None, start):
+                raise ValueError("不能将日期区间改写为单日查询。")
+            conditions["date"] = start
+            conditions.pop("date_range", None)
     if conditions.get("date_range") and conditions.get("date"):
         raise ValueError("不能将日期区间改写为单日查询。")
     interval = conditions.get("date_range")

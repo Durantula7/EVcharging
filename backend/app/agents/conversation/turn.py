@@ -592,8 +592,8 @@ class Turn:
                 coverage = self.b.coverage if self.bounds.pair else None
                 receipts = await run_data(args, cfg)
                 if coverage is not None:
-                    from app.agents.query.executor import reconciliation
-                    self.pair_result = reconciliation(receipts, coverage)
+                    from app.agents.query.reconcile import reconciliation_report
+                    self.pair_result = reconciliation_report(receipts, coverage)
                 parts = []
                 if self.offline and not conditions:
                     conditions = local_conditions(spec.objective)
@@ -1109,7 +1109,8 @@ class Turn:
                 if card["status"] == "partial" and card["facts"].get("partition_by"):
                     self.unmet.extend(card["limitations"])
         if self.pair_result:
-            verdict, comparable = self.pair_result
+            verdict = str(self.pair_result.get("message") or "")
+            comparable = bool(self.pair_result.get("comparable"))
             self.answer = "\n".join([*(f"{c['evidence'][0]['expected_source']} · {c['answer']}" for c in valid), verdict])
             if not comparable:
                 self.unmet.append(verdict)
@@ -1169,6 +1170,7 @@ class Turn:
         data = ChatTurnData(session_id=h.sid, turn_id=self.b.policy.turn_id, status=status, answer=answer,
                             outputs=cards, primary_result_id=primary, unmet=list(dict.fromkeys(self.unmet)),
                             progress=list(self.progress.values()), usage=self.b.usage, read_log=self.b.read_log, clarify=self.clarify,
+                            reconciliation=(self.pair_result or None) if self.bounds.pair else None,
                             elapsed_ms=round(1000*(time.monotonic()-self.started),1))
         h.save(data)
         return data

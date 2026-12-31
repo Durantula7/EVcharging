@@ -154,3 +154,38 @@ def test_optional_hbase_projection_requires_every_slot_and_quality_flag(tmp_path
     assert report.status("hbase", "grid_15min", date=DAYS[1], grid_id="125_120") == "uncovered"
     assert report.status("hbase", "grid_15min", date=DAYS[0], grid_id="123_122") == "uncovered"
     assert report.status("hbase", "grid_latest", date=DAYS[-1]) == "uncovered"
+
+
+def test_source_snapshot_fingerprint_tracks_raw_metadata(tmp_path):
+    (tmp_path / "dim").mkdir()
+    (tmp_path / "ods").mkdir()
+    raw = tmp_path / "dim" / "sh_grid_500m.csv"
+    raw.write_text("a,b\n1,2\n", encoding="utf-8")
+    first = host.source_snapshot_id(tmp_path)
+    assert first and first.startswith("sha256:")
+    raw.write_text("a,b\n1,2\n3,4\n", encoding="utf-8")
+    assert host.source_snapshot_id(tmp_path) != first
+
+
+def test_snapshot_id_is_preserved_and_only_valid_while_verified(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "source_snapshot_id", lambda root=None: "sha256:test-snapshot")
+    tables = {"ads_kpi": dict.fromkeys(DAYS, True)}
+    host.publish("hive", "verified", directory=tmp_path, tables=tables)
+    assert snapshot(tmp_path).snapshot_id("hive") == "sha256:test-snapshot"
+    host.publish("hive", "loading", directory=tmp_path)
+    assert snapshot(tmp_path).snapshot_id("hive") is None
+    records = json.loads((tmp_path / "hive.json").read_text(encoding="utf-8"))
+    records["snapshot_id"] = 123
+    (tmp_path / "hive.json").write_text(json.dumps(records), encoding="utf-8")
+    assert snapshot(tmp_path).status("hive", "ads_kpi") == "unknown"
+    assert snapshot(tmp_path).snapshot_id("hive") is None
+
+
+def test_loading_rejects_snapshot_changed_during_load(tmp_path, monkeypatch):
+    values = iter(["sha256:before", "sha256:after"])
+    monkeypatch.setattr(host, "source_snapshot_id", lambda root=None: next(values))
+    with pytest.raises(RuntimeError, match="上游数据在装载期间发生变化"):
+        with host.loading("mysql", directory=tmp_path):
+            pass
+    archive = json.loads((tmp_path / "mysql.json").read_text(encoding="utf-8"))
+    assert archive["state"] == "failed" and archive["snapshot_id"] == "sha256:before"

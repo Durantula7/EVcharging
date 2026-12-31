@@ -464,7 +464,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         policy = getattr(cfg.get("budget"), "policy", cfg.get("access"))
         tables = getattr(policy, "tables", frozenset(TABLE_CATALOG))
         if cfg.get("reconcile_sources"):
-            prompt += "\n对账只交一份标准口径计划，系统对两源分别执行。"
+            prompt += "\n对账只提交标准口径计划（单个或不超过 3 项统计），系统对两源分别执行，不支持自定义 SQL。"
         elif ("street_keys" not in confirmed
               and request.source.allowed() & set(getattr(policy, "sources", ("hive", "mysql"))) & {"hive", "mysql"}):
             payload["available_tools"].append("submit_read_query")
@@ -539,11 +539,11 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         if not request.requirements and not request.references:
             expanded = _reduce_intermediate_series(expanded, confirmed, original, hints, outputs)
         if cfg.get("reconcile_sources"):
-            if (not expanded or not isinstance(expanded[0], dict)
-                    or expanded[0].get("tool") != "query_standard_metric"
-                    or any(item != expanded[0] for item in expanded[1:])):
-                return [_failure(args, "跨库对账暂只支持一个标准口径的查询，不支持多项统计或自定义 SQL。")]
-            expanded = expanded[:1]
+            if (not expanded or any(not isinstance(item, dict)
+                                    or item.get("tool") != "query_standard_metric" for item in expanded)):
+                return [_failure(args, "跨库对账仅支持标准口径查询，不支持自定义 SQL。", "unsupported")]
+            if len(expanded) > 3:
+                return [_failure(args, "跨库对账一次最多核对 3 项标准统计。", "unsupported")]
         if len(expanded) + steps > 5:
             expanded = expanded[:4 - steps] + ["剩余统计超出本次工具调用上限，尚未执行。"]
     except OutsideCoverage as exc:

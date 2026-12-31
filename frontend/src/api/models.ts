@@ -247,6 +247,75 @@ export type MapSpec = {
   grid_id?: string | null;
 };
 
+export type ReconciliationStatus = 'equal' | 'equal_with_rounding' | 'different' | 'observed_only' | 'incomplete';
+
+export type ReconciliationRead = {
+  engine?: string | null;
+  read_id?: string | null;
+  status?: string | null;
+  actual_source?: string | null;
+};
+
+export type ReconciliationProof = {
+  type: 'batch' | 'snapshot';
+  snapshot_id?: string | null;
+  batches?: Record<string, { mysql?: string | null; hive?: string | null }>;
+} | null;
+
+export type ReconciliationSummary = {
+  key_fields?: string[];
+  rows_left?: number;
+  rows_right?: number;
+  matched_keys?: number;
+  missing_in_right?: number;
+  extra_in_right?: number;
+  mismatched_rows?: number;
+  precision_differences?: number;
+  max_abs_diff?: number;
+  max_rel_diff?: number;
+};
+
+export type ReconciliationDifference = {
+  item?: string | null;
+  key?: Record<string, unknown>;
+  field?: string;
+  left?: unknown;
+  right?: unknown;
+  kind?: string;
+  abs_diff?: number;
+  rel_diff?: number;
+};
+
+export type ReconciliationItem = {
+  id?: string | null;
+  status: ReconciliationStatus;
+  comparable?: boolean;
+  message?: string;
+  message_code?: string | null;
+  engines?: { left?: string; right?: string };
+  reads?: ReconciliationRead[];
+  tables?: string[];
+  proof?: ReconciliationProof;
+  summary?: ReconciliationSummary;
+  differences?: ReconciliationDifference[];
+};
+
+export type ReconciliationReport = {
+  status: ReconciliationStatus;
+  comparable: boolean;
+  message: string;
+  message_code?: string;
+  items: ReconciliationItem[];
+  differences?: ReconciliationDifference[];
+  summary?: {
+    items?: number;
+    counts?: Record<string, number>;
+    left_rows?: number;
+    right_rows?: number;
+    mismatched_rows?: number;
+  };
+};
+
 export type ChatRead = {
   read_id: string;
   cache_hits?: number;
@@ -343,6 +412,7 @@ export type ResultViewData = {
   semantic?: SemanticSummary | null;
   checks?: VerifyCheck[];
   highlights?: KpiHighlight[];
+  reconciliation?: ReconciliationReport | null;
 };
 
 export type Answer = ResultViewData;
@@ -372,6 +442,7 @@ export type ChatTurnData = {
   progress: ChatProgress[];
   elapsed_ms?: number | null;
   follow_up_questions: string[];
+  reconciliation?: ReconciliationReport | null;
 };
 
 export type ChatStreamEvent = {

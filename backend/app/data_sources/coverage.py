@@ -51,6 +51,13 @@ class CoverageSnapshot:
             return source["batch"]
         return None
 
+    def snapshot_id(self, engine):
+        source = self.sources.get(engine, {})
+        if source.get("state") == "verified" and self._current(engine):
+            value = source.get("snapshot_id")
+            return value if isinstance(value, str) and value.strip() else None
+        return None
+
     def status(self, engine, table, *, date=None, date_range=None, grid_id=None):
         source = self.sources.get(engine)
         if not source:
@@ -93,7 +100,9 @@ def snapshot(path=None) -> CoverageSnapshot:
         if (isinstance(record, dict) and record.get("version") == 1 and record.get("source") == name
                 and record.get("endpoint") == endpoint and record.get("state") in ("verified", "loading", "failed")
                 and isinstance(record.get("batch"), str) and record["batch"].strip()
-                and isinstance(record.get("tables"), dict)):
+                and isinstance(record.get("tables"), dict)
+                and (record.get("snapshot_id") is None or (
+                    isinstance(record.get("snapshot_id"), str) and record["snapshot_id"].strip()))):
             for key in ("dws_panel", "grid_15min"):
                 days = record["tables"].get(key)
                 if isinstance(days, dict):

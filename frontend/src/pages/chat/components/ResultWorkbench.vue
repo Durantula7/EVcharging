@@ -32,6 +32,7 @@ import ChartCanvas, { type DatumClickPayload } from './ChartCanvas.vue';
 import ChartQuickConfig from './ChartQuickConfig.vue';
 import DataTable from './DataTable.vue';
 import KpiCard from './KpiCard.vue';
+import ReconciliationPanel from './ReconciliationPanel.vue';
 import WorkbenchEvidence, { type EvidenceTab } from './WorkbenchEvidence.vue';
 import WorkbenchWelcome, { type WelcomeOverviewItem } from './WorkbenchWelcome.vue';
 
@@ -730,6 +731,11 @@ function onJumpDashboard() {
             <span>{{ baselineFallbackNote }}</span>
           </p>
         </section>
+
+        <ReconciliationPanel
+          v-if="activeResult?.reconciliation"
+          :report="activeResult.reconciliation"
+        />
 
         <!-- 3. Bottom 3-Tab Evidence Floating Card -->
         <WorkbenchEvidence

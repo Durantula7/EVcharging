@@ -13,6 +13,7 @@ from app.agents.hive.mysql_ro import AgentPorts
 from app.agents.hive.warehouse import (
     HiveSessionPool,
     close_all_hive_pools,
+    hive_sql,
     read_hive,
 )
 from app.agents.settings import AgentSettings
@@ -221,3 +222,23 @@ def test_agent_ports_reuses_hive_session_and_shutdown_closes_it():
         assert connection.closed is True
     finally:
         ports._hive_pool.close()
+
+
+def test_hive_sql_adds_dt_partition_pruning_predicates_for_dws_panel():
+    sql = (
+        "SELECT p.`date`, p.slot, SUM(p.charge_load_kw) AS kw FROM dws_panel AS p "
+        "WHERE p.`date` BETWEEN :start_date AND :end_date AND p.slot = :slot "
+        "GROUP BY p.`date`, p.slot LIMIT 500"
+    )
+    rendered = hive_sql(sql, {"start_date": "2026-09-02", "end_date": "2026-09-07", "slot": 73}, 500)
+    assert "`p`.`date` BETWEEN :start_date AND :end_date" in rendered
+    assert "`p`.`dt` BETWEEN '20260902' AND '20260907'" in rendered
+    assert rendered.count("`p`.`dt`") == 1
+
+    eq = hive_sql("SELECT SUM(charge_load_kw) AS x FROM dws_panel WHERE `date` = :d LIMIT 1",
+                  {"d": "2026-09-07"}, 1)
+    assert "`dt` = '20260907'" in eq
+    literal = hive_sql("SELECT SUM(charge_load_kw) AS x FROM dws_panel WHERE `date` = '2026-09-07' LIMIT 1", {}, 1)
+    assert "`dt` = '20260907'" in literal
+    unrelated = hive_sql("SELECT COUNT(*) AS n FROM ads_kpi WHERE `date` = '2026-09-07' LIMIT 1", {}, 1)
+    assert "`dt`" not in unrelated
