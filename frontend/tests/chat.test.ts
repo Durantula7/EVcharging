@@ -890,6 +890,8 @@ describe('问数交互', () => {
     const app = createApp(AgentTimelineTurn, {turn:node('log','sess-1',data)});
     app.mount(root);
     try {
+      // The collapsed capsule separates real data-read duration from whole-turn duration.
+      expect(root.querySelector('.steps-collapsed-pill')?.textContent).toContain('数据读取 4 ms');
       root.querySelector<HTMLButtonElement>('.steps-collapsed-pill')!.click();
       await nextTick();
       const record = root.querySelector('.read-log')?.textContent;
@@ -1197,6 +1199,7 @@ describe('问数交互', () => {
       expect(rootEv.querySelectorAll('.ev-read > .sql-code')).toHaveLength(1);
       expect(rootEv.textContent).toContain('路由决策：代价评分 → MySQL · 评分 101 ms');
       expect(rootEv.textContent).toContain('路由：代价评分 → MySQL · 评分 101 ms');
+      expect(rootEv.textContent).toContain('候选评分：MySQL：评分 101 ms；Hive：评分 5296 ms');
       expect(rootEv.textContent).not.toContain('sql_query');
     } finally {
       appEv.unmount();

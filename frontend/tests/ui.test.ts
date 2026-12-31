@@ -19,7 +19,7 @@ import { useLive } from '@/pages/realtime/useLive';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartSpec, ResultViewData, ResultTable } from '@/api/models';
 import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
-import { provenanceBadge, routeSummary, sourceDetail } from '@/pages/chat/evidence';
+import { provenanceBadge, routeCandidateSummary, routeSummary, sourceDetail } from '@/pages/chat/evidence';
 import { useChatThreadStore } from '@/stores/chatThread';
 import { extractBaselineFallbackNote } from '@/pages/chat/charting/highlights';
 import { resolveDefaultMark } from '@/pages/chat/charting/compat';
@@ -1182,5 +1182,28 @@ describe('routeSummary access paths', () => {
     expect(routeSummary({ mode: 'cost', chosen: 'mysql', score_ms: 101 })).toBe(
       '代价评分 → MySQL · 评分 101 ms',
     );
+  });
+
+  it('explains a cold HBase candidate losing to a warm MySQL lookup', () => {
+    const cold = routeCandidateSummary({
+      engine: 'hbase', eligible: true, score_ms: 1270, cost_ms: 1270,
+      connection_state: 'cold', cold_start_ms: 1200, cold_start_source: 'prior',
+      cost_source: 'prior', components: { base_ms: 70, cold_start_ms: 1200 },
+    });
+    expect(cold).toBe('HBase：评分 1270 ms · 冷启动 +1200 ms · 静态先验');
+    expect(routeCandidateSummary({
+      engine: 'mysql', eligible: true, score_ms: 186, cost_ms: 186, cost_source: 'prior',
+    })).toBe('MySQL：评分 186 ms · 静态先验');
+    expect(routeCandidateSummary({
+      engine: 'hbase', eligible: false, reason: 'HBase 缺少该范围的覆盖证明。',
+    })).toBe('HBase：未入选（HBase 缺少该范围的覆盖证明。）');
+  });
+
+  it('labels a warm HBase candidate with its hot base cost', () => {
+    expect(routeCandidateSummary({
+      engine: 'hbase', eligible: true, score_ms: 70, cost_ms: 70,
+      connection_state: 'warm', cold_start_ms: 0, cost_source: 'prior',
+      components: { base_ms: 70, cold_start_ms: 0 },
+    })).toContain('热态 70 ms');
   });
 });

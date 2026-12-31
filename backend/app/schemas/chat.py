@@ -161,6 +161,8 @@ class ReadRecord(BaseModel):
     source: str | None = None
     row_count: int | None = None
     duration_ms: float | None = None
+    read_ms: float | None = None
+    connect_ms: float | None = None
     sql: str | None = None
 
 
@@ -188,6 +190,8 @@ class TraceStep(BaseModel):
     strategy: TraceStrategy
     status: StepStatus
     elapsed_ms: float
+    read_ms: float | None = None
+    connect_ms: float | None = None
     row_count: int | None = None
     source: str | None = None
     summary: str

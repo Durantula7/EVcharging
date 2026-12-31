@@ -372,6 +372,60 @@ class AgentPorts:
             elapsed_ms=elapsed_ms,
         )
 
+    def _open_hbase_repo_locked(self) -> tuple[HBaseRepository, float, bool]:
+        """Create/warm the shared HBase repository while the caller holds ``_hbase_lock``."""
+        settings = self.settings
+        repo = self._hbase_repo
+        reused = repo is not None and bool(getattr(repo, "connected", False))
+        if repo is None:
+            repo = HBaseRepository(True, settings.hbase_thrift_host, settings.hbase_thrift_port,
+                                   settings.hbase_namespace, timeout_ms=10000)
+            self._hbase_repo = repo
+        connect_ms = 0.0
+        if not reused:
+            started = time.perf_counter()
+            try:
+                repo.warm()
+            except Exception:
+                try:
+                    repo.close()
+                finally:
+                    self._hbase_repo = None
+                raise
+            connect_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return repo, connect_ms, reused
+
+    async def prewarm_hbase(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Best-effort warm-up; never raises and never returns business data."""
+        if not self.settings.hbase_enabled:
+            return {"ok": False, "reason": "disabled", "connect_ms": 0.0, "elapsed_ms": 0.0}
+        started = time.perf_counter()
+
+        def warm():
+            with self._hbase_lock:
+                repo = self._hbase_repo
+                if repo is not None and bool(getattr(repo, "connected", False)):
+                    return True, 0.0
+                _, connect_ms, reused = self._open_hbase_repo_locked()
+                return reused, connect_ms
+
+        try:
+            async with self._get_semaphore():
+                reused, connect_ms = await asyncio.wait_for(asyncio.to_thread(warm), timeout_s)
+        except Exception as exc:  # noqa: BLE001 - warm-up must never break startup/chat
+            self._reset_hbase_repo()
+            return {"ok": False, "reason": type(exc).__name__, "connect_ms": 0.0,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2)}
+        if connect_ms >= 5.0:
+            try:
+                from app.agents.query.routing import record_latency
+
+                record_latency("hbase", connect_ms, "hbase:connect")
+            except Exception:  # noqa: BLE001 - telemetry hook must not fail warm-up
+                pass
+        return {"ok": True, "connection_reused": reused, "connect_ms": connect_ms,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2)}
+
     async def _hbase(self, kind, *keys, slot: int | None = None) -> PortQueryResult:
         if any(not key or "|" in key or len(key) > 100 for key in keys):
             raise ValueError("无效的 HBase 点查条件")
@@ -384,48 +438,61 @@ class AgentPorts:
             # Reuse one Thrift connection per AgentPorts instance; serialize use
             # because HappyBase clients are not thread-safe. Reset after a fault.
             with self._hbase_lock:
-                repo = self._hbase_repo
-                if repo is None:
-                    repo = HBaseRepository(True, settings.hbase_thrift_host, settings.hbase_thrift_port,
-                                           settings.hbase_namespace, timeout_ms=10000)
-                    self._hbase_repo = repo
+                repo, connect_ms, reused = self._open_hbase_repo_locked()
+                read_started = time.perf_counter()
                 try:
                     if kind == "grid_latest":
-                        return repo.get_grid_latest(*keys)
-                    if kind == "street_daily":
-                        return repo.get_street_daily(*keys)
-                    if slot is None:
-                        return repo.scan_street_15min(*keys)
-                    return repo.scan_street_15min(*keys, slot=slot)
+                        raw = repo.get_grid_latest(*keys)
+                    elif kind == "street_daily":
+                        raw = repo.get_street_daily(*keys)
+                    elif kind == "grid_15min":
+                        raw = repo.scan_grid_15min(keys[0], keys[1], slot=slot)
+                    elif slot is None:
+                        raw = repo.scan_street_15min(*keys)
+                    else:
+                        raw = repo.scan_street_15min(*keys, slot=slot)
                 except Exception:
                     try:
                         repo.close()
                     finally:
                         self._hbase_repo = None
                     raise
+                read_ms = round((time.perf_counter() - read_started) * 1000.0, 2)
+                return raw, connect_ms, read_ms, reused
 
         try:
             async with self._get_semaphore():
-                raw = await asyncio.wait_for(asyncio.to_thread(read), 10)
+                raw, connect_ms, read_ms, reused = await asyncio.wait_for(asyncio.to_thread(read), 10)
             rows = []
-            for values in raw:
-                row = {k: (None if v == "" else v) for k, v in values.items()}
-                key = "|".join(keys)
-                if kind == "street_15min":
-                    key += f"|{int(row['slot']):02d}"
-                    for field, name in (("charge_load", "charge_load_kw"), ("station_load", "station_load_kw"),
-                                        ("pv_gen", "pv_gen_kw"), ("num_vehicle", "veh_count"),
-                                        ("num_charging", "charging_veh_count"), ("pile_cnt", "pile_count")):
-                        if field in row:
-                            row[name] = row.pop(field)
-                if kind == "grid_latest":
-                    # The legacy d:charge_load column is 96 * daily mean. It is not instantaneous power.
-                    for legacy in ("charge_load", "xzq_name", "jd_name", "pile_cnt", "veh", "chg"):
-                        row.pop(legacy, None)
-                if (row.get("rowkey") != key or not row.get("date") or
-                        (kind != "grid_latest" and tuple(row.get(k) for k in ("district", "street", "date")) != keys)):
-                    raise DataSourceUnavailableError("HBase 行键与业务字段不一致")
-                rows.append(row)
+            if kind == "grid_15min":
+                gid, day = keys
+                for row in raw:
+                    if (str(row.get("grid_id") or "") != gid or str(row.get("date") or "")[:10] != day
+                            or row.get("rowkey") != f"{gid}|{day}|{int(row.get('slot') or 0):02d}"
+                            or slot is not None and int(row.get("slot") or 0) != int(slot)):
+                        raise DataSourceUnavailableError("HBase 行键与网格数据不一致")
+                    rows.append(row)
+                rows.sort(key=lambda r: int(r.get("slot") or 0))
+            else:
+                for values in raw:
+                    row = {k: (None if v == "" else v) for k, v in values.items()}
+                    key = "|".join(keys)
+                    if kind == "street_15min":
+                        key += f"|{int(row['slot']):02d}"
+                        for field, name in (("charge_load", "charge_load_kw"), ("station_load", "station_load_kw"),
+                                            ("pv_gen", "pv_gen_kw"), ("num_vehicle", "veh_count"),
+                                            ("num_charging", "charging_veh_count"), ("pile_cnt", "pile_count")):
+                            if field in row:
+                                row[name] = row.pop(field)
+                    if kind == "grid_latest":
+                        # The legacy d:charge_load column is 96 * daily mean. It is not instantaneous power.
+                        for legacy in ("charge_load", "xzq_name", "jd_name", "pile_cnt", "veh", "chg"):
+                            row.pop(legacy, None)
+                    if (row.get("rowkey") != key or not row.get("date") or
+                            (kind != "grid_latest"
+                             and tuple(row.get(k) for k in ("district", "street", "date")) != keys)):
+                        raise DataSourceUnavailableError("HBase 行键与业务字段不一致")
+                    rows.append(row)
         except (TimeoutError, socket.timeout) as exc:
             raise DataSourceTimeoutError("HBase 点查超时") from exc
         except DataSourceUnavailableError:
@@ -437,9 +504,11 @@ class AgentPorts:
             if isinstance(exc, OSError) or "TTransport" in ename or "Connection" in ename:
                 raise HBaseUnreachableError(f"HBase 不可达（{ename}）") from exc
             raise DataSourceUnavailableError(f"HBase 点查失败（{ename}）") from exc
-        return PortQueryResult(rows=_normalize_rows(rows), source=f"HBase {settings.hbase_namespace}:{kind}",
+        source = f"HBase {settings.hbase_namespace}:{kind}"
+        return PortQueryResult(rows=_normalize_rows(rows), source=source,
                                data_time=rows[0]["date"] if rows else None, mode="real",
-                               elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
+                               elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                               read_ms=read_ms, connect_ms=connect_ms, connection_reused=reused)
 
     async def grid_get(self, grid_id: str) -> PortQueryResult:
         if self.settings.hbase_enabled:
@@ -472,44 +541,12 @@ class AgentPorts:
             raise ValueError("无效的 HBase 网格时段")
         if not self.settings.hbase_enabled:
             raise HBaseDisabled("HBase 未启用。")
-        started = time.perf_counter()
-
-        def read():
-            repo = HBaseRepository(
-                True, self.settings.hbase_thrift_host, self.settings.hbase_thrift_port,
-                self.settings.hbase_namespace, timeout_ms=10000,
-            )
-            try:
-                return repo.scan_grid_15min(gid, day, slot)
-            finally:
-                repo.close()
-
         try:
-            async with self._get_semaphore():
-                raw = await asyncio.wait_for(asyncio.to_thread(read), 10)
-            rows = []
-            for row in raw:
-                if str(row.get("grid_id") or "") != gid or str(row.get("date") or "")[:10] != day:
-                    raise DataSourceUnavailableError("HBase 行键与网格日期不一致")
-                if slot is not None and int(row.get("slot") or 0) != int(slot):
-                    raise DataSourceUnavailableError("HBase 行键与网格时段不一致")
-                if row.get("rowkey") != f"{gid}|{day}|{int(row.get('slot') or 0):02d}":
-                    raise DataSourceUnavailableError("HBase 行键与网格数据不一致")
-                rows.append(row)
-            rows.sort(key=lambda r: int(r.get("slot") or 0))
-        except (TimeoutError, socket.timeout) as exc:
-            raise DataSourceTimeoutError("HBase 网格点查超时") from exc
-        except DataSourceUnavailableError:
+            return await self._hbase("grid_15min", gid, day, slot=slot)
+        except DataSourceUnavailableError as exc:
+            if "HBase 点查失败" in str(exc):
+                raise DataSourceUnavailableError(str(exc).replace("HBase 点查失败", "HBase 网格点查失败")) from exc
             raise
-        except Exception as exc:  # noqa: BLE001
-            ename = type(exc).__name__
-            if isinstance(exc, OSError) or "TTransport" in ename or "Connection" in ename:
-                raise HBaseUnreachableError(f"HBase 不可达（{ename}）") from exc
-            raise DataSourceUnavailableError(f"HBase 网格点查失败（{ename}）") from exc
-        return PortQueryResult(
-            rows=_normalize_rows(rows), source="HBase cpw:grid_15min", data_time=day,
-            mode="real", elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
-        )
 
     async def realtime_read(
         self,

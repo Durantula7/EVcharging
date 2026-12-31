@@ -45,6 +45,11 @@ def _city_plan(start: str, end: str = DAY):
     )
 
 
+def _warm_hbase(ports):
+    """Simulate an already prewarmed shared HBase connection on a test double."""
+    ports._hbase_repo = SimpleNamespace(_conn=object())
+
+
 def _verified_point(ports, *, tables=("dws_panel",)):
     tools = build_default_tool_registry(ports)
     tools["hbase_lookup"].source_status = Mock(return_value="ready")
@@ -149,6 +154,7 @@ def test_explicit_preferred_and_excluded_constraints_override_cost():
 def test_verified_point_uses_registered_hbase_path_and_explains_route():
     ports = SamplePorts()
     ports.mode = "real"
+    _warm_hbase(ports)
     try:
         plan, cfg, tools = _verified_point(ports)
         decision = _route(ports, plan, cfg=cfg, tools=tools)
@@ -160,7 +166,8 @@ def test_verified_point_uses_registered_hbase_path_and_explains_route():
         hbase = next(c for c in decision["candidates"] if c["engine"] == "hbase")
         assert hbase["table"] == "grid_15min" and hbase["scan_kind"] == "point"
         assert hbase["telemetry_key"] == "hbase:grid_15min_point"
-        assert hbase["cost_source"] == "prior"
+        assert hbase["cost_source"] == "prior" and hbase["connection_state"] == "warm"
+        assert decision["hbase_connection"] == "warm"
 
         plan2, cfg2, tools2 = _verified_point(ports)
         cfg2["budget"].coverage = SimpleNamespace(status=lambda *a, **k: "unknown")
@@ -234,6 +241,7 @@ def test_route_decision_is_attached_to_executed_evidence():
 def test_street_single_day_slot_routes_to_hbase_point():
     ports = SamplePorts()
     ports.mode = "real"
+    _warm_hbase(ports)
     try:
         tools = build_default_tool_registry(ports)
         tools["hbase_lookup"].source_status = Mock(return_value="ready")
@@ -270,6 +278,7 @@ def test_street_single_day_slot_routes_to_hbase_point():
 def test_hbase_point_can_lose_to_mysql_on_pressure_or_telemetry():
     ports = SamplePorts()
     ports.mode = "real"
+    _warm_hbase(ports)
     LATENCY.reset()
     INFLIGHT.reset()
     try:
@@ -284,7 +293,7 @@ def test_hbase_point_can_lose_to_mysql_on_pressure_or_telemetry():
         assert decision["chosen"] == "mysql"
         hbase = next(c for c in decision["candidates"] if c["engine"] == "hbase")
         assert hbase["eligible"] is True and hbase["pressure_ms"] == 80.0
-        assert hbase["score_ms"] == 125.0 and hbase["cost_source"] == "prior"
+        assert hbase["score_ms"] == 150.0 and hbase["cost_source"] == "prior"
         INFLIGHT.reset("hbase")
 
         # Slow observed HBase telemetry (blended 2522.5ms) also loses on score.
@@ -295,7 +304,7 @@ def test_hbase_point_can_lose_to_mysql_on_pressure_or_telemetry():
         assert decision["chosen"] == "mysql"
         hbase = next(c for c in decision["candidates"] if c["engine"] == "hbase")
         assert hbase["cost_source"] == "telemetry" and hbase["observed_ms"] == 5000.0
-        assert hbase["cost_ms"] == pytest.approx(2522.5)
+        assert hbase["cost_ms"] == pytest.approx(2535.0)
         mysql = next(c for c in decision["candidates"] if c["engine"] == "mysql")
         assert mysql["score_ms"] < hbase["score_ms"]
     finally:
@@ -370,3 +379,78 @@ def test_latency_registry_uses_ewma_and_ignores_single_sample():
         assert registry.stats(engine, "sql") == {"samples": 2, "ewma_ms": 730.0}
     finally:
         registry.reset(engine)
+
+def test_cold_hbase_is_priced_honestly_and_prewarm_flips_choice():
+    ports = SamplePorts()
+    ports.mode = "real"
+    LATENCY.reset()
+    INFLIGHT.reset()
+    try:
+        cold, cfg, tools = _verified_point(ports, tables=("dws_panel", "dim_grid"))
+        decision = _route(ports, cold, cfg=cfg, tools=tools)
+        assert decision["chosen"] == "mysql" and cold["expected_source"] == "mysql"
+        hbase = next(c for c in decision["candidates"] if c["engine"] == "hbase")
+        mysql = next(c for c in decision["candidates"] if c["engine"] == "mysql")
+        assert hbase["connection_state"] == "cold" and hbase["cold_start_source"] == "prior"
+        assert hbase["cold_start_ms"] == 1200.0 and hbase["cost_ms"] == pytest.approx(1270.0)
+        assert hbase["components"] == {"base_ms": 70.0, "cold_start_ms": 1200.0}
+        assert mysql["components"]["join_ms"] == pytest.approx(96.0)
+        assert mysql["cost_ms"] == pytest.approx(186.0)
+        assert decision["hbase_connection"] == "cold" and decision["hbase_cold_start_ms"] == 1200.0
+
+        # Explicit source still obeys the user even when HBase is cold.
+        forced, cfg_forced, tools_forced = _verified_point(ports, tables=("dws_panel", "dim_grid"))
+        forced_decision = _route(ports, forced, task={"source_hint": "hbase"},
+                                 cfg=cfg_forced, tools=tools_forced)
+        assert forced["expected_source"] == "hbase" and forced_decision["mode"] == "explicit"
+
+        # Cold-connect telemetry is recorded separately and calibrates the surcharge.
+        for _ in range(2):
+            LATENCY.record("hbase", 3000.0, "hbase:connect")
+        calibrated, cfg2, tools2 = _verified_point(ports, tables=("dws_panel", "dim_grid"))
+        decision2 = _route(ports, calibrated, cfg=cfg2, tools=tools2)
+        hbase = next(c for c in decision2["candidates"] if c["engine"] == "hbase")
+        assert hbase["cold_start_source"] == "telemetry"
+        assert hbase["cold_start_ms"] == pytest.approx(2100.0)
+        assert hbase["cost_ms"] == pytest.approx(2170.0) and decision2["chosen"] == "mysql"
+
+        # A prewarmed shared connection removes the cold surcharge on merit.
+        _warm_hbase(ports)
+        warm, cfg3, tools3 = _verified_point(ports, tables=("dws_panel", "dim_grid"))
+        decision3 = _route(ports, warm, cfg=cfg3, tools=tools3)
+        assert decision3["chosen"] == "hbase" and warm["expected_source"] == "hbase"
+        hbase = next(c for c in decision3["candidates"] if c["engine"] == "hbase")
+        assert hbase["connection_state"] == "warm" and hbase["cold_start_ms"] == 0.0
+        assert hbase["score_ms"] == 70.0 and decision3["hbase_connection"] == "warm"
+    finally:
+        LATENCY.reset()
+        INFLIGHT.reset()
+        ports.db.close()
+
+
+def test_hbase_tool_records_warm_read_and_cold_connect_separately():
+    from app.agents.query.strategies import _execute_tool_with_budget
+    from app.agents.settings import AgentSettings
+
+    class FakeHBaseTool:
+        async def aexecute(self, params):
+            return {"rows": [{"charge_load_kw": 1.0}], "status": "ok", "mode": "real",
+                    "engine": "hbase", "elapsed_ms": 3020.0, "read_ms": 20.0, "connect_ms": 3000.0}
+
+    LATENCY.reset()
+    try:
+        cfg = {
+            "settings": AgentSettings(),
+            "ports": SimpleNamespace(mode="real", sources=set()),
+            "tools": {"hbase_lookup": FakeHBaseTool()},
+        }
+        asyncio.run(_execute_tool_with_budget(
+            "hbase_lookup", {"lookup_type": "street_15min"}, cfg, "测试",
+            workload="hbase:street_point",
+        ))
+        assert LATENCY.stats("hbase", "hbase:street_point")["ewma_ms"] == 20.0
+        assert LATENCY.stats("hbase", "hbase:street_point")["samples"] == 1
+        assert LATENCY.stats("hbase", "hbase:connect")["ewma_ms"] == 3000.0
+        assert LATENCY.stats("hbase", "hbase:connect")["samples"] == 1
+    finally:
+        LATENCY.reset()

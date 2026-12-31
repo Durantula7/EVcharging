@@ -277,3 +277,73 @@ def test_course_archive_through_p4_cells_and_p2_risk(monkeypatch, tmp_path):
                 assert [s["overload_count"] for s in output["facts"]["slots"]] == expected
                 assert (sum(expected) == 0) == (length == 1)
     asyncio.run(run())
+
+
+def test_hbase_prewarm_and_warm_cold_timing_split():
+    import time as _time
+
+    from app.agents.query.routing import LATENCY
+
+    class FakeRepo:
+        def __init__(self, *args, **kwargs):
+            self.connected = False
+            self.warm_calls = 0
+
+        def warm(self):
+            _time.sleep(0.015)
+            self.connected = True
+            self.warm_calls += 1
+
+        def scan_street_15min(self, district, street, data_date, *, slot=None):
+            return [dict(rowkey=f"{district}|{street}|{data_date}|{int(slot):02d}",
+                         date=data_date, district=district, street=street, slot=slot,
+                         charge_load="4777.0", grid_count="40", missing_count="3")]
+
+        def close(self):
+            self.connected = False
+
+    ports = AgentPorts(AgentSettings(hbase_enabled=True))
+    scope = dict(district="杨浦区", street="长海路街道")
+    LATENCY.reset()
+    try:
+        with patch("app.agents.hive.mysql_ro.HBaseRepository") as repo_cls:
+            repo_cls.side_effect = FakeRepo
+            first = asyncio.run(ports.prewarm_hbase())
+            assert first["ok"] is True and first["connection_reused"] is False
+            assert first["connect_ms"] >= 5.0 and repo_cls.call_count == 1
+            second = asyncio.run(ports.prewarm_hbase())
+            assert second["ok"] is True and second["connection_reused"] is True
+            assert second["connect_ms"] == 0.0 and repo_cls.call_count == 1
+
+            warm = asyncio.run(ports.street_scan(**scope, date=DAY, slot=73))
+            assert warm["connection_reused"] is True and warm["connect_ms"] == 0.0
+            assert warm["read_ms"] >= 0.0 and warm["elapsed_ms"] >= warm["read_ms"]
+            assert float(warm["rows"][0]["charge_load_kw"]) == 4777.0
+
+            ports._reset_hbase_repo()
+            cold = asyncio.run(ports.street_scan(**scope, date=DAY, slot=73))
+            assert cold["connection_reused"] is False and cold["connect_ms"] >= 5.0
+            assert cold["read_ms"] >= 0.0 and cold["elapsed_ms"] >= cold["connect_ms"]
+            assert int(cold["rows"][0]["grid_count"]) == 40
+    finally:
+        ports._reset_hbase_repo()
+        LATENCY.reset()
+
+
+def test_hbase_tool_surfaces_total_read_and_connect_timings():
+    ports = AgentPorts(AgentSettings(hbase_enabled=True))
+    scope = dict(district="杨浦区", street="长海路街道")
+    try:
+        with patch("app.agents.hive.mysql_ro.HBaseRepository") as repo:
+            repo.return_value.connected = True
+            repo.return_value.scan_street_15min.return_value = [dict(
+                rowkey=f"杨浦区|长海路街道|{DAY}|73", date=DAY, district="杨浦区",
+                street="长海路街道", slot=73, charge_load="4777.0",
+                grid_count="40", missing_count="3")]
+            with patch.object(ports, "_open_hbase_repo_locked", return_value=(repo.return_value, 0.0, True)):
+                out = asyncio.run(HBaseLookupTool(ports).aexecute(dict(
+                    **scope, lookup_type="street_15min", date=DAY, slot=73)))
+            assert out["status"] == "ok" and out["elapsed_ms"] >= out["read_ms"] >= 0.0
+            assert out["connect_ms"] == 0.0 and out["connection_reused"] is True
+    finally:
+        ports._reset_hbase_repo()

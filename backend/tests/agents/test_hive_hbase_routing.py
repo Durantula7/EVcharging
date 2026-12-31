@@ -206,6 +206,7 @@ async def test_point_eligibility_is_checked_before_connecting(status, policy, ex
     # remain local. Only the injected coverage object vouches for this key.
     ports = SamplePorts()
     ports.mode = "real"
+    ports._hbase_repo = SimpleNamespace(_conn=object())  # prewarmed shared connection
     tools = build_default_tool_registry(ports)
     probe = tools["hbase_lookup"].source_status = Mock(return_value="ready")
     def coverage(engine, table, **keys):

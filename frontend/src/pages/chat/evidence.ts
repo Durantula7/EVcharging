@@ -4,6 +4,7 @@ import {
   type ChatTraceStep,
   type Evidence,
   type ResultViewData,
+  type RouteCandidate,
   type RouteDecision,
 } from '@/api/models';
 
@@ -89,6 +90,22 @@ export function routeSummary(route?: RouteDecision | null) {
   const cached = route.cached ? ' · 本轮复用' : '';
   const reason = route.reason ? ` · ${route.reason}` : '';
   return `${mode} → ${chosen}${score}${path}${cost}${cached}${reason}`;
+}
+
+export function routeCandidateSummary(candidate: RouteCandidate) {
+  const name = engineNames[candidate.engine] ?? candidate.engine;
+  if (candidate.eligible === false) {
+    return `${name}：未入选（${candidate.reason || candidate.reason_code || '不可用'}）`;
+  }
+  const parts: string[] = [];
+  if (candidate.score_ms != null) parts.push(`评分 ${Math.round(Number(candidate.score_ms))} ms`);
+  const cold = Number(candidate.cold_start_ms ?? 0);
+  const base = candidate.components?.base_ms;
+  if (cold > 0) parts.push(`冷启动 +${Math.round(cold)} ms`);
+  else if (candidate.connection_state === 'warm' && base != null) parts.push(`热态 ${Math.round(Number(base))} ms`);
+  if (candidate.cost_source === 'telemetry') parts.push('实测校准');
+  else if (candidate.cost_source === 'prior') parts.push('静态先验');
+  return `${name}：${parts.join(' · ')}`;
 }
 
 export function outputLabel(item: ChatOutput, outputs: ChatOutput[]) {

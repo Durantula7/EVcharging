@@ -330,6 +330,8 @@ export type ChatRead = {
   source?: string | null;
   row_count?: number | null;
   duration_ms?: number | null;
+  read_ms?: number | null;
+  connect_ms?: number | null;
   sql?: string | null;
 };
 
@@ -365,6 +367,10 @@ export type RouteCandidate = {
   access_path_id?: string | null;
   table?: string | null;
   scan_kind?: string | null;
+  connection_state?: 'warm' | 'cold' | 'mock' | string | null;
+  cold_start_ms?: number | null;
+  cold_start_source?: string | null;
+  components?: Record<string, number | null>;
   reason_code?: string | null;
   reason?: string | null;
 };
@@ -385,6 +391,8 @@ export type RouteDecision = {
   resolved_access_path_id?: string | null;
   hbase_table?: string | null;
   scan_kind?: string | null;
+  hbase_connection?: 'warm' | 'cold' | 'mock' | string | null;
+  hbase_cold_start_ms?: number | null;
   candidates?: RouteCandidate[];
 };
 

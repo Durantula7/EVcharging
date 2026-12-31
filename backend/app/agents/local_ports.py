@@ -321,5 +321,11 @@ class DevelopmentPorts:
     def _port(self, source):
         return self.sample if source in self.sources else self.real
 
+    async def prewarm_hbase(self, timeout_s: float = 5.0):
+        warm = getattr(self.real, "prewarm_hbase", None)
+        if callable(warm):
+            return await warm(timeout_s)
+        return {"ok": False, "reason": "unsupported", "connect_ms": 0.0, "elapsed_ms": 0.0}
+
     async def select(self, engine, sql, params=(), *, timeout_s=10, limit=500):
         return await self._port(engine).select(engine, sql, params, timeout_s=timeout_s, limit=limit)

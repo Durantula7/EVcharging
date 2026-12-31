@@ -79,9 +79,16 @@ const visualChartLabel = computed(() => {
   return MARK_LABELS[mark] || '图表预览';
 });
 
+function durationText(ms: number) {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} 秒`;
+}
 const formattedTotalMs = computed(() => {
   const ms = props.turn.result.elapsed_ms;
-  return ms == null ? '' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' 秒';
+  return ms == null ? '' : durationText(Number(ms));
+});
+const formattedReadMs = computed(() => {
+  const total = reads.value.reduce((sum, read) => sum + (Number(read.duration_ms ?? 0) || 0), 0);
+  return total > 0 ? durationText(total) : '';
 });
 const rowCount = computed(() => normalized.value.table.row_count || normalized.value.table.rows.length);
 const labels = {boundary: '范围说明', partial: '部分完成', failed: '查询失败', cancelled: '已停止',
@@ -156,9 +163,13 @@ function onToggleFavorite() {
               {{ capsuleSource }}
             </span>
           </template>
-          <template v-if="formattedTotalMs">
+          <template v-if="formattedReadMs || formattedTotalMs">
             <span class="pill-sep" aria-hidden="true">·</span>
-            <span class="pill-ms">{{ formattedTotalMs }}</span>
+            <span v-if="formattedReadMs && formattedTotalMs" class="pill-ms">
+              数据读取 {{ formattedReadMs }} · 整轮 {{ formattedTotalMs }}
+            </span>
+            <span v-else-if="formattedReadMs" class="pill-ms">数据读取 {{ formattedReadMs }}</span>
+            <span v-else class="pill-ms">整轮 {{ formattedTotalMs }}</span>
           </template>
         </span>
         <span class="capsule-toggle">
@@ -179,7 +190,11 @@ function onToggleFavorite() {
             :aria-expanded="true"
             @click="toggleSteps"
           >
-            <span v-if="formattedTotalMs" class="pill-ms">{{ formattedTotalMs }}</span>
+            <span v-if="formattedReadMs || formattedTotalMs" class="pill-ms">
+              <template v-if="formattedReadMs">数据读取 {{ formattedReadMs }}</template>
+              <template v-if="formattedReadMs && formattedTotalMs"> · </template>
+              <template v-if="formattedTotalMs">整轮 {{ formattedTotalMs }}</template>
+            </span>
             <span>收起</span>
             <span class="pill-caret" aria-hidden="true">▴</span>
           </button>
@@ -194,7 +209,9 @@ function onToggleFavorite() {
             {{ read.source }} · {{ readStatus[read.status] ?? read.status }}
             <span v-if="read.row_count != null"> · {{ read.row_count }} 行</span>
             <span v-if="read.cache_hits"> · 复用 {{ read.cache_hits }} 次</span>
-            <span v-if="read.duration_ms != null"> · {{ read.duration_ms }} ms</span>
+            <span v-if="read.duration_ms != null"> · {{ durationText(Number(read.duration_ms)) }}</span>
+            <span v-if="read.connect_ms"> · 冷连接 {{ durationText(Number(read.connect_ms)) }}</span>
+            <span v-if="read.connect_ms && read.read_ms != null"> · 热读取 {{ durationText(Number(read.read_ms)) }}</span>
             <p v-if="read.key">{{ read.key }}</p>
             <p v-if="read.results">关联结果 · {{ read.results }}</p>
             <details v-if="read.sql"><summary>查看 SQL</summary><pre>{{ read.sql }}</pre></details>

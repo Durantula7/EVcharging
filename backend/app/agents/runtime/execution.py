@@ -257,6 +257,9 @@ class AuthorizedPorts:
                     rows = response.get("rows") or ()
                     record.update(row_count=len(rows), source=response.get("source"),
                                   status=response.get("status") or ("ok" if rows else "empty"))
+                    for timing_key in ("read_ms", "connect_ms"):
+                        if response.get(timing_key) is not None:
+                            record[timing_key] = response[timing_key]
                     response = {**response, "read_id": record["read_id"]}
                 b.cache[key] = (record, deepcopy(response))
                 return response

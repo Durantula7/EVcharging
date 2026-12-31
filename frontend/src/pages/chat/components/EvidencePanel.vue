@@ -2,7 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import type { ChatTraceStep, ResultViewData } from '@/api/models';
 import { isUncertifiedResult } from '../charting/highlights';
-import { engineNames, fields, readDescription, provenanceBadge, routeSummary, sourceDetail, uniqueReads, windowLabel } from '../evidence';
+import { engineNames, fields, readDescription, provenanceBadge, routeCandidateSummary, routeSummary, sourceDetail, uniqueReads, windowLabel } from '../evidence';
 
 const props = withDefaults(
   defineProps<{
@@ -48,6 +48,7 @@ const lookups = computed(() => traceList.value.filter(t => !t.sql));
 const semantic = computed(() => props.result.semantic);
 const checks = computed(() => props.result.checks || []);
 const primaryRoute = computed(() => props.result.evidence?.find(e => e.route)?.route ?? null);
+const primaryCandidateText = computed(() => (primaryRoute.value?.candidates ?? []).map(routeCandidateSummary).join('；'));
 
 const isUncertified = computed(() => isUncertifiedResult(props.result));
 
@@ -138,6 +139,9 @@ onUnmounted(() => {
       <p v-if="sourceDetail(result, true)" class="muted-note">{{ sourceDetail(result, true) }}</p>
       <p v-if="primaryRoute" class="muted-note route-decision" data-testid="route-decision">
         路由决策：{{ routeSummary(primaryRoute) }}
+      </p>
+      <p v-if="primaryCandidateText" class="muted-note route-candidates" data-testid="route-candidates">
+        候选评分：{{ primaryCandidateText }}
       </p>
       <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -189,3 +190,49 @@ def test_traffic_counts_only_observed_cells_including_zero():
         assert ev["rows"] == [{"veh_count": 1785 * 96 - 10 - 11}]
         assert ev["coverage"]["observed_grid_slots"] == 51 * 96 - 1
         assert ev["coverage"]["total_grid_slots"] == 51 * 96
+
+
+def test_repository_warms_connection_and_caches_table_handles(monkeypatch):
+    import sys
+
+    class FakeTable:
+        def __init__(self, name):
+            self.name = name
+            self.rows = []
+
+        def row(self, key):
+            self.rows.append(key)
+            return {}
+
+    class FakeConnection:
+        def __init__(self, *args, **kwargs):
+            self.opened = False
+            self.closed = False
+            self.calls = []
+            self.table_calls = 0
+
+        def open(self):
+            self.opened = True
+
+        def tables(self):
+            self.calls.append("tables")
+            return [b"cpw:street_15min", b"cpw:grid_latest"]
+
+        def table(self, name):
+            self.table_calls += 1
+            return FakeTable(name)
+
+        def close(self):
+            self.closed = True
+
+    conn = FakeConnection()
+    monkeypatch.setitem(sys.modules, "happybase", SimpleNamespace(Connection=lambda *a, **k: conn))
+    repo = HBaseRepository(enabled=True, namespace="cpw")
+    repo.warm()
+    assert conn.opened is True and conn.calls == ["tables"] and conn.table_calls == 1
+    assert repo.connected is True
+    first, second = repo._table("street_15min"), repo._table("street_15min")
+    assert first is second and conn.table_calls == 1
+    assert first.rows == [b"__cpw_connection_warmup__"]
+    repo.close()
+    assert conn.closed is True and repo._tables == {} and repo.connected is False

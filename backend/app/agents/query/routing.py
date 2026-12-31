@@ -87,8 +87,15 @@ class RoutePolicy:
     hive_row_ms: float = 0.00020
     hive_join_ms: float = 300.0
     hive_custom_sql_ms: float = 600.0
-    hbase_point_ms: float = 45.0
-    hbase_curve_ms: float = 75.0
+    hbase_point_ms: float = 70.0
+    hbase_curve_ms: float = 90.0
+    # First HBase access after process/source restart pays connection, ZooKeeper
+    # and region lookup setup. Reused connections do not pay this again.
+    hbase_cold_start_ms: float = 1200.0
+    # JOIN overhead only approaches its full prior on million-row scans; a
+    # single-key lookup join must not be priced like a large analytical join.
+    join_cost_min_fraction: float = 0.08
+    join_cost_full_rows: float = 1_000_000.0
     telemetry_weight: float = 0.5
     telemetry_min_samples: int = 2
     ewma_alpha: float = 0.3
@@ -306,10 +313,16 @@ def _estimated_rows(filters: dict, spec: dict, window: dict, tables: list[str], 
     }
 
 
+def _join_factor(rows: float, policy: RoutePolicy) -> float:
+    return min(1.0, max(policy.join_cost_min_fraction,
+                        rows / max(1.0, float(policy.join_cost_full_rows))))
+
+
 def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *,
               custom_sql: bool, path: HBaseAccessPath | None = None) -> dict[str, Any]:
     rows = float(features["effective_rows"])
     join = bool(features["join"])
+    join_factor = _join_factor(rows, policy) if join else 0.0
     if engine == "hbase":
         if path is None:
             raise ValueError("HBase 候选缺少访问路径。")
@@ -318,23 +331,25 @@ def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *,
     if engine == "hive":
         base = policy.hive_base_ms
         row_cost = rows * policy.hive_row_ms
-        join_cost = policy.hive_join_ms if join else 0.0
+        join_cost = policy.hive_join_ms * join_factor
         custom_cost = policy.hive_custom_sql_ms if custom_sql else 0.0
         total = base + row_cost + join_cost + custom_cost
         return {
             "cost_ms": round(total, 1),
             "components": {"base_ms": round(base, 1), "scan_ms": round(row_cost, 1),
-                           "join_ms": round(join_cost, 1), "custom_sql_ms": round(custom_cost, 1)},
+                           "join_ms": round(join_cost, 1), "join_factor": round(join_factor, 3),
+                           "custom_sql_ms": round(custom_cost, 1)},
         }
     base = policy.mysql_base_ms
     row_cost = rows * policy.mysql_row_ms
-    join_cost = policy.mysql_join_ms if join else 0.0
+    join_cost = policy.mysql_join_ms * join_factor
     custom_cost = policy.mysql_custom_sql_ms if custom_sql else 0.0
     total = base + row_cost + join_cost + custom_cost
     return {
         "cost_ms": round(total, 1),
         "components": {"base_ms": round(base, 1), "scan_ms": round(row_cost, 1),
-                       "join_ms": round(join_cost, 1), "custom_sql_ms": round(custom_cost, 1)},
+                       "join_ms": round(join_cost, 1), "join_factor": round(join_factor, 3),
+                       "custom_sql_ms": round(custom_cost, 1)},
     }
 
 
@@ -349,17 +364,44 @@ def _blend_observed(engine: str, estimated: float, policy: RoutePolicy,
     return round(blended, 1), round(observed, 1), samples, "telemetry"
 
 
-def _pool_waiting(engine: str, cfg: dict) -> bool:
-    if engine != "hive":
-        return False
-    ports = cfg.get("ports")
+def _unwrap_ports(ports: Any) -> Any:
     seen: set[int] = set()
     while ports is not None and id(ports) not in seen:
         seen.add(id(ports))
         nxt = getattr(ports, "_ports", None) or getattr(ports, "real", None)
         if nxt is None:
-            break
+            return ports
         ports = nxt
+    return ports
+
+
+def _hbase_connection_state(ports: Any, mock: bool) -> tuple[bool, str]:
+    """Return (is_warm, state_label) without opening a connection or issuing a query."""
+    backing = _unwrap_ports(ports)
+    if mock or getattr(ports, "mode", None) == "mock" or getattr(backing, "mode", None) == "mock":
+        return True, "mock"
+    repo = getattr(backing, "_hbase_repo", None)
+    if repo is None:
+        return False, "cold"
+    connected = getattr(repo, "connected", None)
+    if connected is None:
+        connected = getattr(repo, "_conn", None) is not None
+    return (True, "warm") if connected else (False, "cold")
+
+
+def _cold_start_cost(policy: RoutePolicy) -> tuple[float, str]:
+    """Cold connection surcharge; calibrate separately from warm read telemetry."""
+    observed = LATENCY.estimate("hbase", "hbase:connect", policy.telemetry_min_samples)
+    if observed is None:
+        return round(policy.hbase_cold_start_ms, 1), "prior"
+    blended = (1.0 - policy.telemetry_weight) * policy.hbase_cold_start_ms + policy.telemetry_weight * observed
+    return round(blended, 1), "telemetry"
+
+
+def _pool_waiting(engine: str, cfg: dict) -> bool:
+    if engine != "hive":
+        return False
+    ports = _unwrap_ports(cfg.get("ports"))
     pool = getattr(ports, "_hive_pool", None)
     if pool is None or int(getattr(pool, "max_size", 0) or 0) <= 0:
         return False
@@ -460,6 +502,9 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         plan["expected_source"] = explicit
     policy = _policy(cfg)
     ports = cfg.get("ports")
+    mock = getattr(ports, "mode", None) == "mock"
+    hbase_warm, hbase_state = ((True, "mock") if hbase_path is None
+                               else _hbase_connection_state(ports, mock))
     manifest = None
     filters = {**plan["window"], **semantic.get("filters", {})}
     keys = {k: filters.get(k) for k in _SQL_COVERAGE_FIELDS}
@@ -470,6 +515,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     features["access_path_id"] = hbase_path.id if hbase_path else None
     features["hbase_table"] = hbase_path.table if hbase_path else None
     features["scan_kind"] = hbase_path.scan_kind if hbase_path else None
+    features["hbase_connection"] = hbase_state if hbase_path else None
     features["custom_sql"] = custom_sql
     features["workload_class"] = workload_class(features, custom_sql)
     features["window_summary"] = bool(semantic.get("window_summary"))
@@ -484,6 +530,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         "scope": plan.get("scope") or {}, "window_summary": features["window_summary"],
         "goal": "" if plan.get("sql") else plan.get("goal"), "custom_sql": custom_sql,
         "access_path_id": hbase_path.id if hbase_path else None,
+        "hbase_connection": features["hbase_connection"],
         "required": task.get("required_source"), "preferred": task.get("preferred_source"),
         "source_hint": task.get("source_hint"), "exclude": sorted(task.get("exclude_sources") or []),
         "allowed": sorted(allowed),
@@ -523,7 +570,6 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     candidates: list[dict[str, Any]] = []
     eligible: dict[str, dict[str, Any]] = {}
     omitted = ""
-    mock = getattr(ports, "mode", None) == "mock"
     for engine in dict.fromkeys(engine_names):
         if engine not in allowed or engine not in ("mysql", "hive", "hbase"):
             candidates.append({"engine": engine, "eligible": False, "reason_code": "not_allowed"})
@@ -553,6 +599,13 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                 continue
         path = hbase_path if engine == "hbase" else None
         cost_info = _estimate(engine, features, policy, custom_sql=custom_sql, path=path)
+        cold_start_ms = 0.0
+        cold_start_source = None
+        if path is not None:
+            if not hbase_warm:
+                cold_start_ms, cold_start_source = _cold_start_cost(policy)
+            cost_info["cost_ms"] = round(cost_info["cost_ms"] + cold_start_ms, 1)
+            cost_info["components"]["cold_start_ms"] = round(cold_start_ms, 1)
         tkey = telemetry_key(engine, features, path.id if path else None)
         cost_ms, observed, samples, cost_source = _blend_observed(engine, cost_info["cost_ms"], policy, tkey)
         pressure = _pressure(engine, cfg, policy)
@@ -577,7 +630,9 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         }
         if path is not None:
             record.update(lookup=path.legacy_kind, access_path_id=path.id,
-                          table=path.table, scan_kind=path.scan_kind)
+                          table=path.table, scan_kind=path.scan_kind,
+                          connection_state=hbase_state, cold_start_ms=cold_start_ms,
+                          cold_start_source=cold_start_source)
         candidates.append(record)
         eligible[engine] = record
 
@@ -639,6 +694,8 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                 rival = next((item for item in ranking[index + 1:] if item["engine"] != engine), None)
                 delta = (f"，较 {rival['engine']} 评分 {rival['score_ms']:g} ms" if rival else "")
                 extra = []
+                if candidate.get("cold_start_ms"):
+                    extra.append(f"冷启动 +{candidate['cold_start_ms']:g} ms")
                 if candidate.get("pressure_ms"):
                     extra.append(f"并发压力 +{candidate['pressure_ms']:g} ms")
                 if candidate.get("observed_ms") is not None:
@@ -670,6 +727,10 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         "resolved_access_path_id": hbase_path.id if hbase_path else None,
         "hbase_table": winner.get("table") if chosen == "hbase" else None,
         "scan_kind": winner.get("scan_kind") if chosen == "hbase" else None,
+        "hbase_connection": features.get("hbase_connection"),
+        "hbase_cold_start_ms": next(
+            (c.get("cold_start_ms") for c in candidates
+             if c.get("engine") == "hbase" and c.get("eligible")), None),
         "features": features,
         "candidates": candidates,
     }

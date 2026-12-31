@@ -388,7 +388,8 @@ class HBaseLookupTool(BaseAgentTool):
         scope = {k: str(params.get(k) or "").strip() for k in ("grid_id", "district", "street", "date")}
         slot = params.get("slot")
         base = {"lookup_type": kind, **scope, "slot": slot, "source": "hbase_lookup",
-                "mode": "real", "data_time": None, "elapsed_ms": 0.0}
+                "mode": "real", "data_time": None, "elapsed_ms": 0.0,
+                "read_ms": 0.0, "connect_ms": 0.0}
 
         def fail(status, reason, **extra):
             return {**base, "rows": [], "row_count": 0, "status": status, "error": reason, **extra}
@@ -443,6 +444,10 @@ class HBaseLookupTool(BaseAgentTool):
             "mode": res.get("mode", "real"), "source": source, "data_time": res.get("data_time"),
             "truncated": bool(res.get("truncated")), "status": "ok" if rows else "empty",
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
+            "read_ms": float(sanitize_value(
+                res.get("read_ms") if res.get("read_ms") is not None else res.get("elapsed_ms")) or 0.0),
+            "connect_ms": float(sanitize_value(res.get("connect_ms")) or 0.0),
+            "connection_reused": res.get("connection_reused"),
         }
 
 

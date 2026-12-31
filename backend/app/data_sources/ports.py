@@ -26,6 +26,9 @@ class PortQueryResult(TypedDict):
     data_time: str | None
     mode: MetaMode
     elapsed_ms: float
+    read_ms: NotRequired[float | None]
+    connect_ms: NotRequired[float | None]
+    connection_reused: NotRequired[bool | None]
     engine: NotRequired[SqlEngine]
     sql: NotRequired[str]
     truncated: NotRequired[bool]

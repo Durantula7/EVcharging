@@ -136,7 +136,27 @@ class AgentOrchestrator:
         self.decide = decide
         self.llm_client = llm_client or LLMClient.from_settings(self.settings)
         self.street_cache = street_cache or get_default_street_cache()
+        self._prewarm_task: asyncio.Task | None = None
 
+    async def prewarm(self) -> dict[str, Any]:
+        """Best-effort warm-up of the real HBase connection for the default orchestrator."""
+        warm = getattr(self.ports, "prewarm_hbase", None)
+        if not callable(warm):
+            return {"ok": False, "reason": "unsupported", "connect_ms": 0.0, "elapsed_ms": 0.0}
+        try:
+            return await warm()
+        except Exception as exc:  # noqa: BLE001 - warm-up is an optimization, never startup-critical
+            logger.info("agent prewarm skipped: %s", type(exc).__name__)
+            return {"ok": False, "reason": type(exc).__name__, "connect_ms": 0.0, "elapsed_ms": 0.0}
+
+    def schedule_prewarm(self) -> None:
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._prewarm_task = loop.create_task(self.prewarm(), name="prewarm-agent-sources")
 
     async def stream_turn(self, request: ChatTurnRequest, request_id: str | None = None,
                           *, _reserved: str | None = None) -> AsyncIterator[dict[str, Any]]:
@@ -256,4 +276,7 @@ def get_default_orchestrator() -> AgentOrchestrator:
     global _DEFAULT_ORCHESTRATOR
     if _DEFAULT_ORCHESTRATOR is None:
         _DEFAULT_ORCHESTRATOR = AgentOrchestrator()
+        # Kick off connection warm-up while the first turn's planning/model call
+        # is still in flight; if it is not ready yet, routing prices HBase cold.
+        _DEFAULT_ORCHESTRATOR.schedule_prewarm()
     return _DEFAULT_ORCHESTRATOR

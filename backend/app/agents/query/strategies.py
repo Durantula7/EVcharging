@@ -814,10 +814,17 @@ async def _execute_tool_with_budget(
             result["source"] = "mock." + (eff_params.get("engine") or engine)
     measured = float(result.get("elapsed_ms") or elapsed_ms)
     threshold = 5.0 if is_sql else 0.5
-    if (engine in ("mysql", "hive", "hbase")
-            and result.get("mode") == "real" and result.get("status") in ("ok", "empty")
-            and measured >= threshold):
-        record_latency(engine, measured, workload or ("sql" if is_sql else "hbase"))
+    real_ok = (result.get("mode") == "real" and result.get("status") in ("ok", "empty"))
+    if engine == "hbase":
+        warm_sample = result.get("read_ms")
+        warm_ms = float(warm_sample) if warm_sample not in (None, 0, 0.0) else measured
+        if real_ok and warm_ms >= threshold:
+            record_latency(engine, warm_ms, workload or "hbase")
+        connect_ms = float(result.get("connect_ms") or 0.0)
+        if real_ok and connect_ms >= 5.0:
+            record_latency("hbase", connect_ms, "hbase:connect")
+    elif engine in ("mysql", "hive") and real_ok and measured >= threshold:
+        record_latency(engine, measured, workload or "sql")
     return result
 
 
@@ -830,12 +837,16 @@ def _query_trace(state, tool, res, params, rows, engine, source, sql, summary):
     task = state.get("task") or {}
     route = state.get("strategy") or "fallback"
     kind = {"model_sql": "llm", "fallback": "fallback"}.get(route, "template" if tool == SQL_TOOL_NAME else "lookup")
-    return dict(
+    trace = dict(
         step=int(task.get("step") or 1), task_id=str(task.get("task_id") or "query"), role="query",
         attempt=int(task.get("attempt") or 1), tool=tool, engine=engine, strategy=kind,
         elapsed_ms=float(res.get("elapsed_ms") or 0.0), row_count=len(rows), source=source,
         summary=summary, sql=sql, params=params.get("params", params),
     )
+    for key in ("read_ms", "connect_ms"):
+        if res.get(key) is not None:
+            trace[key] = float(res[key])
+    return trace
 
 
 async def _execute_read(state, configurable, tool, params, display_sql, *, summary, is_repair=False):

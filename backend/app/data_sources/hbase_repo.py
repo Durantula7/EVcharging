@@ -74,18 +74,60 @@ class HBaseRepository:
         self.namespace = namespace
         self.timeout_ms = timeout_ms
         self._conn: Any = None
+        self._tables: dict[str, Any] = {}
+        self._warmed = False
 
-    def _table(self, name: str) -> Any:
+    def open(self) -> None:
         if not self.enabled:
             raise RuntimeError("HBaseRepository is disabled")
+        if self._conn is not None:
+            return
         import happybase  # type: ignore
 
-        if self._conn is None:
-            self._conn = happybase.Connection(self.host, port=self.port, timeout=self.timeout_ms)
-            self._conn.open()
-        return self._conn.table(f"{self.namespace}:{name}")
+        conn = happybase.Connection(self.host, port=self.port, timeout=self.timeout_ms)
+        try:
+            conn.open()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self._conn = conn
+
+    def _table(self, name: str) -> Any:
+        self.open()
+        table = self._tables.get(name)
+        if table is None:
+            table = self._conn.table(f"{self.namespace}:{name}")
+            self._tables[name] = table
+        return table
+
+    def warm(self) -> None:
+        """Open the connection and touch one sentinel row to resolve region routing.
+
+        The sentinel does not exist and is never returned to callers; it only
+        removes first-request connection/region-lookup latency from user reads.
+        """
+        self.open()
+        names = {name.decode() if isinstance(name, bytes) else str(name) for name in self._conn.tables()}
+        prefix = f"{self.namespace}:"
+        primary = f"{prefix}street_15min"
+        if primary in names:
+            self._table("street_15min").row(b"__cpw_connection_warmup__")
+        elif any(name.startswith(prefix) for name in names):
+            first = sorted(name[len(prefix):] for name in names if name.startswith(prefix))[0]
+            self._table(first).row(b"__cpw_connection_warmup__")
+        self._warmed = True
+
+    @property
+    def connected(self) -> bool:
+        """True only after connection open and region warm-up both completed."""
+        return self._conn is not None and self._warmed
 
     def close(self) -> None:
+        self._tables.clear()
+        self._warmed = False
         if self._conn is not None:
             try:
                 self._conn.close()
