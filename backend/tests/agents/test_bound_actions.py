@@ -85,7 +85,7 @@ async def test_dependent_read_cannot_race_its_precondition(ports):
     risk = proposal("analyze_forecast_risk", "预测风险")
     result = await ask(scripted(ports, comparison, risk),
                        "长海路街道最新完整窗口比前五天同期怎样，如果负荷下降，再查下一段预测风险。")
-    assert [c["port"] for c in ports.calls] == ["realtime", "hive"]
+    assert [c["port"] for c in ports.calls] == ["realtime", "mysql"]
     assert result.status == "partial" and any("风险" in msg for msg in result.unmet)
 
 

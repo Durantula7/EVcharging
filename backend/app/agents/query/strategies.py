@@ -25,8 +25,8 @@ from app.agents.query.conditions import (
     FAULT_GOALS, OutsideCoverage, apply_conditions, bind_direct_task, reconcile, standard_spec,
 )
 from app.agents.query.errors import display_error
-from app.agents.query.routing import point_kind, route
-from app.agents.query.sql import bind_generated_sql
+from app.agents.query.routing import point_kind, record_latency, route
+from app.agents.query.sql import bind_generated_sql, transpile_sql
 from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
 from app.agents.runtime.execution import sql_timeout
 from app.agents.semantic.catalog import TABLE_CATALOG
@@ -250,6 +250,71 @@ def _measure(metric):
     return dict(key=metric.key, label=metric.label, formula=metric.formula, unit=metric.unit)
 
 
+def _parity_query(goal: str, scope: dict[str, Any], extra: dict[str, Any]):
+    """Controlled offline aggregate used to prove realtime/forecast parity against Hive."""
+    scope = {k: v for k, v in scope.items() if k in ("district", "street", "grid_id") and v}
+    day = str(extra.get("date") or "")[:10]
+    if len(day) != 10:
+        raise ValueError("跨通道对账缺少目标日期。")
+    params: dict[str, Any] = {"date": day}
+    join = ""
+    where = ["p.`date` = :date"]
+    if scope.get("district") or scope.get("street"):
+        join = " JOIN dim_grid AS g ON p.grid_id = g.grid_id"
+        if scope.get("district"):
+            where.append("g.district = :scope_district")
+            params["scope_district"] = scope["district"]
+        if scope.get("street"):
+            where.append("g.street = :scope_street")
+            params["scope_street"] = scope["street"]
+    elif scope.get("grid_id"):
+        where.append("p.grid_id = :scope_grid_id")
+        params["scope_grid_id"] = scope["grid_id"]
+    tables = ["dws_panel"] + (["dim_grid"] if join else [])
+    if goal == "realtime_parity":
+        slot = _safe_slot_int(extra.get("slot"))
+        if slot is None:
+            raise ValueError("实时窗口对账缺少时段。")
+        params["slot"] = slot
+        where.append("p.slot = :slot")
+        sql = (
+            "SELECT p.`date` AS `date`, p.slot AS slot, "
+            "SUM(CASE WHEN p.missing_power = 0 THEN p.charge_load_kw END) AS charge_load_kw, "
+            "SUM(CASE WHEN p.missing_power = 0 AND p.charge_load_kw IS NOT NULL THEN 1 ELSE 0 END) AS observed_count, "
+            "SUM(CASE WHEN p.missing_vehicle = 0 THEN p.veh_count END) AS veh_count, "
+            "SUM(CASE WHEN p.missing_vehicle = 0 THEN p.charging_veh_count END) AS charging_veh_count, "
+            "COUNT(CASE WHEN p.missing_vehicle = 0 THEN p.veh_count END) AS observed_vehicle_count, "
+            "COUNT(CASE WHEN p.missing_vehicle = 0 THEN p.charging_veh_count END) AS observed_charging_count, "
+            "SUM(p.missing_power) AS missing_power_count, SUM(p.missing_vehicle) AS missing_vehicle_count, "
+            "COUNT(*) AS grid_count "
+            f"FROM dws_panel AS p{join} WHERE {' AND '.join(where)} GROUP BY p.`date`, p.slot LIMIT 500"
+        )
+        return sql, params, tables, {"date": day, "slot": slot}, "charge_load_kw", "kW"
+    if goal == "forecast_actual_parity":
+        window = extra.get("slot_window")
+        if isinstance(window, (list, tuple)) and len(window) == 2:
+            start, end = _safe_slot_int(window[0]), _safe_slot_int(window[1])
+            if start is None or end is None or not 1 <= start <= end <= 96:
+                raise ValueError("预测实际基准对账缺少有效目标时段。")
+        else:
+            start = _safe_slot_int(extra.get("from_slot") or extra.get("slot"))
+            horizon = _safe_int(extra.get("horizon")) or 1
+            if start is None or not 1 <= horizon <= 96 or start + horizon - 1 > 96:
+                raise ValueError("预测实际基准对账缺少有效目标时段。")
+            end = start + horizon - 1
+        params.update(start_slot=start, end_slot=end)
+        where.append("p.slot BETWEEN :start_slot AND :end_slot")
+        sql = (
+            "SELECT p.`date` AS `date`, p.slot AS slot, "
+            "SUM(CASE WHEN p.missing_power = 0 THEN p.charge_load_kw END) AS actual_kw "
+            f"FROM dws_panel AS p{join} WHERE {' AND '.join(where)} "
+            "GROUP BY p.`date`, p.slot ORDER BY p.slot LIMIT 500"
+        )
+        return sql, params, tables, {"date": day, "from_slot": start, "slot_window": [start, end],
+                                     "target_slots": list(range(start, end + 1))}, "actual_kw", "kW"
+    raise ValueError("未知的跨通道对账类型。")
+
+
 async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Compile a logical request, then authorize one physical read."""
     cfg = (config or {}).get("configurable") or {}
@@ -367,6 +432,24 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
         or extra.get("threshold") is not None or extra.get("top_n")
     ):
         return _finish_error("指定来源不支持这些筛选、区间或排名条件。", expected_source=source_hint)
+
+    # Cross-channel parity aggregates: deterministic offline counterparts for
+    # realtime completed windows and forecast actual baselines. Only SQL
+    # engines are eligible; both sides execute this exact same query.
+    if explicit_goal in ("realtime_parity", "forecast_actual_parity"):
+        if source_hint not in ("auto", "mysql", "hive"):
+            return _finish_error("跨通道对账仅支持 MySQL 或 Hive 离线聚合。", expected_source=source_hint)
+        try:
+            sql, bind, tables, parity_window, metric_key, unit_key = _parity_query(explicit_goal, scope, extra)
+        except ValueError as exc:
+            return _finish_error(str(exc), expected_source=source_hint, window={}, goal=explicit_goal)
+        semantic = dict(
+            metrics=[dict(key=metric_key, label=metric_key, formula="offline parity aggregate", unit=unit_key)],
+            filters={**scope, "date": parity_window["date"]}, grain="slot", tables=tables, certified=True,
+        )
+        params = dict(sql=sql, params=bind, limit=500, method="semantic")
+        return plan(explicit_goal, parity_window, params, semantic, key=metric_key, unit=unit_key,
+                    strategy="semantic")
 
     # Certified diagnostic templates, invoked by business tools only.
     if explicit_goal in FAULT_GOALS or explicit_goal in ("gap_top", "gap_idle", "gap_energy"):
@@ -712,6 +795,9 @@ async def _execute_tool_with_budget(
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     result.setdefault("elapsed_ms", elapsed_ms)
+    measured = float(result.get("elapsed_ms") or elapsed_ms)
+    if is_sql and result.get("mode") == "real" and result.get("status") in ("ok", "empty") and measured >= 5.0:
+        record_latency(engine, measured, "sql")
 
     ports = configurable.get("ports")
     if getattr(ports, "mode", "") == "mock" or engine in getattr(ports, "sources", ()):
@@ -768,14 +854,18 @@ async def _execute_read(state, configurable, tool, params, display_sql, *, summa
     return result
 
 
-async def _generate_and_execute_model_sql(
+async def generate_model_sql(
     state: QueryState,
     configurable: dict[str, Any],
     *,
-    is_repair: bool,
+    is_repair: bool = False,
 ) -> dict[str, Any]:
-    """Generate (or repair) model SQL -> 6-gate AST -> bind_generated_sql -> execute sql_query."""
+    """Generate, guard and bind one canonical MySQL model SQL without executing it.
 
+    Returns either an error receipt (``error`` present) or a prepared plan dict
+    containing ``sql`` (canonical MySQL with named placeholders), ``bindings``,
+    ``display_sql``, ``tables``, ``verified`` and ``repair_attempts``.
+    """
     settings = _resolve_settings(configurable)
     task = state.get("task") or {}
     question = str(task.get("question") or "").strip()
@@ -785,18 +875,27 @@ async def _generate_and_execute_model_sql(
     system_prompt = _build_model_sql_system_prompt(table_metas)
     max_rows = min(500, max(1, int((state.get("params") or {}).get("limit") or settings.nl2sql_max_rows)))
     engine = str((state.get("params") or {}).get("engine") or "mysql")
+    pair = bool(configurable.get("reconcile_sources"))
 
     payload = {
         "question": question, "requirements": task.get("requirements") or [],
-        "slots": clean_slots, "engine": engine, "max_rows": max_rows,
+        "slots": clean_slots, "engine": "mysql" if pair else engine, "max_rows": max_rows,
         "candidate_tables": [m.name for m in table_metas],
         "checks": task.get("checks", []),
     }
+    if pair:
+        payload["engines"] = ["mysql", "hive"]
     system_prompt += (
         "\nUse candidate schema field names verbatim for grouping and return each grouping field. "
         "Use the confirmed metric key as the aggregate alias. For a requested highest/lowest single group, "
         "ORDER BY that aggregate alias alone and LIMIT 1. Do not substitute a date for an entity attribute."
     )
+    if pair:
+        system_prompt += (
+            "\n本次查询用于 MySQL 与 Hive 同口径对账：只写两库通用的标准 SQL，避免方言专属函数"
+            "（如 DATE_FORMAT、IFNULL 可改用 COALESCE、GROUP_CONCAT 等）；系统会把同一份已绑定查询"
+            "转换并在两库分别执行，转换失败会明确报告，不能靠模型分别生成两份 SQL。"
+        )
     if is_repair:
         payload["previous_sql"] = state.get("raw_sql")
         payload["validation_error"] = state.get("error")
@@ -805,7 +904,7 @@ async def _generate_and_execute_model_sql(
     # The second slot belongs exclusively to a repair of this same invocation.
     if budget["remaining"] <= 0 or bool(budget.get("started")) != is_repair:
         if is_repair:
-            return {}
+            return {"deferred": True}
         return {"error": "本轮无可用的模型 SQL 额度。", "error_code": "INVALID_TASK", "rows": []}
     budget["remaining"] -= 1
     budget["started"] = True
@@ -837,11 +936,42 @@ async def _generate_and_execute_model_sql(
                              display_sql=None, repair_attempts=attempts)
 
     display_sql = _inline_sql_params(bound_sql, bindings) if verified.get("include_ties") else guard.rewritten_sql
-    params = dict(sql=bound_sql, params=bindings, limit=max_rows, engine=engine, method="model_sql")
+    sql_for_engine = bound_sql
+    if pair:
+        # Generate once in MySQL dialect, then deterministically translate the
+        # same bound AST for the other engine before either read executes.
+        try:
+            sql_for_engine = transpile_sql(bound_sql, "hive")
+        except ValueError:
+            sql_for_engine = bound_sql
+    return {
+        "raw_sql": raw_sql, "sql": bound_sql, "bindings": bindings, "verified": verified,
+        "display_sql": display_sql, "max_rows": max_rows, "tables": list(guard.tables or []),
+        "repair_attempts": attempts, "hive_sql": sql_for_engine,
+        "slots": clean_slots,
+    }
+
+
+async def execute_prepared_model_sql(
+    state: QueryState,
+    configurable: dict[str, Any],
+    *,
+    prepared: dict[str, Any],
+    sql: str,
+    engine: str,
+    display_sql: str,
+    is_repair: bool = False,
+) -> dict[str, Any]:
+    """Execute one engine's already generated and bound model SQL plan."""
+    max_rows = int(prepared["max_rows"])
+    bindings = prepared["bindings"]
+    verified = prepared.get("verified") or {}
+    params = dict(sql=sql, params=bindings, limit=max_rows, engine=engine, method="model_sql")
     result = await _execute_read(state, configurable, SQL_TOOL_NAME, params, display_sql,
                                  summary="按已校验的模型 SQL 查询", is_repair=is_repair)
     res = result["tool_result"]
     rows = result["rows"]
+    clean_slots = prepared.get("slots") or _clean_slots_for_sql_bind(dict(state.get("slots") or {}))
     sem_summary = dict(state.get("semantic_summary") or {}, certified=False)
     if res.get("tables"):
         sem_summary["tables"] = list(res["tables"])
@@ -856,9 +986,38 @@ async def _generate_and_execute_model_sql(
         if ranking and rows and rows[0].get(ranking["field"]) is not None:
             sem_summary["ranked_by"] = ranking
 
-    result.update(raw_sql=raw_sql, sql=bound_sql, sql_bindings=bindings, params=params,
-                  repair_attempts=attempts, semantic_summary=sem_summary)
+    result.update(raw_sql=prepared["raw_sql"], sql=sql, sql_bindings=bindings, params=params,
+                  repair_attempts=int(prepared.get("repair_attempts") or 0), semantic_summary=sem_summary)
     return result
+
+
+async def _generate_and_execute_model_sql(
+    state: QueryState,
+    configurable: dict[str, Any],
+    *,
+    is_repair: bool,
+) -> dict[str, Any]:
+    """Generate (or repair) model SQL -> 6-gate AST -> bind_generated_sql -> execute sql_query."""
+
+    prepared = await generate_model_sql(state, configurable, is_repair=is_repair)
+    if prepared.get("deferred"):
+        return {}
+    if prepared.get("error"):
+        return prepared
+    engine = str((state.get("params") or {}).get("engine") or "mysql")
+    sql = prepared["sql"]
+    display_sql = prepared["display_sql"]
+    if engine == "hive":
+        try:
+            sql = transpile_sql(prepared["sql"], "hive")
+            display_sql = _inline_sql_params(sql, prepared["bindings"])
+        except ValueError as exc:
+            return _rejected_sql("BIND_REJECTED", str(exc), raw_sql=prepared["raw_sql"],
+                                 sql=None, display_sql=None, repair_attempts=prepared["repair_attempts"])
+    return await execute_prepared_model_sql(
+        state, configurable, prepared=prepared, sql=sql, engine=engine,
+        display_sql=display_sql, is_repair=is_repair,
+    )
 
 
 async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
@@ -869,6 +1028,31 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
 
     strategy = str(state.get("strategy") or "fallback")
     if strategy == "model_sql":
+        if state.get("sql_prepared"):
+            params = dict(state.get("params") or {})
+            raw_sql = str(params.get("sql") or "")
+            guard = validate_sql_ast(raw_sql, max_limit=int(params.get("limit") or 500))
+            allowed = set(configurable.get("allowed_tables", TABLE_CATALOG))
+            if (not guard.allowed or not guard.rewritten_sql
+                    or not set(guard.tables or []) <= allowed):
+                return _rejected_sql("AST_REJECTED", guard.reason or "SQL 未通过 6 关 AST 安全护栏校验")
+            params["sql"] = guard.rewritten_sql
+            display_sql = state.get("display_sql") or _inline_sql_params(guard.rewritten_sql, params.get("params") or {})
+            result = await _execute_read(state, configurable, SQL_TOOL_NAME, params, display_sql,
+                                         summary="按已校验的模型 SQL 查询")
+            sem_summary = dict(state.get("semantic_summary") or {}, certified=False)
+            res = result.get("tool_result") or {}
+            if res.get("tables"):
+                sem_summary["tables"] = list(res["tables"])
+            verified = (state.get("model_binding") or {})
+            for key in ("group_by", "aggregates", "include_ties"):
+                if verified.get(key):
+                    sem_summary[key] = verified[key]
+            result.update(raw_sql=state.get("raw_sql"), sql=params["sql"],
+                          sql_bindings=params.get("params"), params=params,
+                          repair_attempts=int(state.get("repair_attempts") or 0),
+                          semantic_summary=sem_summary)
+            return result
         return await _generate_and_execute_model_sql(state, configurable, is_repair=False)
 
     task = state.get("task") or {}
@@ -895,6 +1079,9 @@ async def repair_if_needed_node(state: QueryState, config: dict[str, Any]) -> di
     """Repair only recoverable errors, never permission denials, missing filters or empty data."""
     if state.get("strategy") != "model_sql":
         return {}
+    configurable = (config or {}).get("configurable") or {}
+    if state.get("sql_prepared") or configurable.get("reconcile_sources"):
+        return {}
     if int(state.get("repair_attempts") or 0) >= 1:
         return {}
     reason = str(state.get("error") or "")
@@ -910,7 +1097,6 @@ async def repair_if_needed_node(state: QueryState, config: dict[str, Any]) -> di
         recoverable = bool(re.search(r"错误码 (?:1054|1055|1064|1140)）", reason))
     if not recoverable:
         return {}
-    configurable = (config or {}).get("configurable") or {}
     if not configurable.get("can_repair", lambda: True)():
         return {}
     return await _generate_and_execute_model_sql(state, configurable, is_repair=True)
@@ -1592,7 +1778,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         scope=scope, window=window, coverage=coverage, unit=unit, metric=metric, sql=display_sql, status=status,
         error=error, error_code=error_code, error_kind=error_kind, limitations=limitations, rows=rows,
         data_time=str(data_time) if data_time is not None else None, semantic=semantic_summary,
-        trace=final_trace, traces=trace_list,
+        trace=final_trace, traces=trace_list, route=state.get("route_decision"),
     )
     return dict(rows=rows, error=error, error_code=error_code, error_kind=error_kind, unit=unit, window=window,
                 semantic_summary=semantic_summary, evidence=evidence, trace=trace_list)

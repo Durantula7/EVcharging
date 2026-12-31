@@ -92,7 +92,7 @@ class AgentSettings(BaseSettings):
     chat_max_decisions: int = Field(5, ge=1, le=5)
     chat_max_model_calls: int = Field(8, ge=1, le=8)
     chat_max_tool_calls: int = Field(10, ge=1, le=10)
-    chat_max_reads: int = Field(10, ge=1, le=10)
+    chat_max_reads: int = Field(20, ge=1, le=40)
     chat_sql_budget: int = Field(2, ge=0, le=2)
     chat_memory_window: int = Field(8, ge=1, le=20)
     chat_evidence_index_limit: int = Field(20, ge=1, le=100)

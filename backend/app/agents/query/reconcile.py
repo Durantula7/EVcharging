@@ -278,6 +278,8 @@ def _item_base(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": item.get("id") or item.get("pair_id")
         or re.sub(r"-(mysql|hive)$", "", str(item.get("task_id") or "")) or None,
+        "kind": item.get("kind"),
+        "label": item.get("label"),
         "message": item.get("message", ""),
         "status": item.get("status", "incomplete"),
         "comparable": item.get("status") in _COMPARABLE,
@@ -291,25 +293,52 @@ def _item_base(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_custom_sql(evidence: dict[str, Any]) -> bool:
+    semantic = evidence.get("semantic") or {}
+    return (evidence.get("strategy") == "model_sql"
+            and semantic.get("pair_kind") == "custom_sql")
+
+
+def _pair_kind(left: dict[str, Any], right: dict[str, Any]) -> str:
+    for evidence in (left, right):
+        semantic = evidence.get("semantic") or {}
+        if semantic.get("pair_kind"):
+            return str(semantic["pair_kind"])
+    if _is_custom_sql(left) and _is_custom_sql(right):
+        return "custom_sql"
+    return "standard"
+
+
 def _compare_pair(group: list[dict[str, Any]], coverage: Any, *, abs_tol: float, rel_tol: float) -> dict[str, Any]:
     pair_id = group[0].get("pair_id") or re.sub(r"-(mysql|hive)$", "", str(group[0].get("task_id") or "")) or None
     by_engine = {item.get("engine"): item for item in group}
     reads = [{"engine": item.get("engine"), "read_id": _read_id(item), "status": item.get("status"),
-              "actual_source": item.get("actual_source")} for item in group]
-    base = {"id": pair_id, "engines": {"left": "mysql", "right": "hive"}, "reads": reads, "tables": []}
+              "actual_source": item.get("actual_source"), "error": item.get("error")} for item in group]
+    base = {"id": pair_id, "engines": {"left": "mysql", "right": "hive"}, "reads": reads, "tables": [],
+            "kind": None, "label": None}
     if len(group) != 2 or set(by_engine) != {"mysql", "hive"}:
         return {**base, "status": "incomplete", "comparable": False,
                 "message": "未取得两库独立执行的结果，无法完成对账。",
                 "message_code": "missing_pair", "summary": {}, "differences": []}
     left, right = by_engine["mysql"], by_engine["hive"]
+    kind = _pair_kind(left, right)
+    base["kind"] = kind
     base["tables"] = sorted(set((left.get("semantic") or {}).get("tables") or []) |
                            set((right.get("semantic") or {}).get("tables") or []))
     for evidence in (left, right):
-        if (evidence.get("status") not in ("ok", "empty") or not evidence.get("certified")
+        custom = _is_custom_sql(evidence)
+        detail = str(evidence.get("error") or "").strip()
+        if (evidence.get("status") not in ("ok", "empty")
+                or (not evidence.get("certified") and not custom)
                 or evidence.get("truncated") or (evidence.get("coverage") or {}).get("truncated")
-                or evidence.get("mode") != "real" or evidence.get("expected_source") != evidence.get("engine")):
+                or evidence.get("mode") not in ("real", "replay")
+                or evidence.get("expected_source") != evidence.get("engine")):
+            engine = evidence.get("engine") or "未知来源"
+            message = "两库未同时取得完整的真实查询结果，无法判定是否一致。"
+            if detail:
+                message = f"{engine} 读取未完成，无法判定是否一致：{detail[:180]}"
             return {**base, "status": "incomplete", "comparable": False,
-                    "message": "两库未同时取得完整的真实查询结果，无法判定是否一致。",
+                    "message": message,
                     "message_code": "incomplete_read", "summary": {}, "differences": []}
     left_id, right_id = _read_id(left), _read_id(right)
     if not left_id or not right_id or left_id == right_id:
@@ -323,6 +352,14 @@ def _compare_pair(group: list[dict[str, Any]], coverage: Any, *, abs_tol: float,
         return {**base, "status": "incomplete", "comparable": False,
                 "message": "两库口径未对齐，无法判定是否一致。",
                 "message_code": "semantic_mismatch", "summary": {}, "differences": []}
+    tolerance = ((left.get("semantic") or {}).get("reconcile_tolerance")
+                 or (right.get("semantic") or {}).get("reconcile_tolerance") or {})
+    if isinstance(tolerance, dict):
+        try:
+            abs_tol = max(abs_tol, float(tolerance.get("abs_tol", abs_tol)))
+            rel_tol = max(rel_tol, float(tolerance.get("rel_tol", rel_tol)))
+        except (TypeError, ValueError):
+            pass
     tables = sorted(left_tables)
     for evidence in (left, right):
         window = {k: (evidence.get("window") or {}).get(k) for k in ("date", "date_range")}
@@ -360,6 +397,8 @@ def _compare_pair(group: list[dict[str, Any]], coverage: Any, *, abs_tol: float,
         message = f"{label}对账，两库返回记录一致（存在浮点舍入差异，最大绝对差 {comparison['max_abs_diff']:.6g}）。"
     else:
         message = f"{label}对账发现两库记录差异。"
+    if kind == "custom_sql":
+        message = "同一逻辑 SQL 分别校验并执行：" + message
     return {**base, "status": status, "comparable": True, "proof": proof,
             "message": message,
             "summary": {k: v for k, v in comparison.items() if k != "differences"},

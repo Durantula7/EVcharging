@@ -128,11 +128,11 @@ def test_read_only_chat_sources(stage, monkeypatch, tmp_path):
             if stage in ("joint","joint_model"):
                 second = await ask(COMPARE, first["turn_id"], curve["result_id"])
                 checked(second, "comparison", "realtime")
-                comparison, _ = checked(second, "comparison", "hive")
+                comparison, _ = checked(second, "comparison", "mysql")
                 risk, _ = checked(second, "risk", "forecast")
                 assert risk["window"]["origin_slot"] == comparison["window"]["slot"]
                 third = await ask(COMMON, second["turn_id"], comparison["result_id"])
-                fixed, _ = checked(third, "comparison", "hive")
+                fixed, _ = checked(third, "comparison", "mysql")
                 assert fixed["window"] == comparison["window"] and len(third["outputs"]) == 1
                 assert third["usage"]["reads"] == 1
                 assert fixed["facts"]["common_count"] > 0

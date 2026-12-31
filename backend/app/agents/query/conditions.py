@@ -808,7 +808,9 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
     if "slot_window" in conditions:
         if "slot" in conditions:
             raise ValueError("查询不能同时指定单个时段和时间区间。")
-        if goal and goal not in FAULT_GOALS and goal not in ("single", "ranking", "aggregate", "filter", "compare", "time", "query", "curve"):
+        if goal and goal not in FAULT_GOALS and goal not in (
+                "single", "ranking", "aggregate", "filter", "compare", "time", "query", "curve",
+                "realtime_parity", "forecast_actual_parity"):
             raise ValueError("该查询不支持指定时间区间，请按历史分时数据查询，不能用最新单点代替。")
     if goal in FAULT_GOALS:
         _fault_conditions(conditions)

@@ -369,3 +369,81 @@ def bind_generated_sql(sql, slots, question="", *, metadata=None):
         tree = _include_tied_years(tree, metadata["ranked_by"])
         metadata["include_ties"] = True
     return tree.sql(dialect="mysql"), params
+
+
+def transpile_sql(sql: str, engine: str) -> str:
+    """Deterministically translate one validated logical query between SQL engines.
+
+    The canonical plan is always bound in MySQL dialect first. Hive receives a
+    dialect translation of the same AST (including named placeholders), never a
+    second model-generated query. Raises ValueError when lossless conversion is
+    not possible.
+    """
+    if engine == "mysql":
+        return sql
+    if engine != "hive":
+        raise ValueError(f"不支持的 SQL 引擎：{engine}")
+    try:
+        tree = sqlglot.parse_one(sql, read="mysql")
+        converted = tree.sql(dialect="hive", unsupported_level=sqlglot.ErrorLevel.RAISE)
+        parsed = sqlglot.parse_one(converted, read="hive")
+        if parsed is None:
+            raise ValueError("empty translation")
+        return converted
+    except ValueError:
+        raise
+    except Exception as exc:  # sqlglot raises several dialect/parse error types
+        raise ValueError("无法无损转换为 Hive 方言") from exc
+
+
+_MYSQL_TO_JAVA_TIME = {
+    "Y": "yyyy", "y": "yy", "m": "MM", "c": "M", "d": "dd", "e": "d",
+    "H": "HH", "k": "H", "h": "hh", "I": "hh", "i": "mm", "s": "ss", "S": "ss",
+    "f": "SSSSSS", "T": "HH:mm:ss", "p": "a", "%": "%",
+}
+
+
+def _mysql_format_to_hive(value: str) -> str:
+    out = []
+    index = 0
+    while index < len(value):
+        ch = value[index]
+        if ch != "%":
+            out.append(ch)
+            index += 1
+            continue
+        if index + 1 >= len(value):
+            raise ValueError("无法无损转换日期格式")
+        token = value[index + 1]
+        replacement = _MYSQL_TO_JAVA_TIME.get(token)
+        if replacement is None:
+            raise ValueError(f"无法无损转换日期格式标记 %{token}")
+        out.append(replacement)
+        index += 2
+    return "".join(out)
+
+
+def translate_hive_bindings(sql: str, bindings: dict[str, Any]) -> dict[str, Any]:
+    """Translate MySQL strftime format parameters used by DATE_FORMAT for Hive.
+
+    ``bind_generated_sql`` moves literals into named parameters before dialect
+    translation. Hive DATE_FORMAT expects Java-style pattern strings, so format
+    parameters bound to ``exp.TimeToStr`` nodes are converted deterministically.
+    Anything else is left untouched.
+    """
+    translated = dict(bindings or {})
+    try:
+        tree = sqlglot.parse_one(sql, read="mysql")
+    except Exception:
+        return translated
+    for node in tree.find_all(exp.TimeToStr):
+        fmt = node.args.get("format")
+        if isinstance(fmt, exp.Placeholder) and fmt.this in translated:
+            value = translated[fmt.this]
+            if isinstance(value, str):
+                translated[fmt.this] = _mysql_format_to_hive(value)
+        elif isinstance(fmt, exp.Literal) and fmt.is_string:
+            # Literals are normally bound to placeholders; this branch only
+            # guards callers that invoke the helper on an unbound query.
+            node.set("format", exp.Literal.string(_mysql_format_to_hive(fmt.this)))
+    return translated

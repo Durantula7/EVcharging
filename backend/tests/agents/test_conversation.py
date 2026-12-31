@@ -104,7 +104,7 @@ async def test_conditional_second_action_depends_on_observation():
     assert [c.facts["change_pct"] for c in r.data.outputs]==[-4.04,1.56], r.data.answer
     assert r.data.outputs[1].facts["common_count"]==34
     assert r.data.outputs[0].window==r.data.outputs[1].window
-    assert [c["port"] for c in a.ports.calls]==["realtime","hive","hive"]
+    assert [c["port"] for c in a.ports.calls]==["realtime","mysql","mysql"]
 
 
 async def test_resume_single_use_across_restart_and_tab_conflict():
@@ -262,7 +262,7 @@ async def test_failed_window_cannot_be_reread_by_rephrasing_as_history(second):
         return call("compare_realtime_load","按共同样本复算",scope=scope,sample_policy="common_if_different")
     result = (await agent(ports,decide).handle_turn(req("比较同期，有差异时按共同样本复算"))).data
     assert result.status=="partial" and len(result.outputs)==2
-    assert len(attempts)==2 and [c["port"] for c in ports.calls]==["realtime","hive","hive"]
+    assert len(attempts)==2 and [c["port"] for c in ports.calls]==["realtime","mysql","mysql"]
     assert "超时" in result.answer and "4.04" in result.answer
 
 

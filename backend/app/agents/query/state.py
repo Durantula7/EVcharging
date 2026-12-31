@@ -70,6 +70,8 @@ class EvidenceRecord(TypedDict, total=False):
     method: str
     error_code: str
     error_kind: str
+    pair_id: str | None
+    route: dict[str, Any] | None
 
 
 class QueryState(TypedDict, total=False):
@@ -106,6 +108,7 @@ class QueryState(TypedDict, total=False):
     candidate_tables: list[str]
     tool_result: dict[str, Any]
     out_of_range: bool
+    route_decision: dict[str, Any]
 
 
 __all__ = [

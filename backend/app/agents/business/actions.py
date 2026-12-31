@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import asyncio
-import re
+from copy import deepcopy
 from datetime import date, timedelta
+import hashlib
+import json
+import re
 
 from pydantic import ValidationError
 
 from app.agents.analysis.compute import compute_finding
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
 from app.agents.query.conditions import OutsideCoverage, delegated_source
+from app.agents.query.executor import QueryExecutor
+from app.agents.query.reconcile import reconciliation_report
 from app.agents.runtime.execution import new_id
+from app.data_sources.coverage import snapshot as coverage_snapshot
 
 from .contracts import MODELS, CurveAnalysis, FaultWindow, ForecastRisk, LoadComparison, SupplyGap
 from .reader import Reader, Record
@@ -285,6 +291,372 @@ _ACTIONS = {
 }
 
 
+_REALTIME_FIELDS = (
+    "date", "slot", "charge_load_kw", "observed_count", "veh_count", "charging_veh_count",
+    "observed_vehicle_count", "observed_charging_count", "missing_power_count",
+    "missing_vehicle_count", "grid_count",
+)
+_OFFLINE_TABLE_PREFIXES = ("dws_", "ads_", "dim_")
+
+
+def _pair_key(prefix: str, *parts) -> str:
+    raw = json.dumps(parts, sort_keys=True, default=str, ensure_ascii=False)
+    return f"{prefix}-{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:10]}"
+
+
+def _coverage(cfg: Record):
+    return getattr(cfg.get("budget"), "coverage", None) or coverage_snapshot()
+
+
+def _read_id(evidence: Record) -> str | None:
+    trace = evidence.get("trace") or {}
+    if isinstance(trace, dict) and trace.get("read_id"):
+        return str(trace["read_id"])
+    return None
+
+
+def _region(scope: Any) -> dict[str, str]:
+    if hasattr(scope, "model_dump"):
+        scope = scope.model_dump()
+    return {k: v for k, v in (scope or {}).items()
+            if k in ("district", "street", "grid_id") and v}
+
+
+def _synthetic_evidence(
+    engine: str,
+    rows: list[dict],
+    *,
+    pair_id: str,
+    kind: str,
+    tables: list[str],
+    window: dict,
+    scope: dict,
+    actual_source: str,
+    read_id: str | None,
+    metric: str = "",
+    unit: str = "",
+    tolerance: dict | None = None,
+    mode: str = "real",
+) -> Record:
+    semantic = {"tables": list(tables), "pair_kind": kind, "certified": True}
+    if tolerance:
+        semantic["reconcile_tolerance"] = dict(tolerance)
+    return {
+        "engine": engine, "expected_source": engine,
+        "status": "ok" if rows else "empty", "certified": True, "mode": mode,
+        "scope": scope, "window": window, "unit": unit, "metric": metric, "rows": rows,
+        "semantic": semantic, "actual_source": actual_source,
+        "trace": {"read_id": read_id or f"{engine}:{pair_id}"}, "pair_id": pair_id,
+        "error": "",
+    }
+
+
+def _part_evidence(part: Record) -> dict[str, Record]:
+    evidence = part.get("evidence") or {}
+    return {k: v for k, v in evidence.items() if isinstance(v, dict)}
+
+
+def _offline_tables(*parts: Record) -> list[str]:
+    names: set[str] = set()
+    for part in parts:
+        for ev in _part_evidence(part).values():
+            for table in ((ev.get("semantic") or {}).get("tables") or []):
+                name = str(table)
+                if name.startswith(_OFFLINE_TABLE_PREFIXES) and not name.startswith("ads_forecast"):
+                    names.add(name)
+    return sorted(names)
+
+
+def _part_mode(*parts: Record) -> str:
+    modes = []
+    for part in parts:
+        for ev in _part_evidence(part).values():
+            mode = ev.get("mode")
+            if mode:
+                modes.append(mode)
+    if not modes:
+        return "real"
+    if any(mode == "mock" for mode in modes):
+        return "mock"
+    if any(mode == "real" for mode in modes):
+        return "real"
+    return str(modes[0])
+
+
+def _part_read_id(part: Record, engine: str | None = None) -> str | None:
+    for ev in _part_evidence(part).values():
+        if engine and ev.get("engine") != engine:
+            continue
+        value = _read_id(ev)
+        if value:
+            return value
+    return None
+
+
+async def _goal_evidence(goal: str, cfg: Record, engine: str, scope: dict, extra: dict) -> Record:
+    next_id = cfg.get("next_id", new_id)
+    task = {
+        "business": True, "task_id": str(next_id()), "goal": goal, "question": goal,
+        "query_spec": _region(scope), "extra_params": dict(extra),
+        "source_hint": engine, "required_source": engine, "preferred_source": None,
+        "exclude_sources": ["hbase"], "window_ref": {},
+    }
+    result = await QueryExecutor().ainvoke(
+        {"task": task, "turn_id": str(cfg.get("turn_id") or "turn")},
+        {"configurable": cfg},
+    )
+    return result["evidence"]
+
+
+def _project_realtime(row: dict, fields: list[str] | None = None) -> dict:
+    keys = fields or list(_REALTIME_FIELDS)
+    out = {}
+    for key in keys:
+        if key not in row:
+            continue
+        value = row.get(key)
+        if key == "date" and value is not None:
+            value = str(value)[:10]
+        elif key == "slot" and value is not None:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                pass
+        out[key] = value
+    return out
+
+
+async def _add_realtime_channel_pair(passes: dict[str, list[Record]], cfg: Record,
+                                     receipts: list[Record]) -> None:
+    """Reconcile the MySQL realtime window against the Hive offline same-window aggregate."""
+    anchor = None
+    for part in [*passes.get("mysql", []), *passes.get("hive", [])]:
+        ev = _part_evidence(part).get("latest")
+        if ev and ev.get("status") == "ok" and ev.get("rows"):
+            anchor = ev
+            break
+    if not anchor:
+        return
+    w = anchor.get("window") or {}
+    if w.get("stale") or w.get("completed") is False:
+        return
+    day = str(w.get("date") or "")[:10]
+    slot = w.get("slot")
+    if len(day) != 10 or slot is None:
+        return
+    try:
+        slot = int(slot)
+    except (TypeError, ValueError):
+        return
+    if not 1 <= slot <= 96:
+        return
+    scope = _region(anchor.get("scope"))
+    extra = {"date": day, "slot": slot}
+    offline_id = _pair_key("realtime_offline", day, slot, scope)
+    try:
+        ev_mysql = await _goal_evidence("realtime_parity", cfg, "mysql", scope, extra)
+        ev_hive = await _goal_evidence("realtime_parity", cfg, "hive", scope, extra)
+    except (TimeoutError, PermissionError, ValueError, RuntimeError):
+        return
+    ev_mysql = {**ev_mysql, "pair_id": offline_id}
+    ev_hive = {**ev_hive, "pair_id": offline_id}
+    receipts.extend([ev_mysql, ev_hive])
+    if ev_hive.get("status") not in ("ok", "empty") or not ev_hive.get("rows"):
+        return
+    right_raw = list(ev_hive.get("rows") or [])
+    anchor_row = anchor["rows"][0]
+    common = [f for f in _REALTIME_FIELDS if f in anchor_row and f in right_raw[0]]
+    if "date" not in common or "slot" not in common:
+        return
+    left_rows = [_project_realtime(anchor_row, common)]
+    right_rows = [_project_realtime(row, common) for row in right_raw]
+    channel_id = _pair_key("realtime_channel", day, slot, scope)
+    tables = list((ev_hive.get("semantic") or {}).get("tables") or ["dws_panel"])
+    scope_ev = ev_hive.get("scope") or scope
+    window_ev = ev_hive.get("window") or {"date": day, "slot": slot}
+    tolerance = {"abs_tol": 0.5, "rel_tol": 1e-6}
+    anchor_mode = str(anchor.get("mode") or "real")
+    left = _synthetic_evidence(
+        "mysql", left_rows, pair_id=channel_id, kind="realtime_channel", tables=tables,
+        window=window_ev, scope=scope_ev, actual_source=str(anchor.get("actual_source") or "cpw_app.rt_grid_15min"),
+        read_id=_read_id(anchor), metric="charge_load_kw", unit="kW", tolerance=tolerance,
+        mode="mock" if anchor_mode == "mock" or ev_hive.get("mode") == "mock" else "real",
+    )
+    right = _synthetic_evidence(
+        "hive", right_rows, pair_id=channel_id, kind="realtime_channel", tables=tables,
+        window=window_ev, scope=scope_ev, actual_source=str(ev_hive.get("actual_source") or "HiveServer2 dws_panel"),
+        read_id=_read_id(ev_hive), metric="charge_load_kw", unit="kW", tolerance=tolerance,
+        mode=str(ev_hive.get("mode") or "real"),
+    )
+    receipts.extend([left, right])
+
+
+async def _run_offline_pair(name: str, request: Record, refs: list[Record], cfg: Record) -> list[Record]:
+    receipts: list[Record] = []
+    cfg["pair_receipts"] = receipts
+    passes: dict[str, list[Record]] = {}
+    for engine in ("mysql", "hive"):
+        cfg["pair_engine"] = engine
+        try:
+            passes[engine] = await _ACTIONS[name](request, Reader(request, refs, cfg))
+        finally:
+            cfg.pop("pair_engine", None)
+    mysql_parts, hive_parts = passes["mysql"], passes["hive"]
+    parts = mysql_parts if any((p.get("finding") or {}).get("status") == "ok" for p in mysql_parts) else hive_parts
+    # A business conclusion is only reconcilable when both passes produce it;
+    # compare the derived rows/facts as one extra item alongside raw reads.
+    for idx, (left_part, right_part) in enumerate(zip(mysql_parts, hive_parts)):
+        lf, rf = left_part.get("finding") or {}, right_part.get("finding") or {}
+        if not lf and not rf:
+            continue
+        tables = _offline_tables(left_part, right_part)
+        if not tables:
+            continue
+        left_rows = lf.get("rows") or [lf.get("facts") or {"status": lf.get("status")}]
+        right_rows = rf.get("rows") or [rf.get("facts") or {"status": rf.get("status")}]
+        pair_id = _pair_key(f"business_{name}_{idx}", request.objective, _region(request.scope))
+        mode = _part_mode(left_part, right_part)
+        left = _synthetic_evidence(
+            "mysql", deepcopy(left_rows), pair_id=pair_id, kind="business_result", tables=tables,
+            window={}, scope=_region(request.scope),
+            actual_source=str(_ACTIONS[name].__name__), read_id=_part_read_id(left_part, "mysql"), mode=mode,
+        )
+        right = _synthetic_evidence(
+            "hive", deepcopy(right_rows), pair_id=pair_id, kind="business_result", tables=tables,
+            window={}, scope=_region(request.scope),
+            actual_source=str(_ACTIONS[name].__name__), read_id=_part_read_id(right_part, "hive"), mode=mode,
+        )
+        receipts.extend([left, right])
+    if name == "compare_realtime_load":
+        await _add_realtime_channel_pair(passes, cfg, receipts)
+    report = reconciliation_report(receipts, _coverage(cfg))
+    if name == "compare_realtime_load":
+        report["scope_note"] = "实时值取自 MySQL 实时服务；离线基准分别读取 MySQL 与 Hive 的 dws_panel 同窗聚合。"
+    cfg["pair_result"] = report
+    return parts
+
+
+async def _run_forecast_pair(request: Record, refs: list[Record], cfg: Record) -> list[Record]:
+    receipts: list[Record] = []
+    cfg["pair_receipts"] = receipts
+    cfg.pop("pair_engine", None)
+    parts = await _ACTIONS["analyze_forecast_risk"](request, Reader(request, refs, cfg))
+    forecast_ev: Record | None = None
+    for part in parts:
+        for ev in _part_evidence(part).values():
+            if forecast_ev is None and str(ev.get("kind") or "").startswith("forecast"):
+                forecast_ev = ev
+    window = dict((forecast_ev or {}).get("window") or {})
+    scope = _region(request.scope)
+    day = str(window.get("target_date") or window.get("date") or request.scope.date or VALID_DATE_MAX)[:10]
+    raw_slots = window.get("target_slots") or ([window.get("slot")] if window.get("slot") is not None else [])
+    slots: list[int] = []
+    for raw in raw_slots:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= value <= 96:
+            slots.append(value)
+    slots = sorted(set(slots))
+    if not slots and forecast_ev and forecast_ev.get("rows"):
+        for row in forecast_ev["rows"]:
+            try:
+                value = int(row.get("slot") or row.get("target_slot") or 0)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= value <= 96:
+                slots.append(value)
+        slots = sorted(set(slots))
+    if not slots and window.get("from_slot"):
+        try:
+            first = int(window["from_slot"])
+        except (TypeError, ValueError):
+            first = 0
+        slots = [s for s in range(first, first + 4) if 1 <= s <= 96]
+    if slots:
+        start, end = min(slots), max(slots)
+        extra = {"date": day, "slot_window": [start, end]}
+        pair_id = _pair_key("forecast_actual", day, start, end, scope)
+        try:
+            ev_mysql = await _goal_evidence("forecast_actual_parity", cfg, "mysql", scope, extra)
+            ev_hive = await _goal_evidence("forecast_actual_parity", cfg, "hive", scope, extra)
+        except (TimeoutError, PermissionError, ValueError, RuntimeError):
+            ev_mysql = ev_hive = None
+        if ev_mysql and ev_hive:
+            ev_mysql = {**ev_mysql, "pair_id": pair_id}
+            ev_hive = {**ev_hive, "pair_id": pair_id}
+            receipts.extend([ev_mysql, ev_hive])
+            if forecast_ev and forecast_ev.get("rows") and any("actual_kw" in r for r in forecast_ev["rows"]):
+                by_key: dict[tuple[str, int], Any] = {}
+                for row in forecast_ev["rows"]:
+                    if row.get("actual_kw") is None:
+                        continue
+                    row_day = str(row.get("date") or row.get("target_date") or day)[:10]
+                    try:
+                        row_slot = int(row.get("slot") or row.get("target_slot") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if 1 <= row_slot <= 96 and (row_day, row_slot) not in by_key:
+                        by_key[(row_day, row_slot)] = row.get("actual_kw")
+                left_rows = [{"date": kd, "slot": ks, "actual_kw": value}
+                             for (kd, ks), value in sorted(by_key.items())]
+                right_rows = []
+                right_keys = set(by_key)
+                for row in (ev_hive.get("rows") or []):
+                    try:
+                        row_slot = int(row.get("slot"))
+                    except (TypeError, ValueError):
+                        continue
+                    row_day = str(row.get("date"))[:10]
+                    if (row_day, row_slot) in right_keys and row.get("actual_kw") is not None:
+                        right_rows.append({"date": row_day, "slot": row_slot, "actual_kw": row.get("actual_kw")})
+                if left_rows and right_rows:
+                    channel_id = _pair_key("forecast_channel", day, start, end, scope)
+                    tables = list((ev_hive.get("semantic") or {}).get("tables") or ["dws_panel"])
+                    scope_ev = ev_hive.get("scope") or scope
+                    window_ev = ev_hive.get("window") or {}
+                    tolerance = {"abs_tol": 0.5, "rel_tol": 1e-6}
+                    f_mode = str(forecast_ev.get("mode") or "real")
+                    h_mode = str(ev_hive.get("mode") or "real")
+                    mode = "real" if f_mode in ("real", "replay") and h_mode in ("real", "replay") else "mock"
+                    left = _synthetic_evidence(
+                        "mysql", left_rows, pair_id=channel_id, kind="forecast_channel", tables=tables,
+                        window=window_ev, scope=scope_ev,
+                        actual_source=str(forecast_ev.get("actual_source") or "cpw_app.ads_forecast"),
+                        read_id=_read_id(forecast_ev), metric="actual_kw", unit="kW",
+                        tolerance=tolerance, mode=mode,
+                    )
+                    right = _synthetic_evidence(
+                        "hive", right_rows, pair_id=channel_id, kind="forecast_channel", tables=tables,
+                        window=window_ev, scope=scope_ev,
+                        actual_source=str(ev_hive.get("actual_source") or "HiveServer2 dws_panel"),
+                        read_id=_read_id(ev_hive), metric="actual_kw", unit="kW",
+                        tolerance=tolerance, mode=mode,
+                    )
+                    receipts.extend([left, right])
+    report = reconciliation_report(receipts, _coverage(cfg))
+    report["scope_note"] = "预测值仅存于 MySQL 预测服务；跨库对账覆盖同窗实测基准（实际值），预测结果本身不与 Hive 直接比较。"
+    if not receipts:
+        report.update(status="incomplete", comparable=False, message_code="incomplete",
+                      message="当前预测查询缺少可对照的实际观测窗口，未能形成双库对账。")
+    cfg["pair_result"] = report
+    return parts
+
+
+async def _run_pair(name: str, request: Record, refs: list[Record], cfg: Record) -> list[Record]:
+    if name == "analyze_curve":
+        return [_result(cfg, "curve_diagnostics", {},
+                        error="曲线诊断只复用已有曲线证据，不读取数据库，无法进行双库对账。",
+                        status="unsupported")]
+    if name in ("diagnose_fault_window", "analyze_supply_gap", "compare_realtime_load"):
+        return await _run_offline_pair(name, request, refs, cfg)
+    if name == "analyze_forecast_risk":
+        return await _run_forecast_pair(request, refs, cfg)
+    return [_result(cfg, _OPERATORS.get(name, "supply_gap"), {},
+                    error="该业务动作暂不支持双库对账。", status="unsupported")]
+
+
 async def run_business(name: str, args: Record, cfg: Record) -> list[Record]:
     """Arguments have already passed the host's reference lookup and access checks."""
     if name not in MODELS:
@@ -304,7 +676,10 @@ async def run_business(name: str, args: Record, cfg: Record) -> list[Record]:
         use = {"analyze_curve": "curve", "compare_realtime_load": "window", "analyze_forecast_risk": "window"}
         if any(ref.use != use.get(name) for ref in request.references):
             raise ValueError("引用用途与所选业务动作不匹配，请指定业务窗口或原始曲线。")
-        reader = Reader(request, args.get("resolved_refs") or [], cfg)
+        refs = args.get("resolved_refs") or []
+        if cfg.get("reconcile_sources"):
+            return await _run_pair(name, request, refs, cfg)
+        reader = Reader(request, refs, cfg)
         return await _ACTIONS[name](request, reader)
     except ValidationError:
         error = "业务参数不完整、越界或存在冲突，请核实请求范围与方法。"

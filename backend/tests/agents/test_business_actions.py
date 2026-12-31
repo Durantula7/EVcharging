@@ -83,7 +83,7 @@ def test_joint_window_and_follow_up_use_exactly_the_required_reads(cfg):
         args = dict(objective="长海路比较和预测", scope=SCOPE)
         return await asyncio.gather(run_business(LOAD, dict(args, sample_policy="daily"), cfg), run_business(RISK, args, cfg))
     (daily,), (risk,) = asyncio.run(joint())
-    assert sorted(ports(cfg)) == ["forecast", "hive", "realtime"]
+    assert sorted(ports(cfg)) == ["forecast", "mysql", "realtime"]
     assert daily["evidence"]["latest"] == risk["evidence"]["latest"]
     assert card(daily)["facts"]["change_pct"] == -4.04
     assert card(risk)["window"]["slot"] == 80
@@ -94,7 +94,7 @@ def test_joint_window_and_follow_up_use_exactly_the_required_reads(cfg):
     cfg.update(turn_id="t2", window_cache={})
     refs = list(daily["evidence"].values())
     common, = call(cfg, LOAD, sample_policy="common", resolved_refs=refs)
-    assert ports(cfg)[3:] == ["hive"] and daily == old
+    assert ports(cfg)[3:] == ["mysql"] and daily == old
     assert card(common)["facts"]["common_count"] == 34
     assert card(common)["facts"]["change_pct"] == 1.56
     assert "方向不同" in card(common)["answer"]
@@ -112,16 +112,16 @@ def test_conditional_comparison_uses_only_permitted_evidence(cfg):
     daily, common = call(cfg, LOAD, scope=SCOPE, sample_policy="common_if_different")
     assert card(daily)["facts"]["same_keys"] is False
     assert card(common)["facts"]["common_count"] == 34
-    assert ports(cfg) == ["realtime", "hive", "hive"]
+    assert ports(cfg) == ["realtime", "mysql", "mysql"]
     assert "details" not in daily["evidence"]
     cfg["ports"].calls.clear()
     scope = {"district": "浦东新区"}
     daily, unknown = call(cfg, LOAD, scope=scope, sample_policy="common_if_different")
-    assert ports(cfg) == ["realtime", "hive"]
+    assert ports(cfg) == ["realtime", "mysql"]
     assert card(daily)["facts"]["same_keys"] is None and "授权" in card(unknown)["answer"]
     verified, = call(cfg, LOAD, resolved_refs=list(daily["evidence"].values()),
                      sample_policy="common_if_different", check_coverage=True)
-    assert ports(cfg) == ["realtime", "hive", "hive"]
+    assert ports(cfg) == ["realtime", "mysql", "mysql"]
     assert len(verified["evidence"]["coverage"]["rows"]) == 1
     assert card(verified)["facts"]["same_keys"] is True
     assert "无需另取明细" in card(verified)["answer"]
@@ -142,7 +142,7 @@ def test_different_sets_with_equal_counts_require_a_union_proof(cfg):
     db.execute("PRAGMA query_only=ON")
     daily, common = call(cfg, LOAD, scope={"district": "杨浦区"}, sample_policy="common_if_different",
                          check_coverage=True)
-    assert ports(cfg) == ["realtime", "hive", "hive", "hive"]
+    assert ports(cfg) == ["realtime", "mysql", "mysql", "mysql"]
     facts = card(daily)["facts"]
     assert len(set(facts["observed_counts"])) == 1 and facts["same_keys"] is False
     assert "集合不同" in card(daily)["answer"]
@@ -168,11 +168,11 @@ def test_latest_window_and_requested_time_must_both_hold(cfg):
 
 def test_explicit_latest_cannot_reuse_reference_history_or_old_window(cfg):
     old, = call(cfg, LOAD, sample_policy="daily", scope={**SCOPE, "date": DAY, "slot": 73})
-    assert ports(cfg) == ["hive"]
+    assert ports(cfg) == ["mysql"]
     cfg.update(turn_id="fresh", window_cache={})
     latest, = call(cfg, LOAD, window_mode="latest", original_question="最新负荷比前五天同期怎样？",
                    resolved_refs=list(old["evidence"].values()))
-    assert ports(cfg) == ["hive", "realtime", "hive"]
+    assert ports(cfg) == ["mysql", "realtime", "mysql"]
     assert latest["finding"]["status"] == "ok"
     assert {ev["window"]["slot"] for ev in latest["evidence"].values()} == {79}
     assert latest["finding"]["facts"]["change_pct"] == -4.04
@@ -262,7 +262,7 @@ def test_large_results_do_not_turn_a_truncated_sample_into_a_total(cfg):
     evidence["latest"]["coverage"]["grid_count"] = 126
     risk, = call(cfg, RISK, resolved_refs=[evidence["latest"]], horizon=4)
     assert "500" in card(risk)["answer"] and not card(risk)["facts"]
-    assert ports(cfg) == ["realtime", "hive"]
+    assert ports(cfg) == ["realtime", "mysql"]
 
 
 def test_district_failure_keeps_verified_city_diagnosis(cfg, monkeypatch):

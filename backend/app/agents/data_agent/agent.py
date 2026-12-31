@@ -347,7 +347,7 @@ def _expand_statistics(call, confirmed):
     by = params.pop("group_by", None)
     if isinstance(by, str):
         by = [by]
-    if (not isinstance(stats, list) or not 1 <= len(stats) <= 3
+    if (not isinstance(stats, list) or not 1 <= len(stats) <= 12
             or any(op not in ("sum", "argmax", "argmin") for op in stats)
             or len(set(stats)) != len(stats) or params.keys() - (_SCOPE | {"metric"})
             or intent != "aggregate" or by not in (None, [], ["slot"], ["date", "slot"])):
@@ -446,10 +446,11 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         if sections is None:
             sections = scoped_sections(original)
         outputs = explicit_outputs(original, sections)
+        reconcile = bool(cfg.get("reconcile_sources"))
         multi = (len(outputs) > 1 and len({(x.metric, x.scope) for x in outputs}) == 1
                  and all(x.op in ("sum", "argmin", "argmax") for x in outputs))
-        prompt = _SYSTEM + (_MULTI if multi else "")
-        payload["allowed_argument_names"] = sorted(_CONDITIONS | ({"stats"} if multi else set()))
+        prompt = _SYSTEM + (_MULTI if (multi or reconcile) else "")
+        payload["allowed_argument_names"] = sorted(_CONDITIONS | ({"stats"} if (multi or reconcile) else set()))
         if hints.compare_districts:
             payload["grouping"] = ("仅按已绑定单区汇总，不再填写地点。" if confirmed.get("district")
                                    else "多区比较用 compare_districts 数组和 group_by=['district']。")
@@ -463,8 +464,14 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             payload["grouping"] = "程序已按原序绑定全部街镇。每个指标一次 aggregate，不填地点或排名。"
         policy = getattr(cfg.get("budget"), "policy", cfg.get("access"))
         tables = getattr(policy, "tables", frozenset(TABLE_CATALOG))
-        if cfg.get("reconcile_sources"):
-            prompt += "\n对账只提交标准口径计划（单个或不超过 3 项统计），系统对两源分别执行，不支持自定义 SQL。"
+        if reconcile:
+            prompt += (
+                "\n跨库对账：可提交标准口径统计（query_standard_metric，单个或多项 stats，或同一范围多项调用），"
+                "也可在标准口径无法表达时提交一个 submit_read_query 自定义只读查询。系统对 MySQL 与 Hive "
+                "分别授权、校验并执行同一逻辑查询，禁止指定单一来源；不得用模型复核代替两个真实读取。"
+            )
+            if "street_keys" not in confirmed:
+                payload["available_tools"].append("submit_read_query")
         elif ("street_keys" not in confirmed
               and request.source.allowed() & set(getattr(policy, "sources", ("hive", "mysql"))) & {"hive", "mysql"}):
             payload["available_tools"].append("submit_read_query")
@@ -502,7 +509,8 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 raise ValueError("查询计划无法完整覆盖本次需求。")
             return [_failure(args, reason[:250], plan["tool"])]
         calls = plan.get("calls") if set(plan) == {"calls"} else [plan]
-        if not isinstance(calls, list) or not 1 <= len(calls) <= 5 - steps:
+        max_calls = 12 if reconcile else 5
+        if not isinstance(calls, list) or not 1 <= len(calls) <= max_calls - steps:
             raise ValueError("本次查询计划超出内部工具调用上限。")
         task_id = str(args.get("task_id") or cfg.get("call_id") or "data")
         if "street_keys" in confirmed:
@@ -536,15 +544,25 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 except ValueError:
                     replacements = []
                 expanded.extend(replacements or [str(exc)])
-        if not request.requirements and not request.references:
+        if not request.requirements and not request.references and not reconcile:
             expanded = _reduce_intermediate_series(expanded, confirmed, original, hints, outputs)
-        if cfg.get("reconcile_sources"):
+        if reconcile:
             if (not expanded or any(not isinstance(item, dict)
-                                    or item.get("tool") != "query_standard_metric" for item in expanded)):
-                return [_failure(args, "跨库对账仅支持标准口径查询，不支持自定义 SQL。", "unsupported")]
-            if len(expanded) > 3:
-                return [_failure(args, "跨库对账一次最多核对 3 项标准统计。", "unsupported")]
-        if len(expanded) + steps > 5:
+                                    or item.get("tool") not in ("query_standard_metric", "submit_read_query")
+                                    for item in expanded)):
+                return [_failure(args, "跨库对账仅支持标准口径查询或一条自定义只读 SQL。", "unsupported")]
+            custom = [item for item in expanded if item.get("tool") == "submit_read_query"]
+            if custom and len(expanded) > 1:
+                return [_failure(args, "自定义 SQL 对账一次仅支持一条查询；多项统计请使用标准口径。", "unsupported")]
+            settings = getattr(cfg.get("budget"), "settings", None) or cfg.get("settings")
+            max_reads = int(getattr(settings, "chat_max_reads", 20) or 20)
+            used = int((getattr(cfg.get("budget"), "usage", {}) or {}).get("reads", 0) or 0)
+            max_items = max(1, min(12, (max_reads - used) // 2))
+            if len(expanded) > max_items:
+                return [_failure(
+                    args, f"跨库对账本次最多核对 {max_items} 项（每项需 MySQL 与 Hive 各读取一次，"
+                          f"当前剩余读取预算 {max(0, max_reads - used)} 次）。", "unsupported")]
+        elif len(expanded) + steps > 5:
             expanded = expanded[:4 - steps] + ["剩余统计超出本次工具调用上限，尚未执行。"]
     except OutsideCoverage as exc:
         return [_failure(args, str(exc), "out_of_range")]
@@ -600,9 +618,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             continue
         item = {"task": task, "turn_id": str(args.get("turn_id") or cfg.get("turn_id") or "turn")}
         config = {"configurable": runtime}
-        if cfg.get("reconcile_sources"):
-            if task["action"] != "query_standard_metric":
-                return [_failure(args, "跨库对账暂只支持标准口径查询。")]
+        if reconcile:
             states = await executor.run_pair(item, config)
         else:
             states = [await executor.ainvoke(item, config)]

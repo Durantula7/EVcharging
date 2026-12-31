@@ -31,6 +31,14 @@ const KIND_LABEL: Record<string, string> = {
   multiset: '行多重集差异',
 };
 
+const ITEM_KIND_LABEL: Record<string, string> = {
+  standard: '标准口径',
+  custom_sql: '自定义 SQL',
+  business_result: '业务结论',
+  realtime_channel: '实时 × 离线同窗',
+  forecast_channel: '预测实测基准',
+};
+
 const title = computed(() => STATUS_LABEL[props.report.status] ?? props.report.status);
 const differences = computed(() => props.report.differences ?? []);
 const summary = computed(() => props.report.summary ?? {});
@@ -45,7 +53,8 @@ function itemStatusLabel(status: string) {
 
 function itemTitle(item: ReconciliationItem, index: number) {
   const tableText = item.tables?.length ? ` · ${item.tables.join(' / ')}` : '';
-  return `对账项 ${index + 1}${tableText}`;
+  const kind = item.label || (item.kind ? ITEM_KIND_LABEL[item.kind] ?? item.kind : '');
+  return `对账项 ${index + 1}${kind ? ` · ${kind}` : ''}${tableText}`;
 }
 
 function proofText(proof: ReconciliationProof | undefined | null) {
@@ -88,6 +97,7 @@ function diffKind(diff: ReconciliationDifference) {
     </header>
 
     <p class="recon-message">{{ report.message }}</p>
+    <p v-if="report.scope_note" class="recon-note">{{ report.scope_note }}</p>
 
     <dl v-if="summary.items" class="recon-summary" aria-label="对账摘要">
       <div>
@@ -227,6 +237,12 @@ function diffKind(diff: ReconciliationDifference) {
 .recon-message {
   margin: 8px 0 0;
   line-height: 1.6;
+}
+.recon-note {
+  margin: 4px 0 0;
+  color: var(--ink-sub, #617477);
+  font-size: 12px;
+  line-height: 1.55;
 }
 .recon-summary {
   display: flex;

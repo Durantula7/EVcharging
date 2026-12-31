@@ -74,14 +74,14 @@ def test_curve_stream_never_fills_gaps_with_zero_or_emits_unverified_data(ports,
         assert not (result.get("table") or {}).get("rows")
 
 
-@pytest.mark.parametrize("slow,first_key", [("forecast", "change_pct"), ("hive", "overload_count")])
+@pytest.mark.parametrize("slow,first_key", [("forecast", "change_pct"), ("mysql", "overload_count")])
 def test_reverse_completion_reuses_exact_window_after_restart(ports, slow, first_key):
     prompts = []
     ports.delays[slow] = .15
     data = ask(model(ports, invoke(LOAD), invoke(RISK), prompts=prompts))
     assert data["status"] == "answered"
     assert first_key in data["outputs"][0]["facts"]
-    assert calls(ports) == {"realtime": 1, "forecast": 1, "hive": 1}
+    assert calls(ports) == {"realtime": 1, "forecast": 1, "mysql": 1}
     assert data["usage"]["reads"] == 3 and data["usage"]["calls"] == 2
     assert [len(p["observations"]) for p in prompts] == [0, 2]
     cards = data["outputs"]
@@ -100,7 +100,7 @@ def test_reverse_completion_reuses_exact_window_after_restart(ports, slow, first
     fixed = follow["outputs"][0]
     assert fixed["facts"]["common_count"] == 34 and fixed["facts"]["change_pct"] == 1.56
     assert set(comparison["evidence_ids"]) < set(fixed["evidence_ids"])
-    assert calls(ports) == {"hive": 1}
+    assert calls(ports) == {"mysql": 1}
     ports.calls.clear()
     one_hour = ask(model(ports, invoke(RISK, references=refs, horizon=4)),
                    focus=focus, text="同一窗口往后四个时段有过载风险吗？")
@@ -110,7 +110,7 @@ def test_reverse_completion_reuses_exact_window_after_restart(ports, slow, first
 
 
 @pytest.mark.parametrize("scenario", [
-    "forecast_timeout", "no_forecast", "midnight", "hive_timeout", "pending", "stale",
+    "forecast_timeout", "no_forecast", "midnight", "mysql_timeout", "pending", "stale",
     "duplicate", "truncated", "overload", "empty",
 ])
 def test_failures_are_scoped_and_no_branch_invents_a_zero(ports, scenario):
@@ -127,7 +127,7 @@ def test_failures_are_scoped_and_no_branch_invents_a_zero(ports, scenario):
         assert risk["facts"]["overload_count"] == 40
     else:
         assert data["status"] == "partial"
-        working, failed = (risk, daily) if scenario in {"hive_timeout", "duplicate"} else (daily, risk)
+        working, failed = (risk, daily) if scenario in {"mysql_timeout", "duplicate"} else (daily, risk)
         assert working["status"] == "ok" and failed["status"] != "ok"
         assert data["primary_result_id"] == working["result_id"] and data["unmet"]
     if risk["status"] != "ok":

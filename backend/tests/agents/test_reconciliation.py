@@ -208,3 +208,193 @@ async def test_multi_stat_reconciliation_runs_each_pair_and_attaches_report(port
     assert result.reconciliation["summary"]["items"] == 2
     assert all(item["proof"]["type"] == "batch" for item in result.reconciliation["items"])
     assert "记录一致" in result.answer
+
+# --- expanded reconciliation: custom SQL, >3 items, business actions ---
+from app.agents.llm import LLMClient
+from app.agents.orchestrator import AgentOrchestrator
+from app.schemas.chat import ChatTurnRequest
+import uuid
+
+
+def _real_select(ports):
+    select = ports.select
+
+    async def driver(engine, *args, **kwargs):
+        result = await select(engine, *args, **kwargs)
+        return dict(result, engine=engine, source=f"{engine}.cpw_app", mode="real")
+    return driver
+
+
+async def _run_turn(agent, question):
+    req = ChatTurnRequest(contract_version=2, session_id="recon-" + uuid.uuid4().hex, message=question)
+    return (await agent.handle_turn(req)).data
+
+
+@pytest.mark.anyio
+async def test_custom_sql_reconciliation_generates_once_and_executes_both_engines(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    sql_calls = []
+    sql = "SELECT COALESCE(SUM(charge_load_kw), 0) AS kw FROM dws_panel WHERE `date` = '2026-09-07' AND slot = 73"
+    question = "用 MySQL 和 Hive 对账，9月7日18点全市充电负荷是多少？"
+
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "submit_read_query", "arguments": {}}
+        if purpose == "sql":
+            sql_calls.append(payload)
+            return {"sql": sql}
+        obs = payload.get("observations") or []
+        if not obs:
+            return {"action": "call", "calls": [{"tool": "query_data", "arguments": {"objective": question}}]}
+        return {"action": "answer", "answer": "见对账。",
+                "refs": [c["result_id"] for c in obs if c["status"] in ("ok", "partial")]}
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+    result = await _run_turn(agent, question)
+    assert result.status == "answered", result.answer
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"]
+    assert len(sql_calls) == 1 and sql_calls[0].get("engines") == ["mysql", "hive"]
+    assert ports.calls[0]["sql"] == ports.calls[1]["sql"]
+    report = result.reconciliation
+    assert report and report["status"] == "equal" and report["comparable"]
+    assert report["items"][0]["kind"] == "custom_sql"
+    assert report["items"][0]["proof"]["type"] == "batch"
+    assert "同一逻辑 SQL" in report["message"]
+
+
+def test_transpile_sql_translates_dialect_and_keeps_named_placeholders():
+    from app.agents.query.sql import transpile_sql
+    mysql = ("SELECT IFNULL(SUM(charge_load_kw), 0) AS kw, "
+             "DATE_FORMAT(`date`, '%Y-%m-%d') AS day FROM dws_panel "
+             "WHERE `date` = :v1 AND slot = :v2 GROUP BY DATE_FORMAT(`date`, '%Y-%m-%d')")
+    hive = transpile_sql(mysql, "hive")
+    assert "COALESCE" in hive and "yyyy-MM-dd" in hive
+    assert ":v1" in hive and ":v2" in hive
+    assert transpile_sql(hive, "mysql")  # dialect is parseable by sqlglot"
+
+@pytest.mark.anyio
+async def test_more_than_three_reconciled_items_run_within_read_budget(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    question = "用 MySQL 和 Hive 对账，9月7日全市充电负荷和车流量各自最高最低时段是否一致？"
+    plan = {"calls": [
+        {"tool": "query_standard_metric", "arguments": {"metric": "charge_load_kw",
+         "stats": ["argmax", "argmin"], "date": "2026-09-07"}},
+        {"tool": "query_standard_metric", "arguments": {"metric": "veh_count",
+         "stats": ["argmax", "argmin"], "date": "2026-09-07"}},
+    ]}
+    result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
+    assert result.status == "answered", result.answer
+    assert result.usage.reads == 8 and len(ports.calls) == 8
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 4
+    report = result.reconciliation
+    assert report and report["status"] == "equal"
+    assert report["summary"]["items"] == 4 and report["summary"]["counts"] == {"equal": 4}
+
+
+@pytest.mark.anyio
+async def test_business_supply_gap_reconciles_reads_and_derived_result(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    question = "用 MySQL 和 Hive 对账，9月7日杨浦区供需缺口前三个网格是否一致？"
+    call = proposal("analyze_supply_gap", "供需缺口前三个网格", scope={"district": "杨浦区", "date": "2026-09-07"}, top_n=3)
+
+    async def decide(system, payload, purpose):
+        obs = payload.get("observations") or []
+        if not obs:
+            return {"action": "call", "calls": [call]}
+        return {"action": "answer", "answer": "见核对。",
+                "refs": [c["result_id"] for c in obs if c["status"] in ("ok", "partial")]}
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+    result = await _run_turn(agent, question)
+    assert result.status == "answered", result.answer
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"]
+    report = result.reconciliation
+    assert report and report["status"] == "equal" and report["comparable"]
+    kinds = [item["kind"] for item in report["items"]]
+    assert "business_result" in kinds and "standard" in kinds
+    assert report["summary"]["items"] == 2
+    assert "记录一致" in result.answer
+
+
+@pytest.mark.anyio
+async def test_realtime_comparison_reconciles_channel_and_offline_window(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    realtime_read = ports.realtime_read
+
+    async def rt(kind, filters=None):
+        result = await realtime_read(kind, filters)
+        return dict(result, mode="real", source=result.get("source") or "cpw_app.rt_grid_15min")
+
+    monkeypatch.setattr(ports, "realtime_read", rt)
+    question = "用 MySQL 和 Hive 对账，长海路街道最新完整窗口的负荷与离线同期比较是否一致？"
+    call = proposal("compare_realtime_load", "最新窗口与同期比较",
+                    scope={"district": "杨浦区", "street": "长海路街道"}, sample_policy="daily")
+
+    async def decide(system, payload, purpose):
+        obs = payload.get("observations") or []
+        if not obs:
+            return {"action": "call", "calls": [call]}
+        return {"action": "answer", "answer": "见核对。",
+                "refs": [c["result_id"] for c in obs if c["status"] in ("ok", "partial")]}
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+    result = await _run_turn(agent, question)
+    assert result.status == "answered", result.answer
+    assert [c["port"] for c in ports.calls] == ["realtime", "mysql", "hive", "mysql", "hive"]
+    report = result.reconciliation
+    assert report and report["status"] == "equal" and report["comparable"]
+    kinds = [item["kind"] for item in report["items"]]
+    assert "realtime_channel" in kinds and "business_result" in kinds
+    assert report["scope_note"] and "实时" in report["scope_note"]
+    assert "实时值取自 MySQL 实时服务" in result.answer
+
+
+@pytest.mark.anyio
+async def test_forecast_reconciliation_covers_actual_baseline_and_notes_prediction(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    forecast_read = ports.forecast_read
+
+    async def fc(kind, filters=None):
+        result = await forecast_read(kind, filters)
+        return dict(result, mode="real")
+
+    monkeypatch.setattr(ports, "forecast_read", fc)
+    question = "用 MySQL 和 Hive 对账，9月7日长海路街道19:30的预测与实际负荷是否一致？"
+    call = proposal("analyze_forecast_risk", "预测对比",
+                    scope={"district": "杨浦区", "street": "长海路街道", "date": "2026-09-07", "slot": 79},
+                    method="series")
+
+    async def decide(system, payload, purpose):
+        obs = payload.get("observations") or []
+        if not obs:
+            return {"action": "call", "calls": [call]}
+        return {"action": "answer", "answer": "见核对。",
+                "refs": [c["result_id"] for c in obs if c["status"] in ("ok", "partial")]}
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+    result = await _run_turn(agent, question)
+    assert result.status == "answered", result.answer
+    assert [c["port"] for c in ports.calls] == ["forecast", "mysql", "hive"]
+    report = result.reconciliation
+    assert report and report["status"] == "equal" and report["comparable"]
+    kinds = [item["kind"] for item in report["items"]]
+    assert "forecast_channel" in kinds and "standard" in kinds
+    assert "预测值仅存于 MySQL 预测服务" in report["scope_note"]
+    assert "预测值仅存于 MySQL 预测服务" in result.answer
+
+
+def test_hive_binding_translation_converts_date_format_parameters():
+    from app.agents.query.sql import translate_hive_bindings
+    sql = ("SELECT DATE_FORMAT(`date`, :v3) AS day, SUM(charge_load_kw) AS kw FROM dws_panel "
+           "WHERE `date` = :v1 AND slot = :v2 GROUP BY DATE_FORMAT(`date`, :v4)")
+    bindings = {"v1": "2026-09-07", "v2": 73, "v3": "%Y-%m-%d", "v4": "%Y-%m-%d"}
+    translated = translate_hive_bindings(sql, bindings)
+    assert translated["v3"] == translated["v4"] == "yyyy-MM-dd"
+    assert translated["v1"] == "2026-09-07" and translated["v2"] == 73
+    with pytest.raises(ValueError):
+        translate_hive_bindings(sql, {**bindings, "v3": "%Q"})

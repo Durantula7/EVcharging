@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.agents.formatting import display_decimal
 from app.agents.business import BUSINESS_GUIDE, run_business
+from app.agents.business.contracts import MODELS
 from app.agents.conversation.binding import TurnBounds, historical_point
 from app.agents.conversation.delivery import Output, audit, complete_reply, explicit_outputs, metrics
 from app.agents.conversation.forecast_comparison import compare_forecast_errors, forecast_mode_edit, requested_point_comparison
@@ -465,13 +466,16 @@ class Turn:
         # rejection receipt of its own and never prevents valid siblings running.
         if self.bounds.pair:
             # A second model plan is not a second source. Use a single bound request.
-            if any(c.tool != "query_data" for c in calls):
-                self.answer, self.boundary = "双库对账仅支持同口径的历史标准查询。", True
+            if any(c.tool != "query_data" and c.tool not in MODELS for c in calls):
+                self.answer, self.boundary = "双库对账仅支持业务查询或已登记的业务动作。", True
                 return
             if len(calls) > 1:
                 scopes = [c.arguments.get("scope", {}) for c in calls]
                 if any(scope != scopes[0] for scope in scopes):
                     self.clarify_with("请指定要在两库核对的同一范围。")
+                    return
+                if any(c.tool != "query_data" for c in calls):
+                    self.clarify_with("双库对账一次只核对一个查询或一个业务动作。")
                     return
                 calls = calls[:1]
         prepared = []
@@ -577,7 +581,7 @@ class Turn:
                        settings=self.owner.settings, street_cache=self.owner.street_cache,
                        llm_client=self.owner.llm_client, turn_id=self.b.policy.turn_id, call_id=call_id,
                        sql_budget=self.b.sql, deadline=self.b.deadline, window_cache=self.b.windows,
-                       next_id=new_id, allow_reads=not self.no_reads)
+                       next_id=new_id, allow_reads=not self.no_reads, reconcile_sources=self.bounds.pair)
             if not self.offline:
                 cfg["decide"] = self.decide
             conditions = dict(self.context)
@@ -606,6 +610,8 @@ class Turn:
                     parts.append(dict(task=task, evidence={ev["evidence_id"]:ev}, finding=None))
             else:
                 parts = await run_business(name, args, cfg)
+                if self.bounds.pair:
+                    self.pair_result = cfg.get("pair_result")
             success = bool(parts)
             for part in parts:
                 conditions = dict(self.context)
@@ -886,7 +892,10 @@ class Turn:
                                                      default_day=self.default_day),
                                remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"])
                 if self.bounds.pair:
-                    payload["source_comparison"] = "只委派一次 query_data，不指定单一来源。系统在 MySQL 和 Hive 上分别执行同一份标准计划。"
+                    payload["source_comparison"] = (
+                        "只委派一次 query_data 或对应业务工具，不指定单一来源。系统在 MySQL 和 Hive 上分别执行同一逻辑查询/业务动作；"
+                        "支持标准统计（可多项）、自定义只读 SQL 以及已登记业务动作，不允许回退到单库或重复生成两份 SQL。"
+                    )
                 if final_only:
                     payload.update(no_reads=True, remaining_reads=0, answer_only=True)
                 if self.guard_notes:
@@ -1111,6 +1120,9 @@ class Turn:
         if self.pair_result:
             verdict = str(self.pair_result.get("message") or "")
             comparable = bool(self.pair_result.get("comparable"))
+            note = str(self.pair_result.get("scope_note") or "")
+            if note:
+                verdict = verdict + "\n" + note
             self.answer = "\n".join([*(f"{c['evidence'][0]['expected_source']} · {c['answer']}" for c in valid), verdict])
             if not comparable:
                 self.unmet.append(verdict)

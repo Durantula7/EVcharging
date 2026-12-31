@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import hashlib
+import json
 from typing import Any
 
 from app.agents.query.executor import QueryExecutor
@@ -11,6 +13,9 @@ from app.agents.semantic.dimensions import get_default_street_cache, normalize_d
 
 Record = dict[str, Any]
 REGION_KEYS = ("district", "street", "grid_id")
+# Reads served by the realtime/forecast channels have no Hive mirror and are
+# never paired by the offline engine pass.
+_CHANNEL_GOALS = frozenset({"latest", "forecast"})
 
 
 def location(scope: Record) -> dict[str, str]:
@@ -73,29 +78,59 @@ class Reader:
         if not self.allowed.intersection(needs):
             raise ValueError("当前来源限制不允许读取该业务窗口。")
 
+    def _pair_mode(self, goal: str) -> bool:
+        return bool(self.cfg.get("reconcile_sources")
+                    and self.cfg.get("pair_engine")
+                    and goal not in _CHANNEL_GOALS)
+
+    @staticmethod
+    def _pair_id(goal: str, scope: Record, conditions: Record, window: Record | None) -> str:
+        payload = json.dumps([goal, scope, conditions, window or {}], sort_keys=True, default=str,
+                             ensure_ascii=False)
+        return f"{goal}-{hashlib.sha1(payload.encode('utf-8')).hexdigest()[:10]}"
+
+    def _record_pair(self, evidence: Record, goal: str, conditions: Record, window: Record | None,
+                     pair_id: str) -> Record:
+        tagged = {**evidence, "pair_id": pair_id, "kind": evidence.get("kind") or goal}
+        self.cfg.setdefault("pair_receipts", []).append(tagged)
+        return tagged
+
     async def read(self, goal: str, *, window: Record | None = None, engine: str | None = None,
                    **conditions: Any) -> Record:
         self._require_read(goal)
+        paired = self._pair_mode(goal)
+        if paired and not engine:
+            engine = str(self.cfg.get("pair_engine"))
+        pair_id = self._pair_id(goal, self.scope, conditions, window) if paired else None
         task = {
             "business": True, "task_id": self.next_id(), "goal": goal,
             "question": goal, "query_spec": self.scope, "extra_params": conditions,
             "source_hint": engine, "exclude_sources": self.request.source.exclude,
-            "required_source": self.request.source.required, "preferred_source": self.request.source.preferred,
+            "required_source": self.request.source.required if not paired else engine,
+            "preferred_source": self.request.source.preferred,
             "window_ref": window or {},
         }
         state = {"task": task, "turn_id": self.cfg["turn_id"]}
         try:
             result = await QueryExecutor().ainvoke(state, {"configurable": self.cfg})
-            return {**result["evidence"], "kind": goal}
+            evidence = {**result["evidence"], "kind": goal}
+            if paired:
+                return self._record_pair(evidence, goal, conditions, window, pair_id or "")
+            return evidence
         except (TimeoutError, PermissionError, ValueError, RuntimeError) as exc:
             timed_out = isinstance(exc, TimeoutError)
-            return {
+            evidence = {
                 "kind": goal, "evidence_id": f"{self.cfg['turn_id']}.{task['task_id']}",
                 "task_id": task["task_id"],
                 "status": "timeout" if timed_out else "unavailable",
                 "error": "业务读取超时。" if timed_out else "当前条件下数据不可用，无法核验该项。",
-                "expected_source": engine, "scope": self.scope, "window": window or {}, "rows": [],
+                "expected_source": engine, "engine": engine, "mode": "real",
+                "scope": self.scope, "window": window or {},
+                "rows": [], "semantic": {}, "trace": {}, "certified": False, "actual_source": "未执行",
             }
+            if paired:
+                return self._record_pair(evidence, goal, conditions, window, pair_id or "")
+            return evidence
 
     async def anchor(self, metric: str) -> Record:
         scope = self.request.scope

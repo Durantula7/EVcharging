@@ -254,6 +254,7 @@ export type ReconciliationRead = {
   read_id?: string | null;
   status?: string | null;
   actual_source?: string | null;
+  error?: string | null;
 };
 
 export type ReconciliationProof = {
@@ -288,6 +289,8 @@ export type ReconciliationDifference = {
 
 export type ReconciliationItem = {
   id?: string | null;
+  kind?: string | null;
+  label?: string | null;
   status: ReconciliationStatus;
   comparable?: boolean;
   message?: string;
@@ -305,6 +308,7 @@ export type ReconciliationReport = {
   comparable: boolean;
   message: string;
   message_code?: string;
+  scope_note?: string;
   items: ReconciliationItem[];
   differences?: ReconciliationDifference[];
   summary?: {
