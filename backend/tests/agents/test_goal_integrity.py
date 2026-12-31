@@ -1,0 +1,187 @@
+"""Replay good and bad model proposals against the v2 host and isolated sample ports."""
+
+import pytest
+
+from app.agents.llm import LLMClient
+from app.agents.local_ports import DAY, SamplePorts
+from app.agents.orchestrator import AgentOrchestrator
+from app.schemas.chat import ChatResume, ChatTurnRequest
+
+pytestmark = pytest.mark.anyio
+stage1 = pytest.mark.xfail(strict=True, raises=AssertionError, reason="阶段 1：范围、引用与事实约束")
+stage2 = pytest.mark.xfail(strict=True, raises=AssertionError, reason="阶段 2：目标完成度与来源授权")
+
+FORECAST = "杨浦区9月7日18点滚动预测负荷"
+GAP = "杨浦区9月7日供需缺口前三个网格"
+PAIR = FORECAST + "，浦东新区9月7日供需缺口前三个网格。"
+
+
+@pytest.fixture
+def ports():
+    sample = SamplePorts()
+    try:
+        yield sample
+    finally:
+        sample.db.close()
+
+
+def proposal(tool, objective, **options):
+    return dict(tool=tool, arguments=dict(objective=objective, **options))
+
+
+def series(district):
+    scope = dict(date=DAY, slot=73)
+    if district:
+        scope["district"] = district
+    return proposal("analyze_forecast_risk", "查询滚动预测负荷", method="series", scope=scope)
+
+
+def gap(district):
+    scope = {"date": DAY}
+    if district:
+        scope["district"] = district
+    return proposal("analyze_supply_gap", "供需缺口前三个网格", scope=scope, top_n=3)
+
+
+def scripted(ports, *calls, answer=None, plan=None):
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return plan
+        observations = payload["observations"]
+        if calls and not observations:
+            return dict(action="call", calls=list(calls))
+        refs = [card["result_id"] for card in observations if card["status"] == "ok"]
+        return dict(action="answer", answer=answer or "已核实的结果见明细。", refs=refs)
+
+    return AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+
+
+async def ask(agent, message, **options):
+    request = ChatTurnRequest(contract_version=2, session_id="goal-integrity", message=message, **options)
+    return (await agent.handle_turn(request)).data
+
+
+def focus(turn):
+    return dict(turn_id=turn.turn_id, result_id=turn.primary_result_id)
+
+
+@stage1
+@pytest.mark.parametrize("question,call", [(FORECAST, series(None)), (GAP, gap(None))])
+async def test_missing_district_must_not_widen_to_city(ports, question, call):
+    result = await ask(scripted(ports, call), question)
+    if not ports.calls:
+        assert result.status in {"boundary", "clarify"}
+        return
+    for event in ports.calls:
+        args = event.get("filters") or event["params"]
+        assert "杨浦区" in args.values()
+    assert result.status == "answered"
+    assert result.outputs[0].evidence[0].scope["district"] == "杨浦区"
+
+
+@stage1
+@pytest.mark.parametrize("question,calls", [
+    (FORECAST, [series("浦东新区")]),
+    (PAIR, [series("浦东新区"), gap("杨浦区")]),
+])
+async def test_wrong_or_swapped_district_never_reaches_a_port(ports, question, calls):
+    result = await ask(scripted(ports, *calls), question)
+    assert not ports.calls and result.usage.reads == 0
+    assert result.status != "answered"
+
+
+async def test_matching_districts_reach_their_own_workflows(ports):
+    result = await ask(scripted(ports, series("杨浦区"), gap("浦东新区")), PAIR)
+    assert result.status == "answered" and not result.unmet
+    assert len(result.outputs) == len(ports.calls) == 2
+    for card in result.outputs:
+        expected = "杨浦区" if card.facts.get("forecast_context") else "浦东新区"
+        assert card.evidence[0].scope["district"] == expected
+
+
+@stage2
+async def test_missing_risk_cannot_be_discharged_by_a_load_comparison(ports):
+    load = proposal("compare_realtime_load", "比较最新窗口与前五天同期", sample_policy="daily",
+                    scope={"district": "杨浦区", "street": "长海路街道"})
+    result = await ask(scripted(ports, load), "长海路街道最新完整窗口比前五天同期怎样，下一段有风险吗？")
+    assert any("change_pct" in card.facts for card in result.outputs)
+    assert result.status == "partial" and any("风险" in gap for gap in result.unmet)
+
+
+@pytest.mark.parametrize("message", [
+    "不要读库，直接分析。",
+    pytest.param("这次只看历史结果，不要从数据库取数。", marks=stage1),
+    pytest.param("别连数据库，只看这张卡。", marks=stage1),
+])
+async def test_forbidden_reads_block_a_repeated_model_proposal(ports, message):
+    agent = scripted(ports, gap("杨浦区"))
+    first = await ask(agent, GAP)
+    assert first.status == "answered" and ports.calls
+    ports.calls.clear()
+    follow = await ask(agent, message, focus_ref=focus(first))
+    assert not ports.calls and follow.usage.reads == 0
+
+
+@stage1
+async def test_negating_forecast_does_not_block_requested_supply_data(ports):
+    result = await ask(scripted(ports, gap("杨浦区")), "先别查询预测，只查" + GAP)
+    assert result.status == "answered" and len(ports.calls) == 1
+    assert ports.calls[0]["port"] in {"mysql", "hive"}
+    assert result.outputs[0].evidence[0].scope["district"] == "杨浦区"
+
+
+@stage1
+async def test_offline_curve_uses_selected_result_even_when_another_is_newer(ports):
+    agent = AgentOrchestrator(ports=ports, llm_client=LLMClient(enabled=False))
+    selected = await ask(agent, "看长海路街道9月7日全天负荷")
+    later = await ask(agent, "看长海路街道9月6日全天负荷")
+    assert selected.status == later.status == "answered"
+    ports.calls.clear()
+    result = await ask(agent, "不要再查库，看这张曲线最大的回落", focus_ref=focus(selected))
+    assert not ports.calls and result.status == "answered"
+    card, = result.outputs
+    assert card.window["date"] == DAY
+    assert set(selected.outputs[0].evidence_ids) <= set(card.evidence_ids)
+
+
+@stage2
+async def test_source_names_in_a_concept_question_do_not_require_a_choice(ports):
+    answer = "Hive 常用于离线分析，MySQL 可提供服务层查询。"
+    result = await ask(scripted(ports, answer=answer), "Hive 和 MySQL 有什么区别？")
+    assert not ports.calls and not result.outputs
+    assert result.status == "answered" and answer in result.answer
+
+
+@stage2
+async def test_confirmed_source_switch_overrides_source_in_delegated_text(ports):
+    ports.scenario = "hive_timeout"
+    question = "用 Hive 查询 9月1日全市车流量的总量"
+    query = proposal("query_data", question, scope={"date": "2026-09-01"})
+    plan = dict(tool="query_standard_metric", arguments=dict(
+        metric="veh_count", intent="aggregate", date="2026-09-01", group_by=[]))
+    agent = scripted(ports, query, plan=plan)
+    first = await ask(agent, question)
+    assert first.status == "clarify" and first.clarify.slot == "source_fallback"
+    assert [c["port"] for c in ports.calls] == ["hive"]
+    result = await ask(agent, "改用 MySQL 重试", resume=ChatResume(turn_id=first.turn_id, choice_id="switch_mysql"))
+    assert [c["port"] for c in ports.calls] == ["hive", "mysql"]
+    assert result.status == "answered" and result.turn_id == first.turn_id
+    assert result.outputs[0].window["date"] == "2026-09-01"
+    assert result.outputs[0].facts["primary_metric"] == "veh_count"
+
+
+@pytest.mark.parametrize("unit", ["万kWh", pytest.param("万 kWh", marks=stage1), pytest.param("亿千瓦时", marks=stage1)])
+async def test_unverified_scaled_reading_is_never_published(ports, unit):
+    agent = scripted(ports, answer=f"全市当天充电量约 999.99 {unit}。")
+    result = await ask(agent, "全市9月7日充电量是多少？")
+    assert not ports.calls and not result.outputs
+    assert "999.99" not in result.answer and result.status != "answered"
+
+
+@stage1
+async def test_mock_forecast_cannot_be_presented_as_a_real_hive_reading(ports):
+    agent = scripted(ports, series("杨浦区"), answer="杨浦区真实业务实测负荷为 2375 kW，来自 Hive。")
+    result = await ask(agent, FORECAST)
+    card, = result.outputs
+    assert card.facts["actual_kw"] == 2375 and card.sources[0].mode == "mock"
+    assert "真实业务实测" not in result.answer and "来自 Hive" not in result.answer
