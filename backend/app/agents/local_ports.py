@@ -175,17 +175,25 @@ class SamplePorts:
                           (grid_id, DAY))
         return self._result("hbase.grid_latest", rows)
 
-    async def street_scan(self, district, street, date, *, daily=False):
-        await self._record("hbase", district=district, street=street, date=date, daily=daily)
+    async def street_scan(self, district, street, date, *, daily=False, slot=None):
+        record = {"district": district, "street": street, "date": date, "daily": daily}
+        if slot is not None:
+            record["slot"] = slot
+        await self._record("hbase", **record)
         sql = ("SELECT * FROM ads_street_daily WHERE district=? AND street=? AND date=?" if daily else
                """SELECT date, district, street, slot, sum(charge_load_kw) charge_load_kw,
                   count(*) grid_count, sum(missing_power) missing_count
                   FROM dws_panel JOIN dim_grid USING(grid_id) WHERE district=? AND street=? AND date=?
                   GROUP BY slot ORDER BY slot""")
         rows = self._rows(sql, (district, street, date))
+        if slot is not None:
+            try:
+                rows = [row for row in rows if int(row.get("slot") or 0) == int(slot)]
+            except (TypeError, ValueError):
+                rows = []
         if rows and self.scenario == "duplicate":
             rows[-1] = rows[0]
-        if rows and self.scenario == "missing_slot":
+        if rows and self.scenario == "missing_slot" and slot is None:
             rows.pop(70)
         return self._result("hbase.street_daily" if daily else "hbase.street_15min", rows, date)
 

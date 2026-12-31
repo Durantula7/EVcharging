@@ -635,6 +635,11 @@ try:
     for key in ('street_daily', 'street_15min', 'grid_latest'):
         name = s.hbase_namespace + ':' + key
         out[key] = sum(1 for _ in conn.table(name).scan()) if name in tables else -1
+        if key == 'street_15min' and name in tables:
+            meta = set()
+            for _, cells in conn.table(name).scan(columns=[b'd:grid_count', b'd:missing_count'], limit=1):
+                meta.update(col.split(b':', 1)[1].decode() for col in cells)
+            out['street_15min_meta'] = {'grid_count', 'missing_count'} <= meta
     print(json.dumps(out))
 finally:
     conn.close()
@@ -656,6 +661,9 @@ function Get-HBaseProblems {
         if ($value -lt [int64]$expected[$k]) {
             $problems.Add("$k=$value（期望 >= $($expected[$k])）")
         }
+    }
+    if ($Counts.street_15min -gt 0 -and -not $Counts.street_15min_meta) {
+        $problems.Add("street_15min 缺少 grid_count/missing_count 覆盖元数据列")
     }
     return @($problems)
 }

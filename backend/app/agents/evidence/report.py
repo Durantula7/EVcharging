@@ -86,6 +86,7 @@ def _build_lightweight_evidence(ev_dict: dict[str, Any], *, rows_ref: str = "") 
         engine=str(ev_dict.get("engine")) if ev_dict.get("engine") else None,
         rows_ref=rows_ref,
         error=_display_error(ev_dict.get("error"), ev_dict.get("error_code") or ""),
+        route=(dict(ev_dict["route"]) if isinstance(ev_dict.get("route"), dict) else None),
     )
 
 

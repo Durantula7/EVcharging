@@ -12,6 +12,7 @@ import asyncio
 import math
 import re
 import socket
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
@@ -181,9 +182,21 @@ class AgentPorts:
     def __init__(self, settings: AgentSettings | None = None) -> None:
         self.settings = settings or get_agent_settings()
         self._hive_pool = HiveSessionPool(self.settings)
+        self._hbase_repo = None
+        self._hbase_lock = threading.Lock()
         self._loop_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
             WeakKeyDictionary()
         )
+
+    def _reset_hbase_repo(self) -> None:
+        with self._hbase_lock:
+            repo = self._hbase_repo
+            self._hbase_repo = None
+        if repo is not None:
+            try:
+                repo.close()
+            except Exception:
+                pass
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -359,23 +372,37 @@ class AgentPorts:
             elapsed_ms=elapsed_ms,
         )
 
-    async def _hbase(self, kind, *keys) -> PortQueryResult:
+    async def _hbase(self, kind, *keys, slot: int | None = None) -> PortQueryResult:
         if any(not key or "|" in key or len(key) > 100 for key in keys):
             raise ValueError("无效的 HBase 点查条件")
+        if slot is not None and (type(slot) is not int or not 1 <= slot <= 96):
+            raise ValueError("无效的 HBase 时段")
         started = time.perf_counter()
         settings = self.settings
 
         def read():
-            repo = HBaseRepository(True, settings.hbase_thrift_host, settings.hbase_thrift_port,
-                                   settings.hbase_namespace, timeout_ms=10000)
-            try:
-                if kind == "grid_latest":
-                    return repo.get_grid_latest(*keys)
-                if kind == "street_daily":
-                    return repo.get_street_daily(*keys)
-                return repo.scan_street_15min(*keys)
-            finally:
-                repo.close()
+            # Reuse one Thrift connection per AgentPorts instance; serialize use
+            # because HappyBase clients are not thread-safe. Reset after a fault.
+            with self._hbase_lock:
+                repo = self._hbase_repo
+                if repo is None:
+                    repo = HBaseRepository(True, settings.hbase_thrift_host, settings.hbase_thrift_port,
+                                           settings.hbase_namespace, timeout_ms=10000)
+                    self._hbase_repo = repo
+                try:
+                    if kind == "grid_latest":
+                        return repo.get_grid_latest(*keys)
+                    if kind == "street_daily":
+                        return repo.get_street_daily(*keys)
+                    if slot is None:
+                        return repo.scan_street_15min(*keys)
+                    return repo.scan_street_15min(*keys, slot=slot)
+                except Exception:
+                    try:
+                        repo.close()
+                    finally:
+                        self._hbase_repo = None
+                    raise
 
         try:
             async with self._get_semaphore():
@@ -402,8 +429,10 @@ class AgentPorts:
         except (TimeoutError, socket.timeout) as exc:
             raise DataSourceTimeoutError("HBase 点查超时") from exc
         except DataSourceUnavailableError:
+            self._reset_hbase_repo()
             raise
         except Exception as exc:
+            self._reset_hbase_repo()
             ename = type(exc).__name__
             if isinstance(exc, OSError) or "TTransport" in ename or "Connection" in ename:
                 raise HBaseUnreachableError(f"HBase 不可达（{ename}）") from exc
@@ -424,9 +453,13 @@ class AgentPorts:
         date: str,
         *,
         daily: bool = False,
+        slot: int | None = None,
     ) -> PortQueryResult:
+        if slot is not None and (daily or type(slot) is not int or not 1 <= slot <= 96):
+            raise ValueError("无效的 HBase 街道时段")
         if self.settings.hbase_enabled:
-            return await self._hbase("street_daily" if daily else "street_15min", district, street, date)
+            return await self._hbase("street_daily" if daily else "street_15min", district, street, date,
+                                     slot=slot)
         raise HBaseDisabled("HBase 未启用。")
 
     async def grid_scan(self, grid_id: str, date: str, *, slot: int | None = None) -> PortQueryResult:

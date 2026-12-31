@@ -395,7 +395,8 @@ class HBaseLookupTool(BaseAgentTool):
 
         keys = {"grid_latest": ("grid_id",), "grid_15min": ("grid_id", "date"),
                 "street_daily": ("district", "street", "date"), "street_15min": ("district", "street", "date")}
-        if kind not in keys or slot is not None and (kind != "grid_15min" or type(slot) is not int or not 1 <= slot <= 96):
+        if kind not in keys or slot is not None and (
+                kind not in ("grid_15min", "street_15min") or type(slot) is not int or not 1 <= slot <= 96):
             return fail("invalid_params", "无效的点查类型或时段。")
         if missing := [k for k in keys[kind] if not scope[k]]:
             return fail("missing_scope", f"点查缺少必要范围参数 {', '.join(missing)}", missing_fields=missing)
@@ -408,6 +409,13 @@ class HBaseLookupTool(BaseAgentTool):
                 res = await ports.grid_get(scope["grid_id"])
             elif kind == "grid_15min":
                 res = await ports.grid_scan(scope["grid_id"], scope["date"], slot=slot)
+            elif kind == "street_15min" and slot is not None:
+                try:
+                    res = await ports.street_scan(scope["district"], scope["street"], scope["date"],
+                                                  daily=False, slot=slot)
+                except TypeError:
+                    # Compatibility with older in-process test doubles without a slot kwarg.
+                    res = await ports.street_scan(scope["district"], scope["street"], scope["date"], daily=False)
             else:
                 res = await ports.street_scan(scope["district"], scope["street"], scope["date"],
                                               daily=kind == "street_daily")
@@ -428,6 +436,8 @@ class HBaseLookupTool(BaseAgentTool):
         rows = sanitize_rows(list(res.get("rows") or []))
         if kind == "grid_15min":
             rows = [normalize_grid_observation(row) for row in rows]
+        elif kind == "street_15min" and slot is not None:
+            rows = [row for row in rows if int(row.get("slot") or 0) == int(slot)]
         return {
             **base, "read_id": res.get("read_id"), "rows": rows, "row_count": len(rows),
             "mode": res.get("mode", "real"), "source": source, "data_time": res.get("data_time"),

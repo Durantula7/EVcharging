@@ -42,7 +42,8 @@ def _decode_value(field: str, raw: bytes | str) -> Any:
         f = float(s)
         if not math.isfinite(f):
             return None
-        return int(f) if field in {"slot", "pile_cnt", "pile_count", "valid_slots", "piles"} and f.is_integer() else f
+        return int(f) if field in {"slot", "pile_cnt", "pile_count", "valid_slots", "piles",
+                                   "grid_count", "missing_count"} and f.is_integer() else f
     except ValueError:
         return None
 
@@ -104,11 +105,18 @@ class HBaseRepository:
         except Exception:  # noqa: BLE001
             return False
 
-    def scan_street_15min(self, district: str, street: str, data_date: str) -> list[dict[str, Any]]:
-        prefix = f"{district}|{street}|{data_date}|"
+    def scan_street_15min(self, district: str, street: str, data_date: str,
+                          *, slot: int | None = None) -> list[dict[str, Any]]:
         table = self._table("street_15min")
         rows: list[dict[str, Any]] = []
-        for key, data in table.scan(row_prefix=prefix.encode("utf-8")):
+        if slot is not None:
+            rowkey = f"{district}|{street}|{data_date}|{int(slot):02d}"
+            data = table.row(rowkey.encode("utf-8"))
+            items = [(rowkey.encode("utf-8"), data)] if data else []
+        else:
+            prefix = f"{district}|{street}|{data_date}|"
+            items = list(table.scan(row_prefix=prefix.encode("utf-8")))
+        for key, data in items:
             item = _decode_row(data)
             if item.get("pile_cnt") == 0:
                 # The original loader padded streets outside the panel with 96 synthetic zeros.

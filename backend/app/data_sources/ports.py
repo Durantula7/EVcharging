@@ -61,8 +61,9 @@ class DataSourcePorts(Protocol):
         date: str,
         *,
         daily: bool = False,
+        slot: int | None = None,
     ) -> PortQueryResult:
-        """Prefix scan against HBase `cpw:street_15min` (<=96 rows) or `cpw:street_daily`."""
+        """Point/slot lookup or prefix scan against `cpw:street_15min`, or `cpw:street_daily`."""
         ...
 
     async def grid_scan(
@@ -256,6 +257,7 @@ class LocalDataSourcePorts:
         date: str,
         *,
         daily: bool = False,
+        slot: int | None = None,
     ) -> PortQueryResult:
         import time
 
@@ -265,7 +267,7 @@ class LocalDataSourcePorts:
                 rows = (
                     self.hbase.get_street_daily(district, street, date)
                     if daily
-                    else self.hbase.scan_street_15min(district, street, date)
+                    else self.hbase.scan_street_15min(district, street, date, slot=slot)
                 )
                 return {
                     "rows": rows,
@@ -284,6 +286,8 @@ class LocalDataSourcePorts:
             source = "mysql.ads_street_daily"
         else:
             # street-level 96-slot curve (same grain as HBase cpw:street_15min: street x date x slot)
+            slot_clause = " AND p.slot=%s" if slot is not None else ""
+            params = (date, district, street, int(slot)) if slot is not None else (date, district, street)
             rows = self.ro_repo.fetch_all(
                 "SELECT p.slot, SUM(p.charge_load_kw) AS charge_load_kw, SUM(p.station_load_kw) AS station_load_kw,"
                 " SUM(p.pv_gen_kw) AS pv_gen_kw, SUM(p.veh_count) AS veh_count,"
@@ -292,8 +296,9 @@ class LocalDataSourcePorts:
                 " SUM(p.missing_vehicle) AS missing_vehicle, SUM(p.missing_pile) AS missing_pile,"
                 " COUNT(*) AS grid_count"
                 " FROM dws_panel p JOIN dim_grid g ON g.grid_id=p.grid_id"
-                " WHERE p.date=%s AND g.district=%s AND g.street=%s GROUP BY p.slot ORDER BY p.slot LIMIT 96",
-                (date, district, street),
+                " WHERE p.date=%s AND g.district=%s AND g.street=%s" + slot_clause +
+                " GROUP BY p.slot ORDER BY p.slot LIMIT 96",
+                params,
             )
             source = "mysql.dws_panel"
         return {

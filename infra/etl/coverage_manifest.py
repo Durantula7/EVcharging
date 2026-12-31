@@ -105,11 +105,15 @@ def hbase_tables(conn, namespace="cpw"):
             continue
         timed = name.endswith("_15min")
         flags = [b"d:missing_power", b"d:missing_vehicle", b"d:missing_pile"] if name == "grid_15min" else []
-        columns = [b"d:date", *flags] + ([b"d:slot"] if timed else [])
+        metadata = [b"d:grid_count", b"d:missing_count"] if name == "street_15min" else []
+        columns = [b"d:date", *flags, *metadata] + ([b"d:slot"] if timed else [])
         seen = defaultdict(lambda: defaultdict(int))
         for key, cells in conn.table(table).scan(columns=columns, batch_size=1000):
             day = cells.get(b"d:date", b"").decode()
             if day not in DAYS or any(cells.get(flag) not in (b"0", b"1") for flag in flags):
+                continue
+            if metadata and any(cells.get(column) in (None, b"") for column in metadata):
+                # Street point routing needs grid_count/missing_count coverage metadata.
                 continue
             raw_slot = cells.get(b"d:slot", b"")
             slot = int(raw_slot) if timed and raw_slot.isdigit() else (0 if timed else 1)

@@ -350,6 +350,35 @@ export type ChatTraceStep = {
   sql?: string | null;
 };
 
+export type RouteCandidate = {
+  engine: string;
+  eligible?: boolean;
+  chosen?: boolean;
+  cost_ms?: number | null;
+  score_ms?: number | null;
+  observed_ms?: number | null;
+  pressure_ms?: number | null;
+  preference_ms?: number | null;
+  budget_fit?: boolean;
+  reason_code?: string | null;
+  reason?: string | null;
+};
+
+export type RouteDecision = {
+  mode?: 'explicit' | 'preferred' | 'cost' | string;
+  chosen?: string;
+  reason_code?: string | null;
+  reason?: string | null;
+  cost_ms?: number | null;
+  score_ms?: number | null;
+  preference_ms?: number | null;
+  pressure_ms?: number | null;
+  remaining_budget_ms?: number | null;
+  budget_exceeded?: boolean;
+  cached?: boolean;
+  candidates?: RouteCandidate[];
+};
+
 export type Evidence = {
   evidence_id: string;
   task_id?: string;
@@ -367,6 +396,7 @@ export type Evidence = {
   certified?: boolean | null;
   question?: string | null;
   engine?: string | null;
+  route?: RouteDecision | null;
 };
 
 export type ResultViewData = {

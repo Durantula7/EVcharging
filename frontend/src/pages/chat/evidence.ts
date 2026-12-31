@@ -1,4 +1,11 @@
-import { timeLabel, type ChatOutput, type ChatTraceStep, type Evidence, type ResultViewData } from '@/api/models';
+import {
+  timeLabel,
+  type ChatOutput,
+  type ChatTraceStep,
+  type Evidence,
+  type ResultViewData,
+  type RouteDecision,
+} from '@/api/models';
 
 export const sourceModes: Record<string, string> = {
   mock: '样例', replay: '业务回放', placeholder: '占位预测', real: '实际数据源',
@@ -69,6 +76,17 @@ export function hbaseKey(trace: ChatTraceStep) {
   if (trace.engine !== 'hbase') return '';
   const { rowkey, row_prefix } = trace.params ?? {};
   return rowkey ? '行键 ' + rowkey : row_prefix ? '扫描前缀 ' + row_prefix : '';
+}
+
+export function routeSummary(route?: RouteDecision | null) {
+  if (!route?.chosen) return '';
+  const mode = route.mode === 'explicit' ? '显式指定'
+    : route.mode === 'preferred' ? '偏好来源' : '代价评分';
+  const chosen = engineNames[route.chosen] ?? route.chosen;
+  const score = route.score_ms != null ? ` · 评分 ${Math.round(Number(route.score_ms))} ms` : '';
+  const cached = route.cached ? ' · 本轮复用' : '';
+  const reason = route.reason ? ` · ${route.reason}` : '';
+  return `${mode} → ${chosen}${score}${cached}${reason}`;
 }
 
 export function outputLabel(item: ChatOutput, outputs: ChatOutput[]) {

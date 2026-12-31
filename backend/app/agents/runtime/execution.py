@@ -126,6 +126,7 @@ class Budget:
     attempts: int = 0
     main_attempts: int = 0
     cancelled: bool = False
+    routing_cache: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.sql.setdefault("remaining", self.settings.chat_sql_budget)
@@ -290,8 +291,8 @@ class AuthorizedPorts:
     async def grid_scan(self, grid_id, date, *, slot=None):
         return await self._read("hbase", "grid_scan", grid_id, date, slot=slot)
 
-    async def street_scan(self, district, street, date, *, daily=False):
-        return await self._read("hbase", "street_scan", district, street, date, daily=daily)
+    async def street_scan(self, district, street, date, *, daily=False, slot=None):
+        return await self._read("hbase", "street_scan", district, street, date, daily=daily, slot=slot)
 
     async def realtime_read(self, kind, filters=None):
         return await self._read("realtime", "realtime_read", kind, filters)

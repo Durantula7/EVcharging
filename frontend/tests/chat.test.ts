@@ -1178,6 +1178,14 @@ describe('问数交互', () => {
         evidence: [{
           evidence_id: 'e1', expected_source: 'hive', actual_source: 'cpw_app.ads_kpi', engine: 'mysql',
           mode: 'real', scope: {}, window: {}, coverage: {},
+          route: {
+            mode: 'cost', chosen: 'mysql', reason_code: 'lowest_cost', score_ms: 101,
+            reason: '预计评分 101 ms 为最低',
+            candidates: [
+              { engine: 'mysql', eligible: true, chosen: true, score_ms: 101, cost_ms: 101 },
+              { engine: 'hive', eligible: true, chosen: false, score_ms: 5296, cost_ms: 5296 },
+            ],
+          },
         }],
       },
     });
@@ -1187,6 +1195,8 @@ describe('问数交互', () => {
       expect(rootEv.textContent).toContain('请求 Hive');
       expect(rootEv.textContent).toContain('执行日志 · 1 次读取');
       expect(rootEv.querySelectorAll('.ev-read > .sql-code')).toHaveLength(1);
+      expect(rootEv.textContent).toContain('路由决策：代价评分 → MySQL · 评分 101 ms');
+      expect(rootEv.textContent).toContain('路由：代价评分 → MySQL · 评分 101 ms');
       expect(rootEv.textContent).not.toContain('sql_query');
     } finally {
       appEv.unmount();

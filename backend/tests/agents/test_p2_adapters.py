@@ -39,7 +39,8 @@ def test_real_hbase_keys_and_grid_aliases_and_no_silent_switch():
         r.scan_street_15min.return_value[0]["rowkey"] = "错误键"
         with pytest.raises(DataSourceUnavailableError):
             asyncio.run(agent.street_scan(**SCOPE, date=DAY))
-        assert r.close.call_count == 3
+        assert r.close.call_count == 1  # one persistent connection is reused until a fault resets it
+        assert repo.call_count == 1
     disabled = AgentPorts(AgentSettings(hbase_enabled=False))
     with patch.object(disabled, "_run_guarded_sql", AsyncMock()) as mysql:
         res = asyncio.run(HBaseLookupTool(disabled).aexecute(dict(**SCOPE, lookup_type="street_15min",

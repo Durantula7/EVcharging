@@ -277,3 +277,50 @@ def test_retired_sql_alias_cannot_execute():
     assert out["tool_result"]["status"] == "unavailable"
     assert not ports.calls
     ports.db.close()
+
+
+@pytest.mark.anyio
+async def test_street_single_day_slot_routes_to_hbase_point_and_preserves_coverage():
+    ports = SamplePorts()
+    expected = ports._rows(
+        "SELECT sum(charge_load_kw) charge_load_kw, count(*) grid_count, sum(missing_power) missing_count "
+        "FROM dws_panel JOIN dim_grid USING(grid_id) "
+        "WHERE district=? AND street=? AND date=? AND slot=?",
+        ("杨浦区", "长海路街道", "2026-09-07", 73),
+    )[0]
+
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {
+                "metric": "charge_load_kw", "intent": "aggregate", "group_by": [],
+                "district": "杨浦区", "street": "长海路街道", "date": "2026-09-07", "slot": 73,
+            }}
+        obs = payload.get("observations") or []
+        if not obs:
+            return {"action": "call", "calls": [{"tool": "query_data", "arguments": {
+                "objective": "杨浦区长海路街道 2026-09-07 18:00 的充电负荷",
+                "scope": {"district": "杨浦区", "street": "长海路街道", "date": "2026-09-07", "slot": 73},
+            }}]}
+        return {"action": "answer", "answer": obs[0]["answer"], "refs": [obs[0]["result_id"]]}
+
+    data = (await _agent(ports, decide).handle_turn(ChatTurnRequest(
+        contract_version=2, session_id="street-point", message="长海路街道 2026-09-07 18:00 的充电负荷",
+    ))).data
+    assert data.status == "answered", data.answer
+    out = data.outputs[0]
+    assert out.status == "ok" and out.trace
+    assert out.trace[0].tool == "hbase_lookup" and out.trace[0].engine == "hbase"
+    assert out.trace[0].params["lookup_type"] == "street_15min"
+    assert out.trace[0].params["rowkey"] == f"杨浦区|长海路街道|{"2026-09-07"}|73"
+    assert out.table and out.table.rows == [{
+        "date": "2026-09-07", "slot": 73, "district": "杨浦区", "street": "长海路街道",
+        "charge_load_kw": expected["charge_load_kw"],
+    }]
+    assert out.facts["single_value"] == pytest.approx(expected["charge_load_kw"])
+    assert out.facts["observed_count"] == int(expected["grid_count"]) - int(expected["missing_count"])
+    assert out.facts["expected_count"] == int(expected["grid_count"])
+    assert out.evidence[0].route["chosen"] == "hbase"
+    assert out.evidence[0].route["features"]["point_kind"] == "street_point"
+    assert f"覆盖 {out.facts['observed_count']}/{out.facts['expected_count']} 个网格" in out.answer
+    assert ports.calls and ports.calls[-1]["port"] == "hbase"
+    ports.db.close()

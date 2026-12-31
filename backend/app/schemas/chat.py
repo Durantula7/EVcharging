@@ -238,6 +238,7 @@ class Evidence(BaseModel):
     engine: str | None = None
     rows_ref: str = ""
     error: str = ""
+    route: dict[str, Any] | None = None
 
 
 class ChatOutput(BaseModel):

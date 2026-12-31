@@ -50,11 +50,11 @@ class ControlledPorts(SamplePorts):
             result["verified_same_keys"] = bool(keys[0]) and len(set(keys)) == 1
         return result
 
-    async def street_scan(self, district, street, date, *, daily=False):
+    async def street_scan(self, district, street, date, *, daily=False, slot=None):
         if self.source == "no_hbase":
             await self._record("hbase", district=district, street=street, date=date)
             raise DataSourceTimeoutError("HBase 未接入")
-        return await super().street_scan(district, street, date, daily=daily)
+        return await super().street_scan(district, street, date, daily=daily, slot=slot)
 
 
 class MysqlTotals:

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import pytest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from app.agents.local_ports import DAY, SamplePorts
-from app.agents.query.routing import LATENCY, route
+from app.agents.query.routing import INFLIGHT, LATENCY, route
 from app.agents.tools import SQL_TOOL_NAME, build_default_tool_registry
 
 
@@ -181,4 +182,132 @@ def test_route_decision_is_attached_to_executed_evidence():
         assert evidence["route"]["chosen"] == evidence["engine"]
         assert evidence["route"]["mode"] in ("cost", "preferred", "explicit")
     finally:
+        ports.db.close()
+
+
+def test_street_single_day_slot_routes_to_hbase_point():
+    ports = SamplePorts()
+    ports.mode = "real"
+    try:
+        tools = build_default_tool_registry(ports)
+        tools["hbase_lookup"].source_status = Mock(return_value="ready")
+        spec = {"metric": "charge_load_kw", "intent": "aggregate", "group_by": [],
+                "district": "杨浦区", "street": "长海路街道", "date": DAY, "slot": 73}
+        plan = _plan(tables=("dws_panel", "dim_grid"), spec=spec,
+                     window={"date": DAY, "slot": 73},
+                     scope={"district": "杨浦区", "street": "长海路街道"},
+                     filters={"district": "杨浦区", "street": "长海路街道", "date": DAY, "slot": 73})
+        seen = []
+        def status(engine, table, **keys):
+            seen.append((engine, table, keys))
+            return "verified"
+        decision = _route(ports, plan, cfg={"budget": SimpleNamespace(coverage=SimpleNamespace(status=status))},
+                          tools=tools)
+        assert plan["expected_source"] == "hbase" and plan["tool_name"] == "hbase_lookup"
+        assert plan["goal"] == "street_point"
+        assert plan["params"] == {"lookup_type": "street_15min", "district": "杨浦区",
+                                  "street": "长海路街道", "date": DAY, "slot": 73,
+                                  "rowkey": f"杨浦区|长海路街道|{DAY}|73"}
+        assert decision["chosen"] == "hbase" and decision["features"]["point_kind"] == "street_point"
+        assert ("hbase", "street_15min", {"date": DAY, "date_range": None, "grid_id": None}) in seen
+        assert any(c["engine"] == "hbase" and c["lookup"] == "street_point" for c in decision["candidates"])
+    finally:
+        ports.db.close()
+
+
+def test_route_is_frozen_within_turn_when_telemetry_changes():
+    ports = SamplePorts()
+    LATENCY.reset()
+    try:
+        filters = {"date_range": ["2026-09-01", DAY]}
+        def plan():
+            return _plan(spec={"metric": "veh_count", "intent": "time", "group_by": ["date", "slot"],
+                               "date_range": filters["date_range"]},
+                         window={"date_range": filters["date_range"]}, filters=filters)
+        cache = {}
+        first = _route(ports, plan(), cfg={"routing_cache": cache})
+        assert first["chosen"] == "hive"
+        first_score = first["score_ms"]
+        for _ in range(4):
+            LATENCY.record("hive", 30000.0, "sql")
+        cached = _route(ports, plan(), cfg={"routing_cache": cache})
+        assert cached["chosen"] == "hive" and cached.get("cached") is True
+        assert cached["score_ms"] == first_score
+        fresh = _route(ports, plan(), cfg={"routing_cache": {}})
+        assert fresh["chosen"] == "mysql" and fresh["features"]["effective_rows"] >= 2_000_000
+    finally:
+        LATENCY.reset()
+        ports.db.close()
+
+
+def test_budget_and_inflight_pressure_eliminate_over_budget_candidate():
+    import time as _time
+    ports = SamplePorts()
+    LATENCY.reset()
+    INFLIGHT.reset()
+    try:
+        filters = {"date_range": ["2026-09-04", DAY]}  # 4 days, 1.92M rows, below Hive bias threshold
+        def plan():
+            return _plan(spec={"metric": "charge_load_kw", "intent": "time", "group_by": ["date", "slot"],
+                               "date_range": filters["date_range"]},
+                         window={"date_range": filters["date_range"]}, filters=filters)
+        deadline = _time.monotonic() + 5.0
+        decision = _route(ports, plan(), cfg={"deadline": deadline, "routing_cache": {}})
+        assert decision["chosen"] == "mysql"
+        hive = next(c for c in decision["candidates"] if c["engine"] == "hive")
+        assert hive["eligible"] is False and hive["reason_code"] == "over_budget"
+        assert hive["budget_fit"] is False
+        assert 0 < decision["remaining_budget_ms"] <= 5000
+
+        # Without budget pressure, two in-flight Hive reads add enough queue
+        # pressure to make MySQL preferable.
+        filters["date_range"] = ["2026-09-02", DAY]  # 6 days, large scan
+        INFLIGHT.begin("hive")
+        INFLIGHT.begin("hive")
+        decision = _route(ports, plan(), cfg={"routing_cache": {}})
+        assert decision["chosen"] == "mysql"
+        hive = next(c for c in decision["candidates"] if c["engine"] == "hive")
+        assert hive["inflight"] == 2 and hive["pressure_ms"] == 3000.0
+    finally:
+        INFLIGHT.reset()
+        LATENCY.reset()
+        ports.db.close()
+
+
+def test_latency_registry_uses_ewma_and_ignores_single_sample():
+    registry = LATENCY
+    engine = "hive"
+    registry.reset(engine)
+    try:
+        registry.record(engine, 1000.0, "sql")
+        assert registry.estimate(engine, "sql") is None
+        registry.record(engine, 100.0, "sql")
+        assert registry.estimate(engine, "sql") == pytest.approx(730.0)
+        assert registry.stats(engine, "sql") == {"samples": 2, "ewma_ms": 730.0}
+    finally:
+        registry.reset(engine)
+
+
+def test_large_offline_scan_keeps_hive_under_warm_telemetry():
+    ports = SamplePorts()
+    LATENCY.reset()
+    try:
+        filters = {"date_range": ["2026-09-01", DAY]}
+        def plan():
+            return _plan(spec={"metric": "veh_count", "intent": "time", "group_by": ["date", "slot"],
+                               "date_range": filters["date_range"]},
+                         window={"date_range": filters["date_range"]}, filters=filters)
+        for value in (8000.0, 7800.0):
+            LATENCY.record("hive", value, "sql")
+        for value in (3519.0, 3519.0):
+            LATENCY.record("mysql", value, "sql")
+        decision = _route(ports, plan())
+        assert decision["chosen"] == "hive"
+        hive = next(c for c in decision["candidates"] if c["engine"] == "hive")
+        mysql = next(c for c in decision["candidates"] if c["engine"] == "mysql")
+        assert hive["preference_ms"] == -2000.0 and hive["observed_ms"] > 0
+        assert mysql["observed_ms"] > 0
+        assert hive["score_ms"] < mysql["score_ms"]
+    finally:
+        LATENCY.reset()
         ports.db.close()

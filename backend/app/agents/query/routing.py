@@ -13,11 +13,15 @@ depends on the model choosing physical engines.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict
+import copy
 from dataclasses import dataclass, field
 from datetime import date
+import hashlib
+import json
 import math
 import threading
+import time
 from typing import Any
 
 from app.agents.lexicon import VALID_DATE_MAX
@@ -29,6 +33,15 @@ from app.data_sources.coverage import snapshot
 _SNAPSHOT = {"energy_kwh", "avg_charge_load_kw", "load_ratio", "avg_veh_count",
              "avg_charging_veh_count", "pile_count", "capacity_kw"}
 _SLOT = {"charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh", "load_ratio", "capacity_kw"}
+_STREET_POINT = {"charge_load_kw"}
+_HBASE_TABLE = {
+    "street_15min": "street_15min",
+    "street_point": "street_15min",
+    "street_daily": "street_daily",
+    "grid_15min": "grid_15min",
+    "grid_latest": "grid_latest",
+    "grid_curve": "grid_15min",
+}
 
 # Rows per day by scope for the main serving tables: city, district, street, grid.
 # These are planning priors, not exact statistics.
@@ -79,6 +92,14 @@ class RoutePolicy:
     hbase_curve_ms: float = 75.0
     telemetry_weight: float = 0.5
     telemetry_min_samples: int = 2
+    ewma_alpha: float = 0.3
+    mysql_queue_ms: float = 250.0
+    hive_queue_ms: float = 1500.0
+    hbase_queue_ms: float = 80.0
+    hive_pool_wait_ms: float = 1200.0
+    # Policy offset favouring Hive for large offline scans (effective rows).
+    hive_large_scan_min_rows: int = 2_000_000
+    hive_large_scan_bias_ms: float = -2000.0
     preferred_tie_break: tuple[str, ...] = ("mysql", "hive", "hbase")
 
 
@@ -86,36 +107,50 @@ DEFAULT_POLICY = RoutePolicy()
 
 
 @dataclass
-class _EngineStats:
-    samples: dict[str, deque[float]] = field(default_factory=dict)
+class _Sample:
+    ewma: float
+    count: int = 1
 
 
 class LatencyRegistry:
-    """Small bounded in-process telemetry registry (median latency per engine class)."""
+    """Bounded process-local EWMA of real observed latency per engine/workload."""
 
-    def __init__(self, max_samples: int = 16) -> None:
-        self.max_samples = max_samples
+    def __init__(self, alpha: float = 0.3) -> None:
+        self.alpha = alpha
         self._lock = threading.Lock()
-        self._engines: dict[str, _EngineStats] = {}
+        self._engines: dict[str, dict[str, _Sample]] = {}
+
+    @staticmethod
+    def _key(engine: str, workload: str) -> str:
+        return "hbase" if engine == "hbase" else workload
 
     def record(self, engine: str, elapsed_ms: float, workload: str = "sql") -> None:
         if not engine or not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
             return
-        key = "hbase" if engine == "hbase" else workload
+        value = float(elapsed_ms)
         with self._lock:
-            stats = self._engines.setdefault(engine, _EngineStats())
-            bucket = stats.samples.setdefault(key, deque(maxlen=self.max_samples))
-            bucket.append(float(elapsed_ms))
+            workload_map = self._engines.setdefault(engine, {})
+            key = self._key(engine, workload)
+            sample = workload_map.get(key)
+            if sample is None:
+                workload_map[key] = _Sample(ewma=value)
+            else:
+                sample.ewma = self.alpha * value + (1.0 - self.alpha) * sample.ewma
+                sample.count += 1
 
-    def estimate(self, engine: str, workload: str = "sql") -> float | None:
-        key = "hbase" if engine == "hbase" else workload
+    def estimate(self, engine: str, workload: str = "sql", min_samples: int = 2) -> float | None:
         with self._lock:
-            bucket = self._engines.get(engine, _EngineStats()).samples.get(key)
-            if not bucket or len(bucket) < 2:
+            sample = self._engines.get(engine, {}).get(self._key(engine, workload))
+            if sample is None or sample.count < min_samples:
                 return None
-            values = sorted(bucket)
-            mid = len(values) // 2
-            return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+            return float(sample.ewma)
+
+    def stats(self, engine: str, workload: str = "sql") -> dict[str, Any]:
+        with self._lock:
+            sample = self._engines.get(engine, {}).get(self._key(engine, workload))
+            if sample is None:
+                return {"samples": 0, "ewma_ms": None}
+            return {"samples": sample.count, "ewma_ms": round(sample.ewma, 1)}
 
     def reset(self, engine: str | None = None) -> None:
         with self._lock:
@@ -128,8 +163,46 @@ class LatencyRegistry:
 LATENCY = LatencyRegistry()
 
 
+class InflightRegistry:
+    """Counts currently executing real reads per engine to price queue pressure."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = defaultdict(int)
+
+    def begin(self, engine: str) -> None:
+        with self._lock:
+            self._counts[engine] = self._counts.get(engine, 0) + 1
+
+    def end(self, engine: str) -> None:
+        with self._lock:
+            self._counts[engine] = max(0, self._counts.get(engine, 0) - 1)
+
+    def count(self, engine: str) -> int:
+        with self._lock:
+            return int(self._counts.get(engine, 0))
+
+    def reset(self, engine: str | None = None) -> None:
+        with self._lock:
+            if engine is None:
+                self._counts.clear()
+            else:
+                self._counts.pop(engine, None)
+
+
+INFLIGHT = InflightRegistry()
+
+
 def record_latency(engine: str, elapsed_ms: float, workload: str = "sql") -> None:
     LATENCY.record(engine, elapsed_ms, workload)
+
+
+def begin_inflight(engine: str) -> None:
+    INFLIGHT.begin(engine)
+
+
+def end_inflight(engine: str) -> None:
+    INFLIGHT.end(engine)
 
 
 def point_kind(spec: dict) -> str | None:
@@ -138,6 +211,10 @@ def point_kind(spec: dict) -> str | None:
                       "top_n", "compare_districts", "street_keys"}:
         return None
     metric, groups, slot = spec.get("metric"), spec.get("group_by") or [], spec.get("slot")
+    try:
+        slot_valid = slot is not None and 1 <= int(slot) <= 96
+    except (TypeError, ValueError):
+        slot_valid = False
     if groups == ["slot"] and slot is None and metric == "charge_load_kw":
         if spec.get("grid_id") and spec.get("date"):
             return "grid_15min"
@@ -150,6 +227,10 @@ def point_kind(spec: dict) -> str | None:
             return "grid_15min"
         if not slot and spec.get("date", VALID_DATE_MAX) == VALID_DATE_MAX and metric in _SNAPSHOT:
             return "grid_latest"
+    if (spec.get("street") and not spec.get("grid_id") and slot_valid
+            and spec.get("date") and metric in _STREET_POINT
+            and groups in ([], ["street"], ["district", "street"])):
+        return "street_point"
     if (spec.get("street") and not spec.get("grid_id") and not slot and metric == "energy_kwh"
             and groups in ([], ["street"], ["district", "street"])):
         return "street_daily"
@@ -159,19 +240,21 @@ def point_kind(spec: dict) -> str | None:
 def _point(plan: dict, kind: str) -> None:
     scope, window = plan["scope"], plan["window"]
     day, slot = window.setdefault("date", VALID_DATE_MAX), window.get("slot")
-    params = {"lookup_type": kind, **scope}
+    lookup = _HBASE_TABLE.get(kind, kind)
+    params = {"lookup_type": lookup, **scope}
     if kind == "grid_latest":
         params["rowkey"] = scope["grid_id"]
     else:
         params["date"] = day
         key = scope["grid_id"] if kind == "grid_15min" else f'{scope["district"]}|{scope["street"]}'
-        if kind == "street_daily":
+        if kind in ("street_daily",):
             params["rowkey"] = f"{key}|{day}"
         elif slot:
-            params.update(slot=slot, rowkey=f"{key}|{day}|{slot:02d}")
+            params.update(slot=slot, rowkey=f"{key}|{day}|{int(slot):02d}")
         else:
             params["row_prefix"] = f"{key}|{day}|"
-    goal = {"street_15min": "curve", "grid_15min": "grid_15min" if slot else "grid_curve"}.get(kind, kind)
+    goal = {"street_15min": "curve", "street_point": "street_point",
+            "grid_15min": "grid_15min" if slot else "grid_curve"}.get(kind, kind)
     plan.update(strategy="tool_lookup", tool_name="hbase_lookup", params=params, sql=None, display_sql=None,
                 goal=goal, expected_source="hbase")
 
@@ -259,7 +342,8 @@ def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *, cus
     join = bool(features["join"])
     if engine == "hbase":
         kind = features.get("point_kind")
-        cost = policy.hbase_curve_ms if kind in ("street_15min", "grid_15min", "grid_curve") else policy.hbase_point_ms
+        cost = (policy.hbase_point_ms if kind in ("street_point", "grid_latest", "street_daily")
+                else policy.hbase_curve_ms)
         return {"cost_ms": round(cost, 1), "components": {"base_ms": round(cost, 1)}}
     if engine == "hive":
         base = policy.hive_base_ms
@@ -285,11 +369,92 @@ def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *, cus
 
 
 def _blend_observed(engine: str, estimated: float, policy: RoutePolicy) -> tuple[float, float | None]:
-    observed = LATENCY.estimate(engine, "sql") if engine in ("mysql", "hive") else None
+    if engine in ("mysql", "hive"):
+        workload = "sql"
+    elif engine == "hbase":
+        workload = "hbase"
+    else:
+        return estimated, None
+    observed = LATENCY.estimate(engine, workload, policy.telemetry_min_samples)
     if observed is None:
         return estimated, None
     blended = (1.0 - policy.telemetry_weight) * estimated + policy.telemetry_weight * observed
     return round(blended, 1), round(observed, 1)
+
+
+def _preference(engine: str, features: dict[str, Any], policy: RoutePolicy, *, custom_sql: bool) -> tuple[float, str]:
+    if (engine == "hive" and not custom_sql
+            and features["effective_rows"] >= policy.hive_large_scan_min_rows):
+        return round(policy.hive_large_scan_bias_ms, 1), "large_offline_scan"
+    return 0.0, ""
+
+
+def _pool_waiting(engine: str, cfg: dict) -> bool:
+    if engine != "hive":
+        return False
+    ports = cfg.get("ports")
+    seen: set[int] = set()
+    while ports is not None and id(ports) not in seen:
+        seen.add(id(ports))
+        nxt = getattr(ports, "_ports", None) or getattr(ports, "real", None)
+        if nxt is None:
+            break
+        ports = nxt
+    pool = getattr(ports, "_hive_pool", None)
+    if pool is None or int(getattr(pool, "max_size", 0) or 0) <= 0:
+        return False
+    lock, idle = getattr(pool, "_lock", None), getattr(pool, "_idle", None)
+    if lock is None or idle is None:
+        return False
+    try:
+        with lock:
+            return len(idle) == 0
+    except Exception:
+        return False
+
+
+def _pressure(engine: str, cfg: dict, policy: RoutePolicy) -> dict[str, Any]:
+    inflight = INFLIGHT.count(engine)
+    unit = {"mysql": policy.mysql_queue_ms, "hive": policy.hive_queue_ms,
+            "hbase": policy.hbase_queue_ms}.get(engine, 0.0)
+    pool_waiting = _pool_waiting(engine, cfg)
+    pool_ms = policy.hive_pool_wait_ms if pool_waiting else 0.0
+    pressure = round(inflight * unit + pool_ms, 1)
+    return {"pressure_ms": pressure, "inflight": inflight, "pool_waiting": pool_waiting,
+            "pool_wait_ms": round(pool_ms, 1), "queue_unit_ms": round(unit, 1)}
+
+
+def _remaining_budget_ms(cfg: dict) -> float | None:
+    deadline = cfg.get("deadline")
+    if deadline is None:
+        budget = cfg.get("budget")
+        deadline = getattr(budget, "deadline", None)
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        return None
+    return round(max(0.0, (float(deadline) - time.monotonic()) * 1000.0), 1)
+
+
+def _route_cache(cfg: dict) -> dict[str, Any] | None:
+    budget = cfg.get("budget")
+    if budget is not None:
+        cache = getattr(budget, "routing_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        try:
+            cache = {}
+            setattr(budget, "routing_cache", cache)
+            return cache
+        except Exception:
+            pass
+    cache = cfg.get("routing_cache")
+    if isinstance(cache, dict):
+        return cache
+    try:
+        cache = {}
+        cfg["routing_cache"] = cache
+        return cache
+    except Exception:
+        return None
 
 
 def describe_route(decision: dict[str, Any] | None) -> str:
@@ -302,7 +467,7 @@ def describe_route(decision: dict[str, Any] | None) -> str:
 
 
 def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
-    """Apply authority first, then capability, proof and health, finally cost."""
+    """Apply authority first, then capability, proof, health and cost."""
     budget = cfg.get("budget")
     access = getattr(budget, "policy", cfg.get("access"))
     constraint = SourceConstraint(required=task.get("required_source"), preferred=task.get("preferred_source"),
@@ -312,7 +477,9 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         if plan["expected_source"] not in allowed:
             raise ValueError("当前来源限制不允许读取该业务窗口。")
         decision = {"mode": "explicit", "chosen": plan["expected_source"], "reason_code": "capability_bound",
-                    "reason": "该工具绑定固定业务通道", "candidates": [
+                    "reason": "该工具绑定固定业务通道", "cost_ms": None, "score_ms": None,
+                    "remaining_budget_ms": _remaining_budget_ms(cfg), "budget_exceeded": False,
+                    "features": {}, "candidates": [
                         {"engine": plan["expected_source"], "eligible": True, "chosen": True,
                          "reason_code": "capability_bound"}]}
         plan["route_decision"] = decision
@@ -340,6 +507,41 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                                window_summary=bool(semantic.get("window_summary")))
     features["point_kind"] = point
     features["custom_sql"] = custom_sql
+    features["window_summary"] = bool(semantic.get("window_summary"))
+    remaining_ms = _remaining_budget_ms(cfg)
+
+    # Freeze one decision per logical query inside the same turn/budget so
+    # multi-stat reads that share one compiled SQL cannot switch engines after
+    # telemetry updates between sibling calls.
+    cache_key = hashlib.sha1(json.dumps({
+        "tool": plan["tool_name"], "strategy": plan["strategy"], "sql": plan.get("sql") or "",
+        "tables": tables, "filters": filters, "window": plan.get("window") or {},
+        "scope": plan.get("scope") or {}, "window_summary": features["window_summary"],
+        "goal": "" if plan.get("sql") else plan.get("goal"), "custom_sql": custom_sql,
+        "required": task.get("required_source"), "preferred": task.get("preferred_source"),
+        "source_hint": task.get("source_hint"), "exclude": sorted(task.get("exclude_sources") or []),
+        "allowed": sorted(allowed),
+    }, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()
+    cache = _route_cache(cfg)
+    cached = cache.get(cache_key) if isinstance(cache, dict) else None
+    if isinstance(cached, dict) and cached.get("chosen"):
+        decision = copy.deepcopy(cached["decision"])
+        decision["cached"] = True
+        decision["remaining_budget_ms"] = remaining_ms
+        if remaining_ms is not None:
+            decision["budget_exceeded"] = bool(
+                isinstance(decision.get("score_ms"), (int, float))
+                and decision["score_ms"] > remaining_ms
+            )
+        plan["route_decision"] = decision
+        if cached.get("note"):
+            plan["source_note"] = cached["note"]
+        chosen = cached["chosen"]
+        if chosen == "hbase":
+            _point(plan, cached.get("point") or decision.get("features", {}).get("point_kind"))
+        else:
+            plan["params"]["engine"] = plan["expected_source"] = chosen
+        return
 
     # Build authority/capability candidate list. Explicit source is a hard constraint.
     if explicit and explicit != "auto":
@@ -366,7 +568,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         is_optional = engine != explicit and engine != "mysql"
         if not mock:
             manifest = manifest or getattr(budget, "coverage", None) or snapshot()
-            datasets = [point] if engine == "hbase" else proof_tables
+            datasets = ([_HBASE_TABLE.get(point, point)] if engine == "hbase" else proof_tables)
             states = {manifest.status(engine, name, **keys) for name in datasets}
             if "uncovered" in states or (is_optional and states != {"verified"}):
                 reason = "coverage_uncovered" if "uncovered" in states else "coverage_unverified"
@@ -377,12 +579,25 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                 continue
         cost_info = _estimate(engine, features, policy, custom_sql=custom_sql)
         cost_ms, observed = _blend_observed(engine, cost_info["cost_ms"], policy)
+        pressure = _pressure(engine, cfg, policy)
+        preference_ms, preference_reason = _preference(engine, features, policy, custom_sql=custom_sql)
+        score_ms = round(cost_ms + pressure["pressure_ms"] + preference_ms, 1)
+        budget_fit = remaining_ms is None or score_ms <= remaining_ms
         record = {
             "engine": engine,
             "eligible": True,
             "cost_ms": cost_ms,
             "components": cost_info["components"],
             "observed_ms": observed,
+            "observed_samples": (LATENCY.stats(engine, "hbase" if engine == "hbase" else "sql")["samples"]),
+            "pressure_ms": pressure["pressure_ms"],
+            "inflight": pressure["inflight"],
+            "pool_waiting": pressure["pool_waiting"],
+            "pool_wait_ms": pressure["pool_wait_ms"],
+            "preference_ms": preference_ms,
+            "preference_reason": preference_reason,
+            "score_ms": score_ms,
+            "budget_fit": budget_fit,
             "reason_code": "eligible",
         }
         if engine == "hbase":
@@ -395,7 +610,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
             raise LookupError(omitted)
         raise ValueError("没有符合指定来源和权限的可用查询。")
 
-    # Choose: explicit > preferred > lowest cost (with deterministic tie-break).
+    # Choose: explicit > preferred > budget-aware lowest score.
     mode = "cost"
     chosen = None
     reason_code = ""
@@ -416,11 +631,20 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
             mode, reason_code, reason = "preferred", "preferred_source", "任务偏好来源可用"
             chosen = preferred
     if chosen is None:
+        fit_available = any(item.get("budget_fit") for item in eligible.values())
+        if fit_available:
+            for engine_name, item in list(eligible.items()):
+                if not item.get("budget_fit"):
+                    item.update(eligible=False, reason_code="over_budget",
+                                reason="预计超出当前回合剩余预算")
+                    del eligible[engine_name]
         ranking = sorted(
             eligible.values(),
-            # A verified point/curve key on HBase is a specialised fast path:
-            # SQL engines are compared by cost only when that path is ineligible.
-            key=lambda item: (0 if item["engine"] == "hbase" else 1, item["cost_ms"],
+            # A verified point/curve key on HBase is a specialised fast path;
+            # SQL engines are compared by score only when that path is ineligible.
+            key=lambda item: ((0 if item.get("budget_fit", True) else 1),
+                              0 if item["engine"] == "hbase" else 1,
+                              item["score_ms"],
                               policy.preferred_tie_break.index(item["engine"])
                               if item["engine"] in policy.preferred_tie_break else 99),
         )
@@ -434,12 +658,21 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                     candidate.update(eligible=False, reason_code="source_unavailable", reason=omitted)
                     continue
             chosen = engine
-            reason_code = "lowest_cost" if mode == "cost" else "preferred_fallback"
-            cheapest = ranking[0]["cost_ms"]
+            all_over_budget = remaining_ms is not None and not candidate.get("budget_fit", True)
+            reason_code = ("lowest_cost_over_budget" if all_over_budget and mode == "cost"
+                           else "lowest_cost" if mode == "cost" else "preferred_fallback")
             if mode == "cost":
                 rival = next((item for item in ranking if item["engine"] != engine), None)
-                delta = f"，较 {rival['engine']} 预计 {rival['cost_ms']:g} ms" if rival else ""
-                reason = f"预计 {candidate['cost_ms']:g} ms 为最低代价{delta}"
+                delta = (f"，较 {rival['engine']} 评分 {rival['score_ms']:g} ms" if rival else "")
+                extra = []
+                if candidate.get("preference_ms"):
+                    extra.append(f"策略偏好 {candidate['preference_ms']:+g} ms")
+                if candidate.get("pressure_ms"):
+                    extra.append(f"并发压力 +{candidate['pressure_ms']:g} ms")
+                if candidate.get("observed_ms") is not None:
+                    extra.append(f"实测 EWMA {candidate['observed_ms']:g} ms")
+                suffix = ("（" + "，".join(extra) + "）") if extra else ""
+                reason = f"预计评分 {candidate['score_ms']:g} ms 为最低{delta}{suffix}"
             else:
                 reason = "偏好来源不可用，按代价选择可用来源"
             break
@@ -449,14 +682,18 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     for candidate in candidates:
         candidate["chosen"] = candidate.get("engine") == chosen
     winner = eligible.get(chosen) or next((c for c in candidates if c.get("engine") == chosen), {})
-    if mode == "cost" and reason_code == "lowest_cost":
-        winner["cost_ms"] = winner.get("cost_ms")
+    budget_exceeded = remaining_ms is not None and not winner.get("budget_fit", True)
     decision = {
         "mode": mode,
         "chosen": chosen,
         "reason_code": reason_code,
         "reason": reason,
         "cost_ms": winner.get("cost_ms"),
+        "score_ms": winner.get("score_ms"),
+        "preference_ms": winner.get("preference_ms"),
+        "pressure_ms": winner.get("pressure_ms"),
+        "remaining_budget_ms": remaining_ms,
+        "budget_exceeded": budget_exceeded,
         "features": features,
         "candidates": candidates,
     }
@@ -468,9 +705,12 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         _point(plan, point)
     else:
         plan["params"]["engine"] = plan["expected_source"] = chosen
+    if isinstance(cache, dict):
+        cache[cache_key] = {"decision": copy.deepcopy(decision), "chosen": chosen,
+                            "point": point, "note": plan.get("source_note")}
 
 
 __all__ = [
-    "DEFAULT_POLICY", "LATENCY", "LatencyRegistry", "RoutePolicy", "describe_route",
-    "point_kind", "record_latency", "route",
+    "DEFAULT_POLICY", "INFLIGHT", "LATENCY", "InflightRegistry", "LatencyRegistry", "RoutePolicy",
+    "begin_inflight", "describe_route", "end_inflight", "point_kind", "record_latency", "route",
 ]
