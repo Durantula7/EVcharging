@@ -63,6 +63,25 @@ def test_sql_proves_individual_days_and_distinct_keys(tmp_path):
     assert report.status("mysql", "ads_forecast") == "unknown"
 
 
+def test_hive_dws_panel_coverage_is_verified_one_day_at_a_time():
+    sqls = []
+
+    def fetch(sql):
+        if "dws_panel" in sql:
+            sqls.append(sql)
+            day = sql.split("`date` = '", 1)[1][:10]
+            return [(f"grid-{day}",)]
+        if "FROM dim_" in sql:
+            return [(0,)]
+        return []
+
+    tables = host.sql_tables(fetch, source="hive")
+    assert len(sqls) == len(host.DAYS)
+    assert all("COUNT(DISTINCT slot)=96" in sql and "GROUP BY grid_id" in sql for sql in sqls)
+    assert tables["dws_panel"][host.DAYS[0]] == [f"grid-{host.DAYS[0]}"]
+    assert tables["dws_panel"][host.DAYS[-1]] == [f"grid-{host.DAYS[-1]}"]
+
+
 @pytest.mark.parametrize("source", ["mysql", "hive"])
 def test_verification_uses_a_separate_read_only_connection_with_timeout(source, monkeypatch):
     import pymysql
@@ -72,7 +91,7 @@ def test_verification_uses_a_separate_read_only_connection_with_timeout(source, 
     connect = MagicMock()
     monkeypatch.setattr(pymysql, "connect", connect)
     monkeypatch.setattr(warehouse, "_connect", connect)
-    monkeypatch.setattr(host, "sql_tables", lambda fetch: fetch("SELECT COUNT(*) FROM dim_grid"))
+    monkeypatch.setattr(host, "sql_tables", lambda fetch, **kwargs: fetch("SELECT COUNT(*) FROM dim_grid"))
     host.probe(source)
     if source == "mysql":
         assert connect.call_args.kwargs["user"] == host.get_settings().mysql_ro_user
@@ -80,8 +99,9 @@ def test_verification_uses_a_separate_read_only_connection_with_timeout(source, 
         assert "MAX_EXECUTION_TIME(10000)" in connect.return_value.cursor.return_value.execute.call_args.args[0]
     else:
         cfg = get_agent_settings()
-        connect.assert_called_once_with(cfg, cfg.hive_query_timeout_sec)
-        connect.return_value._hive_socket.setTimeout.assert_called_once_with(cfg.hive_query_timeout_sec * 1000)
+        timeout = max(int(cfg.hive_query_timeout_sec or 30), host.HIVE_COVERAGE_TIMEOUT_SEC)
+        connect.assert_called_once_with(cfg, timeout)
+        connect.return_value._hive_socket.setTimeout.assert_called_once_with(timeout * 1000)
     connect.return_value.close.assert_called_once()
 
 

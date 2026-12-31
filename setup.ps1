@@ -633,7 +633,7 @@ try:
     tables = sorted(t.decode() for t in conn.tables())
     out = {'tables': tables}
     for key in ('street_daily', 'street_15min', 'grid_latest'):
-        name = f"{s.hbase_namespace}:{key}"
+        name = s.hbase_namespace + ':' + key
         out[key] = sum(1 for _ in conn.table(name).scan()) if name in tables else -1
     print(json.dumps(out))
 finally:

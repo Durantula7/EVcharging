@@ -23,6 +23,7 @@ from app.agents.query.sql import bind_generated_sql  # noqa: E402
 from app.agents.semantic.compiler import compile_queryspec  # noqa: E402
 from app.agents.semantic.parser import parse_rule_based  # noqa: E402
 from app.agents.settings import AgentSettings  # noqa: E402
+from app.data_sources.coverage import CoverageSnapshot  # noqa: E402
 
 EVIDENCE_REQUIRED_KEYS = {
     "evidence_id",
@@ -502,33 +503,34 @@ class TestUnifiedQueryGraph:
                     return out
 
             fb_ports = FallbackOnlyPorts()
-            res_fb_ok = await graph.ainvoke(
-                {
-                    "task": {
-                        "task_id": "q_grid_fb",
-                        "goal": "grid_latest", "question": "点查网格 125_120 最新快照",
-                        "source_hint": "auto",
-                        "extra_params": {"require_hbase": False},
+            # Keep this routing unit test independent of host coverage manifests.
+            with patch("app.agents.query.routing.snapshot", return_value=CoverageSnapshot({}, {})):
+                res_fb_ok = await graph.ainvoke(
+                    {
+                        "task": {
+                            "task_id": "q_grid_fb",
+                            "goal": "grid_latest", "question": "点查网格 125_120 最新快照",
+                            "source_hint": "auto",
+                            "extra_params": {"require_hbase": False},
+                        },
+                        "turn_id": "t2",
                     },
-                    "turn_id": "t2",
-                },
-                config=_cfg(fb_ports),
-            )
+                    config=_cfg(fb_ports),
+                )
+                res_fb_required = await graph.ainvoke(
+                    {
+                        "task": {
+                            "task_id": "q_grid_required",
+                            "goal": "grid_latest", "question": "点查网格 125_120 最新快照",
+                            "source_hint": "hbase",
+                            "extra_params": {"require_hbase": True},
+                        },
+                        "turn_id": "t2",
+                    },
+                    config=_cfg(fb_ports),
+                )
             assert res_fb_ok["evidence"]["status"] == "ok"
             assert len(res_fb_ok["evidence"]["rows"]) == 1
-
-            res_fb_required = await graph.ainvoke(
-                {
-                    "task": {
-                        "task_id": "q_grid_required",
-                        "goal": "grid_latest", "question": "点查网格 125_120 最新快照",
-                        "source_hint": "hbase",
-                        "extra_params": {"require_hbase": True},
-                    },
-                    "turn_id": "t2",
-                },
-                config=_cfg(fb_ports),
-            )
             assert res_fb_required["evidence"]["status"] == "unavailable"
             assert res_fb_required["evidence"]["rows"] == []
 

@@ -10,8 +10,18 @@ from uuid import uuid4
 from app.config import get_settings
 from app.data_sources.coverage import DAYS, DIRECTORY, endpoints, snapshot
 
+# Coverage verification is a host-side batch check, not a user query budget.
+HIVE_COVERAGE_TIMEOUT_SEC = 300
+# Keep the host-side history audit small enough to run alongside the other local services.
+HIVE_PROBE_SETTINGS = (
+    "SET hive.tez.auto.reducer.parallelism=false",
+    "SET hive.exec.reducers.max=1",
+    "SET hive.exec.reducers.bytes.per.reducer=1073741824",
+    "SET tez.grouping.max-size=1073741824",
+)
 
-def sql_tables(fetch):
+
+def sql_tables(fetch, *, source="mysql"):
     """Use the common cpw_app projection. A seven-day total cannot prove a single day."""
     # Per-day cardinalities follow setup.ps1 ($DimRules, $CoverageRules);
     # sql/serving/01_schema_cpw_app.sql defines each daily business key.
@@ -28,11 +38,22 @@ def sql_tables(fetch):
         rows = fetch(f"SELECT `date`, COUNT(*), COUNT(DISTINCT {key}) FROM {name} GROUP BY `date`")
         tables[name] = {str(d): True for d, n, keys in rows if str(d) in DAYS and n == keys == count}
     panel = defaultdict(list)
-    rows = fetch("SELECT `date`, grid_id FROM dws_panel GROUP BY `date`, grid_id "
-                 "HAVING COUNT(*)=96 AND COUNT(DISTINCT slot)=96 AND MIN(slot)=1 AND MAX(slot)=96")
-    for day, grid in rows:
-        if str(day) in DAYS and grid:
-            panel[str(day)].append(str(grid))
+    if source == "hive":
+        # One day per query keeps the Tez job to a single map/reducer and avoids
+        # exhausting memory while the rest of the local stack is running.
+        for day in DAYS:
+            rows = fetch(
+                f"SELECT grid_id FROM dws_panel WHERE `date` = '{day}' "
+                "GROUP BY grid_id HAVING COUNT(*)=96 AND COUNT(DISTINCT slot)=96 "
+                "AND MIN(slot)=1 AND MAX(slot)=96"
+            )
+            panel[day] = [str(row[0]) for row in rows if row[0]]
+    else:
+        rows = fetch("SELECT `date`, grid_id FROM dws_panel GROUP BY `date`, grid_id "
+                     "HAVING COUNT(*)=96 AND COUNT(DISTINCT slot)=96 AND MIN(slot)=1 AND MAX(slot)=96")
+        for day, grid in rows:
+            if str(day) in DAYS and grid:
+                panel[str(day)].append(str(grid))
     tables["dws_panel"] = panel
     return tables
 
@@ -85,17 +106,24 @@ def probe(source):
         from app.agents.hive.warehouse import _connect
         from app.agents.settings import get_agent_settings
         cfg = get_agent_settings()
-        client = _connect(cfg, cfg.hive_query_timeout_sec)
-        client._hive_socket.setTimeout(cfg.hive_query_timeout_sec * 1000)
+        # Host-side coverage checks aggregate the full history panel once and can exceed a
+        # user-query Hive budget during startup; keep the socket/session cap generous.
+        timeout = max(int(cfg.hive_query_timeout_sec or 30), HIVE_COVERAGE_TIMEOUT_SEC)
+        client = _connect(cfg, timeout)
+        client._hive_socket.setTimeout(timeout * 1000)
     else:
         raise ValueError("不支持核验该数据源。")
     with closing(client), closing(client.cursor()) as cur:
+        if source == "hive":
+            for statement in HIVE_PROBE_SETTINGS:
+                cur.execute(statement)
+
         def fetch(sql):
             if source == "mysql":
                 sql = sql.replace("SELECT ", "SELECT /*+ MAX_EXECUTION_TIME(10000) */ ", 1)
             cur.execute(sql)
             return cur.fetchall()
-        return sql_tables(fetch)
+        return sql_tables(fetch, source=source)
 
 
 def publish(source, state, *, directory=DIRECTORY, batch=None, tables=None, spark_batch=None):
