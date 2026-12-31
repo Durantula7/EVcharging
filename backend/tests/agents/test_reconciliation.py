@@ -201,8 +201,9 @@ async def test_multi_stat_reconciliation_runs_each_pair_and_attaches_report(port
                 arguments=dict(metric="charge_load_kw", stats=["argmax", "argmin"], date="2026-09-07"))
     result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
     assert result.status == "answered", result.answer
-    assert [call["port"] for call in ports.calls] == ["mysql", "hive", "mysql", "hive"]
-    assert result.usage.reads == 4
+    # One shared window-summary SQL per engine serves both argmax and argmin.
+    assert [call["port"] for call in ports.calls] == ["mysql", "hive"]
+    assert result.usage.reads == 2
     assert result.reconciliation is not None
     assert result.reconciliation["status"] == "equal"
     assert result.reconciliation["summary"]["items"] == 2
@@ -286,8 +287,9 @@ async def test_more_than_three_reconciled_items_run_within_read_budget(ports, mo
     ]}
     result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
     assert result.status == "answered", result.answer
-    assert result.usage.reads == 8 and len(ports.calls) == 8
-    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 4
+    # Two metrics x two engines; argmax/argmin within each metric share a read.
+    assert result.usage.reads == 4 and len(ports.calls) == 4
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 2
     report = result.reconciliation
     assert report and report["status"] == "equal"
     assert report["summary"]["items"] == 4 and report["summary"]["counts"] == {"equal": 4}
@@ -411,8 +413,10 @@ async def test_bare_reconciliation_request_runs_both_engines_and_attaches_report
     }}
     result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
     assert result.status == "answered", result.answer
-    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 3
-    assert result.usage.reads == 6
+    # One window-summary read per engine serves sum + argmax + argmin.
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"]
+    assert result.usage.reads == 2
+    assert len(result.outputs) == 6
     report = result.reconciliation
     assert report is not None and report["status"] == "equal" and report["comparable"] is True
     assert report["summary"]["items"] == 3
@@ -431,7 +435,8 @@ async def test_bare_reconciliation_with_hive_timeout_keeps_incomplete_report(por
         "date_range": ["2026-09-01", "2026-09-04"], "group_by": ["date", "slot"],
     }}
     result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
-    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 3
+    # One MySQL read plus one failed Hive attempt; later stats reuse both results.
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"]
     report = result.reconciliation
     assert report is not None
     assert report["status"] == "incomplete" and report["comparable"] is False

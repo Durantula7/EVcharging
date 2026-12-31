@@ -672,7 +672,7 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
             try:
                 compiled = compile_queryspec(
                     rule_spec, default_date=default_date,
-                    window_summary=(configurable.get("window_summary", False) and not configurable.get("reconcile_sources")
+                    window_summary=(configurable.get("window_summary", False)
                                     and source_hint in ("mysql", "auto") and task.get("preferred_source") != "hive"
                                     and "mysql" not in (task.get("exclude_sources") or [])),
                 )
