@@ -464,6 +464,7 @@ export type ResultViewData = {
   checks?: VerifyCheck[];
   highlights?: KpiHighlight[];
   reconciliation?: ReconciliationReport | null;
+  reconciliation_requested?: boolean;
 };
 
 export type Answer = ResultViewData;
@@ -494,6 +495,7 @@ export type ChatTurnData = {
   elapsed_ms?: number | null;
   follow_up_questions: string[];
   reconciliation?: ReconciliationReport | null;
+  reconciliation_requested?: boolean;
 };
 
 export type ChatStreamEvent = {

@@ -84,7 +84,12 @@ function diffKind(diff: ReconciliationDifference) {
 </script>
 
 <template>
-  <section class="recon-panel apple-card" aria-label="双库对账结果" data-testid="reconciliation-panel">
+  <section
+    class="recon-panel apple-card"
+    :class="{ 'recon-panel-attention': report.status === 'incomplete' || report.status === 'observed_only' || !report.comparable }"
+    aria-label="双库对账结果"
+    data-testid="reconciliation-panel"
+  >
     <header class="recon-header">
       <div>
         <span class="recon-kicker">双库对账</span>
@@ -96,6 +101,14 @@ function diffKind(diff: ReconciliationDifference) {
       <span class="recon-badge" :class="statusClass(report.status)">{{ title }}</span>
     </header>
 
+    <p
+      v-if="report.status === 'incomplete' || report.status === 'observed_only' || !report.comparable"
+      class="recon-alert"
+      role="alert"
+      data-testid="reconciliation-alert"
+    >
+      对账未完成：当前结果不能视为 MySQL 与 Hive 已核对一致，请查看未完成项与失败原因。
+    </p>
     <p class="recon-message">{{ report.message }}</p>
     <p v-if="report.scope_note" class="recon-note">{{ report.scope_note }}</p>
 
@@ -186,6 +199,20 @@ function diffKind(diff: ReconciliationDifference) {
   padding: 14px 18px 16px;
   font-size: 13px;
   color: var(--ink, #192F32);
+}
+.recon-panel-attention {
+  border-color: rgba(190, 90, 35, 0.35);
+  background: #fffaf2;
+}
+.recon-alert {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  color: #8b4918;
+  background: #fff1dc;
+  border: 1px solid rgba(190, 120, 30, 0.24);
+  font-weight: 600;
+  line-height: 1.55;
 }
 .recon-header {
   display: flex;

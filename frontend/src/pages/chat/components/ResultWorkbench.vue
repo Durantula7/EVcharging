@@ -304,6 +304,14 @@ const showBaselineNoteDetail = computed(() => {
   return !conclusionText.value.includes(baselineFallbackNote.value);
 });
 
+const reconciliationRequested = computed(() => Boolean(
+  activeResult.value?.reconciliation_requested
+  || /对账|交叉验证|核验两库/.test(props.visualTurn?.question || ''),
+));
+const missingReconciliation = computed(() => Boolean(
+  activeResult.value && reconciliationRequested.value && !activeResult.value.reconciliation,
+));
+
 const canExportPng = computed(
   () => hasVisualData.value && activeMark.value !== 'kpi' && activeMark.value !== 'table',
 );
@@ -736,6 +744,14 @@ function onJumpDashboard() {
           v-if="activeResult?.reconciliation"
           :report="activeResult.reconciliation"
         />
+        <p
+          v-else-if="missingReconciliation"
+          class="recon-missing-banner"
+          role="alert"
+          data-testid="reconciliation-missing"
+        >
+          未返回双库对账结果：该问题包含对账请求，但当前只展示普通查询结果，不能视为 MySQL 与 Hive 已核对一致。
+        </p>
 
         <!-- 3. Bottom 3-Tab Evidence Floating Card -->
         <WorkbenchEvidence
@@ -765,6 +781,16 @@ function onJumpDashboard() {
 <style scoped>
 .result-note { margin: 6px 0 0; color: #90551e; font-size: 13px; line-height: 1.6; }
 .result-note.neutral { color: var(--ink-sub); font-size: 12px; }
+.recon-missing-banner {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: #8b4918;
+  background: #fff7e8;
+  border: 1px solid rgba(190, 120, 30, 0.24);
+  font-size: 13px;
+  line-height: 1.6;
+}
 .conclusion-block { order: -1; }
 .result-workbench {
   height: 100%;

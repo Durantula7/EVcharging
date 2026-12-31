@@ -155,6 +155,8 @@ def test_verified_point_uses_registered_hbase_path_and_explains_route():
     ports = SamplePorts()
     ports.mode = "real"
     _warm_hbase(ports)
+    LATENCY.reset()
+    INFLIGHT.reset()
     try:
         plan, cfg, tools = _verified_point(ports)
         decision = _route(ports, plan, cfg=cfg, tools=tools)
@@ -176,6 +178,8 @@ def test_verified_point_uses_registered_hbase_path_and_explains_route():
         assert decision["resolved_access_path_id"] == "grid_15min_point"
         assert decision["access_path_id"] is None
     finally:
+        LATENCY.reset()
+        INFLIGHT.reset()
         ports.db.close()
 
 

@@ -296,6 +296,7 @@ class ChatTurnData(BaseModel):
     elapsed_ms: float = 0
     follow_up_questions: list[str] = Field(default_factory=list)
     reconciliation: dict[str, Any] | None = None
+    reconciliation_requested: bool = False
     archived: bool = False
 
 

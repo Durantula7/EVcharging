@@ -398,3 +398,55 @@ def test_hive_binding_translation_converts_date_format_parameters():
     assert translated["v1"] == "2026-09-07" and translated["v2"] == 73
     with pytest.raises(ValueError):
         translate_hive_bindings(sql, {**bindings, "v3": "%Q"})
+
+
+@pytest.mark.anyio
+async def test_bare_reconciliation_request_runs_both_engines_and_attaches_report(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    question = "对账9月1日到9月4日全市车流量总和、最高与最低时段"
+    plan = {"tool": "query_standard_metric", "arguments": {
+        "metric": "veh_count", "stats": ["sum", "argmax", "argmin"],
+        "date_range": ["2026-09-01", "2026-09-04"], "group_by": ["date", "slot"],
+    }}
+    result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
+    assert result.status == "answered", result.answer
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 3
+    assert result.usage.reads == 6
+    report = result.reconciliation
+    assert report is not None and report["status"] == "equal" and report["comparable"] is True
+    assert report["summary"]["items"] == 3
+    assert all(item["status"] == "equal" for item in report["items"])
+    assert "mysql" in result.answer and "hive" in result.answer
+
+
+@pytest.mark.anyio
+async def test_bare_reconciliation_with_hive_timeout_keeps_incomplete_report(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    ports.scenario = "hive_timeout"
+    question = "对账9月1日到9月4日全市车流量总和、最高与最低时段"
+    plan = {"tool": "query_standard_metric", "arguments": {
+        "metric": "veh_count", "stats": ["sum", "argmax", "argmin"],
+        "date_range": ["2026-09-01", "2026-09-04"], "group_by": ["date", "slot"],
+    }}
+    result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
+    assert [c["port"] for c in ports.calls] == ["mysql", "hive"] * 3
+    report = result.reconciliation
+    assert report is not None
+    assert report["status"] == "incomplete" and report["comparable"] is False
+    assert report["summary"]["items"] == 3
+    assert all(item["status"] == "incomplete" for item in report["items"])
+    assert result.status == "partial", result.answer
+    assert any("未完成" in line or "无法" in line for line in [result.answer])
+
+
+def test_bare_reconciliation_intent_needs_no_source_names_but_loose_verify_does():
+    from app.agents.conversation.binding import TurnBounds
+    from app.agents.semantic.dimensions import get_default_street_cache
+
+    cache = get_default_street_cache()
+    assert TurnBounds("对账9月1日到9月4日全市车流量总和、最高与最低时段", cache).pair is True
+    assert TurnBounds("用 MySQL 和 Hive 核对9月1日全市充电负荷", cache).pair is True
+    assert TurnBounds("核对一下9月1日全市充电负荷", cache).pair is False
+    assert TurnBounds("不要对账，只统计9月1日全市车流量", cache).pair is False

@@ -12,7 +12,7 @@ import {
   streamChatTurn,
 } from '../src/api/chat';
 import { streamMockChatTurn } from '../src/mocks/chatStream';
-import type { ChatStreamEvent, ChatTurnData, ChartSpec, ResultTable } from '../src/api/models';
+import type { ChatStreamEvent, ChatTurnData, ChartSpec, ReconciliationReport, ResultTable } from '../src/api/models';
 import { destination, selectedLocation, useDashboardStore } from '../src/stores/dashboard';
 import { useChatThreadStore, projectOutput, selectedOutput } from '../src/stores/chatThread';
 import { getMarkCompatibility } from '../src/pages/chat/charting/compat';
@@ -25,6 +25,7 @@ import { outputLabel, readDescription } from '../src/pages/chat/evidence';
 import { WARM_THEME_COLORS } from '../src/pages/chat/charting/theme';
 import AgentPausePanel from '../src/pages/chat/components/AgentPausePanel.vue';
 import AgentTimelineTurn from '../src/pages/chat/components/AgentTimelineTurn.vue';
+import ReconciliationPanel from '../src/pages/chat/components/ReconciliationPanel.vue';
 import StageProgress from '../src/pages/chat/components/StageProgress.vue';
 import ChatPage from '../src/pages/chat/ChatPage.vue';
 
@@ -906,6 +907,61 @@ describe('问数交互', () => {
       expect(root.querySelector('.step-list')?.textContent).toContain('9 ms');
       expect(root.querySelector('.step-list')?.textContent).not.toContain('20 ms');
     } finally { app.unmount(); }
+  });
+
+  it('warns when a reconciliation request has no report or the report is incomplete', async () => {
+    const missingData = makeAnsweredTurn('recon-missing', {
+      reconciliation_requested: true, reconciliation: null,
+    });
+    const missingTurn = {
+      ...node('recon-missing', 'sess-1', missingData),
+      question: '对账9月1日到9月4日全市车流量总和、最高与最低时段',
+    };
+    expect(projectOutput(missingTurn).result.reconciliation_requested).toBe(true);
+    const rootMissing = document.createElement('div');
+    const appMissing = createApp(AgentTimelineTurn, { turn: missingTurn });
+    appMissing.mount(rootMissing);
+    try {
+      const notice = rootMissing.querySelector('[data-testid="turn-reconciliation-notice"]');
+      expect(notice?.textContent).toContain('未返回双库对账结果');
+      expect(notice?.getAttribute('data-reconciliation-status')).toBe('missing');
+    } finally {
+      appMissing.unmount();
+    }
+
+    const report: ReconciliationReport = {
+      status: 'incomplete', comparable: false,
+      message: '双库对账共 3 项：无法判断 3 项。', items: [],
+    };
+    const incompleteData = makeAnsweredTurn('recon-incomplete', {
+      status: 'partial', reconciliation_requested: true, reconciliation: report,
+    });
+    const incompleteTurn = {
+      ...node('recon-incomplete', 'sess-1', incompleteData),
+      question: '对账9月1日到9月7日全市车流量总和、最高与最低时段',
+    };
+    const rootIncomplete = document.createElement('div');
+    const appIncomplete = createApp(AgentTimelineTurn, { turn: incompleteTurn });
+    appIncomplete.mount(rootIncomplete);
+    try {
+      const notice = rootIncomplete.querySelector('[data-testid="turn-reconciliation-notice"]');
+      expect(notice?.textContent).toContain('双库对账未完成');
+      expect(notice?.textContent).toContain('不能视为 MySQL 与 Hive 已核对一致');
+      expect(notice?.getAttribute('data-reconciliation-status')).toBe('incomplete');
+    } finally {
+      appIncomplete.unmount();
+    }
+
+    const panelRoot = document.createElement('div');
+    const panelApp = createApp(ReconciliationPanel, { report });
+    panelApp.mount(panelRoot);
+    try {
+      expect(panelRoot.querySelector('[data-testid="reconciliation-alert"]')?.textContent)
+        .toContain('对账未完成');
+      expect(panelRoot.querySelector('.recon-panel-attention')).not.toBeNull();
+    } finally {
+      panelApp.unmount();
+    }
   });
 
   it('deduplicates unmet lines already shown in turn-status from the rendered answer body', () => {

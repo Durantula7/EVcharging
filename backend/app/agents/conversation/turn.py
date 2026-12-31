@@ -1183,6 +1183,7 @@ class Turn:
                             outputs=cards, primary_result_id=primary, unmet=list(dict.fromkeys(self.unmet)),
                             progress=list(self.progress.values()), usage=self.b.usage, read_log=self.b.read_log, clarify=self.clarify,
                             reconciliation=(self.pair_result or None) if self.bounds.pair else None,
+                            reconciliation_requested=bool(self.bounds.pair),
                             elapsed_ms=round(1000*(time.monotonic()-self.started),1))
         h.save(data)
         return data

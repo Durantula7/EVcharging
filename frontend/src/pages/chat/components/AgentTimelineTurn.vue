@@ -90,6 +90,33 @@ const formattedReadMs = computed(() => {
   const total = reads.value.reduce((sum, read) => sum + (Number(read.duration_ms ?? 0) || 0), 0);
   return total > 0 ? durationText(total) : '';
 });
+const reconNotice = computed(() => {
+  const result = selected.value.result;
+  const report = result.reconciliation ?? props.turn.result.reconciliation ?? null;
+  const requested = Boolean(
+    result.reconciliation_requested
+    || props.turn.result.reconciliation_requested
+    || /对账|交叉验证|核验两库/.test(props.turn.question || ''),
+  );
+  if (report) {
+    const status = String(report.status || '');
+    const message = String(report.message || '').trim();
+    if (status === 'incomplete' || report.comparable === false) {
+      return { tone: 'warn', status, text: `双库对账未完成${message ? `：${message}` : ''} 当前结果不能视为 MySQL 与 Hive 已核对一致。` };
+    }
+    if (status === 'different') {
+      return { tone: 'warn', status, text: `双库对账发现差异${message ? `：${message}` : ''}` };
+    }
+    if (status === 'observed_only') {
+      return { tone: 'warn', status, text: `双库对账仅有观察值，无法判定一致${message ? `：${message}` : ''}` };
+    }
+    return { tone: 'ok', status, text: `双库对账完成${message ? `：${message}` : ''}` };
+  }
+  if (requested) {
+    return { tone: 'warn', status: 'missing', text: '未返回双库对账结果：以下只是普通查询结果，不能视为 MySQL 与 Hive 已核对一致。' };
+  }
+  return null;
+});
 const rowCount = computed(() => normalized.value.table.row_count || normalized.value.table.rows.length);
 const labels = {boundary: '范围说明', partial: '部分完成', failed: '查询失败', cancelled: '已停止',
   clarify: '口径确认', answered: ''};
@@ -265,6 +292,17 @@ function onToggleFavorite() {
         <p v-if="sourceDetail(selected.result)" class="source-detail">{{ sourceDetail(selected.result) }}</p>
         <p v-if="fullAnswer" class="card-answer" data-testid="turn-full-answer">
           {{ fullAnswer }}
+        </p>
+        <p
+          v-if="reconNotice"
+          class="recon-banner"
+          :class="reconNotice.tone"
+          :data-reconciliation-status="reconNotice.status"
+          data-testid="turn-reconciliation-notice"
+          role="status"
+        >
+          <strong>{{ reconNotice.tone === 'ok' ? '双库对账' : '对账提示' }}</strong>
+          <span>{{ reconNotice.text }}</span>
         </p>
 
         <InlineCompactTable
@@ -603,6 +641,28 @@ function onToggleFavorite() {
   color: var(--ink, #173d46);
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+.recon-banner {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.recon-banner strong { flex: 0 0 auto; font-weight: 700; }
+.recon-banner.warn {
+  color: #8b4918;
+  background: #fff7e8;
+  border: 1px solid rgba(190, 120, 30, 0.22);
+}
+.recon-banner.ok {
+  color: #075e5a;
+  background: rgba(8, 124, 120, 0.08);
+  border: 1px solid rgba(8, 124, 120, 0.16);
 }
 
 .card-visual-bar {
