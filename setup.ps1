@@ -624,6 +624,7 @@ function Get-HBaseCounts {
     $probe = @'
 import json, sys
 sys.path.insert(0, 'backend')
+from app.agents.query.access_paths import hbase_required_metadata_columns
 from app.config import get_settings
 import happybase
 s = get_settings()
@@ -631,15 +632,20 @@ conn = happybase.Connection(s.hbase_thrift_host, port=int(s.hbase_thrift_port), 
 conn.open()
 try:
     tables = sorted(t.decode() for t in conn.tables())
-    out = {'tables': tables}
+    out = {'tables': tables, 'metadata_ok': {}}
+    required = hbase_required_metadata_columns()
     for key in ('street_daily', 'street_15min', 'grid_latest'):
         name = s.hbase_namespace + ':' + key
         out[key] = sum(1 for _ in conn.table(name).scan()) if name in tables else -1
-        if key == 'street_15min' and name in tables:
-            meta = set()
-            for _, cells in conn.table(name).scan(columns=[b'd:grid_count', b'd:missing_count'], limit=1):
-                meta.update(col.split(b':', 1)[1].decode() for col in cells)
-            out['street_15min_meta'] = {'grid_count', 'missing_count'} <= meta
+        columns = required.get(key) or ()
+        if columns and name in tables:
+            encoded = [('d:' + column).encode() for column in columns]
+            found = set()
+            for _, cells in conn.table(name).scan(columns=encoded, limit=200):
+                found.update(col.split(b':', 1)[1].decode() for col in cells)
+                if set(columns) <= found:
+                    break
+            out['metadata_ok'][key] = set(columns) <= found
     print(json.dumps(out))
 finally:
     conn.close()
@@ -662,8 +668,17 @@ function Get-HBaseProblems {
             $problems.Add("$k=$value（期望 >= $($expected[$k])）")
         }
     }
-    if ($Counts.street_15min -gt 0 -and -not $Counts.street_15min_meta) {
-        $problems.Add("street_15min 缺少 grid_count/missing_count 覆盖元数据列")
+    $metadataOk = $Counts.PSObject.Properties['metadata_ok']
+    if ($null -ne $metadataOk -and $null -ne $metadataOk.Value) {
+        foreach ($p in $metadataOk.Value.PSObject.Properties) {
+            if (-not [bool]$p.Value) {
+                $countProp = $Counts.PSObject.Properties[$p.Name]
+                $value = if ($null -ne $countProp -and $null -ne $countProp.Value) { [int64]$countProp.Value } else { 0 }
+                if ($value -gt 0) {
+                    $problems.Add("$($p.Name) 缺少访问路径要求的覆盖元数据列")
+                }
+            }
+        }
     }
     return @($problems)
 }

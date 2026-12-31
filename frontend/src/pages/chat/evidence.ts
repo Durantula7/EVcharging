@@ -84,9 +84,11 @@ export function routeSummary(route?: RouteDecision | null) {
     : route.mode === 'preferred' ? '偏好来源' : '代价评分';
   const chosen = engineNames[route.chosen] ?? route.chosen;
   const score = route.score_ms != null ? ` · 评分 ${Math.round(Number(route.score_ms))} ms` : '';
+  const path = route.access_path_id ? ` · 路径 ${route.access_path_id}` : '';
+  const cost = route.cost_source === 'telemetry' ? ' · 实测校准' : '';
   const cached = route.cached ? ' · 本轮复用' : '';
   const reason = route.reason ? ` · ${route.reason}` : '';
-  return `${mode} → ${chosen}${score}${cached}${reason}`;
+  return `${mode} → ${chosen}${score}${path}${cost}${cached}${reason}`;
 }
 
 export function outputLabel(item: ChatOutput, outputs: ChatOutput[]) {

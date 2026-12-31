@@ -25,7 +25,8 @@ from app.agents.query.conditions import (
     FAULT_GOALS, OutsideCoverage, apply_conditions, bind_direct_task, reconcile, standard_spec,
 )
 from app.agents.query.errors import display_error
-from app.agents.query.routing import begin_inflight, end_inflight, point_kind, record_latency, route
+from app.agents.query.access_paths import resolve_access_path, validate_hbase_result
+from app.agents.query.routing import begin_inflight, end_inflight, record_latency, route
 from app.agents.query.sql import bind_generated_sql, transpile_sql
 from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
 from app.agents.runtime.execution import sql_timeout
@@ -629,9 +630,13 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
         if lookup in ("street_15min", "grid_15min") and not slots.slot:
             extra.setdefault("group_by", ["slot"])
             extra.setdefault("intent", "time")
-        if source_hint == "hbase" and point_kind(extra) not in (
-                lookup, "street_point" if lookup == "street_15min" else None):
-            return _finish_error("该点查不支持指定的范围、指标或时间粒度。")
+        if source_hint == "hbase":
+            try:
+                matched = resolve_access_path(extra)
+            except ValueError:
+                matched = None
+            if matched is None or matched.lookup_type != lookup:
+                return _finish_error("该点查不支持指定的范围、指标或时间粒度。")
         structured = True
 
     default_date = slots.data_date or VALID_DATE_MAX
@@ -763,6 +768,7 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
 
 async def _execute_tool_with_budget(
     tool_name: str, params: dict[str, Any], configurable: dict[str, Any], summary: str,
+    *, workload: str | None = None,
 ) -> dict[str, Any]:
     settings = _resolve_settings(configurable)
     eff_params = dict(params)
@@ -811,7 +817,7 @@ async def _execute_tool_with_budget(
     if (engine in ("mysql", "hive", "hbase")
             and result.get("mode") == "real" and result.get("status") in ("ok", "empty")
             and measured >= threshold):
-        record_latency(engine, measured, "sql" if is_sql else "hbase")
+        record_latency(engine, measured, workload or ("sql" if is_sql else "hbase"))
     return result
 
 
@@ -834,7 +840,14 @@ def _query_trace(state, tool, res, params, rows, engine, source, sql, summary):
 
 async def _execute_read(state, configurable, tool, params, display_sql, *, summary, is_repair=False):
     """Record the same source, execution outcome and audit trail for every read."""
-    res = await _execute_tool_with_budget(tool, params, configurable, summary)
+    decision = state.get("route_decision") or {}
+    planned_engine = str(params.get("engine") or ENGINES.get(tool, "mysql")).lower()
+    workload_key = None
+    if decision.get("chosen") == planned_engine:
+        candidate = next((item for item in decision.get("candidates") or []
+                          if item.get("engine") == planned_engine), {})
+        workload_key = candidate.get("telemetry_key")
+    res = await _execute_tool_with_budget(tool, params, configurable, summary, workload=workload_key)
     status = str(res.get("status") or "unavailable")
     rows = list(res.get("rows") or [])
     generated = state.get("strategy") == "model_sql"
@@ -1602,39 +1615,9 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     rows = _validate_published_forecast(rows, window, res, coverage)
                 elif goal in ("curve", "grid_curve"):
                     rows = _validate_curve(rows, window, scope, coverage, limitations, grid=goal == "grid_curve")
-                elif goal == "street_point":
-                    target_date = str(window.get("date") or "")[:10]
-                    slot_req = window.get("slot")
-                    if len(rows) != 1:
-                        raise ValueError("HBase 街道点查应返回唯一记录。")
-                    row = rows[0]
-                    district_req = str((scope or {}).get("district") or "")
-                    street_req = str((scope or {}).get("street") or "")
-                    if (not target_date or slot_req is None
-                            or str(row.get("date") or "")[:10] != target_date
-                            or int(row.get("slot") or 0) != int(slot_req)
-                            or (district_req and str(row.get("district") or "") != district_req)
-                            or (street_req and str(row.get("street") or "") != street_req)):
-                        raise ValueError("HBase 街道点查的日期、时段或街镇与请求不一致。")
-                    try:
-                        grid_count = int(row.get("grid_count"))
-                        missing_count = int(row.get("missing_count"))
-                    except (TypeError, ValueError):
-                        grid_count = missing_count = None
-                    if (grid_count is not None and grid_count > 0
-                            and missing_count is not None and 0 <= missing_count <= grid_count):
-                        coverage.update(grid_count=grid_count, expected_count=grid_count,
-                                        observed_count=grid_count - missing_count,
-                                        missing_count=missing_count)
-                    else:
-                        limitations.append("HBase 街道点查缺少网格覆盖计数，未按全量覆盖处理。")
-                    if row.get(metric) is None or (grid_count is not None and missing_count == grid_count):
-                        rows = []
-                        status = "empty"
-                        limitations.append("该范围没有有效测量值，未按零计算。")
-                    else:
-                        rows = [{k: row.get(k) for k in ("date", "slot", "district", "street", metric)
-                                 if row.get(k) is not None}]
+                elif (hbase_validated := validate_hbase_result(
+                        goal, rows, window, scope, metric, coverage, limitations, status)) is not None:
+                    rows, status = hbase_validated
                 elif goal in ("grid_latest", "street_daily", "grid_15min"):
                     target_date = str(window.get("date") or "")[:10]
                     if goal == "grid_15min":

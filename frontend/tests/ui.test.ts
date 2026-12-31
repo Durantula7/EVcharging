@@ -19,7 +19,7 @@ import { useLive } from '@/pages/realtime/useLive';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartSpec, ResultViewData, ResultTable } from '@/api/models';
 import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
-import { provenanceBadge, sourceDetail } from '@/pages/chat/evidence';
+import { provenanceBadge, routeSummary, sourceDetail } from '@/pages/chat/evidence';
 import { useChatThreadStore } from '@/stores/chatThread';
 import { extractBaselineFallbackNote } from '@/pages/chat/charting/highlights';
 import { resolveDefaultMark } from '@/pages/chat/charting/compat';
@@ -1164,5 +1164,23 @@ describe('LoadChart, QuestionMap keyboard interactions & useLive URL sync', () =
     await vi.waitFor(() => expect(overviewCount()).toBe(3));
 
     mounted.unmount();
+  });
+});
+
+describe('routeSummary access paths', () => {
+  it('shows the declarative HBase access path and whether telemetry calibrated the score', () => {
+    const text = routeSummary({
+      mode: 'cost', chosen: 'hbase', score_ms: 45, access_path_id: 'street_point',
+      cost_source: 'telemetry', reason: '预计评分 45 ms 为最低',
+    });
+    expect(text).toContain('代价评分 → HBase');
+    expect(text).toContain('路径 street_point');
+    expect(text).toContain('实测校准');
+  });
+
+  it('keeps the compact summary when no access path or telemetry is present', () => {
+    expect(routeSummary({ mode: 'cost', chosen: 'mysql', score_ms: 101 })).toBe(
+      '代价评分 → MySQL · 评分 101 ms',
+    );
   });
 });

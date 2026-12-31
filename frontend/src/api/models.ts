@@ -357,9 +357,14 @@ export type RouteCandidate = {
   cost_ms?: number | null;
   score_ms?: number | null;
   observed_ms?: number | null;
+  observed_samples?: number | null;
+  cost_source?: 'prior' | 'telemetry' | string | null;
+  telemetry_key?: string | null;
   pressure_ms?: number | null;
-  preference_ms?: number | null;
   budget_fit?: boolean;
+  access_path_id?: string | null;
+  table?: string | null;
+  scan_kind?: string | null;
   reason_code?: string | null;
   reason?: string | null;
 };
@@ -371,11 +376,15 @@ export type RouteDecision = {
   reason?: string | null;
   cost_ms?: number | null;
   score_ms?: number | null;
-  preference_ms?: number | null;
+  cost_source?: 'prior' | 'telemetry' | string | null;
   pressure_ms?: number | null;
   remaining_budget_ms?: number | null;
   budget_exceeded?: boolean;
   cached?: boolean;
+  access_path_id?: string | null;
+  resolved_access_path_id?: string | null;
+  hbase_table?: string | null;
+  scan_kind?: string | null;
   candidates?: RouteCandidate[];
 };
 

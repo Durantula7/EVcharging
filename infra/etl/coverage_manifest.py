@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from app.agents.query.access_paths import hbase_required_metadata_columns
 from app.config import get_settings
 from app.data_sources.coverage import DAYS, DIRECTORY, endpoints, snapshot
 
@@ -98,6 +99,7 @@ def sql_tables(fetch, *, source="mysql"):
 def hbase_tables(conn, namespace="cpw"):
     names = set(conn.tables())
     tables = {}
+    metadata_by_table = hbase_required_metadata_columns()
     for name in ("street_daily", "street_15min", "grid_latest", "grid_15min"):
         table = f"{namespace}:{name}"
         tables[name] = {}
@@ -105,7 +107,7 @@ def hbase_tables(conn, namespace="cpw"):
             continue
         timed = name.endswith("_15min")
         flags = [b"d:missing_power", b"d:missing_vehicle", b"d:missing_pile"] if name == "grid_15min" else []
-        metadata = [b"d:grid_count", b"d:missing_count"] if name == "street_15min" else []
+        metadata = [f"d:{column}".encode() for column in metadata_by_table.get(name, ())]
         columns = [b"d:date", *flags, *metadata] + ([b"d:slot"] if timed else [])
         seen = defaultdict(lambda: defaultdict(int))
         for key, cells in conn.table(table).scan(columns=columns, batch_size=1000):

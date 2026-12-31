@@ -3,10 +3,12 @@
 Routing is split into four explicit layers:
 
 1. Authority: authorized sources/tables, explicit required/preferred/excluded source.
-2. Capability: point/curve shapes for HBase, channel boundaries (realtime/forecast).
+2. Capability: declarative HBase access paths, channel boundaries (realtime/forecast).
 3. Proof & health: coverage manifests and lazy connectivity checks.
-4. Cost: deterministic estimated latency for SQL candidates, optionally blended
-   with recent real read telemetry. No query is issued to test a candidate.
+4. Cost: deterministic prior latency for every eligible candidate, optionally
+   blended with recent real read telemetry for the same workload class and
+   pressure/budget adjustments. Every candidate is ranked by score only; no
+   engine has a fixed priority or policy offset.
 
 Every decision is explainable through ``plan["route_decision"]`` and never
 depends on the model choosing physical engines.
@@ -15,7 +17,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 import hashlib
 import json
@@ -25,23 +27,13 @@ import time
 from typing import Any
 
 from app.agents.lexicon import VALID_DATE_MAX
+from app.agents.query.access_paths import (
+    HBaseAccessPath, access_path_by_id, compile_hbase_plan, resolve_access_path,
+)
 from app.agents.runtime.execution import ALL_SOURCES, SourceConstraint
 from app.agents.tools import SQL_TOOL_NAME
 from app.data_sources.coverage import snapshot
 
-
-_SNAPSHOT = {"energy_kwh", "avg_charge_load_kw", "load_ratio", "avg_veh_count",
-             "avg_charging_veh_count", "pile_count", "capacity_kw"}
-_SLOT = {"charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh", "load_ratio", "capacity_kw"}
-_STREET_POINT = {"charge_load_kw"}
-_HBASE_TABLE = {
-    "street_15min": "street_15min",
-    "street_point": "street_15min",
-    "street_daily": "street_daily",
-    "grid_15min": "grid_15min",
-    "grid_latest": "grid_latest",
-    "grid_curve": "grid_15min",
-}
 
 # Rows per day by scope for the main serving tables: city, district, street, grid.
 # These are planning priors, not exact statistics.
@@ -74,6 +66,10 @@ _TABLE_WIDTH: dict[str, float] = {
     "dim_station_info": 0.35,
     "dim_grid_pile_profile": 0.30,
 }
+_SQL_COVERAGE_FIELDS = ("date", "date_range", "grid_id")
+_WORKLOAD_BUCKETS: tuple[tuple[int, str], ...] = (
+    (50_000, "tiny"), (500_000, "small"), (2_000_000, "medium"), (10_000_000, "large"),
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +80,10 @@ class RoutePolicy:
     mysql_row_ms: float = 0.0022
     mysql_join_ms: float = 1200.0
     mysql_custom_sql_ms: float = 250.0
-    hive_base_ms: float = 5200.0
+    # Calibrated for the local single-node Hive/Tez deployment: the fixed
+    # session/job overhead dominates small historical scans, so Hive only wins
+    # on large scans unless same-class telemetry proves it faster.
+    hive_base_ms: float = 8000.0
     hive_row_ms: float = 0.00020
     hive_join_ms: float = 300.0
     hive_custom_sql_ms: float = 600.0
@@ -97,9 +96,7 @@ class RoutePolicy:
     hive_queue_ms: float = 1500.0
     hbase_queue_ms: float = 80.0
     hive_pool_wait_ms: float = 1200.0
-    # Policy offset favouring Hive for large offline scans (effective rows).
-    hive_large_scan_min_rows: int = 2_000_000
-    hive_large_scan_bias_ms: float = -2000.0
+    # Used only when total scores are exactly equal; never an offset.
     preferred_tie_break: tuple[str, ...] = ("mysql", "hive", "hbase")
 
 
@@ -122,7 +119,7 @@ class LatencyRegistry:
 
     @staticmethod
     def _key(engine: str, workload: str) -> str:
-        return "hbase" if engine == "hbase" else workload
+        return workload
 
     def record(self, engine: str, elapsed_ms: float, workload: str = "sql") -> None:
         if not engine or not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
@@ -205,58 +202,30 @@ def end_inflight(engine: str) -> None:
     INFLIGHT.end(engine)
 
 
-def point_kind(spec: dict) -> str | None:
-    """Only a point or an unfiltered day curve can use the corresponding HBase key."""
-    if spec.keys() & {"date_range", "slot_window", "threshold", "op", "count_of", "direction",
-                      "top_n", "compare_districts", "street_keys"}:
-        return None
-    metric, groups, slot = spec.get("metric"), spec.get("group_by") or [], spec.get("slot")
-    try:
-        slot_valid = slot is not None and 1 <= int(slot) <= 96
-    except (TypeError, ValueError):
-        slot_valid = False
-    if groups == ["slot"] and slot is None and metric == "charge_load_kw":
-        if spec.get("grid_id") and spec.get("date"):
-            return "grid_15min"
-        if spec.get("street"):
-            return "street_15min"
-    if spec.get("intent", "aggregate") != "aggregate":
-        return None
-    if spec.get("grid_id") and groups in ([], ["grid_id"]):
-        if slot and spec.get("date") and metric in _SLOT:
-            return "grid_15min"
-        if not slot and spec.get("date", VALID_DATE_MAX) == VALID_DATE_MAX and metric in _SNAPSHOT:
-            return "grid_latest"
-    if (spec.get("street") and not spec.get("grid_id") and slot_valid
-            and spec.get("date") and metric in _STREET_POINT
-            and groups in ([], ["street"], ["district", "street"])):
-        return "street_point"
-    if (spec.get("street") and not spec.get("grid_id") and not slot and metric == "energy_kwh"
-            and groups in ([], ["street"], ["district", "street"])):
-        return "street_daily"
-    return None
+def workload_class(features: dict[str, Any], custom_sql: bool = False) -> str:
+    """Stable workload bucket used as the telemetry key for SQL engines."""
+    rows = float(features.get("effective_rows") or 0.0)
+    bucket = "xlarge"
+    for limit, name in _WORKLOAD_BUCKETS:
+        if rows < limit:
+            bucket = name
+            break
+    is_custom = bool(custom_sql or features.get("custom_sql"))
+    return f"{bucket}:join={int(bool(features.get('join')))}:custom={int(is_custom)}"
 
 
-def _point(plan: dict, kind: str) -> None:
-    scope, window = plan["scope"], plan["window"]
-    day, slot = window.setdefault("date", VALID_DATE_MAX), window.get("slot")
-    lookup = _HBASE_TABLE.get(kind, kind)
-    params = {"lookup_type": lookup, **scope}
-    if kind == "grid_latest":
-        params["rowkey"] = scope["grid_id"]
-    else:
-        params["date"] = day
-        key = scope["grid_id"] if kind == "grid_15min" else f'{scope["district"]}|{scope["street"]}'
-        if kind in ("street_daily",):
-            params["rowkey"] = f"{key}|{day}"
-        elif slot:
-            params.update(slot=slot, rowkey=f"{key}|{day}|{int(slot):02d}")
-        else:
-            params["row_prefix"] = f"{key}|{day}|"
-    goal = {"street_15min": "curve", "street_point": "street_point",
-            "grid_15min": "grid_15min" if slot else "grid_curve"}.get(kind, kind)
-    plan.update(strategy="tool_lookup", tool_name="hbase_lookup", params=params, sql=None, display_sql=None,
-                goal=goal, expected_source="hbase")
+def telemetry_key(engine: str, features: dict[str, Any], access_path_id: str | None = None) -> str:
+    """Key under which a read's observed latency is recorded for ``engine``."""
+    if engine == "hbase":
+        return f"hbase:{access_path_id}" if access_path_id else "hbase"
+    name = features.get("workload_class") or workload_class(features, bool(features.get("custom_sql")))
+    return f"sql:{name}"
+
+
+def point_kind(spec: dict[str, Any]) -> str | None:
+    """Compatibility helper: legacy kind of the declaratively matched path."""
+    path = resolve_access_path(spec)
+    return path.legacy_kind if path else None
 
 
 def _policy(cfg: dict) -> RoutePolicy:
@@ -337,13 +306,14 @@ def _estimated_rows(filters: dict, spec: dict, window: dict, tables: list[str], 
     }
 
 
-def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *, custom_sql: bool) -> dict[str, Any]:
+def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *,
+              custom_sql: bool, path: HBaseAccessPath | None = None) -> dict[str, Any]:
     rows = float(features["effective_rows"])
     join = bool(features["join"])
     if engine == "hbase":
-        kind = features.get("point_kind")
-        cost = (policy.hbase_point_ms if kind in ("street_point", "grid_latest", "street_daily")
-                else policy.hbase_curve_ms)
+        if path is None:
+            raise ValueError("HBase 候选缺少访问路径。")
+        cost = policy.hbase_point_ms if path.cost_tier == "point" else policy.hbase_curve_ms
         return {"cost_ms": round(cost, 1), "components": {"base_ms": round(cost, 1)}}
     if engine == "hive":
         base = policy.hive_base_ms
@@ -368,25 +338,15 @@ def _estimate(engine: str, features: dict[str, Any], policy: RoutePolicy, *, cus
     }
 
 
-def _blend_observed(engine: str, estimated: float, policy: RoutePolicy) -> tuple[float, float | None]:
-    if engine in ("mysql", "hive"):
-        workload = "sql"
-    elif engine == "hbase":
-        workload = "hbase"
-    else:
-        return estimated, None
+def _blend_observed(engine: str, estimated: float, policy: RoutePolicy,
+                    workload: str) -> tuple[float, float | None, int, str]:
+    stats = LATENCY.stats(engine, workload)
+    samples = int(stats.get("samples") or 0)
     observed = LATENCY.estimate(engine, workload, policy.telemetry_min_samples)
     if observed is None:
-        return estimated, None
+        return estimated, None, samples, "prior"
     blended = (1.0 - policy.telemetry_weight) * estimated + policy.telemetry_weight * observed
-    return round(blended, 1), round(observed, 1)
-
-
-def _preference(engine: str, features: dict[str, Any], policy: RoutePolicy, *, custom_sql: bool) -> tuple[float, str]:
-    if (engine == "hive" and not custom_sql
-            and features["effective_rows"] >= policy.hive_large_scan_min_rows):
-        return round(policy.hive_large_scan_bias_ms, 1), "large_offline_scan"
-    return 0.0, ""
+    return round(blended, 1), round(observed, 1), samples, "telemetry"
 
 
 def _pool_waiting(engine: str, cfg: dict) -> bool:
@@ -467,7 +427,7 @@ def describe_route(decision: dict[str, Any] | None) -> str:
 
 
 def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
-    """Apply authority first, then capability, proof, health and cost."""
+    """Apply authority first, then capability, proof, health and pure cost."""
     budget = cfg.get("budget")
     access = getattr(budget, "policy", cfg.get("access"))
     constraint = SourceConstraint(required=task.get("required_source"), preferred=task.get("preferred_source"),
@@ -491,7 +451,8 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         raise ValueError("该查询使用了未授权的业务表。")
     spec = semantic.get("query_spec") or {}
     reconcile = bool(cfg.get("reconcile_sources"))
-    point = point_kind(spec) if plan["strategy"] == "semantic" and not reconcile else None
+    hbase_path = (resolve_access_path(spec)
+                  if plan["strategy"] == "semantic" and not reconcile else None)
     explicit = constraint.required or task.get("source_hint")
     preferred = constraint.preferred
     history = plan["goal"] in ("history", "details")
@@ -501,12 +462,16 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     ports = cfg.get("ports")
     manifest = None
     filters = {**plan["window"], **semantic.get("filters", {})}
-    keys = {k: filters.get(k) for k in ("date", "date_range", "grid_id")}
+    keys = {k: filters.get(k) for k in _SQL_COVERAGE_FIELDS}
     custom_sql = bool(plan.get("strategy") == "model_sql" or task.get("action") == "submit_read_query")
     features = _estimated_rows(filters, spec, plan.get("window") or {}, tables, str(plan.get("goal") or ""),
                                window_summary=bool(semantic.get("window_summary")))
-    features["point_kind"] = point
+    features["point_kind"] = hbase_path.legacy_kind if hbase_path else None
+    features["access_path_id"] = hbase_path.id if hbase_path else None
+    features["hbase_table"] = hbase_path.table if hbase_path else None
+    features["scan_kind"] = hbase_path.scan_kind if hbase_path else None
     features["custom_sql"] = custom_sql
+    features["workload_class"] = workload_class(features, custom_sql)
     features["window_summary"] = bool(semantic.get("window_summary"))
     remaining_ms = _remaining_budget_ms(cfg)
 
@@ -518,6 +483,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         "tables": tables, "filters": filters, "window": plan.get("window") or {},
         "scope": plan.get("scope") or {}, "window_summary": features["window_summary"],
         "goal": "" if plan.get("sql") else plan.get("goal"), "custom_sql": custom_sql,
+        "access_path_id": hbase_path.id if hbase_path else None,
         "required": task.get("required_source"), "preferred": task.get("preferred_source"),
         "source_hint": task.get("source_hint"), "exclude": sorted(task.get("exclude_sources") or []),
         "allowed": sorted(allowed),
@@ -538,7 +504,10 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
             plan["source_note"] = cached["note"]
         chosen = cached["chosen"]
         if chosen == "hbase":
-            _point(plan, cached.get("point") or decision.get("features", {}).get("point_kind"))
+            path = access_path_by_id(cached.get("path_id"))
+            if path is None:
+                raise LookupError("缓存的 HBase 访问路径已不可用。")
+            compile_hbase_plan(plan, path, spec)
         else:
             plan["params"]["engine"] = plan["expected_source"] = chosen
         return
@@ -547,7 +516,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     if explicit and explicit != "auto":
         engine_names = [explicit]
     else:
-        engine_names = ["mysql", "hive"] + (["hbase"] if point else [])
+        engine_names = ["mysql", "hive"] + (["hbase"] if hbase_path else [])
         if preferred:
             engine_names = [preferred, *[name for name in engine_names if name != preferred]]
 
@@ -559,7 +528,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         if engine not in allowed or engine not in ("mysql", "hive", "hbase"):
             candidates.append({"engine": engine, "eligible": False, "reason_code": "not_allowed"})
             continue
-        if engine == "hbase" and not point:
+        if engine == "hbase" and hbase_path is None:
             candidates.append({"engine": engine, "eligible": False, "reason_code": "shape_unsupported"})
             if explicit == "hbase":
                 raise ValueError("HBase 不支持该范围、指标或统计粒度。")
@@ -568,8 +537,13 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         is_optional = engine != explicit and engine != "mysql"
         if not mock:
             manifest = manifest or getattr(budget, "coverage", None) or snapshot()
-            datasets = ([_HBASE_TABLE.get(point, point)] if engine == "hbase" else proof_tables)
-            states = {manifest.status(engine, name, **keys) for name in datasets}
+            if engine == "hbase":
+                datasets = [hbase_path.table]
+                coverage_keys = {name: filters.get(name) for name in hbase_path.coverage_fields}
+            else:
+                datasets = proof_tables
+                coverage_keys = keys
+            states = {manifest.status(engine, name, **coverage_keys) for name in datasets}
             if "uncovered" in states or (is_optional and states != {"verified"}):
                 reason = "coverage_uncovered" if "uncovered" in states else "coverage_unverified"
                 omitted = ("{} 的装载或覆盖校验未通过。".format(engine) if "uncovered" in states else
@@ -577,31 +551,33 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                 candidates.append({"engine": engine, "eligible": False, "reason_code": reason,
                                    "reason": omitted})
                 continue
-        cost_info = _estimate(engine, features, policy, custom_sql=custom_sql)
-        cost_ms, observed = _blend_observed(engine, cost_info["cost_ms"], policy)
+        path = hbase_path if engine == "hbase" else None
+        cost_info = _estimate(engine, features, policy, custom_sql=custom_sql, path=path)
+        tkey = telemetry_key(engine, features, path.id if path else None)
+        cost_ms, observed, samples, cost_source = _blend_observed(engine, cost_info["cost_ms"], policy, tkey)
         pressure = _pressure(engine, cfg, policy)
-        preference_ms, preference_reason = _preference(engine, features, policy, custom_sql=custom_sql)
-        score_ms = round(cost_ms + pressure["pressure_ms"] + preference_ms, 1)
+        score_ms = round(cost_ms + pressure["pressure_ms"], 1)
         budget_fit = remaining_ms is None or score_ms <= remaining_ms
         record = {
             "engine": engine,
             "eligible": True,
             "cost_ms": cost_ms,
             "components": cost_info["components"],
+            "cost_source": cost_source,
             "observed_ms": observed,
-            "observed_samples": (LATENCY.stats(engine, "hbase" if engine == "hbase" else "sql")["samples"]),
+            "observed_samples": samples,
+            "telemetry_key": tkey,
             "pressure_ms": pressure["pressure_ms"],
             "inflight": pressure["inflight"],
             "pool_waiting": pressure["pool_waiting"],
             "pool_wait_ms": pressure["pool_wait_ms"],
-            "preference_ms": preference_ms,
-            "preference_reason": preference_reason,
             "score_ms": score_ms,
             "budget_fit": budget_fit,
             "reason_code": "eligible",
         }
-        if engine == "hbase":
-            record["lookup"] = point
+        if path is not None:
+            record.update(lookup=path.legacy_kind, access_path_id=path.id,
+                          table=path.table, scan_kind=path.scan_kind)
         candidates.append(record)
         eligible[engine] = record
 
@@ -640,15 +616,13 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                     del eligible[engine_name]
         ranking = sorted(
             eligible.values(),
-            # A verified point/curve key on HBase is a specialised fast path;
-            # SQL engines are compared by score only when that path is ineligible.
-            key=lambda item: ((0 if item.get("budget_fit", True) else 1),
-                              0 if item["engine"] == "hbase" else 1,
-                              item["score_ms"],
-                              policy.preferred_tie_break.index(item["engine"])
-                              if item["engine"] in policy.preferred_tie_break else 99),
+            key=lambda item: (
+                item["score_ms"],
+                policy.preferred_tie_break.index(item["engine"])
+                if item["engine"] in policy.preferred_tie_break else 99,
+            ),
         )
-        for candidate in ranking:
+        for index, candidate in enumerate(ranking):
             engine = candidate["engine"]
             is_optional = engine != explicit and engine != "mysql"
             if is_optional:
@@ -662,11 +636,9 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
             reason_code = ("lowest_cost_over_budget" if all_over_budget and mode == "cost"
                            else "lowest_cost" if mode == "cost" else "preferred_fallback")
             if mode == "cost":
-                rival = next((item for item in ranking if item["engine"] != engine), None)
+                rival = next((item for item in ranking[index + 1:] if item["engine"] != engine), None)
                 delta = (f"，较 {rival['engine']} 评分 {rival['score_ms']:g} ms" if rival else "")
                 extra = []
-                if candidate.get("preference_ms"):
-                    extra.append(f"策略偏好 {candidate['preference_ms']:+g} ms")
                 if candidate.get("pressure_ms"):
                     extra.append(f"并发压力 +{candidate['pressure_ms']:g} ms")
                 if candidate.get("observed_ms") is not None:
@@ -690,10 +662,14 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         "reason": reason,
         "cost_ms": winner.get("cost_ms"),
         "score_ms": winner.get("score_ms"),
-        "preference_ms": winner.get("preference_ms"),
+        "cost_source": winner.get("cost_source"),
         "pressure_ms": winner.get("pressure_ms"),
         "remaining_budget_ms": remaining_ms,
         "budget_exceeded": budget_exceeded,
+        "access_path_id": winner.get("access_path_id") if chosen == "hbase" else None,
+        "resolved_access_path_id": hbase_path.id if hbase_path else None,
+        "hbase_table": winner.get("table") if chosen == "hbase" else None,
+        "scan_kind": winner.get("scan_kind") if chosen == "hbase" else None,
         "features": features,
         "candidates": candidates,
     }
@@ -702,15 +678,19 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
         plan["source_note"] = f"{omitted}本次使用 {chosen}。"
 
     if chosen == "hbase":
-        _point(plan, point)
+        if hbase_path is None:
+            raise LookupError("HBase 访问路径不可用。")
+        compile_hbase_plan(plan, hbase_path, spec)
     else:
         plan["params"]["engine"] = plan["expected_source"] = chosen
     if isinstance(cache, dict):
         cache[cache_key] = {"decision": copy.deepcopy(decision), "chosen": chosen,
-                            "point": point, "note": plan.get("source_note")}
+                            "path_id": hbase_path.id if chosen == "hbase" and hbase_path else None,
+                            "note": plan.get("source_note")}
 
 
 __all__ = [
     "DEFAULT_POLICY", "INFLIGHT", "LATENCY", "InflightRegistry", "LatencyRegistry", "RoutePolicy",
     "begin_inflight", "describe_route", "end_inflight", "point_kind", "record_latency", "route",
+    "telemetry_key", "workload_class",
 ]

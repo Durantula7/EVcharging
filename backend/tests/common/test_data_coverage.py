@@ -157,6 +157,40 @@ def test_optional_hbase_projection_requires_every_slot_and_quality_flag(tmp_path
     assert report.status("hbase", "grid_latest", date=DAYS[-1]) == "uncovered"
 
 
+def test_hbase_street_point_coverage_requires_access_path_metadata_columns():
+    day = DAYS[0]
+
+    class Connection:
+        def tables(self):
+            return [b"cpw:street_15min"]
+
+        def table(self, name):
+            assert name == "cpw:street_15min"
+            return self
+
+        def scan(self, **kwargs):
+            for i in range(226):
+                for slot in range(1, 97):
+                    cells = {b"d:date": day.encode(), b"d:slot": str(slot).encode(),
+                             b"d:grid_count": b"40", b"d:missing_count": b"3"}
+                    if i == 0 and slot == 96:
+                        cells.pop(b"d:missing_count")
+                    yield f"杨浦区|s{i:03d}|{day}|{slot:02d}".encode(), cells
+
+    tables = host.hbase_tables(Connection())
+    assert tables["street_15min"] == {}
+
+    class Complete(Connection):
+        def scan(self, **kwargs):
+            for i in range(226):
+                for slot in range(1, 97):
+                    cells = {b"d:date": day.encode(), b"d:slot": str(slot).encode(),
+                             b"d:grid_count": b"40", b"d:missing_count": b"3"}
+                    yield f"杨浦区|s{i:03d}|{day}|{slot:02d}".encode(), cells
+
+    assert host.hbase_tables(Complete())["street_15min"] == {day: True}
+
+
 def test_source_snapshot_fingerprint_tracks_raw_metadata(tmp_path):
     (tmp_path / "dim").mkdir()
     (tmp_path / "ods").mkdir()
