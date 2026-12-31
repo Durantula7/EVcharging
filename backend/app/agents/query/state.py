@@ -19,6 +19,7 @@ class QueryTaskInput(TypedDict, total=False):
     action: str
     business: bool
     required_source: str | None
+    preferred_source: str | None
     exclude_sources: list[str]
     requirements: list[dict[str, str]]
     checks: list[dict[str, str]]

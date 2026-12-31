@@ -88,7 +88,7 @@ def validate_session(request, rid):
                             request_id=rid, status_code=409) from exc
     if existing:
         return existing
-    if request.focus_ref or request.resume:
+    if request.focus_ref or request.resume or request.followup:
         memory = store.get_session_memory(sid) or {}
         if request.focus_ref:
             ref = request.focus_ref
@@ -96,11 +96,12 @@ def validate_session(request, rid):
             if item.get("turn_id") != ref.turn_id or item.get("expires",0) <= time.time():
                 raise ChatTurnError(code="INVALID_FOCUS", message="所选结果不存在或已过期。",
                                     request_id=rid, status_code=409)
-        if request.resume:
+        if request.resume or request.followup:
             pause = memory.get("pause") or {}
-            r = request.resume
+            r = request.resume or request.followup
             ids = {o["id"] for o in (pause.get("clarify") or {}).get("options", [])}
-            if (not valid_pause(pause, r.turn_id) or (r.choice_id and r.choice_id not in ids)
+            if (not valid_pause(pause, r.turn_id) or bool(request.followup) != bool(pause.get("partial"))
+                    or (r.choice_id and r.choice_id not in ids)
                     or (r.text and not pause["clarify"].get("allow_free_text", True))):
                 raise ChatTurnError(code="PAUSE_EXPIRED", message=EXPIRED_MESSAGE, request_id=rid, status_code=409)
 

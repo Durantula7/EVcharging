@@ -58,6 +58,7 @@ class History:
         self.allowed = budget.policy.sources
         self.store = get_chat_history_store()
         self.request, self.budget = request, budget
+        self.reply = request.resume or request.followup
         self.sid = request.session_id
         self.owner: str | None = None
         saved = self.store.get_session_memory(self.sid) or {}
@@ -84,11 +85,11 @@ class History:
         self.cards = {}
         self.question = request.message
         self.rounds = 0
-        if request.resume:
+        if self.reply:
             options = self.pause["clarify"].get("options", [])
-            reply = request.resume.text or next(x["label"] for x in options if x["id"] == request.resume.choice_id)
+            reply = self.reply.text or next(x["label"] for x in options if x["id"] == self.reply.choice_id)
             self.question = self.pause["original_message"] + "。补充：" + reply
-            self.rounds = self.pause.get("clarify_count", 0) + 1
+            self.rounds = self.pause.get("clarify_count", 0) + 1 if request.resume else 0
             self.focus = self.pause.get("focus")
         raw_ctx = request.context.model_dump(exclude_none=True) if request.context else {}
         if not self.messages:
@@ -98,7 +99,7 @@ class History:
         else:
             # Follow-up turns resolve dates from conversation memory / user text, never an implicit header picker.
             self.context = {}
-        if request.resume:
+        if self.reply:
             self.context = self.pause.get("context") or {}
 
     def valid(self, result_id):
@@ -260,12 +261,13 @@ class History:
         settings = self.budget.settings
         pause = {}
         if data.clarify:
-            pause = dict(turn_id=data.turn_id, original_message=self.question, focus=self.focus,
+            pause = dict(turn_id=data.turn_id, partial=data.status == "partial", version=self.version,
+                         original_message=self.question, focus=self.focus,
                          clarify_count=self.rounds, clarify=data.clarify.model_dump(), context=self.context,
                          expires=time.time()+settings.chat_evidence_ttl_sec)
-            if self.pending_city is not None and data.clarify.slot == "fault_scope":
+            if self.pending_city is not None:
                 pause["pending_city"] = self.pending_city
-            if self.pending_source_switch and data.clarify.slot == "source_fallback":
+            if self.pending_source_switch:
                 pause["pending_source_switch"] = self.pending_source_switch
         if self.request.resume and self.messages:
             self.messages.pop()

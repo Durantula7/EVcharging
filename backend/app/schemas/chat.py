@@ -58,6 +58,13 @@ class ChatTurnRequest(Input):
     context: ChatTurnContext | None = None
     focus_ref: FocusRef | None = None
     resume: ChatResume | None = None
+    followup: ChatResume | None = None
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if self.followup and (self.resume or self.focus_ref or not self.followup.choice_id):
+            raise ValueError("请单独选择要继续的分项。")
+        return self
 
 
 class ClarifyOption(BaseModel):

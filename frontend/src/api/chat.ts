@@ -194,7 +194,8 @@ export async function streamChatTurn(
     if (callbacks.signal?.aborted) throw toAbortError(callbacks.signal.reason);
     checkIdentity(!!ev.request_id && ev.session_id === req.session_id && !!ev.turn_id &&
       (!responseId || ev.request_id === responseId) &&
-      (!req.resume || req.resume.turn_id === ev.turn_id));
+      (!req.resume || req.resume.turn_id === ev.turn_id) &&
+      (!req.followup || req.followup.turn_id !== ev.turn_id));
     if (ev.type === 'start') {
       checkIdentity(!start && ev.contract_version === 2);
       start = ev;

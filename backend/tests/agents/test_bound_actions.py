@@ -42,6 +42,53 @@ async def test_source_on_history_does_not_pin_independent_forecast(ports):
         assert evidence.scope["district"] == district
 
 
+@pytest.mark.parametrize("omit", ["历史", "预测"])
+async def test_a_forecast_and_history_need_independent_proofs(ports, omit):
+    query = proposal("query_data", "历史充电量", scope=dict(date=DAY, district="杨浦区"))
+    plan = dict(tool="query_standard_metric", arguments=dict(metric="energy_kwh", date=DAY))
+    agent = scripted(ports, query if omit == "预测" else series("浦东新区"), plan=plan)
+    result = await ask(agent, "杨浦区9月7日历史充电量只用 Hive 查，浦东新区9月7日18点的滚动预测负荷。")
+    assert len(ports.calls) == 1 and result.status == "partial"
+    assert any(omit in msg for msg in result.unmet)
+
+
+@pytest.mark.parametrize("case,reads,status", [
+    ("reversed", 2, "answered"), ("swapped", 0, "boundary"), ("omitted", 1, "partial")
+])
+async def test_two_forecasts_bind_each_district_to_its_own_point(ports, case, reads, status):
+    first, second = series("杨浦区"), series("浦东新区")
+    second["arguments"]["scope"]["slot"] = 77
+    if case == "swapped":
+        first["arguments"]["scope"]["slot"], second["arguments"]["scope"]["slot"] = 77, 73
+    calls = [first] if case == "omitted" else [second, first]
+    result = await ask(scripted(ports, *calls), "杨浦区9月7日18点滚动预测负荷和浦东新区9月7日19点滚动预测负荷")
+    assert result.status == status and len(ports.calls) == reads
+    if case == "omitted":
+        assert any("浦东新区" in msg for msg in result.unmet)
+    for event in ports.calls:
+        filters = event["filters"]
+        assert filters["slot"] == {"杨浦区": 73, "浦东新区": 77}[filters["district"]]
+
+
+@pytest.mark.parametrize("direction,expected", [("下降", "partial"), ("上升", "answered")])
+async def test_only_an_observed_trigger_requires_common_grid_recalculation(ports, direction, expected):
+    comparison = proposal("compare_realtime_load", "比较同期", sample_policy="daily")
+    result = await ask(scripted(ports, comparison),
+                       f"长海路街道最新完整窗口比前五天同期怎样，如果负荷{direction}，再固定共同网格复算。")
+    assert result.outputs[0].facts["change_pct"] < 0
+    assert result.status == expected and len(ports.calls) == 2
+    assert any("共同" in msg for msg in result.unmet) == (expected == "partial")
+
+
+async def test_dependent_read_cannot_race_its_precondition(ports):
+    comparison = proposal("compare_realtime_load", "查询同期", sample_policy="daily")
+    risk = proposal("analyze_forecast_risk", "预测风险")
+    result = await ask(scripted(ports, comparison, risk),
+                       "长海路街道最新完整窗口比前五天同期怎样，如果负荷下降，再查下一段预测风险。")
+    assert [c["port"] for c in ports.calls] == ["realtime", "hive"]
+    assert result.status == "partial" and any("风险" in msg for msg in result.unmet)
+
+
 async def test_scope_conflict_is_independent_of_action_order_and_punctuation(ports):
     question = "杨浦区9月7日18点的滚动预测负荷和浦东新区9月7日供需缺口前三个网格"
     result = await ask(scripted(ports, gap("浦东新区"), series("浦东新区")), question)

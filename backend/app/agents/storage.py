@@ -263,7 +263,7 @@ class ChatHistoryStore:
             raise RuntimeError("会话写入权已过期")
 
     def register_request(self, request, turn_id: str) -> None:
-        if request.client_turn_id and not request.resume:
+        if request.client_turn_id and not (request.resume or request.followup):
             with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO chat_requests(session_id,client_id,turn_id,payload) VALUES(?,?,?,?)",
@@ -271,7 +271,7 @@ class ChatHistoryStore:
                 )
 
     def previous_request(self, request) -> str | None:
-        if request.resume or not request.client_turn_id:
+        if request.resume or request.followup or not request.client_turn_id:
             return None
         with self._connect() as conn:
             row = conn.execute(
@@ -280,7 +280,9 @@ class ChatHistoryStore:
             ).fetchone()
         if not row:
             return None
-        if _loads_json_dict(row["payload"]) != request.model_dump(mode="json"):
+        payload = _loads_json_dict(row["payload"])
+        payload.setdefault("followup", None)
+        if payload != request.model_dump(mode="json"):
             raise ValueError("同一请求编号不能用于不同的问题或上下文。")
         return row["turn_id"]
 
@@ -637,10 +639,12 @@ class ChatHistoryStore:
             if pause.get("turn_id") != turn_id:
                 return None
             turn = self.get_turn(session_id, turn_id)
-            if not turn or turn["status"] != "clarify":
+            if not turn or turn["status"] not in ("clarify", "partial"):
                 return None
             self.upsert_session_memory(session_id, pause={})
-            result = dict(turn["result"], status="boundary", clarify=None, answer="已取消这次提问。")
+            result = dict(turn["result"], clarify=None)
+            if turn["status"] == "clarify":
+                result.update(status="boundary", answer="已取消这次提问。")
             self.save_turn(session_id, turn_id, turn["question"], turn["date"], result)
             return self.patch_turn(turn_id, view={"dismissed": True})
 

@@ -45,6 +45,8 @@ export type ChatResume = {
   text?: string | null;
 };
 
+export type ChatFollowup = { turn_id: string; choice_id: string };
+
 export type ClarifyOption = {
   id: string;
   label: string;
@@ -207,13 +209,13 @@ export type ChatTurnContext = {
 
 export type ChatTurnRequest = {
   contract_version: 2;
-  client_turn_id?: string;
-  focus_ref?: ChatFocus;
   session_id: string;
   message: string;
   context?: ChatTurnContext | Record<string, unknown> | null;
-  resume?: ChatResume | null;
-};
+} & (
+  | { client_turn_id?: string; focus_ref?: ChatFocus; resume?: ChatResume | null; followup?: never }
+  | { client_turn_id: string; followup: ChatFollowup; focus_ref?: never; resume?: never }
+);
 
 export type RegionScope = 'city' | 'district' | 'street' | 'grid';
 export type Experiment = 'rolling' | 'blind';

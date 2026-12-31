@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import re
 
 from app.agents.business.contracts import MODELS
+from app.agents.conversation.delivery import delivered, triggered
 from app.agents.lexicon import ExtractedSlots, coordinated_grid_ids, extract_slots, negation_context, point_slots
 from app.agents.query.conditions import CITY_NAMES, parse_source_policy
 from app.agents.runtime.execution import DataRequest, Scope, SourceConstraint
@@ -28,6 +29,7 @@ _READ_DENIAL = re.compile(
     r"(?!\s*(?:hbase|mysql|hive))", re.I)
 _EVIDENCE_ONLY = re.compile(
     r"(?:仅|只)(?:根据|基于|用|看|引用)(?:刚才|上次|已有|现有|上述|这张卡|历史结果)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
+_IF = re.compile(r"(?:如果|若|假如)([^，,。；;？?]{1,40}?)(?:[，,]|则|才|再)|(?:有差异|不一致)时")
 
 
 def _subject(text):
@@ -49,7 +51,7 @@ def _parts(text):
         for sep in re.finditer(r"[和与及、]", part):
             left = part[start:sep.start()]
             a, b = _subject(left), _subject(part[sep.end():])
-            if a and b and a != b:
+            if a and b and (a != b or a != "query_data"):
                 yield left
                 start = sep.end()
         if part[start:].strip():
@@ -68,6 +70,13 @@ class BoundGoal:
     source: SourceConstraint
 
 
+@dataclass(frozen=True)
+class _Target:
+    name: str
+    text: str
+    slots: ExtractedSlots
+
+
 class TurnBounds:
     def __init__(self, text, street_cache):
         self.text = text
@@ -75,7 +84,11 @@ class TurnBounds:
         self.slots = extract_slots(text, street_cache=street_cache)
         self.no_reads = bool(_EVIDENCE_ONLY.search(text))
         self.denied = set()
-        self.parts = {}
+        self.parts: dict[str, list[_Target]] = {}
+        condition = _IF.search(text)
+        self.when = condition.group() if condition else ""
+        tail = text[condition.end():].strip("，。？ ") if condition else ""
+        self.then = ("common" if "共同" in tail else _subject(tail)) if tail else None
         for part in _parts(text):
             denial = _READ_DENIAL.search(negation_context(part))
             if denial:
@@ -85,18 +98,44 @@ class TurnBounds:
                 else:
                     self.no_reads = True
             elif subject := _subject(part):
-                self.parts.setdefault(subject, []).append(part)
+                local = extract_slots(part, street_cache=street_cache)
+                # A metric alone can qualify the preceding request, as in
+                # "预测与实际负荷". Only an independently scoped query counts.
+                if subject == "query_data" and not (local.metric and (
+                        "历史" in part or "全市" in part or local.district or local.grid_id
+                        or local.data_date or local.date_range or local.slot or local.slot_window)):
+                    continue
+                if not any(getattr(local, k) for k in _REGION) and "全市" not in part and not self.slots.compare_districts:
+                    for key in _REGION:
+                        setattr(local, key, getattr(self.slots, key))
+                self.parts.setdefault(subject, []).append(_Target(subject, part, local))
         if self.denied and not self.parts:
             self.no_reads = True
         self.local_sources = {}
+
+    def missing(self, cards) -> list[str]:
+        if self.no_reads:
+            return []
+        if self.when:
+            if not self.then or not triggered(self.when, cards):
+                return []
+            if self.then == "common":
+                return [] if any(c["status"] == "ok" and c["facts"].get("common_only") for c in cards) else ["固定共同网格复算"]
+            targets = self.parts.get(self.then, [])
+        else:
+            targets = [item for group in self.parts.values() for item in group]
+            if len(targets) < 2 or set(self.parts) == {"query_data"} or re.search("如果|若|或|任选", self.text):
+                return []
+        return [item.text for item in targets if not any(delivered(item, card) for card in cards)]
 
     def source_policy(self):
         policy = SourceConstraint.model_validate(parse_source_policy(self.text))
         # A source explicitly attached to a historical clause cannot also be
         # required of a separately requested live or forecast observation.
-        if policy.required and len(self.parts) > 1:
+        if (policy.required or policy.preferred) and len(self.parts) > 1:
             owners = [name for name, parts in self.parts.items()
-                      if any(policy.required in part.lower() for part in parts)]
+                      if any(parse_source_policy(part.text).get("required" if policy.required else "preferred")
+                             == (policy.required or policy.preferred) for part in parts)]
             if len(owners) == 1:
                 self.local_sources[owners[0]] = policy
                 return SourceConstraint(exclude=policy.exclude)
@@ -116,16 +155,27 @@ class TurnBounds:
             raise PermissionError("按本轮要求未读取新数据，可指定已查询的结果继续分析。")
         if name in self.denied or (name == "query_data" and _subject(spec.objective) in self.denied):
             raise PermissionError("按本轮要求，未读取指定排除的业务数据。")
+        if self.then and (self.then == name or self.then == getattr(spec, "sample_policy", None)):
+            if not triggered(self.when, history.cards.values()):
+                raise PermissionError("尚无证据表明后续查询的条件成立。")
 
         text, slots = self.text, self.slots
-        if len(self.parts) > 1 or self.denied:
-            parts = self.parts.get(name, [])
-            if len(parts) == 1:
-                part = parts[0]
-                local = extract_slots(part, street_cache=self.street_cache)
-                # A shared prefix can name the location once for several goals.
-                if any(getattr(local, k) for k in _REGION) or "全市" in part or not slots.district:
-                    text, slots = part, local
+        parts = self.parts.get(name, [])
+        if len(parts) > 1 and name != "query_data":
+            # Match each proposed tuple as a whole, never a cross product of
+            # all districts and times mentioned anywhere in the question.
+            candidates = []
+            for part in parts:
+                try:
+                    scope = _scope(name, spec, part.text, part.slots)
+                except ValueError:
+                    continue
+                candidates.append((scope, part))
+            if not candidates or any(s != candidates[0][0] for s, _ in candidates):
+                raise ValueError("请逐项对应原问中的地区、日期和时段。")
+            parts = [candidates[0][1]]
+        if len(parts) == 1 and (len(self.parts) > 1 or self.denied or len(self.parts[name]) > 1):
+            text, slots = parts[0].text, parts[0].slots
         if requires_all_grid_traffic(text) or requires_all_grid_traffic(spec.objective):
             wanted = set(mentioned_metrics(spec.objective))
             other_metrics = set(mentioned_metrics(text)) - TRAFFIC_METRICS
@@ -168,7 +218,8 @@ def _scope(name, spec, text, slots):
             and (not scope.slot_window or extract_slots(text.replace("故障窗口", "")).slot_window)):
         # An unqualified named fault window is a default, not an explicit range.
         expected["slot_window"] = list(slots.slot_window)
-    if name == "analyze_forecast_risk" and slots.slot and not spec.references:
+    if slots.slot and not spec.references and (
+            name == "analyze_forecast_risk" or name == "compare_realtime_load" and "实时" in text):
         points = point_slots(text)
         if points and len(points) > 1:
             if scope.slot not in points:

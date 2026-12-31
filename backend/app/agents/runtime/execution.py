@@ -32,12 +32,15 @@ class ClosedInput(BaseModel):
 
 class SourceConstraint(ClosedInput):
     required: Source | None = None
+    preferred: Source | None = None
     exclude: list[Source] = Field(default_factory=list, max_length=5)
 
     @model_validator(mode="after")
     def validate_conflicts(self):
         if self.required in self.exclude:
             raise ValueError("指定来源与排除来源冲突")
+        if self.preferred in self.exclude or self.required:
+            self.preferred = None
         return self
 
     def allowed(self) -> frozenset[str]:

@@ -83,7 +83,7 @@ watch(
 );
 
 const sessionTurns = computed(() =>
-  chatThread.sessionTurns.filter(turn => turn.id !== chatThread.pause?.turnId || turn.interrupted),
+  chatThread.sessionTurns.filter(turn => turn.id !== chatThread.pause?.turnId || turn.interrupted || turn.result.outputs.length),
 );
 const focusedTurn = computed(() => chatThread.activeTurn);
 const evidenceTurn = computed(() => focusedTurn.value?.result.outputs?.length

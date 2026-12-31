@@ -59,14 +59,22 @@ export type PauseState = {
   turnId: string;
   cancelling?: boolean;
   question?: string;
+  date?: string;
+  context?: ChatTurnRequest['context'];
+  followup?: boolean;
   clarify: ClarifyPayload;
 };
 
-type PauseContext = {
-  request?: ChatTurnRequest;
-  question: string;
-  date: string;
-};
+function pauseFor(result: ChatTurnData, question: string, date: string, context: ChatTurnRequest['context'] = {}): PauseState | null {
+  if (result.archived || !result.clarify || (result.status !== 'clarify' && result.status !== 'partial')) return null;
+  return {
+    turnId: result.turn_id,
+    clarify: result.clarify,
+    followup: result.status === 'partial',
+    question: result.outputs.length ? undefined : question,
+    date, context,
+  };
+}
 
 type LocalHistory = {
   nodes: Record<string, TurnNode>;
@@ -445,10 +453,8 @@ function loadStateFromStorage(): ChatThreadState {
   };
 }
 
-// Track active request controllers & pause metadata outside Pinia serialized state.
+// Track active request controllers outside Pinia serialized state.
 let activeController: AbortController | null = null;
-
-let pauseContext: PauseContext | null = null;
 let switchSeq = 0;
 
 export const useChatThreadStore = defineStore('chatThread', {
@@ -586,7 +592,6 @@ export const useChatThreadStore = defineStore('chatThread', {
     syncModeStorage() {
       ++switchSeq;
       this.abortPending();
-      pauseContext = null;
       const loaded = loadStateFromStorage();
       this.focus = null;
       this.failedRequest = undefined;
@@ -664,7 +669,7 @@ export const useChatThreadStore = defineStore('chatThread', {
           time: formatIsoTime(rec.created_at) || formatIsoTime(rec.updated_at),
           view: before && current && before.view !== current.view ? current.view : cleanView,
         };
-        if (current?.view?.dismissed && node.result.status === 'clarify') {
+        if (current?.view?.dismissed && node.result.clarify) {
           node.view = { ...node.view, dismissed: true };
         }
         this.nodes[node.id] = node;
@@ -696,26 +701,9 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (options?.activate && lastNode) {
         if (this.session !== sessionId || detail.archived) this.focus = null;
         this.session = sessionId;
-        this.pause = null;
-        pauseContext = null;
         const canResume = detail.pause_turn_id === undefined || detail.pause_turn_id === lastNode.id;
-        if (!lastNode.result.archived && canResume && lastNode.result.status === 'clarify' && lastNode.result.clarify && !lastNode.view?.dismissed) {
-          this.pause = {
-            turnId: lastNode.id,
-            clarify: lastNode.result.clarify,
-            question: lastNode.question,
-          };
-          pauseContext = {
-            question: lastNode.question,
-            date: lastNode.date,
-            request: {
-              contract_version: 2,
-              session_id: sessionId,
-              message: lastNode.question,
-              context: {},
-            },
-          };
-        }
+        this.pause = canResume && !lastNode.view?.dismissed
+          ? pauseFor(lastNode.result, lastNode.question, lastNode.date) : null;
         if (!this.activeId || !this.nodes[this.activeId] || this.nodes[this.activeId].session !== sessionId) {
           this.activeId = lastNode.id;
         }
@@ -859,25 +847,9 @@ export const useChatThreadStore = defineStore('chatThread', {
           throw new Error('问答响应标识不匹配，结果未保存。');
         }
         const resolvedId = result.turn_id;
-        if (req.resume) {
-          this.pause = null;
-          pauseContext = null;
-        }
-
-        if (result.status === 'clarify' && result.clarify && !result.outputs?.length) {
-          const original = pauseContext?.question || displayQuestion;
-          this.pause = {
-            turnId: resolvedId,
-            clarify: result.clarify,
-            question: original,
-          };
-          pauseContext = {
-            request: req,
-            question: original,
-            date: requestedDate,
-          };
-          return result;
-        }
+        this.pause = pauseFor(result, displayQuestion, requestedDate, req.context);
+        // A clarification can accompany a failed read or an already verified card.
+        if (this.pause && !result.outputs.length) return result;
 
         const selected = this.pending.selectedOutputId;
         const primary = result.outputs.find(o => o.result_id === result.primary_result_id) ?? result.outputs[0];
@@ -888,7 +860,7 @@ export const useChatThreadStore = defineStore('chatThread', {
           result,
           date: primary?.link?.date ?? requestedDate,
           view: { selectedOutputId: result.outputs.some(o => o.result_id === selected) ? selected : primary?.result_id },
-          favorite: false,
+          favorite: this.nodes[resolvedId]?.favorite ?? false,
           time: formatNowTime(),
         };
         if (!this.order.includes(resolvedId)) {
@@ -927,18 +899,22 @@ export const useChatThreadStore = defineStore('chatThread', {
           // still committing. Keep the last known turn for the next lookup.
           this.failedTurnId = this.pending?.turnId ?? retryTurnId;
           this.error = (err as Error).message || '请求失败';
-          this.failedQuestion = req.resume ? '' : req.message;
+          const choice = req.resume ?? req.followup;
+          this.failedQuestion = choice ? '' : req.message;
           if (this.error.startsWith('[IDEMPOTENCY_CONFLICT]') || this.error.startsWith('[INVALID_FOCUS]')) {
             this.failedQuestion = '';
             this.failedRequest = undefined;
             this.failedTurnId = undefined;
-          } else if (this.error.startsWith('[SESSION_ARCHIVED]') || (req.resume && this.error.startsWith('[PAUSE_EXPIRED]'))) {
-            if (req.resume) this.dismissPause(req.resume.turn_id);
+          } else if (this.error.startsWith('[SESSION_ARCHIVED]') || (choice && this.error.startsWith('[PAUSE_EXPIRED]'))) {
+            if (choice) this.dismissPause(choice.turn_id);
             this.pause = null;
-            pauseContext = null;
             this.failedQuestion = '';
             this.failedRequest = undefined;
             this.failedTurnId = undefined;
+            void this.hydrateFromBackend({force: true});
+          } else if (choice && this.pending?.turnId) {
+            // A lost terminal event can hide a committed, single-use confirmation.
+            // Refresh the authoritative session without automatically replaying it.
             void this.hydrateFromBackend({force: true});
           }
         }
@@ -978,30 +954,36 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (!this.pause || this.pending || this.pause.cancelling) return null;
 
       const currentPause = this.pause;
-      const ctx = pauseContext ?? {
-        question: '',
-        date: this.date,
-      };
-
       const selectedOption = currentPause.clarify.options.find((o) => o.id === choice.choiceId);
       const freeText = (choice.text ?? '').trim();
       const message = selectedOption?.label || freeText;
       if (!message || (!selectedOption && currentPause.clarify.allow_free_text === false)) return null;
+      const date = currentPause.date || this.date;
+      if (currentPause.followup) {
+        if (!selectedOption) return null;
+        return this.executeTurn({
+          contract_version: 2,
+          session_id: this.session,
+          client_turn_id: newId(),
+          message,
+          followup: { turn_id: currentPause.turnId, choice_id: selectedOption.id },
+        }, message, date);
+      }
       const resumePayload: ChatResume = {
         turn_id: currentPause.turnId,
         ...(selectedOption ? {choice_id: selectedOption.id} : {text: freeText}),
       };
-      const displayQuestion = ctx.question || message;
+      const displayQuestion = currentPause.question || this.nodes[currentPause.turnId]?.question || message;
 
       const req: ChatTurnRequest = {
         contract_version: 2,
         session_id: this.session,
         message,
-        context: ctx.request?.context ?? this.buildRequestContext(),
+        context: currentPause.context ?? this.buildRequestContext(),
         resume: resumePayload,
       };
 
-      return this.executeTurn(req, displayQuestion, ctx.date);
+      return this.executeTurn(req, displayQuestion, date);
     },
 
     open(id: string) {
@@ -1018,7 +1000,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       }
       ++switchSeq;
       this.pause = null;
-      pauseContext = null;
       this.focus = null;
       this.failedQuestion = '';
       this.session = node.session;
@@ -1045,7 +1026,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (localList.length > 0) {
         const latest = localList[localList.length - 1];
         this.pause = null;
-        pauseContext = null;
         this.session = sessionId;
         this.activeId = latest.id;
         this.date = latest.date;
@@ -1061,7 +1041,6 @@ export const useChatThreadStore = defineStore('chatThread', {
           if (seq !== switchSeq || this.pending) return;
           if (detail?.session_id === sessionId && detail.turns?.length && !this.deleted.has(sessionId)) {
             this.pause = null;
-            pauseContext = null;
             this.error = '';
             this.applyPersistedSession(detail, { activate: true, before });
           }
@@ -1111,7 +1090,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (this.session === sessionId) {
         this.focus = null;
         this.pause = null;
-        pauseContext = null;
         let fallbackId = '';
         for (let i = this.order.length - 1; i >= 0; i--) {
           const cand = this.nodes[this.order[i]];
@@ -1150,7 +1128,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.focus = null;
       this.stopped = false;
       this.pause = null;
-      pauseContext = null;
       this.session = newId();
       this.activeId = '';
       this.error = '';
@@ -1241,7 +1218,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       if (activeController) {
         this.retainVerifiedOutputs(true);
         this.pause = null;
-        pauseContext = null;
         this.stopped = true;
         activeController.abort(new DOMException('已取消当前问答', 'AbortError'));
         activeController = null;
@@ -1253,7 +1229,6 @@ export const useChatThreadStore = defineStore('chatThread', {
       const node = this.nodes[turnId];
       if (node) node.view = { ...node.view, dismissed: true };
       this.pause = null;
-      pauseContext = null;
       this.persist();
     },
 
@@ -1273,7 +1248,6 @@ export const useChatThreadStore = defineStore('chatThread', {
           if (node) node.result = turn.result;
         }
         this.pause = null;
-        pauseContext = null;
         this.error = '';
         this.persist();
       } catch (err) {

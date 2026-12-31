@@ -47,8 +47,9 @@ def request_for(case, sid, history):
             raise ValueError("focus is one-based")
         source = history[turn - 1]
         body["focus_ref"] = dict(turn_id=source["turn_id"], result_id=source["outputs"][index - 1]["result_id"])
-    if "resume" in case:
-        body["resume"] = dict(turn_id=history[-1]["turn_id"], choice_id=case["resume"])
+    for kind in ("resume", "followup"):
+        if kind in case:
+            body[kind] = dict(turn_id=history[-1]["turn_id"], choice_id=case[kind])
     return body
 
 

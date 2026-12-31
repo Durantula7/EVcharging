@@ -23,7 +23,7 @@ from app.agents.lexicon import (
 )
 from app.agents.analysis.windows import compute_next_windows
 from app.agents.query.conditions import (
-    FAULT_GOALS, OutsideCoverage, apply_conditions, reconcile, required_source, standard_spec,
+    FAULT_GOALS, OutsideCoverage, apply_conditions, bind_direct_task, reconcile, standard_spec,
 )
 from app.agents.query.errors import display_error
 from app.agents.query.sql import bind_generated_sql
@@ -494,11 +494,16 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
     raw_slots = ExtractedSlots() if structured else extract_slots(question)
     condition_error = None
     try:
+        if not structured:
+            task = state["task"] = bind_direct_task(task, original)
         extra = reconcile(task, raw_slots, _normalize_metric_key)
     except (TypeError, ValueError, OverflowError) as exc:
         condition_error = exc
         extra = {}
     source_hint = extra.get("source") or (source_hint if condition_error else "auto")
+    if source_hint == "auto" and task.get("preferred_source") in ("hive", "mysql") and explicit_goal not in (
+            "forecast", "latest", "grid_latest", "grid_15min"):
+        source_hint = task["preferred_source"]
     # Reuse the lexicon result, applying only already-validated business fields.
     slots = replace(raw_slots, **{key: extra[key] for key in (
         "district", "street", "grid_id", "metric", "slot", "compare_districts", "top_n",
@@ -1542,7 +1547,7 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
         and res_status == "unavailable"
         and res.get("mode") != "mock"
         and not bool(extra_params.get("require_hive"))
-        and not required_source(task)
+        and not task.get("required_source")
         and src_hint == "auto"
         and "mysql" not in excluded_sources
     )
@@ -2462,7 +2467,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         "task_id": task_id,
         "question": question,
         "expected_source": expected_source,
-        "required_source": required_source(task),
+        "required_source": task.get("required_source"),
         "actual_source": actual_source,
         "engine": actual_engine,
         "mode": mode,

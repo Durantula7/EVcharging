@@ -27,6 +27,52 @@ DIRECTION = {"argmax": "DESC", "argmin": "ASC"}
 LABEL = {"argmax": "最高", "argmin": "最低", "sum": "合计", "value": "数值"}
 
 
+def triggered(condition, cards):
+    """Evaluate only predicates with a direct, host-computed observation."""
+    for card in cards:
+        facts = card.get("facts") or {}
+        if card.get("status") != "ok" or not card.get("evidence_ids") or facts.get("common_only"):
+            continue
+        if "下降" in condition or "上升" in condition:
+            if facts.get("change_pct") is not None:
+                return facts["change_pct"] < 0 if "下降" in condition else facts["change_pct"] > 0
+        elif "不一致" in condition or "有差异" in condition:
+            if facts.get("same_keys") is not None:
+                return not facts["same_keys"]
+        elif "有风险" in condition and facts.get("risk_count") is not None:
+            return facts["risk_count"] > 0
+    return None
+
+
+def delivered(target, card):
+    window = card.get("window") or {}
+    if card.get("status") != "ok" or window.get("stale"):
+        return False
+    name, part, slots = target.name, target.text, target.slots
+    if slots.data_date and window.get("date") != slots.data_date or slots.slot and window.get("slot") != slots.slot:
+        return False
+    region = {k: getattr(slots, k) for k in ("district", "street", "grid_id") if getattr(slots, k)}
+    if not any(ev.get("certified") and ev.get("evidence_id") in card["evidence_ids"]
+               and all(ev["scope"].get(k) == value for k, value in region.items())
+               and ("全市" not in part or region or not ev["scope"]) for ev in card.get("evidence", [])):
+        return False
+    facts = card.get("facts") or {}
+    if name == "analyze_forecast_risk":
+        if re.search("风险|过载|排队", part):
+            return facts.get("risk_count") is not None
+        context = facts.get("forecast_context") or {}
+        if "盲测" in part and context.get("experiment") != "blind":
+            return False
+        return bool(context) and (not slots.metric or "primary_metric" in facts)
+    if name == "analyze_supply_gap":
+        return "candidate_count" in facts
+    if name == "diagnose_fault_window":
+        return "fault_window" in facts
+    if name == "compare_realtime_load":
+        return "current_value" in facts and ("同期" not in part or "change_pct" in facts)
+    return facts.get("primary_metric") == slots.metric and bool((card.get("semantic") or {}).get("query_spec"))
+
+
 def operations(text: str) -> tuple[str, ...]:
     """Extract unambiguous positive operators only. Never invent the other end."""
     if any(x in text for x in ("任选", "任意", "任一", "择一", "选一", "其中一个", "如果", "若", "才查", "假如")):

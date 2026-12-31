@@ -1,4 +1,4 @@
-"""Real Vite -> FastAPI NDJSON -> Main + Data Agent -> SamplePorts -> SQLite E2E verification."""
+"""Vite -> FastAPI NDJSON -> Main + Data Agent -> SamplePorts or live MySQL -> SQLite."""
 import json
 import os
 import shutil
@@ -24,6 +24,7 @@ FIRST = "看长海路街道 9 月 7 日全天负荷"
 SECOND = "这里最新的负荷比前五天同期怎样？下个时段有风险吗？"
 THIRD = "只比较六天都有记录的网格呢？"
 ONLINE_SAMPLE = os.getenv("P2_E2E_ONLINE_SAMPLE") == "1"
+LIVE_DEEPSEEK = os.getenv("P2_E2E_LIVE_DEEPSEEK") == "1"
 
 
 def _port():
@@ -41,6 +42,9 @@ def _stop(process):
 @pytest.fixture
 def services(request, tmp_path_factory):
     online = request.param == "online_sample"
+    live = request.param == "live_deepseek"
+    if live and not LIVE_DEEPSEEK:
+        pytest.skip("set P2_E2E_LIVE_DEEPSEEK=1 to call DeepSeek and read MySQL")
     if online and not ONLINE_SAMPLE:
         pytest.skip("set P2_E2E_ONLINE_SAMPLE=1 to call the configured model with synthetic data")
     with ExitStack() as stack:
@@ -49,18 +53,18 @@ def services(request, tmp_path_factory):
         history = temp / "history.sqlite"
         env = dict(
             os.environ,
-            LLM_ENABLED="true" if online else "false",
-            CHAT_SAMPLE_PORTS="all",
+            LLM_ENABLED="true" if online or live else "false",
             APP_ENV="development",
-            CHAT_SAMPLE_SCENARIO="normal" if online else request.param,
             CHAT_HISTORY_DB_PATH=str(history),
             VITE_API_BASE_URL=f"http://127.0.0.1:{api_port}",
-            MYSQL_HOST="127.0.0.1",
-            MYSQL_PORT=str(_port()),
             HBASE_ENABLED="false",
             HIVE_ENABLED="false",
             PYTHONUTF8="1",
         )
+        if not live:
+            scenario = "normal" if online else "hive_timeout" if request.param == "mixed" else request.param
+            env.update(CHAT_SAMPLE_PORTS="all", CHAT_SAMPLE_SCENARIO=scenario,
+                       MYSQL_HOST="127.0.0.1", MYSQL_PORT=str(_port()))
         if online:
             assert not history.exists()
             env.update(LLM_SESSION_ID=uuid4().hex, RAW_DATA_DIR=str(temp / "empty"))
@@ -69,20 +73,7 @@ def services(request, tmp_path_factory):
                 "api",
                 api_port,
                 ROOT,
-                [
-                    sys.executable,
-                    "-m",
-                    "uvicorn",
-                    "app.main:app",
-                    "--app-dir",
-                    "backend",
-                    "--lifespan",
-                    "off",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(api_port),
-                ],
+                [sys.executable, "-B", str(Path(__file__).with_name("p2_chat_api.py")), request.param, str(api_port)],
             ),
             (
                 "vite",
@@ -104,13 +95,15 @@ def services(request, tmp_path_factory):
                 args,
                 cwd=folder,
                 env=env,
-                stdout=stack.enter_context(log.open("wb")),
+                stdout=subprocess.DEVNULL if live else stack.enter_context(log.open("wb")),
                 stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             stack.callback(_stop, process)
             for _ in range(240):
                 if process.poll() is not None:
+                    if live:
+                        pytest.fail(f"{name} exited. Check DeepSeek, MySQL, P2_E2E_ENV_FILE and dependencies.")
                     pytest.fail(log.read_text(encoding="utf8", errors="replace")[-1500:])
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.2):
@@ -168,12 +161,9 @@ def _ask(page, text, *, online_case=None):
     assert all(e["type"] in {"start","progress","heartbeat","result","final"} for e in events)
     assert all(e[key] == events[0][key] for key in ("session_id","turn_id","request_id") for e in events)
     req = r.request.post_data_json
-    assert req["contract_version"] == 2
-    assert set(req) <= {"session_id","client_turn_id","message","context","focus_ref","resume","contract_version"}
-    if req.get("resume"):
-        assert "client_turn_id" not in req
-    else:
-        assert 8 <= len(req["client_turn_id"]) <= 80
+    assert req["contract_version"] == 2 and req["session_id"] == events[0]["session_id"]
+    assert set(req) <= {"session_id","client_turn_id","message","context","focus_ref","contract_version"}
+    assert 8 <= len(req["client_turn_id"]) <= 80
     ids = {o["result_id"] for o in events[-1]["data"]["outputs"]}
     assert all(e["output"]["result_id"] in ids for e in events if e["type"] == "result")
     page.wait_for_function("window.replyTiming.done !== undefined")
@@ -189,6 +179,135 @@ def _ask(page, text, *, online_case=None):
         with (Path(os.environ["P2_SCREENSHOTS"]) / "sample-timings.ndjson").open("a", encoding="utf-8") as out:
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
     return r.request.post_data_json, events[-1]["data"]
+
+
+def _saved_turns(history, session_id):
+    with sqlite3.connect(history) as db:
+        rows = db.execute("SELECT result_json FROM chat_turns WHERE session_id=? ORDER BY turn_index",
+                          (session_id,)).fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
+@pytest.mark.parametrize("services", ["hive_timeout", "mixed"], indirect=True)
+def test_p2_hive_switch(services):
+    """Exercise a single failed card and a mixed result through the same browser controls."""
+    from playwright.sync_api import expect, sync_playwright
+
+    url, history, scenario = services
+    mixed = scenario == "mixed"
+    question = ("杨浦区9月7日历史充电量只用 Hive 查，浦东新区9月7日18点的滚动预测负荷。"
+                if mixed else "用 Hive 查询 9月1日全市车流量的总量")
+    with sync_playwright() as pw:
+        channel = os.getenv("P2_BROWSER_CHANNEL", "msedge" if os.name == "nt" else None)
+        browser = pw.chromium.launch(channel=channel, headless=True)
+        page = browser.new_page(viewport=dict(width=390, height=844) if mixed else dict(width=1440, height=940))
+        page.set_default_timeout(15000)
+        panel = page.get_by_label("澄清确认")
+        composer = page.get_by_label("输入问题")
+        try:
+            page.goto(url)
+            expect(composer).to_be_visible(timeout=30000)
+            for action in ("decline", "confirm", "cancel"):
+                if action != "decline":
+                    page.get_by_label("新对话", exact=True).click()
+                _, first = _ask(page, question)
+                assert first["status"] == ("partial" if mixed else "clarify")
+                assert first["clarify"]["slot"] == "source_fallback"
+                assert any(o["status"] == "unavailable" for o in first["outputs"])
+                assert sorted(r["engine"] for r in first["read_log"]) == (["forecast", "hive"] if mixed else ["hive"])
+                # Show both the result and prompt immediately without a reload.
+                expect(panel).to_be_visible()
+                expect(composer).to_be_disabled()
+                expect(page.locator(".timeline-turn")).to_have_count(1)
+                expect(page.get_by_label("补充说明")).to_have_count(0)
+                if mixed:
+                    expect(page.get_by_test_id("inline-output-tabs")).to_be_visible()
+                    expect(page.locator(".turn-status")).to_contain_text("部分完成")
+                if action == "confirm":
+                    page.reload()
+                    expect(panel).to_be_visible(timeout=30000)
+                    expect(page.locator(".timeline-turn")).to_have_count(1)
+                    _shot(page, f"{scenario}-restored")
+                if action == "cancel":
+                    with page.expect_response("**/chat/turns/" + first["turn_id"]) as response:
+                        panel.locator(".cancel-pause").click()
+                    assert response.value.ok
+                    assert not response.value.json()["data"]["turn"]["result"].get("clarify")
+                else:
+                    choice = "switch_mysql" if action == "confirm" else "keep_hive"
+                    option = next(o for o in first["clarify"]["options"] if o["id"] == choice)
+                    with page.expect_response("**/api/v1/chat/turn") as response:
+                        panel.get_by_role("button", name=option["label"]).click()
+                    assert response.value.ok
+                    req = response.value.request.post_data_json
+                    assert req["followup" if mixed else "resume"] == {"turn_id":first["turn_id"], "choice_id":choice}
+                    assert ("client_turn_id" in req) == mixed and "focus_ref" not in req
+                    assert ("resume" in req) != mixed and req["message"] == option["label"]
+                    result = json.loads(response.value.body().decode().splitlines()[-1])["data"]
+                    assert (result["turn_id"] != first["turn_id"]) == mixed
+                    assert result["status"] == "answered"
+                    if action == "confirm":
+                        assert [(r["engine"], r["status"]) for r in result["read_log"]] == [("mysql", "ok")]
+                        assert ("杨浦区" if mixed else "车流量") in result["answer"]
+                    else:
+                        assert result["usage"]["reads"] == 0 and not result["read_log"]
+                expect(composer).to_be_enabled()
+                expect(panel).to_have_count(0)
+                saved = _saved_turns(history, first["session_id"])
+                assert len(saved) == (2 if mixed and action != "cancel" else 1)
+                if mixed:
+                    assert saved[0]["status"] == "partial" and saved[0]["outputs"] == first["outputs"]
+                page.reload()
+                expect(page.locator(".timeline-turn")).to_have_count(len(saved), timeout=30000)
+                expect(composer).to_be_enabled()
+                expect(panel).to_have_count(0)
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("services", ["live_deepseek"], indirect=True)
+def test_p2_live_deepseek_mysql(services):
+    """Opt in with P2_E2E=1 P2_E2E_LIVE_DEEPSEEK=1 and optional P2_E2E_ENV_FILE."""
+    from playwright.sync_api import expect, sync_playwright
+
+    url, history, _ = services
+    expected = int(history.with_suffix(".total").read_text(encoding="utf-8"))
+    assert expected > 0
+    with sync_playwright() as pw:
+        channel = os.getenv("P2_BROWSER_CHANNEL", "msedge" if os.name == "nt" else None)
+        browser = pw.chromium.launch(channel=channel, headless=True)
+        page = browser.new_page(viewport=dict(width=1440, height=940))
+        page.set_default_timeout(65000)
+        # Keep this isolated process limited to chat. No P1 dashboard data or writes.
+        page.route("**/api/v1/**", lambda route: (
+            route.continue_() if urlparse(route.request.url).path.startswith("/api/v1/chat/") else route.abort()
+        ))
+        try:
+            page.goto(url)
+            expect(page.get_by_label("输入问题")).to_be_visible(timeout=30000)
+            _, data = _ask(page, "上海市总共有多少根充电桩")
+            assert data["status"] == "answered" and not data["unmet"]
+            usage = data["usage"]
+            assert {"main", "data_plan"} <= set(usage["stages"]) and not usage["failures"]
+            models = [json.loads(line) for line in history.with_suffix(".models").read_text(encoding="utf-8").splitlines()]
+            assert len(models) == usage["calls"] and all(m.startswith("deepseek-") for m in models)
+            assert [(r["engine"], r["status"]) for r in data["read_log"]] == [("mysql", "ok")]
+            card, = data["outputs"]
+            assert card["status"] == "ok" and card["sources"] and all(s["mode"] == "real" for s in card["sources"])
+            assert card["table"]["rows"] == [{"pile_count": expected}]
+            assert _saved_turns(history, data["session_id"]) == [data]
+            answer = page.get_by_test_id("turn-full-answer")
+            expect(answer).to_be_visible()
+            assert str(expected) in answer.inner_text().replace(",", "")
+            _shot(page, "live-deepseek-mysql")
+            print("DeepSeek / MySQL", dict(models=models, stages=usage["stages"], piles=expected,
+                                         timing_ms=page.evaluate("window.replyTiming")), flush=True)
+            page.reload()
+            expect(answer).to_be_visible()
+            assert str(expected) in answer.inner_text().replace(",", "")
+            expect(page.locator(".timeline-turn")).to_have_count(1)
+        finally:
+            browser.close()
 
 
 @pytest.fixture(scope="session")

@@ -42,6 +42,7 @@ from app.schemas.chat import ChatTurnData, ChatOutput, ClarifyPayload, Progress
 
 logger = logging.getLogger(__name__)
 INTERPRETATION = ("分析", "解释", "建议", "为什么")
+PUBLISHED = {"ok", "empty", "partial"}
 TITLES = {"query_data":"查询业务数据", "compare_realtime_load":"对比负荷与同期",
           "analyze_forecast_risk":"核对预测风险", "diagnose_fault_window":"核对故障与缺测",
           "analyze_supply_gap":"评估供需", "analyze_curve":"分析已有曲线"}
@@ -262,6 +263,7 @@ def _query_call_signature(spec, source, context: dict, street_cache=None) -> str
         merged.pop("date", None)
     sig: dict[str, object] = {
         "allowed": sorted(source.allowed()),
+        "preferred": source.preferred,
         "refs": [(r.result_id, r.use) for r in spec.references],
         "cond": merged,
     }
@@ -285,18 +287,16 @@ class Turn:
         self.seen = set()
         self.inflight = set()
         self.goals = () if self.no_reads else explicit_outputs(self.history.question)
-        self.last_failed_call = None
         self.order = {}
         self.receipts = set()
         self.unavailable = []
         self.failed_query_sigs: set[str] = set()
         self.realtime_mismatch: list[tuple[dict, dict]] = []
         self.guard_notes: list[str] = []
-        self._self_heal_used = False
         self.unmet = []
         self.transient_cards = {}
         self.completed_queries = set()
-        self.model_answered_clean = False
+        self.feedback_sent = False
         self.answer = ""
         self.clarify = None
         self.boundary = False
@@ -322,23 +322,13 @@ class Turn:
     def clarify_with(self, text):
         self.clarify = DECISION.validate_python(question_for_user(text)).clarify
 
-    def _source(self, source, policy, *, name: str = "", spec=None):
+    def _source(self, source, policy):
         if policy.required and source.required and policy.required != source.required:
             raise PermissionError("工具选择与指定来源冲突。")
-        req = policy.required or source.required
-        # Strip model-invented required=hive/hbase when the user did not request them
-        # (preserve HBase only for street/grid point lookups, and never touch exclude).
-        if not policy.required and req in ("hive", "hbase"):
-            allow_hbase_point = (
-                name == "query_data"
-                and req == "hbase"
-                and spec is not None
-                and bool(getattr(spec.scope, "street", "") or getattr(spec.scope, "grid_id", ""))
-            )
-            if not allow_hbase_point:
-                req = None
-        return SourceConstraint(required=req,
-                                 exclude=sorted(set(policy.exclude) | set(source.exclude)))
+        # A model may narrow the allowed set, never pin an unrequested engine.
+        return SourceConstraint(required=policy.required or (source.required if self.offline else None),
+                                preferred=policy.preferred,
+                                exclude=sorted(set(policy.exclude) | set(source.exclude)))
 
     def add_result(self, card, evidence, name, conditions, ports=None, references=()):
         self.b.check()
@@ -354,8 +344,11 @@ class Turn:
                 if (previous.get("window") == card["window"] and
                         set(previous.get("evidence_ids", [])) & set(card.get("evidence_ids", []))):
                     self.history.pending_offer = None
-        self.emit("result", output=card)
-        if card["status"] not in {"ok", "empty", "partial"}:
+        # Only publish stable cards. A corrected proposal never leaves a stale
+        # failure in the stream. Outstanding errors are emitted in finish().
+        if card["status"] in PUBLISHED:
+            self.emit("result", output=card)
+        else:
             self.unmet.append(card["answer"])
 
     def prior_failure(self, name, spec, refs, source=None) -> str:
@@ -423,24 +416,56 @@ class Turn:
             self.unmet.append("已保留核实的统计结果，未取得可核验的补充分析。")
         self.stage(cid, "main", "复核分析", "ok" if text else "failed")
 
-    async def _resume_source_switch(self) -> None:
-        """A confirmed switch from an explicit Hive request to MySQL keeps the same query."""
-        h, resume = self.history, self.history.request.resume
-        pending = h.pause.get("pending_source_switch") or {}
-        original = str(pending.get("original_question") or h.question)
-        h.pending_source_switch = None
-        if resume is None or resume.choice_id != "switch_mysql":
-            h.question = original
-            self.answer = "已保留 Hive 来源限制，未改用 MySQL。"
+    async def _continue_action(self):
+        h = self.history
+        choice = h.reply.choice_id
+        self.goals = ()
+        h.pending_offer = None
+        if h.pause.get("version") != h.version:
+            self.answer, self.boundary = "原查询环境已变化，请重新发起查询。", True
             return
-        self.policy = SourceConstraint(required="mysql", exclude=["hive"])
+        if choice in ("stop", "keep_hive"):
+            self.answer = "已保留原范围，未读取全市数据。" if choice == "stop" else "已保留 Hive 限制，未改用 MySQL。"
+            return
+        if choice == "city":
+            h.confirmed_city = True
+            args = dict(h.pause["pending_city"], objective="经用户确认查全市故障窗口")
+            self.policy = SourceConstraint.model_validate(args["source"])
+            call = Invocation(tool="diagnose_fault_window", arguments=args)
+        else:
+            pending = h.pause.get("pending_source_switch", {}).get(choice)
+            if not pending or "mysql" not in self.b.policy.sources:
+                self.answer, self.boundary = "无法恢复原查询或未获授权，请重新发问。", True
+                return
+            self.policy = SourceConstraint(required="mysql", exclude=pending["exclude"])
+            self.delegation_question = pending["question"]
+            self.context = pending["context"]
+            call = Invocation(tool="query_data", arguments={**pending["arguments"], "source": self.policy.model_dump()})
+            self.bounds = TurnBounds(self.delegation_question, self.owner.street_cache)
+            h.question = self.delegation_question + "（已确认改用 MySQL 重试）"
         h.allowed = self.policy.allowed() & self.b.policy.sources
-        self.delegation_question = str(pending.get("delegation_question") or original)
-        h.question = original + "（已确认改用 MySQL 重试）"
-        invocation = dict(pending.get("invocation") or {})
-        arguments = dict(invocation.get("arguments") or {})
-        arguments["source"] = {"required": "mysql", "exclude": ["hive"]}
-        await self.dispatch([Invocation(tool=str(invocation.get("tool") or "query_data"), arguments=arguments)])
+        await self.dispatch([call])
+
+    def _offer_switches(self):
+        h = self.history
+        choices = {}
+        options = []
+        if h.pending_city:
+            options.append({"id": "city", "label": "全市故障诊断"})
+        for index, (_, request) in enumerate(sorted(self.source_fallback.items())):
+            key = "switch_mysql" if not index else f"switch_mysql_{index}"
+            choices[key] = request
+            label = "改用 MySQL 重试"
+            if len(self.source_fallback) > 1 or h.pending_city:
+                label += " · " + request["arguments"]["objective"][:70]
+            options.append({"id": key, "label": label})
+        h.pending_source_switch = choices
+        reason = "Hive 数据源当前不可用，本轮未改用 MySQL。"
+        if len(options) > 1:
+            reason += "仅执行选中的一项。"
+        options.append({"id": "keep_hive", "label": "不补查"})
+        self.clarify = ClarifyPayload(question=reason + "是否改用 MySQL 查询同一范围？",
+                                      reason=reason, slot="source_fallback", options=options, allow_free_text=False)
 
     async def dispatch(self, calls):
         # Bind against the same pre-dispatch history. An invalid sibling has a
@@ -468,10 +493,6 @@ class Turn:
             if isinstance(goal, Exception):
                 raise goal
             spec, question, q_slots = goal.request, goal.question, goal.slots
-            fallback_invocation = {
-                "tool": "query_data" if name == "query_data" else name,
-                "arguments": spec.model_dump(mode="json", exclude_unset=True, exclude={"references"}),
-            }
             if self.goals and name in ("compare_realtime_load", "query_data") and realtime_point(question, q_slots):
                 question, q_slots = _bind_excerpt(question, {
                     "channel": "realtime", "metric": getattr(spec, "metric", None) or q_slots.metric,
@@ -490,7 +511,7 @@ class Turn:
                 actor, title = "tool", TITLES[name]
                 self.stage(new_id(), "runtime", "实时来源约束降级", "ok", "改用实时窗口读取，未访问历史表。")
             self.b.reserve_tool(name)
-            source = self._source(spec.source, goal.source, name=name, spec=spec)
+            source = self._source(spec.source, goal.source)
             default_day = None
             if name == "query_data" and self.default_day and not spec.references and not self.offline:
                 scope = spec.scope
@@ -624,7 +645,7 @@ class Turn:
             args.update(source=source.model_dump(), original_question=self.delegation_question or goal.question,
                         resolved_refs=refs, context=self.context)
             ports = AuthorizedPorts(self.owner.ports, self.b, source, call_id, read=not self.no_reads)
-            cfg = dict(budget=self.b, ports=ports, tools=build_default_tool_registry(ports=ports),
+            cfg = dict(budget=self.b, bound_source=source, ports=ports, tools=build_default_tool_registry(ports=ports),
                        settings=self.owner.settings, street_cache=self.owner.street_cache,
                        llm_client=self.owner.llm_client, turn_id=self.b.policy.turn_id, call_id=call_id,
                        sql_budget=self.b.sql, deadline=self.b.deadline, window_cache=self.b.windows,
@@ -705,13 +726,12 @@ class Turn:
                 if (name == "query_data" and goal.source.required == "hive" and not self.no_reads
                         and first.get("expected_source") == "hive" and first.get("status") in ("unavailable", "timeout")
                         and card["status"] in ("unavailable", "timeout")):
-                    self.source_fallback = {
-                        "from": "hive", "to": "mysql",
-                        "original_question": self.history.question,
-                        "delegation_question": spec.objective,
-                        "invocation": fallback_invocation,
-                        "reason": str(first.get("error") or card.get("answer") or "Hive 数据源当前不可用。"),
-                    }
+                    if ("mysql" in self.b.policy.sources and "mysql" not in source.exclude
+                            and not spec.references):
+                        self.source_fallback[(position, call_id)] = dict(
+                            question=goal.question, arguments=spec.model_dump(exclude_unset=True),
+                            exclude=sorted(set(source.exclude) | {"hive"}), context=args.get("context") or {},
+                        )
                 if card["status"] in ("timeout","unavailable") and first:
                     self.unavailable.append((name, first.get("scope") or {}, first.get("window") or {}, spec))
                     if name == "query_data":
@@ -812,13 +832,16 @@ class Turn:
             metric = json.dumps({k:scope[k] for k in ("metric", "op", "threshold", "count_of", "group_by",
                                 "date", "date_range", "slot", "slot_window", "district", "street", "grid_id")
                                  if k in scope and scope[k] not in (None, "", [])}, sort_keys=True)
-        return (metric, spec.scope.model_dump_json(), source.model_dump_json(),
+        scope = spec.scope.model_dump(exclude_defaults=True)
+        if not scope.get("date_range") and not self.bounds.slots.data_date and self.default_day:
+            scope.setdefault("date", self.default_day)
+        return (metric, json.dumps(scope, sort_keys=True), source.model_dump_json(),
                 tuple((r.result_id, r.use) for r in spec.references))
 
     async def run(self):
         h = self.history
-        if h.request.resume and "pending_source_switch" in (h.pause or {}):
-            await self._resume_source_switch()
+        if h.reply and ("pending_source_switch" in h.pause or "pending_city" in h.pause):
+            await self._continue_action()
             return
         try:
             self.policy = self.bounds.source_policy()
@@ -842,26 +865,15 @@ class Turn:
             self.answer, self.boundary = "所选结果已失效或与本次来源限制不符，请重新选择。", True
             return
 
-        if h.request.resume and "pending_city" in h.pause:
-            if h.request.resume.choice_id != "city":
-                self.answer = "已保留原范围，未读取全市数据。"
-                return
-            pending = dict(h.pause["pending_city"])
-            if "scope" not in pending:  # A pause created by an older v2 host.
-                original = extract_slots(h.pause["original_message"], street_cache=self.owner.street_cache)
-                pending["scope"] = {k: v for k, v in {
-                    "date": original.data_date, "slot_window": list(original.slot_window or [])}.items() if v}
-            h.confirmed_city = True
-            await self.dispatch([Invocation(tool="diagnose_fault_window",
-                                 arguments={**pending, "objective":"经用户确认查全市故障窗口"})])
-            return
-        # Minimal server-side PendingOffer short-reply handler (0 LLM)
         active_offer = valid_offer(h.pending_offer)
         h.pending_offer = None
         if is_short_reject(h.question) and active_offer:
             self.answer = "好的，暂不按共同网格复算。"
             return
         if is_short_affirm(h.question):
+            if h.pause and active_offer:
+                self.answer, self.boundary = "有多个待确认操作，请明确要重算的范围与来源。", True
+                return
             if active_offer:
                 self.policy = SourceConstraint.model_validate(active_offer.arguments.get("source") or {})
                 h.allowed = self.policy.allowed() & self.b.policy.sources
@@ -982,9 +994,15 @@ class Turn:
                 self.clarify = action.clarify
                 return
             if isinstance(action, Answer):
+                if h.cards and not (self.no_reads or self.offline or self.feedback_sent or self.unmet):
+                    gaps = self.bounds.missing(h.cards.values()) + audit(self.goals, h.cards.values())[1]
+                    if gaps and self.b.main_attempts < self.b.settings.chat_max_decisions:
+                        self.feedback_sent = True
+                        self.guard_notes.append("尚缺证据：" + "、".join(gaps) + "。只补明确要求的缺项，不重试失败来源。")
+                        continue
                 # Guard 4: 1-step ReAct self-heal when model falsely refuses a registered metric
                 # or echoes a stale historical curve for a "最新 + 同期" question without reading.
-                if not self.offline and not self.no_reads and not h.cards and not self._self_heal_used:
+                if not self.offline and not self.no_reads and not h.cards and not self.feedback_sent:
                     if (
                         slots.metric
                         and slots.metric in METRIC_REGISTRY
@@ -994,7 +1012,7 @@ class Turn:
                             action.answer,
                         )
                     ):
-                        self._self_heal_used = True
+                        self.feedback_sent = True
                         self.stage(new_id(), "runtime", "指标误拒纠正", "ok", "指标目录已确认可查，重新核实。")
                         mdef = METRIC_REGISTRY[slots.metric]
                         self.guard_notes.append(
@@ -1007,16 +1025,14 @@ class Turn:
                         and (action.refs or has_empirical_claim(action.answer))
                         and re.search(r"最新|实时|刚完成", h.question)
                         and (realtime_point(h.question, slots) or "同期" in h.question)):
-                    if not self._self_heal_used:
-                        self._self_heal_used = True
+                    if not self.feedback_sent:
+                        self.feedback_sent = True
                         self.guard_notes.append("当前没有本轮实时窗口证据，旧结果不能证明最新读数。请先读取实时窗口。")
                         continue
                     self.unmet.append("本轮未取得实时窗口，无法用旧结果确认当前读数。")
                     return
                 self.boundary = action.action == "boundary"
                 self.unmet.extend(action.unmet)
-                if action.action == "answer" and not action.unmet:
-                    self.model_answered_clean = True
                 try:
                     # Failed current actions can be mentioned as gaps, never as factual evidence.
                     usable = [k for k in action.refs if k not in h.cards or h.valid(k)]
@@ -1096,7 +1112,7 @@ class Turn:
                 h.focus = min(accepted, key=lambda k: self.order[k])
             if self.boundary or self.clarify or self.offline or len(h.cards) == before:
                 return
-            if (not self.goals and len(action.calls) == 1 and len(h.cards) == 1
+            if (not self.goals and not self.bounds.missing(h.cards.values()) and len(action.calls) == 1 and len(h.cards) == 1
                     and not self.unmet and not self.transient_cards
                     and (action.return_direct or not self.owner.decide)):
                 op = action.calls[0]
@@ -1140,6 +1156,12 @@ class Turn:
         self.unmet = [x for x in self.unmet if x not in stale]
         cards = [c for rid, c in h.cards.items() if rid not in resolved]
         valid = [c for c in cards if c["status"] in ("ok","partial")]
+        cards.sort(key=lambda c: c["status"] not in PUBLISHED)
+        for card in cards:
+            if card["status"] not in PUBLISHED:
+                self.emit("result", output=card)
+        if valid and not (h.reply or self.no_reads or self.clarify):
+            self.unmet.extend("尚未核实" + label for label in self.bounds.missing(cards))
         if self.goals and (cards or (self.answer and not self.clarify and not self.boundary)):
             facts, missing = audit(self.goals, cards)
             self.unmet.extend(f"尚未核实{label}" for label in missing)
@@ -1156,19 +1178,8 @@ class Turn:
         if self.clarify and (h.rounds >= 2 or (cards and h.pending_city is None)):
             self.unmet.append(self.clarify.question)
             self.clarify = None
-        if self.source_fallback and not valid and not stop and not self.clarify:
-            reason = str(self.source_fallback.get("reason") or self.answer or "Hive 数据源当前不可用。").rstrip("。；; ")
-            self.clarify = ClarifyPayload(
-                question=f"{reason}。是否改用 MySQL 查询同一范围？",
-                reason="Hive 数据源当前不可用，本轮未改用 MySQL。",
-                slot="source_fallback",
-                options=[
-                    {"id": "switch_mysql", "label": "改用 MySQL 重试"},
-                    {"id": "keep_hive", "label": "不切换"},
-                ],
-                allow_free_text=False,
-            )
-            h.pending_source_switch = self.source_fallback
+        if self.source_fallback and not stop and h.rounds < 2:
+            self._offer_switches()
         if stop:
             for item in self.progress.values():
                 if item["status"] == "running":
@@ -1177,6 +1188,8 @@ class Turn:
             self.unmet.append(stop)
         if stop == "已取消。":
             status = "partial" if valid else "cancelled"
+        elif self.clarify and valid and h.pending_source_switch:
+            status = "partial"
         elif self.clarify:
             status = "clarify"
             self.answer = self.clarify.question
@@ -1193,7 +1206,7 @@ class Turn:
         lines = [self.answer] if self.answer else [c["answer"] for c in (valid or cards)]
         lines.extend(x for x in self.unmet if x not in lines and not (self.answer and x in self.answer))
         answer = "\n".join(dict.fromkeys(filter(None, lines))) or "当前无法核实该问题。"
-        if valid and not self.clarify:
+        if valid:
             if len(valid) == 1 and valid[0]["facts"].get("single_value") is not None and self.answer:
                 if not has_empirical_claim(self.answer):
                     answer = answer.replace(self.answer, valid[0]["answer"], 1)

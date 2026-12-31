@@ -641,6 +641,51 @@ describe('聊天状态与历史', () => {
     expect(sent[0].resume).toEqual({turn_id:'paused',...('choiceId' in choice ? {choice_id:'district'} : {text:'杨浦区'})});
   });
 
+  it.each(['clarify', 'partial'] as const)('shows the choice beside %s cards immediately and after refresh', async status => {
+    const { sent, fetcher } = setupQuestions();
+    const store = useChatThreadStore();
+    const success = makeAnsweredTurn('original').outputs[0];
+    const failure = { ...success, result_id: 'unavailable', status: 'unavailable' as const };
+    const result = makeAnsweredTurn('original', {
+      session_id: store.session, status,
+      outputs: status === 'partial' ? [success, failure] : [failure],
+      clarify: { question: '是否切换？', reason: '源不可用', options: [{ id: 'retry', label: '换源重试' }] },
+    });
+    fetcher.mockResolvedValueOnce(envelope(result));
+    await store.ask('历史充电量');
+    expect(store.pause?.turnId).toBe(result.turn_id);
+    expect(store.sessionTurns[0].result.outputs).toEqual(result.outputs);
+    expect(await store.ask('忽略暂停')).toBeNull();
+    store.syncModeStorage();
+    const detail = { ...sessionRecord(result), pause_turn_id: result.turn_id };
+    store.applyPersistedSession({ ...detail, pause_turn_id: null }, { activate: true });
+    expect(store.pause).toBeNull();
+    store.applyPersistedSession(detail, { activate: true });
+    expect(store.pause?.turnId).toBe(result.turn_id);
+    if (status === 'partial') {
+      expect(await store.resume({ text: '没有选项的自由回复' })).toBeNull();
+      expect(await store.resume({ choiceId: 'forged' })).toBeNull();
+    }
+    await store.resume({ choiceId: 'retry' });
+    expect(store.pause).toBeNull();
+    expect(sent).toHaveLength(1);
+    const choice = { turn_id: result.turn_id, choice_id: 'retry' };
+    if (status === 'partial') {
+      expect(sent[0]).toEqual({
+        contract_version: 2, session_id: store.session, message: '换源重试',
+        client_turn_id: expect.any(String), followup: choice,
+      });
+      expect(store.order).toEqual(['original', 'turn-1']);
+      expect(store.sessionTurns[0].result.outputs).toEqual([success, failure]);
+    } else {
+      expect(sent[0].resume).toEqual(choice);
+      expect(sent[0]).not.toHaveProperty('followup');
+      expect(sent[0]).not.toHaveProperty('client_turn_id');
+      expect(store.order).toEqual(['original']);
+    }
+    expect(store.sessionTurns[0].favorite).toBe(true);
+  });
+
   it('imports browser-only history as read-only and keeps SQL, chart settings and favorites', async () => {
     const old={...node('old'), favorite:true, view:{selectedOutputId:'old-card'},
       result:{answer:'历史回答', outputs:[{output_id:'old-card',answer:'一条记录',sql:'SELECT 1',chart:{title:'电量',unit:'kWh'}}]}};

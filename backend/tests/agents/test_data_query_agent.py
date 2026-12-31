@@ -42,9 +42,29 @@ def run(db, args, *responses, **extra):
     ("只使用 Hive，不要再访问 MySQL", "hive", ["mysql"]),
     ("排除 HBase、Hive，使用 mysql", "mysql", ["hbase", "hive"]),
     ("用 HBase 查长海路街道日汇总", "hbase", []),
+    ("Hive 和 MySQL 有什么区别？", None, []),
+    ("为什么要用 Hive 和 MySQL？", None, []),
+    ("Hive、HBase 都不要用，只查 MySQL", "mysql", ["hbase", "hive"]),
 ])
 def test_source_constraints(text, expected, excluded):
     assert parse_source_policy(text) == {"required": expected, "exclude": excluded}
+
+
+def test_preference_reaches_the_reader_without_becoming_a_requirement(db):
+    question = "优先用 Hive 查全市桩数，不行再用 MySQL"
+    assert parse_source_policy(question) == {"required": None, "preferred": "hive", "exclude": []}
+    result, _ = run(db, {"objective": question}, action(metric="pile_count"))
+    assert result["status"] == "ok" and result["required_source"] is None
+    assert [c["port"] for c in db.calls] == ["hive"]
+
+
+def test_only_a_host_binding_can_supersede_a_direct_source_instruction(db):
+    args = {"objective": "用 Hive 查全市桩数", "source": {"required": "mysql"}}
+    result, _ = run(db, args, action(metric="pile_count"))
+    assert result["status"] == "insufficient" and not db.calls
+    result, _ = run(db, args, action(metric="pile_count"), bound_source=SourceConstraint(required="mysql"))
+    assert result["status"] == "ok" and result["required_source"] == "mysql"
+    assert [c["port"] for c in db.calls] == ["mysql"]
 
 
 @pytest.mark.parametrize("bad", [

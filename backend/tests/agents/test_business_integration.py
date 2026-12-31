@@ -332,4 +332,8 @@ def test_closing_stream_cancels_pending_forecast_and_preserves_verified_result(p
     assert cancelled == [True]
     saved = get_chat_history_store().get_session("stop")
     assert len(saved["turns"]) == 1 and saved["turns"][0]["status"] == "partial"
-    assert ask(model(ports, invoke(LOAD)), sid="fresh")["status"] == "answered"
+    # A fresh session has no risk evidence from the cancelled branch.
+    incomplete = ask(model(ports, invoke(LOAD)), sid="fresh")
+    assert incomplete["status"] == "partial" and any("风险" in item for item in incomplete["unmet"])
+    assert ask(model(ports, invoke(LOAD)), sid="single",
+               text="长海路街道最新完整窗口比前五天同期怎样？")["status"] == "answered"

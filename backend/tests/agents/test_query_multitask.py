@@ -216,6 +216,24 @@ def test_metric_and_user_source_win_over_hbase_curve_routing(ports):
     assert rejected["status"] != "ok" and len(ports.calls) == 1
 
 
+def test_direct_lookup_and_implicit_channels_obey_the_exclusions(ports):
+    cases = [
+        ("不要查询 HBase，9月7日长海路街道全天负荷曲线", dict(extra_params={"lookup_type": "street_15min"})),
+        ("别查 MySQL，查最新负荷", dict(goal="latest")),
+        ("不要走 MySQL，查9月7日杨浦区全天车流量曲线", dict(goal="curve", query_spec={"group_by": ["slot"]})),
+    ]
+    for question, task in cases:
+        result = execute(ports, question, **task)
+        assert result["status"] != "ok" and not ports.calls
+
+
+def test_excluded_hive_does_not_take_part_in_the_history_route(ports):
+    result = execute(ports, "不要查询 Hive，查9月7日前五天同期负荷", goal="history",
+                     window_ref={"date": DAY, "slot": 73}, extra_params={"days": 5, "metric": "charge_load_kw"})
+    assert result["status"] == "ok" and result["required_source"] is None
+    assert [c["port"] for c in ports.calls] == ["mysql"]
+
+
 @pytest.mark.parametrize("where,keys", [
     ("杨浦区", ("杨浦区",)), ("长海路街道", ("杨浦区", "长海路街道")),
 ])

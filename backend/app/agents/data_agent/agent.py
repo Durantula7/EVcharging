@@ -10,7 +10,7 @@ from app.agents.conversation.delivery import DIRECTION, explicit_outputs, metric
 from app.agents.context import retrieve_relevant_tables
 from app.agents.data_agent.coverage import attach_coverage, validated_checks
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots
-from app.agents.query.conditions import OutsideCoverage, parse_source_policy, realtime_point, repair_observation_day
+from app.agents.query.conditions import OutsideCoverage, delegated_source, realtime_point, repair_observation_day
 from app.agents.query.executor import QueryExecutor
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
 from app.agents.runtime.execution import DataRequest, Scope
@@ -261,7 +261,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
         raise ValueError("标准查询缺少明确指标。")
     return {"task_id": index, "question": request.objective, "original_question": original, "action": name,
             "query_spec": spec, "goal": goal, "extra_params": confirmed, "source_hint": hint,
-            "required_source": source, "exclude_sources": excluded,
+            "required_source": source, "preferred_source": request.source.preferred, "exclude_sources": excluded,
             "requirements": [item.model_dump() for item in request.requirements]}
 
 
@@ -533,20 +533,14 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             return [_failure(args, ALL_GRID_TRAFFIC_UNAVAILABLE, "out_of_range")]
         if realtime_point(original, extract_slots(original)) and len(metrics(original)) == 1:
             return [_failure(args, "实时窗口读数只能通过实时业务工具获取，不能由历史离线表替代。", "out_of_range")]
-        policy = parse_source_policy(original)
-        if policy["required"] and request.source.required not in (None, policy["required"]):
-            raise ValueError("委派与原问指定的数据源不一致。")
-        request.source.required = policy["required"] or request.source.required
-        request.source.exclude = sorted(set(request.source.exclude) | set(policy["exclude"]))
-        if request.source.required in request.source.exclude:
-            raise ValueError("指定与排除的数据源冲突。")
+        request.source = delegated_source(original, request.source, cfg.get("bound_source"))
         confirmed = _reference_conditions(request, args.get("resolved_refs") or [])
         _merge(confirmed, request.scope.model_dump())
         _merge(confirmed, {k: v for k, v in (args.get("context") or {}).items() if k in _CONDITIONS})
         payload = {"question": original, "objective": request.objective,
                    "sources": sorted(request.source.allowed() & set(getattr(getattr(cfg.get("budget"), "policy", None),
                                                                          "sources", request.source.allowed())))}
-        if request.source.exclude or request.source.required:
+        if request.source.exclude or request.source.required or request.source.preferred:
             payload["source"] = request.source.model_dump(exclude_defaults=True)
         if request.references:
             payload["references"] = [ref.model_dump() for ref in request.references]
@@ -571,7 +565,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         has_point_scope = bool(confirmed.get("street") or confirmed.get("grid_id"))
         if "street_keys" in confirmed:
             payload["available_tools"] = ["query_standard_metric"]
-        elif has_point_scope or request.source.required == "hbase":
+        elif "hbase" in payload["sources"] and (has_point_scope or request.source.required == "hbase"):
             payload["available_tools"] = ["query_standard_metric", "lookup_hbase", "submit_read_query"]
         else:
             payload["available_tools"] = ["query_standard_metric", "submit_read_query"]
@@ -651,7 +645,8 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 return first
             return _prefer_grid_15min(first, request, confirmed)
 
-        expanded = [_route_point(call) for call in expanded]
+        if request.source.preferred not in ("hive", "mysql"):
+            expanded = [_route_point(call) for call in expanded]
         if len(expanded) + steps > 5:
             expanded = expanded[:4 - steps] + ["剩余统计超出本次工具调用上限，尚未执行。"]
     except OutsideCoverage as exc:

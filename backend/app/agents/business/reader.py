@@ -85,6 +85,7 @@ class Reader:
             "business": True, "task_id": self.next_id(), "goal": goal,
             "question": goal, "query_spec": self.scope, "extra_params": conditions,
             "source_hint": engine, "exclude_sources": self.request.source.exclude,
+            "required_source": self.request.source.required, "preferred_source": self.request.source.preferred,
             "window_ref": window or {},
         }
         state = {"task": task, "turn_id": self.cfg["turn_id"]}

@@ -12,6 +12,7 @@ from app.agents.lexicon import (
     MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, comparisons,
     coordinated_grid_ids, extract_slots, negation_context, percentage_values,
 )
+from app.agents.runtime.execution import SourceConstraint
 from app.agents.semantic.catalog import TABLE_COLUMNS
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
 from app.agents.semantic.dsl import (
@@ -182,27 +183,46 @@ def _fault_conditions(c: dict[str, Any]) -> None:
     c.update(slot_window=(first, last), baseline_start=start.isoformat(), baseline_end=end.isoformat())
 
 
-_SOURCE_NAME = re.compile("mysql|hive|hbase", re.I)
+_SOURCE_NAME = r"(?<![a-z_])(?:mysql|hive|hbase)(?![a-z_])"
+_SOURCE_GROUP = re.compile(rf"{_SOURCE_NAME}(?:\s*(?:、|和|或|以及|/|及|与)\s*{_SOURCE_NAME})*", re.I)
+_SOURCE_VERB = r"(?:再|走|选|使用|用|通过|从|查询|查|检索|读取|访问|依赖|读|取|采用|调用|选择|接入|连接?|指定|换成?|切换到|改成|指定为)"
 _NEGATIVE_SOURCE = re.compile(
     r"(?:不要|别|不|禁止|禁用|拒绝|避免|排除|跳过|无需|不用|不得|不许|不必|不能|除)"
-    r"(?:再|走|选|使用|用|通过|从|查询|查|检索|读取|访问|依赖|读|取|采用|调用|选择|接入|使用的|\s)*$"
+    rf"(?:{_SOURCE_VERB}|\s)*$"
 )
-_NEGATIVE_SUFFIX = re.compile(r"^\s*(?:不要(?:查询|查|用|访问)|不用|禁用|除外|不允许|禁止|不可用|不能用)")
+_NEGATIVE_SUFFIX = re.compile(r"^(?:都)?(?:不要(?:查询|查|用|访问)|不用|禁用|除外|不允许|禁止|不可用|不能用)")
+_PREFER_SOURCE = re.compile(rf"(?:优先|首选|尽量|最好|先)(?:{_SOURCE_VERB}|\s)*$")
+_REQUIRE_SOURCE = re.compile(rf"(?:{_SOURCE_VERB}|(?:数据)?源[为是：:]|仅限|只限)$")
+_ABOUT_SOURCE = re.compile(r"(?:为什么|为何|如何|怎么|是否)[^，,。；;！？!?]*$")
 
 
 def parse_source_policy(text: str) -> dict[str, Any]:
     """Read only explicit source constraints. A negation must never force a connection."""
-    required, excluded = set(), set()
-    end, negative = 0, False
-    for match in _SOURCE_NAME.finditer(text):
-        prefix = text[end:match.start()].strip()
-        negative = bool(_NEGATIVE_SOURCE.search(negation_context(prefix)) or _NEGATIVE_SUFFIX.search(text[match.end():])
-                        or (negative and prefix in {"、", "和", "或", "以及", "/", "及"}))
-        (excluded if negative else required).add(match.group().lower())
+    required, excluded, preferred = set(), set(), set()
+    end = 0
+    for match in _SOURCE_GROUP.finditer(text):
+        prefix = negation_context(text[end:match.start()].strip())
+        suffix = text[match.end():].lstrip()
+        names = {s.lower() for s in re.findall(_SOURCE_NAME, match.group(), re.I)}
         end = match.end()
+        if _NEGATIVE_SOURCE.search(prefix) or _NEGATIVE_SUFFIX.search(suffix):
+            excluded.update(names)
+        elif _ABOUT_SOURCE.search(prefix):
+            continue
+        elif _PREFER_SOURCE.search(prefix) or suffix.startswith("优先"):
+            preferred.update(names)
+        elif preferred and re.search("不行|不可用|失败|否则|回退|备选", prefix):
+            continue
+        elif (_REQUIRE_SOURCE.search(prefix) or re.match(r"^(?:来|中|里)?(?:查|读|取数|统计)", suffix)
+              or text.strip() == match.group()):
+            required.update(names)
     if len(required) > 1 or required & excluded:
         raise ValueError("指定的数据源相互冲突，请明确本次查询使用哪个数据源。")
-    return {"required": next(iter(required), None), "exclude": sorted(excluded)}
+    policy = {"required": next(iter(required), None), "exclude": sorted(excluded)}
+    preferred -= excluded
+    if not required and len(preferred) == 1:
+        policy["preferred"] = preferred.pop()
+    return policy
 
 
 def realtime_point(text: str, slots: ExtractedSlots) -> str | None:
@@ -220,25 +240,35 @@ def realtime_point(text: str, slots: ExtractedSlots) -> str | None:
     return None
 
 
-def required_source(task: dict[str, Any]) -> str | None:
-    """A recommendation, such as a lookup tool, does not pin future turns to its source."""
-    if task.get("business") or task.get("action"):
-        return task.get("required_source")
-    try:
-        policy = parse_source_policy(str(task.get("original_question") or task.get("question") or ""))
-    except ValueError:
-        return None
-    if policy["required"]:
-        return policy["required"]
+def delegated_source(original: str, source: SourceConstraint, bound: SourceConstraint | None) -> SourceConstraint:
+    """The host may confirm a different source while retaining the original objective."""
+    if isinstance(bound, SourceConstraint):
+        return bound
+    policy = parse_source_policy(original)
+    if policy["required"] and source.required not in (None, policy["required"]):
+        raise ValueError("委派与原问指定的数据源不一致。")
+    return SourceConstraint(
+        required=policy["required"] or source.required,
+        preferred=policy.get("preferred") or source.preferred,
+        exclude=sorted(set(source.exclude).union(policy["exclude"])),
+    )
+
+
+def bind_direct_task(task: dict[str, Any], original: str) -> dict[str, Any]:
+    """Adapt a standalone query to the same source fields used by delegated tasks."""
     hint = task.get("source_hint")
-    if hint in ("hive", "hbase", "mysql") and hint == task.get("inherited_source"):
-        return hint
-    if not task.get("original_question"):
+    required = task.get("required_source")
+    if not required and hint in ("hive", "hbase", "mysql") and hint == task.get("inherited_source"):
+        required = hint
+    if not required and not task.get("original_question"):
         extra = task.get("extra_params") or {}
-        for source in ("hive", "hbase"):
-            if isinstance(extra, dict) and extra.get("require_" + source):
-                return source
-    return None
+        if isinstance(extra, dict):
+            required = next((s for s in ("hive", "hbase") if extra.get("require_" + s)), None)
+    proposed = SourceConstraint(required=required, preferred=task.get("preferred_source"),
+                                exclude=task.get("exclude_sources") or [])
+    source = delegated_source(original, proposed, None)
+    return {**task, "required_source": source.required, "preferred_source": source.preferred,
+            "exclude_sources": source.exclude}
 
 
 def _check_direction(direction: str | None, *texts: str) -> None:
@@ -590,8 +620,10 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         and "top_n" not in conditions
         and "direction" not in conditions
     )
-    required = required_source(task)
-    excluded = set(task.get("exclude_sources") or []) if structured else set(parse_source_policy(original)["exclude"])
+    required = task.get("required_source")
+    excluded = set(task.get("exclude_sources") or [])
+    if "mysql" in excluded:
+        excluded.update(("forecast", "realtime"))
     for text in (() if structured else {original, question}):
         if series or goal in FAULT_GOALS or goal in ("history", "details"):
             for n in _PRIOR_DAYS.findall(text):
@@ -618,7 +650,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         if goal not in FAULT_GOALS and conditions.get("source") == "hbase":
             conditions.pop("source")
     source = conditions.get("source") or "auto"
-    if source in excluded:
+    if source in excluded or {"latest": "realtime", "forecast": "forecast"}.get(goal) in excluded:
         raise ValueError("指定的数据源已被排除，未执行查询。")
     if source not in _SOURCES:
         raise ValueError("请求的数据源不在授权范围内。")
@@ -637,16 +669,18 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         conditions["require_hive"] = True
     if required == "hbase" or (source == "hbase" and "mysql" in excluded):
         conditions["require_hbase"] = True
-    if source == "auto" and "mysql" in excluded and goal not in ("forecast", "latest", "curve", "street_daily", "grid_latest"):
-        if "hive" in excluded:
-            raise ValueError("没有符合限制的离线数据源。")
-        conditions["source"] = "hive"
-        conditions["require_hive"] = True
-    if goal in ("curve", "grid_latest", "street_daily") and source == "auto":
+    point = goal in ("curve", "grid_latest", "street_daily", "grid_15min", "grid_curve") or conditions.get("lookup_type")
+    if source == "auto" and point:
         if "hbase" in excluded:
             raise ValueError("HBase 已被排除，不能执行点查。")
         if "mysql" in excluded:
-            conditions["require_hbase"] = True
+            conditions.update(source="hbase", require_hbase=True)
+    elif source == "auto" and goal not in ("forecast", "latest"):
+        available = {"mysql", "hive"} - excluded
+        if not available:
+            raise ValueError("没有符合限制的离线数据源。")
+        if len(available) == 1:
+            conditions["source"] = next(iter(available))
 
     window = task.get("window_ref") or {}
     if not isinstance(window, dict):

@@ -7,7 +7,7 @@ import pytest
 from app.agents.business import BUSINESS_SCHEMAS, run_business
 from app.agents.evidence.report import verify_and_build_output
 from app.agents.local_ports import DAY, SamplePorts
-from app.agents.runtime.execution import BUSINESS_TOOLS
+from app.agents.runtime.execution import BUSINESS_TOOLS, SourceConstraint
 from app.agents.settings import AgentSettings
 from app.agents.tools import build_default_tool_registry
 
@@ -39,6 +39,16 @@ def ports(cfg):
 
 def card(part):
     return verify_and_build_output(part["task"], finding=part["finding"], relevant_evidence=part["evidence"])
+
+
+def test_business_reads_honor_the_individual_host_binding_or_the_direct_request(cfg):
+    args = dict(original_question="只用 Hive 查供需缺口", scope={"district": "杨浦区", "date": DAY})
+    assert call(cfg, SUPPLY, **args)[0]["finding"]["status"] == "ok"
+    assert set(ports(cfg)) == {"hive"}
+    cfg["ports"].calls.clear()
+    cfg["bound_source"] = SourceConstraint(preferred="mysql")
+    assert call(cfg, SUPPLY, **args)[0]["finding"]["status"] == "ok"
+    assert set(ports(cfg)) == {"mysql"}
 
 
 def test_closed_actions_reject_unregistered_fields_and_bounds_before_read(cfg):

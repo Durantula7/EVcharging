@@ -8,7 +8,6 @@ from app.agents.orchestrator import AgentOrchestrator
 from app.schemas.chat import ChatResume, ChatTurnRequest
 
 pytestmark = pytest.mark.anyio
-stage2 = pytest.mark.xfail(strict=True, raises=AssertionError, reason="阶段 2：目标完成度与来源授权")
 
 FORECAST = "杨浦区9月7日18点滚动预测负荷"
 GAP = "杨浦区9月7日供需缺口前三个网格"
@@ -96,7 +95,6 @@ async def test_matching_districts_reach_their_own_workflows(ports):
         assert card.evidence[0].scope["district"] == expected
 
 
-@stage2
 async def test_missing_risk_cannot_be_discharged_by_a_load_comparison(ports):
     load = proposal("compare_realtime_load", "比较最新窗口与前五天同期", sample_policy="daily",
                     scope={"district": "杨浦区", "street": "长海路街道"})
@@ -139,7 +137,6 @@ async def test_offline_curve_uses_selected_result_even_when_another_is_newer(por
     assert set(selected.outputs[0].evidence_ids) <= set(card.evidence_ids)
 
 
-@stage2
 async def test_source_names_in_a_concept_question_do_not_require_a_choice(ports):
     answer = "Hive 常用于离线分析，MySQL 可提供服务层查询。"
     result = await ask(scripted(ports, answer=answer), "Hive 和 MySQL 有什么区别？")
@@ -147,7 +144,6 @@ async def test_source_names_in_a_concept_question_do_not_require_a_choice(ports)
     assert result.status == "answered" and answer in result.answer
 
 
-@stage2
 async def test_confirmed_source_switch_overrides_source_in_delegated_text(ports):
     ports.scenario = "hive_timeout"
     question = "用 Hive 查询 9月1日全市车流量的总量"
@@ -198,3 +194,63 @@ async def test_declared_precision_and_unit_must_match_the_actual_measurement(val
                   rows=[row], facts=dict(single_value=value, primary_metric="energy_kwh"))
     text = f"充电量为 {claim}。"
     assert checked_reply(text, [result], ["amount"]) == (text if valid else "", not valid)
+
+
+@pytest.mark.parametrize("action", ["switch", "dismiss", "expired", "wrong_session"])
+async def test_partial_followup_keeps_success_and_never_replays_another_target(ports, action):
+    from app.agents.orchestrator import ChatTurnError
+    from app.agents.storage import get_chat_history_store
+
+    ports.scenario = "hive_timeout"
+    question = "杨浦区9月7日历史充电量只用 Hive 查，浦东新区9月7日18点的滚动预测负荷。"
+    query = proposal("query_data", "用 Hive 查杨浦区历史充电量", scope=dict(date=DAY, district="杨浦区"))
+    plan = dict(tool="query_standard_metric", arguments=dict(metric="energy_kwh", date=DAY))
+    agent = scripted(ports, query, series("浦东新区"), plan=plan)
+    first = await ask(agent, question)
+    assert first.status == "partial" and first.clarify.slot == "source_fallback"
+    assert sorted(c["port"] for c in ports.calls) == ["forecast", "hive"]
+    store = get_chat_history_store()
+    sid = first.session_id
+    turn = first.turn_id
+    followup = ChatResume(turn_id=turn, choice_id="switch_mysql")
+    ports.calls.clear()
+    with pytest.raises(ChatTurnError):
+        await ask(agent, "改用 MySQL", resume=followup)
+    if action == "switch":
+        result = await ask(agent, "改用 MySQL", followup=followup, client_turn_id="once_only")
+        assert result.status == "answered" and result.turn_id != turn, result.answer
+        assert [c["port"] for c in ports.calls] == ["mysql"]
+        assert "杨浦区" in ports.calls[0]["params"].values()
+        ports.calls.clear()
+    if action == "dismiss":
+        assert store.cancel_pause(sid, turn)
+    if action == "expired":
+        pause = store.get_session_memory(sid)["pause"]
+        store.upsert_session_memory(sid, pause=dict(pause, expires=0))
+    saved = store.get_turn(sid, turn)["result"]
+    assert saved["status"] == "partial" and saved["outputs"] == first.model_dump(mode="json")["outputs"]
+    with pytest.raises(ChatTurnError) as error:
+        await agent.handle_turn(ChatTurnRequest(contract_version=2, session_id="unrelated" if action == "wrong_session" else sid,
+                                               message="改用 MySQL", followup=followup, client_turn_id="once_only"))
+    assert error.value.code == "PAUSE_EXPIRED" and not ports.calls
+
+
+async def test_repaired_historical_point_drops_only_the_invalid_proposal(ports):
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return dict(tool="query_standard_metric", arguments=dict(metric="charge_load_kw", intent="aggregate",
+                                                                   date=DAY, slot=73))
+        cards = payload["observations"]
+        if not cards:
+            return dict(action="call", calls=[proposal("compare_realtime_load", "全市18点充电负荷", scope=dict(slot=73))])
+        if len(cards) == 1:
+            return dict(action="call", calls=[proposal("query_data", "全市18点充电负荷", scope=dict(date=DAY, slot=73))])
+        return dict(action="answer", answer=cards[-1]["answer"], refs=[cards[-1]["result_id"]])
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+    q = ChatTurnRequest(contract_version=2, session_id="repaired", message="18 点的全市充电负荷是多少")
+    events = [event async for event in agent.stream_turn(q)]
+    data = events[-1]["data"]
+    assert data["status"] == "answered" and not data["unmet"], data["answer"]
+    assert [e["output"] for e in events if e["type"] == "result"] == data["outputs"]
+    assert len(data["outputs"]) == len(ports.calls) == 1

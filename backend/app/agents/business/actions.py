@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from app.agents.analysis.compute import compute_finding
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN
-from app.agents.query.conditions import OutsideCoverage
+from app.agents.query.conditions import OutsideCoverage, delegated_source
 from app.agents.runtime.execution import new_id
 
 from .contracts import MODELS, CurveAnalysis, FaultWindow, ForecastRisk, LoadComparison, SupplyGap
@@ -299,6 +299,8 @@ async def run_business(name: str, args: Record, cfg: Record) -> list[Record]:
             if re.search(r"同期|前\s*[1-6一二两三四五六]\s*天", question):
                 inputs["sample_policy"] = "daily"
         request = MODELS[name].model_validate(inputs)
+        original = str(args.get("original_question") or request.objective)
+        request.source = delegated_source(original, request.source, cfg.get("bound_source"))
         use = {"analyze_curve": "curve", "compare_realtime_load": "window", "analyze_forecast_risk": "window"}
         if any(ref.use != use.get(name) for ref in request.references):
             raise ValueError("引用用途与所选业务动作不匹配，请指定业务窗口或原始曲线。")

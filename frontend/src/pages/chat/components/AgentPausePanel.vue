@@ -34,7 +34,7 @@ function submitFreeText() {
     <div class="pause-head">
       <div class="pause-title">
         <Icon name="help" :size="16" />
-        <strong>需要确认您的查询意图</strong>
+        <strong>{{ pause.followup ? '确认后将另起一轮查询，保留本轮结果' : '需要确认您的查询意图' }}</strong>
       </div>
       <span v-if="pause.clarify.reason" class="pause-reason">{{ pause.clarify.reason }}</span>
     </div>
@@ -58,7 +58,7 @@ function submitFreeText() {
     </div>
 
     <form
-      v-if="pause.clarify.allow_free_text !== false"
+      v-if="!pause.followup && pause.clarify.allow_free_text !== false"
       class="pause-free"
       @submit.prevent="submitFreeText"
     >

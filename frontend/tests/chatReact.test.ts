@@ -210,6 +210,9 @@ describe('P2 observations and request boundaries', () => {
     );
     await expect(streamChatTurn({ ...req, session_id: 'other' })).rejects.toThrow(/标识/);
     await expect(streamChatTurn({ ...req, resume: { turn_id: 'other' } })).rejects.toThrow(/标识/);
+    await expect(streamChatTurn({ ...req, client_turn_id: 'new-turn', followup: {
+      turn_id: ids.turn_id, choice_id: 'switch',
+    } })).rejects.toThrow(/标识/);
   });
 
   it('checks the server request header for both content types', async () => {
@@ -227,13 +230,14 @@ describe('P2 observations and request boundaries', () => {
     await expect(streamChatTurn(req)).rejects.toThrow(/标识/);
   });
 
-  it.each(['resume', 'cancel'])('REV-F1 clears an expired %s and ignores stale rehydration', async how => {
+  it.each(['resume', 'followup', 'cancel'])('REV-F1 clears an expired %s and ignores stale rehydration', async how => {
     const store = useChatThreadStore();
-    const clarify = {question:'哪个区？', options:[], reason:'请选择范围'};
+    const clarify = {question:'哪个区？', options:[{id:'yangpu',label:'杨浦区'}], reason:'请选择范围'};
+    const status = how === 'followup' ? 'partial' : 'clarify';
     const detail = {
       session_id: req.session_id, title:'测试', created_at:'', updated_at:'',
       turns:[{ ...ids, turn_index:1, favorite:false, question:req.message, date:'2026-09-07',
-        created_at:'', updated_at:'', status:'clarify', result:{...last.data, status:'clarify', clarify, outputs:[]} }],
+        created_at:'', updated_at:'', status, result:{...last.data, status, clarify, outputs:how === 'followup' ? outputs : []} }],
     };
     store.applyPersistedSession(detail, {activate:true});
     expect(store.pause?.turnId).toBe(ids.turn_id);
@@ -244,6 +248,7 @@ describe('P2 observations and request boundaries', () => {
       return Response.json({data: path.includes('?limit=') ? {sessions:[detail]} : {session:detail}});
     }));
     if (how === 'resume') await store.resume({text:'杨浦区'});
+    else if (how === 'followup') await store.resume({choiceId:'yangpu'});
     else await store.cancelPause();
     await vi.waitFor(() => expect(store.hydrating).toBe(false));
     expect(store.pending).toBeNull();
@@ -252,6 +257,30 @@ describe('P2 observations and request boundaries', () => {
     store.applyPersistedSession(detail, {activate:true});
     expect(store.pause).toBeNull();
     expect(store.activeTurn?.view?.dismissed).toBe(true);
+  });
+
+  it('reconciles a committed followup on stream loss without resubmitting the choice', async () => {
+    const store = useChatThreadStore();
+    const result = { ...last.data, status:'partial', clarify:{
+      question:'要补查吗？', options:[{id:'retry', label:'补查'}], reason:'部分结果缺失',
+    } };
+    const record = { ...ids, turn_index:1, favorite:false, question:req.message, date:'2026-09-07',
+      created_at:'', updated_at:'', status:'partial', result };
+    const detail = { session_id:req.session_id, title:'已保存', created_at:'', updated_at:'',
+      turns:[record], pause_turn_id:result.turn_id };
+    store.applyPersistedSession(detail, { activate:true });
+    const turn_id = 'second-turn';
+    const next = { ...record, turn_id, turn_index:2, status:'answered', result:{ ...last.data, turn_id } };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(encode([{ ...first, turn_id }]), { headers:streamHeaders }))
+      .mockResolvedValueOnce(Response.json({ data:{ sessions:[detail] } }))
+      .mockResolvedValueOnce(Response.json({ data:{ session:{ ...detail, pause_turn_id:null, turns:[record,next] } } }));
+    vi.stubGlobal('fetch', fetcher);
+    await store.resume({ choiceId:'retry' });
+    await vi.waitFor(() => expect(store.hydrating).toBe(false));
+    expect(fetcher.mock.calls.map(([,init]) => init.method)).toEqual(['POST','GET','GET']);
+    expect(store.pause).toBeNull();
+    expect(store.order).toEqual([ids.turn_id,turn_id]);
   });
 
   it.each([
