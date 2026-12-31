@@ -63,6 +63,39 @@ def focus(turn):
     return dict(turn_id=turn.turn_id, result_id=turn.primary_result_id)
 
 
+@pytest.mark.parametrize("field", ["district", "compare_districts"])
+async def test_split_comparison_never_expands_a_bound_district(ports, field):
+    districts = ["浦东新区", "杨浦区"]
+    question = "和".join(districts) + "的桩数对比"
+    calls = [proposal("query_data", question, scope={"district": d}) for d in districts]
+    args = dict(metric="pile_count", intent="aggregate", group_by=["district"])
+    plan = dict(tool="query_standard_metric", arguments={**args, field: districts})
+    result = await ask(scripted(ports, *calls, plan=plan), question)
+    assert result.status == "answered", result.answer
+    assert len(ports.calls) == 2
+    assert sorted(card.evidence[0].scope["district"] for card in result.outputs) == sorted(districts)
+    for card in result.outputs:
+        assert [r["district"] for r in card.table.rows] == [card.evidence[0].scope["district"]]
+
+
+async def test_unconfirmed_comparison_list_rejected_before_read(ports):
+    question = "浦东新区和杨浦区的桩数对比"
+    call = proposal("query_data", question)
+    plan = dict(tool="query_standard_metric", arguments=dict(
+        metric="pile_count", group_by=["district"], district=["浦东新区", "松江区"]))
+    result = await ask(scripted(ports, call, plan=plan), question)
+    assert result.status != "answered" and not ports.calls
+
+
+async def test_one_district_cannot_complete_a_comparison(ports):
+    question = "浦东新区和杨浦区的桩数对比"
+    call = proposal("query_data", question, scope={"district": "杨浦区"})
+    plan = dict(tool="query_standard_metric", arguments=dict(metric="pile_count", group_by=["district"]))
+    result = await ask(scripted(ports, call, plan=plan), question)
+    assert result.status != "answered"
+    assert "浦东新区" in result.answer or any("浦东新区" in message for message in result.unmet)
+
+
 @pytest.mark.parametrize("question,call", [(FORECAST, series(None)), (GAP, gap(None))])
 async def test_missing_district_must_not_widen_to_city(ports, question, call):
     result = await ask(scripted(ports, call), question)

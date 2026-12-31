@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { timeLabel, type ChartSpec, type ResultTable, type TableColumn } from '@/api/models';
+import { timeLabel, type ChartSpec, type MapSpec, type ResultTable, type ResultViewData, type TableColumn } from '@/api/models';
+import Icon from '@/components/layout/Icon.vue';
+import type { DatumClickPayload } from './ChartCanvas.vue';
+import { rankPartition } from '../charting/spec';
 import { formatMeasure } from '../charting/format';
 import StateView from '@/components/ui/StateView.vue';
 import { isRatioUnit } from '../charting/compat';
@@ -10,6 +13,9 @@ const props = withDefaults(
   defineProps<{
     table: ResultTable;
     spec: ChartSpec;
+    result?: ResultViewData | null;
+    pending?: boolean;
+    selection?: MapSpec | null;
     view?: ChartViewConfig;
     maxHeight?: number;
   }>(),
@@ -18,7 +24,36 @@ const props = withDefaults(
   },
 );
 
-const transformed = computed(() => applyViewTransform(props.table, props.spec, props.view));
+const emit = defineEmits<{ (e: 'locate', point: DatumClickPayload): void }>();
+const partition = computed(() => rankPartition(props.result));
+// The server has already ranked each group. A global sort, pivot or Top N would change its meaning.
+const transformed = computed(() => partition.value
+  ? { ...props.table, truncatedToOther: false }
+  : applyViewTransform(props.table, props.spec, props.view));
+
+const locations = computed(() => {
+  const output = props.result;
+  const map = output?.map_spec;
+  if (!partition.value || props.pending || output?.status !== 'ok' || !map?.date ||
+      output.link?.page !== 'history' || (map.page && map.page !== 'history') ||
+      map.slot || output.link.slot || map.mode === 'district' || !map.metric || output.link.metric !== map.metric) return [];
+
+  return props.table.rows.map(row => {
+    const date = partition.value === 'date' ? row.date : output.window?.date;
+    if (typeof date !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(date) ||
+        (map.date_range && (date < map.date_range[0] || date > map.date_range[1])) ||
+        (partition.value === 'district' && date !== map.date)) return null;
+    const district = typeof row.district === 'string' ? row.district.trim() : '';
+    if (partition.value === 'district' && !district) return null;
+    if (typeof row.grid_id === 'string' && /^\d+_\d+$/.test(row.grid_id)) {
+      return { key: 'grid_id', point: { date, district, grid_id: row.grid_id } };
+    }
+    if (typeof row.street === 'string' && row.street.trim()) {
+      return { key: 'street', point: { date, district, street: row.street.trim() } };
+    }
+    return null;
+  });
+});
 
 function formatCell(val: unknown, col: TableColumn): string {
   if (val === null || val === undefined) return '—';
@@ -63,7 +98,10 @@ function headerUnit(col: TableColumn): string {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(row, rIdx) in transformed.rows" :key="rIdx">
+          <tr
+            v-for="(row, rIdx) in transformed.rows" :key="rIdx"
+            :class="{ 'group-start': partition && rIdx && transformed.rows[rIdx - 1][partition] !== row[partition] }"
+          >
             <td
               v-for="col in transformed.columns"
               :key="col.key"
@@ -73,7 +111,18 @@ function headerUnit(col: TableColumn): string {
               }"
               :title="cellTitle(row[col.key], col)"
             >
-              {{ formatCell(row[col.key], col) }}
+              <button
+                v-if="locations[rIdx]?.key === col.key"
+                type="button" class="locate-row"
+                :aria-label="`在地图上定位 ${locations[rIdx]!.point.date} ${row[col.key]}`"
+                :aria-current="selection?.date === locations[rIdx]!.point.date &&
+                  (selection.grid_id || selection.street) === row[col.key] ? 'location' : undefined"
+                title="在地图上定位此行"
+                @click="emit('locate', locations[rIdx]!.point)"
+              >
+                <Icon name="pin" :size="13" />{{ formatCell(row[col.key], col) }}
+              </button>
+              <template v-else>{{ formatCell(row[col.key], col) }}</template>
             </td>
           </tr>
         </tbody>
@@ -159,6 +208,20 @@ function headerUnit(col: TableColumn): string {
 .data-table tbody tr:hover td {
   background: var(--teal-soft, rgba(8, 124, 120, 0.08));
 }
+.data-table tr.group-start td { border-top: 1px solid var(--rule, #d8e1df); }
+.locate-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  padding: 0;
+  color: var(--teal, #087c78);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.locate-row:hover { text-decoration: underline; }
+.locate-row[aria-current] { font-weight: 700; text-decoration: underline; }
 .empty-table,
 .table-note {
   margin-top: 8px;

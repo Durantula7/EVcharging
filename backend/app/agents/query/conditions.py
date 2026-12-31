@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from app.agents.lexicon import (
     MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, comparisons,
-    coordinated_grid_ids, extract_slots, negation_context, percentage_values, point_slots,
+    coordinated_grid_ids, extract_slots, extract_top_n, negation_context, percentage_values, point_slots,
 )
 from app.agents.runtime.execution import SourceConstraint
 from app.agents.semantic.catalog import TABLE_COLUMNS
@@ -54,7 +54,7 @@ _PERIOD = re.compile(
 )
 _SPEC_FIELDS = {
     "intent", "metric", "date", "date_range", "slot", "slot_window", "scope", "district", "street", "grid_id",
-    "group_by", "compare_districts", "street_keys", "count_of", "threshold", "op", "direction",
+    "group_by", "partition_by", "compare_districts", "street_keys", "count_of", "threshold", "op", "direction",
     "top_n", "source", "days", "horizon",
 }
 _TOOL_FIELDS = {
@@ -66,6 +66,10 @@ _TOOL_FIELDS = {
 
 class OutsideCoverage(ValueError):
     """A validly formed request is outside the project snapshot."""
+
+
+class UnsupportedGoal(ValueError):
+    """A permanent capability boundary that changing tools cannot resolve."""
 
 
 def _date(value: Any) -> str:
@@ -130,6 +134,59 @@ def _groups(value: Any, *, custom: bool = False) -> list[str]:
     if len(groups) != len(set(groups)) or ("street" in groups and "district" not in groups):
         raise ValueError("分组维度重复或街道缺少行政区维度。")
     return groups
+
+
+_RANK_ENTITY = re.compile(r"(?:网格|街[道镇])(?!数)")
+_BY_DISTRICT = re.compile(r"(?:每个?|各个?|逐|按)(?:行政)?区")
+
+
+def requested_partition(text: str) -> list[str]:
+    """Only bind an explicit per-group rank. The ranking of districts itself is global."""
+    if not (re.search(r"排[名行]|最[高低多少大小]", text) or extract_top_n(_PRIOR_DAYS.sub("", text))):
+        return []
+    entity = _RANK_ENTITY.search(text)
+    if (re.search(r"(?:每一?|逐|各|按)[日天](?!均)", text) and not re.search("哪一?[天日]", text)
+            and (entity or re.search(r"行政区|[个各些的]区", text))):
+        return ["date"]
+    if entity and _BY_DISTRICT.search(text):
+        return ["district"]
+    return []
+
+
+def partition_groups(text: str, partition: list[str]) -> list[str]:
+    nouns = _RANK_ENTITY.findall(text)
+    entity = ["district"]
+    if nouns:
+        entity = ["grid_id"] if nouns[-1] == "网格" else ["district", "street"]
+    return list(dict.fromkeys([*partition, *entity]))
+
+
+def check_partition(text: str, c: dict | None = None, tool: str | None = None) -> None:
+    """Reject unsupported requests before delegation and check proposed parameters before reading."""
+    expected = requested_partition(text)
+    if not expected and (c is None or "partition_by" not in c):
+        return
+    if expected == ["date"] and _RANK_ENTITY.search(text) and _BY_DISTRICT.search(text):
+        raise UnsupportedGoal("暂时只支持按日或按区单独排名，无法同时按日和按区取榜单。")
+    limit = extract_top_n(_PRIOR_DAYS.sub("", text), limit=None)
+    if limit is not None and not 1 <= limit <= MAX_TOP_N:
+        raise UnsupportedGoal(f"请求每组 {limit} 名超出范围，请选择每组 1 至 {MAX_TOP_N} 名。")
+    if c is None:
+        return
+    partition = c.get("partition_by")
+    if partition not in (["date"], ["district"]) or (expected and expected != partition):
+        raise ValueError(f"分组排名需要 partition_by={expected or '单列日期或行政区数组'}，不能合并成全局榜。")
+    if tool != "query_standard_metric" or c.get("intent") != "ranking":
+        raise ValueError("分组排名须使用 query_standard_metric，intent 填 ranking。")
+    supplied = c.get("top_n", limit or 1)
+    if type(supplied) is not int or not 1 <= supplied <= MAX_TOP_N or (limit and limit != supplied):
+        raise ValueError(f"top_n 必须与原问每组名次数一致，每组限 1 至 {MAX_TOP_N} 名。")
+    _check_direction(c.get("direction", "DESC"), text)
+    if expected and len(set(_RANK_ENTITY.findall(text))) <= 1:
+        keys = partition_groups(text, expected)
+        groups = c.get("group_by")
+        if not isinstance(groups, list) or len(groups) != len(keys) or any(k not in groups for k in keys):
+            raise ValueError(f"原问的分组排名要求 group_by={keys}，包含分区列及完整的排名对象标识。")
 
 
 def _bounded(value: Any, maximum: int, key: str) -> int:
@@ -428,6 +485,9 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
                     c["threshold"] = ratio
                     break
     text, raw = _bind_excerpt(original, c)
+    check_partition(text, c, task["action"])
+    if c.get("partition_by") == ["district"] and not raw.district and c.get("district"):
+        raise ValueError("各区排名不能缩小到单个行政区。")
     if raw.date_out_of_range:
         raise OutsideCoverage("原问日期超出数据覆盖范围。")
     if raw.date_range:
@@ -517,6 +577,8 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         if not isinstance(item, dict) or item.keys() - allowed:
             raise ValueError("查询包含无法验证的条件，未忽略条件执行。")
         for key, value in item.items():
+            if key == "partition_by" and value not in (["date"], ["district"]):
+                raise ValueError("partition_by 必须为 ['date'] 或 ['district']。")
             if value is None:
                 continue
             if key == "data_date":
@@ -621,6 +683,8 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
                 and conditions.get("intent") in ("aggregate", "ranking")
                 and not extract_slots(task.get("original_question") or "").slot_window):
             conditions.pop("slot_window")
+    elif not structured:
+        check_partition(original, conditions, "query_standard_metric")
     if goal == "curve" and (conditions.get("date_range") or raw.date_range or slots.date_range):
         put("group_by", ["date", "slot"])
     series = (
@@ -830,6 +894,7 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
     if spec.measure_filters:
         spec.threshold_scope = conditions.get("threshold_scope") or threshold_scope(question)
     requested = conditions.get("intent")
+    partition = conditions.get("partition_by")
     # A planner may paraphrase “哪天” as “最高的一天”. Fill only an omitted
     # dimension from the user question, preserving all explicit filters.
     if not conditions.get("group_by") and re.search(r"哪天|哪一天|哪日", question):
@@ -856,9 +921,9 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
             and groups in ([], ["grid_id"], ["district"], ["district", "street"])
             and all(mf.metric in _DAILY_HEATMAP_METRICS for mf in spec.measure_filters)
         )
-        if (spec.measure_filters and not range_grid_filter) or spec.compare_values or groups not in (
-            [], ["date"], ["date", "slot"], ["district"], ["district", "street"], ["grid_id"]
-        ):
+        supported_groups = ([], ["date"], ["date", "slot"], ["district"], ["district", "street"], ["grid_id"])
+        if ((spec.measure_filters and not range_grid_filter) or spec.compare_values
+                or not partition and groups not in supported_groups):
             raise ValueError("当前查询不支持该区间的筛选或分组。")
         spec.date = None
         spec.filters = [f for f in spec.filters if f.field != "date"]
@@ -879,7 +944,7 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
                 or (not groups and re.search("哪天|哪一天|每天|逐日|按日", question))
             )
         )
-        if asks_date_series:
+        if asks_date_series and not partition:
             _check_direction(conditions.get("direction"), question, standalone)
             spec.group_by = ["date", "slot"] if groups == ["date", "slot"] else ["date"]
             spec.intent = "time"
@@ -907,9 +972,11 @@ def apply_conditions(spec: QuerySpec, conditions: dict[str, Any], slots: Extract
         direction = conditions.get("direction", spec.order.direction if spec.order else "DESC")
         _check_direction(direction, question, standalone)
         spec.intent = "ranking"
-        spec.limit = conditions.get("top_n", 1 if groups == ["date"] and "哪" in question else spec.limit or 10)
+        spec.limit = conditions.get("top_n", 1 if partition or groups == ["date"] and "哪" in question else spec.limit or 10)
         spec.order = OrderSpec(field=spec.metrics[0], direction=direction)
     elif groups == ["slot"]:
         spec.intent = "time"
         spec.order = OrderSpec(field="slot", direction="ASC")
+    if partition:
+        return QuerySpec.model_validate({**spec.model_dump(), "partition_by": partition})
     return spec

@@ -218,7 +218,8 @@ def route_query(spec: QuerySpec) -> RouteDecision:
             join_on=("grid_id", "grid_id") if (has_district or has_street) else None,
             grain="grid",
             requires_date=not has_date_group and not has_date_filter,
-            aggregated=bool(spec.count_of == "grid_id") or is_multi_date_filter or bool(groups - {"grid_id", "date"}),
+            aggregated=bool(spec.partition_by) or spec.count_of == "grid_id" or is_multi_date_filter
+                       or bool(groups - {"grid_id", "date"}),
         )
 
     # 5. Street daily grain -> ads_street_daily
@@ -227,7 +228,7 @@ def route_query(spec: QuerySpec) -> RouteDecision:
             table="ads_street_daily",
             grain="street",
             requires_date=not has_date_group and not has_date_filter,
-            aggregated=is_multi_date_filter and not has_date_group,
+            aggregated=bool(spec.partition_by) or (is_multi_date_filter and not has_date_group),
         )
 
     # 6. District daily grain -> ads_district_supply
@@ -236,7 +237,7 @@ def route_query(spec: QuerySpec) -> RouteDecision:
             table="ads_district_supply",
             grain="district",
             requires_date=not has_date_group and not has_date_filter,
-            aggregated=is_multi_date_filter and not has_date_group,
+            aggregated=bool(spec.partition_by) or (is_multi_date_filter and not has_date_group),
         )
 
     # 7. City daily grain -> ads_kpi

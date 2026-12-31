@@ -10,7 +10,10 @@ from app.agents.conversation.delivery import DIRECTION, explicit_outputs, metric
 from app.agents.context import retrieve_relevant_tables
 from app.agents.data_agent.coverage import attach_coverage, validated_checks
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots
-from app.agents.query.conditions import OutsideCoverage, delegated_source, realtime_point, repair_observation_day
+from app.agents.query.conditions import (
+    OutsideCoverage, _bind_excerpt, check_partition, delegated_source, partition_groups, realtime_point,
+    repair_observation_day, requested_partition,
+)
 from app.agents.query.executor import QueryExecutor
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
 from app.agents.runtime.execution import DataRequest, Scope
@@ -25,6 +28,7 @@ _SYSTEM = """只规划当前 objective，question 提供语义，conditions 已�
 返回 JSON {"tool":"query_standard_metric","arguments":{"metric":"指标名","intent":"aggregate"}}，多项用 {"calls":[...]}。
 标准指标按原口径查。intent 可选 aggregate 汇总、time 序列、ranking 排名（direction ASC/DESC，top_n 默认1）、filter 筛选（仅原问明确给出 op、threshold 时，比例用小数，数达标网格才加 count_of=grid_id）。
 group_by 用维度数组。区间总体不拆日，跨日时段排名按 ["date","slot"]。同一时点逐格读数可用 grid_id 数组。车流量 veh_count 已按有桩网格统计，无需附加筛选或分组。
+每组排名用一次 query_standard_metric，intent=ranking，partition_by 仅 ["date"] 或 ["district"]，group_by 包含分区列和排名对象（街镇需 district、street，网格需 grid_id），top_n 为每组名次上限 1..20。全局榜省略 partition_by。
 非标准维度、跨表或自定义统计选 submit_read_query，仍只交业务参数，后续生成 SQL。按需 get_metric_definition(metric) 或 search_schema(query)。
 只选 available_tools 中的读数操作，执行端负责选源。歧义用 need_clarification(question)，无法满足用 unsupported(reason)。"""
 _MULTI = """
@@ -37,7 +41,7 @@ _STANDARD_DIMENSIONS = {
 _LOCATION = {"district", "street", "grid_id"}
 _SCOPE = set(Scope.model_fields)
 _CONDITIONS = _SCOPE | {
-    "metric", "group_by", "intent", "top_n", "direction", "threshold", "op", "count_of", "compare_districts",
+    "metric", "group_by", "partition_by", "intent", "top_n", "direction", "threshold", "op", "count_of", "compare_districts",
 }
 _LOOKUPS = {"street_15min": "curve", "street_daily": "street_daily", "grid_latest": "grid_latest",
             "grid_15min": "grid_15min"}
@@ -70,6 +74,9 @@ def local_conditions(question: str) -> dict[str, Any]:
         raise ValueError("请说明要查看日均负荷，还是指定时段的负荷。")
     if slots.metric == "charge_load_kw" and slots.slot is None and "日均" in question:
         slots.metric = conditions["metric"] = "avg_charge_load_kw"
+    if partition := requested_partition(question):
+        return dict(conditions, intent="ranking", partition_by=partition, group_by=partition_groups(question, partition),
+                    top_n=slots.top_n or 1, direction="ASC" if re.search("最[低少小]", question) else "DESC")
     spec, confidence = parse_rule_based(question, slots)
     if spec and (confidence >= 0.7 or ("车道" in question and "street" in spec.group_by)):
         conditions["intent"] = "aggregate" if spec.intent == "time" and slots.slot else spec.intent
@@ -176,6 +183,19 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     source = request.source.required
     excluded = request.source.exclude
     confirmed = dict(conditions)
+    # A model can repeat the original comparison list while filling one bound
+    # district. Accept only the exact list and never widen the delegated scope.
+    if name == "query_standard_metric" and params.get("intent", "aggregate") in ("compare", "aggregate"):
+        districts = params.get("compare_districts")
+        if isinstance(params.get("district"), list) and districts is None:
+            if not params["district"] or params["district"] != extract_slots(original).compare_districts:
+                raise ValueError("地区列表与原问比较范围不一致。")
+            params = dict(params)
+            districts = params["compare_districts"] = params.pop("district")
+        if districts is not None and districts == extract_slots(original).compare_districts and districts:
+            if confirmed.get("district") in districts and params.get("group_by") in (None, [], ["district"]):
+                params = dict(params, intent="aggregate", group_by=["district"])
+                del params["compare_districts"]
     # Match DataRequest.scope's trimmed, empty-string defaults. Empty optional
     # location fields cannot erase an already bound district, street or grid.
     location = Scope.model_validate({k: v for k, v in params.items() if k in _LOCATION and v is not None})
@@ -190,7 +210,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
             spec["date"] = day
     # The singular entity requested by the user takes precedence over the
     # number of candidate rows the model proposed for a standard ranking.
-    if name == "query_standard_metric" and spec.get("intent") == "ranking":
+    if name == "query_standard_metric" and spec.get("intent") == "ranking" and not spec.get("partition_by"):
         limit = extract_slots(original).top_n
         if limit == 1 and type(spec.get("top_n")) is int and 1 < spec["top_n"] <= 100:
             spec["top_n"] = limit
@@ -264,7 +284,7 @@ def _local(request: DataRequest, confirmed: dict, original: str = "") -> dict:
     if "date_range" in confirmed:
         values.pop("date", None)
     if "intent" in confirmed:
-        for name in ("intent", "group_by", "top_n", "direction", "count_of"):
+        for name in ("intent", "group_by", "partition_by", "top_n", "direction", "count_of"):
             values.pop(name, None)
     if not confirmed.get("metric") and not values.get("metric"):
         return {"tool": "need_clarification", "arguments": {"question": "请说明要查询的指标。"}}
@@ -449,6 +469,9 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         prompt = _SYSTEM + (_MULTI if multi else "")
         payload["allowed_argument_names"] = sorted(_CONDITIONS | ({"stats"} if multi else set()))
         hints = extract_slots(original)
+        if hints.compare_districts:
+            payload["grouping"] = ("仅按已绑定单区汇总，不再填写地点。" if confirmed.get("district")
+                                   else "多区比较用 compare_districts 数组和 group_by=['district']。")
         if any(g.predicates for g in outputs):
             payload["requested_counts"] = [g.label for g in outputs if g.predicates]
             prompt += "\n按委派分别统计各项。双边界区间只提交其中一个原始边界，程序会同时应用另一侧。"
@@ -505,11 +528,20 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             calls = _merge_ordered_calls(calls, confirmed["street_keys"])
         if confirmed.get("grid_id") and len(calls) > 1:
             calls = _bound_point_calls(calls, confirmed["grid_id"], outputs)
+
+        def expand(call):
+            params = call.get("arguments") if isinstance(call, dict) else None
+            if isinstance(params, dict) and ("partition_by" in params or requested_partition(original)):
+                proposal = {**confirmed, **params}
+                excerpt, _ = _bind_excerpt(original, proposal)
+                check_partition(excerpt, proposal, call.get("tool"))
+            return _expand_points(call, confirmed, outputs)
+
         # Expand only a typed operation explicitly selected by the data agent.
         expanded = []
         for call in calls:
             try:
-                expanded.extend(_expand_points(call, confirmed, outputs))
+                expanded.extend(expand(call))
             except ValueError as exc:
                 # One correction for this malformed item only, before any read.
                 # Keep the response and feedback local to this delegation.
@@ -519,7 +551,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                         "invalid": call, "reason": str(exc), "request": "只修正这一项，返回单个工具和业务参数。"
                     }}, "data_plan")
                 try:
-                    replacements = _expand_points(repaired, confirmed, outputs) if repaired else []
+                    replacements = expand(repaired) if repaired else []
                 except ValueError:
                     replacements = []
                 expanded.extend(replacements or [str(exc)])

@@ -137,6 +137,8 @@ class History:
             card = self.card(ref.result_id)
             if card["status"] not in ("ok", "partial"):
                 raise ValueError("这份结果没有可复用的有效数据。")
+            if ref.use == "ordered_entities" and (card.get("facts") or {}).get("partition_by"):
+                raise ValueError("分组榜没有统一的全局名次，请明确要沿用哪一组的名单。")
             if not set(self.index[ref.result_id]["sources"]) <= allowed:
                 raise PermissionError("原结果来源与本次范围不符。")
             for eid in card["evidence_ids"]:

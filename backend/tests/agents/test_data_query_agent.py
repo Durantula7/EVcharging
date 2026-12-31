@@ -10,8 +10,9 @@ from app.agents.data_agent import run_data
 from app.agents.guard import validate_sql_ast
 from app.agents.hive.mysql_ro import AgentPorts
 from app.agents.local_ports import DAY, SamplePorts
-from app.agents.query.conditions import parse_source_policy
+from app.agents.query.conditions import parse_source_policy, requested_partition
 from app.agents.query.sql import bind_generated_sql
+from app.agents.query.strategies import inspect_coverage_node
 from app.agents.runtime.execution import Access, AuthorizedPorts, Budget, SourceConstraint
 from app.agents.settings import AgentSettings
 
@@ -34,6 +35,82 @@ def run(db, args, *responses, **extra):
         cfg["decide"] = decide
     results = asyncio.run(run_data(args, cfg))
     return results[0], [c.args[2] for c in decide.await_args_list]
+
+
+DAILY_RANK = "9月1日至7日，每天充电量前三的街道"
+DAILY_PLAN = dict(metric="energy_kwh", intent="ranking", direction="DESC", top_n=3,
+                  partition_by=["date"], group_by=["date", "district", "street"])
+
+
+def test_original_daily_request_corrects_global_plan_before_read(db):
+    args = {"objective": "9月1日至7日充电量最高的街道", "original_question": DAILY_RANK}
+    global_plan = action(metric="energy_kwh", intent="ranking", top_n=3, group_by=["district", "street"])
+    result, calls = run(db, args, global_plan, action(**DAILY_PLAN))
+    assert calls == ["data_plan", "data_plan"] and len(db.calls) == 1
+    assert result["status"] == "ok" and len(result["rows"]) == 21
+    assert result["semantic"]["query_spec"] == {**DAILY_PLAN, "date_range": ["2026-09-01", DAY]}
+    assert [row["group_rank"] for row in result["rows"]] == [1, 2, 3] * 7
+    assert not result["coverage"]["short_groups"]
+
+
+def test_district_rank_reports_each_short_or_empty_group(db):
+    result, _ = run(db, {"objective": "9月7日各区充电量最高的两个网格"})
+    counts = result["coverage"]["group_counts"]
+    assert result["status"] == "ok" and len(counts) == 16
+    assert counts["杨浦区"] == 2 and counts["嘉定区"] == 1 and counts["虹口区"] == 0
+    assert result["coverage"]["short_groups"] == {k: v for k, v in counts.items() if v < 2}
+    assert result["coverage"]["missing_groups"] == [k for k, v in counts.items() if not v]
+    assert sum(counts.values()) == len(result["rows"]) > 2
+
+
+@pytest.mark.parametrize("bad", [
+    {"partition_by": invalid} for invalid in (None, [], "date", ["district"], ["date", "district"])
+] + [{"group_by": ["date", "street"]}, {"group_by": ["date", "grid_id"]},
+     {"top_n": 1}, {"top_n": 21}, {"intent": "aggregate"}])
+def test_invalid_partition_or_unrepaired_global_plan_performs_no_read(db, bad):
+    plan = action(**{**DAILY_PLAN, **bad})
+    result, calls = run(db, {"objective": DAILY_RANK}, plan, plan)
+    assert result["status"] == "insufficient" and not db.calls and calls == ["data_plan"] * 2
+
+
+@pytest.mark.parametrize("text", [DAILY_RANK.replace("前三", "前21"), "每天每区充电量前三的网格"])
+def test_unsupported_limits_and_nested_partitions_are_not_silently_reduced(db, text):
+    result, _ = run(db, {"objective": text})
+    assert result["status"] == "insufficient" and not db.calls
+
+
+@pytest.mark.parametrize("text", ["各区网格数量最多的三个区", "按日均车流量选出前五的网格", "每天长海路街道的充电量，哪天最高"])
+def test_global_ranking_is_not_partitioned(text):
+    assert not requested_partition(text)
+
+
+def _rank_evidence(rows, *, truncated=False):
+    spec = dict(DAILY_PLAN, date_range=["2026-09-01", "2026-09-02"])
+    return inspect_coverage_node({
+        "semantic_summary": {"query_spec": spec}, "metric": "energy_kwh", "strategy": "semantic",
+        "tool_result": {"truncated": truncated}, "rows": rows,
+    }, {})["evidence"]
+
+
+FIRST = dict(date="2026-09-01", district="杨浦区", street="长海路街道", energy_kwh=8, group_rank=1)
+
+
+def test_absent_days_and_wholly_empty_rank_are_counted():
+    assert _rank_evidence([FIRST])["coverage"]["short_groups"] == {"2026-09-01": 1, "2026-09-02": 0}
+    empty = _rank_evidence([])
+    assert empty["status"] == "empty" and empty["coverage"]["missing_groups"] == ["2026-09-01", "2026-09-02"]
+    assert _rank_evidence([FIRST], truncated=True)["error_code"] == "INVALID_RESULT"
+
+
+@pytest.mark.parametrize("bad", [
+    {"date": DAY}, {"district": "未知区"}, {"street": ""}, {"street": "长海路街道"},
+    {"group_rank": 1}, {"group_rank": "2"}, {"group_rank": 3}, {"energy_kwh": 9},
+    {"energy_kwh": float("nan")}, {"energy_kwh": None}, {"energy_kwh": True}, {"energy_kwh": 8},
+])
+def test_unverified_group_keys_ranks_and_values_are_never_delivered(bad):
+    second = dict(FIRST, group_rank=2, street="五角场街道", energy_kwh=5)
+    result = _rank_evidence([FIRST, {**second, **bad}])
+    assert result["error_code"] == "INVALID_RESULT" and not result["rows"]
 
 
 @pytest.mark.parametrize("text,expected,excluded", [

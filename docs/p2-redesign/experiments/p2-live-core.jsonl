@@ -1,0 +1,15 @@
+{"id": "1", "session": "1", "question": "上海市总共有多少根充电桩", "required_stages": ["main", "data_plan"]}
+{"id": "2", "session": "2", "question": "有桩的网格有多少个", "required_stages": ["main", "data_plan"]}
+{"id": "3", "session": "3", "question": "充电桩数量最多的 5 个区", "required_stages": ["main", "data_plan"]}
+{"id": "4", "session": "4", "question": "日充电量最高的 10 个街道", "required_stages": ["main", "data_plan"]}
+{"id": "5", "session": "5", "question": "杨浦区的平均负载率是多少", "required_stages": ["main", "data_plan"]}
+{"id": "6", "session": "6", "question": "负载率超过 1% 的网格有几个", "required_stages": ["main", "data_plan"]}
+{"id": "7", "session": "7", "question": "18 点的全市充电负荷是多少", "required_stages": ["main", "data_plan"]}
+{"id": "8", "session": "8", "question": "哪一天的电量最高", "required_stages": ["main", "data_plan"]}
+{"id": "9", "session": "9", "question": "浦东新区和杨浦区的桩数对比", "required_stages": ["main", "data_plan"]}
+{"id": "cross1", "session": "cross", "question": "杨浦区长海路街道 9 月 7 日的充电负荷曲线", "required_stages": ["main", "data_plan"]}
+{"id": "cross2", "session": "cross", "question": "这里最新完整窗口和历史同一时段差多少，下一时段哪些网格可能过载"}
+{"id": "cross3", "session": "cross", "question": "只根据已有结果解释这个变化，不要从数据库取数。"}
+{"question": "9月1日至7日，每天充电量最高的三个街道分别是哪些？给出各自的电量。", "id": "rank1", "session": "rank1", "required_stages": ["main", "data_plan"]}
+{"question": "9月7日各区充电量最高的两个网格分别是哪些？列出电量。", "id": "rank2", "session": "rank2", "required_stages": ["main", "data_plan"]}
+{"id": "bounds", "session": "bounds", "question": "9月1日至7日，每天充电量最高的前21个街镇"}

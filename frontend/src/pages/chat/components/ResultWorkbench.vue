@@ -26,7 +26,7 @@ import {
   formatKpiSub,
   isUncertifiedResult,
 } from '../charting/highlights';
-import { normalizeSpec } from '../charting/spec';
+import { normalizeSpec, rankPartition } from '../charting/spec';
 import type { ChartViewConfig } from '../charting/transform';
 import ChartCanvas, { type DatumClickPayload } from './ChartCanvas.vue';
 import ChartQuickConfig from './ChartQuickConfig.vue';
@@ -129,6 +129,11 @@ function closePopovers() {
 const hasPendingVisual = computed(() => props.visualTurn?.id === 'stream');
 const showWelcome = computed(() => !props.visualTurn);
 const activeResult = computed(() => props.visualTurn?.result ?? null);
+const partition = computed(() => rankPartition(activeResult.value));
+const rankingWindow = computed(() => {
+  const window = activeResult.value?.window;
+  return Array.isArray(window?.date_range) ? window.date_range.join(' 至 ') : window?.date;
+});
 
 const effectiveDate = computed(() => {
   const result = activeResult.value;
@@ -137,6 +142,7 @@ const effectiveDate = computed(() => {
 });
 
 const activeMapSpec = computed<MapSpec | null>(() => {
+  if (partition.value && !props.mapOverride?.date) return null;
   const base = hasPendingVisual.value ? null : activeResult.value?.map_spec ?? null;
   if (!base || !base.metric || !base.date) return null;
   if (base.page === 'forecast' && (!base.experiment || !base.slot)) return null;
@@ -180,7 +186,9 @@ const markCompatMap = computed(
   () => new Map(markCompatList.value.map((item) => [item.mark, item])),
 );
 
-const activeMark = computed<ChartMark>(() => resolveDefaultMark(table.value, spec.value, effectiveView.value?.mark));
+const activeMark = computed<ChartMark>(() =>
+  partition.value ? 'table' : resolveDefaultMark(table.value, spec.value, effectiveView.value?.mark),
+);
 
 const initialTab = (): EvidenceTab => {
   const output = props.visualTurn?.result;
@@ -420,6 +428,7 @@ function onExportCsv() {
 
 function onChartPointSelect(payload: DatumClickPayload) {
   emit('chartPointSelect', payload);
+  if (partition.value) activeTab.value = 'map';
 }
 
 function onToggleFavorite() {
@@ -461,6 +470,7 @@ function onJumpDashboard() {
                 </span>
               </h3>
               <div class="header-badges">
+                <span v-if="partition && rankingWindow" class="badge">{{ rankingWindow }}</span>
                 <span v-if="hasPendingVisual" class="badge badge-live">
                   <span class="badge-dot" aria-hidden="true" />
                   已核验分项
@@ -499,7 +509,7 @@ function onJumpDashboard() {
             <div class="header-controls">
               <!-- Apple Segmented Control: 4 Quick Marks -->
               <div
-                v-if="hasVisualData"
+                v-if="hasVisualData && !partition"
                 class="apple-segmented mark-segmented"
                 role="group"
                 aria-label="快速切换图表类型"
@@ -523,7 +533,7 @@ function onJumpDashboard() {
 
               <!-- Floating Frosted-Glass Config Inspector Trigger + Popover -->
               <div
-                v-if="hasVisualData"
+                v-if="hasVisualData && !partition"
                 ref="configAnchorRef"
                 class="popover-anchor config-popover-anchor"
               >
@@ -653,7 +663,11 @@ function onJumpDashboard() {
                 :table="table"
                 :spec="spec"
                 :view="effectiveView"
+                :result="activeResult"
+                :pending="hasPendingVisual"
+                :selection="activeMapSpec"
                 :max-height="340"
+                @locate="onChartPointSelect"
               />
               <ChartCanvas
                 v-else
@@ -674,6 +688,7 @@ function onJumpDashboard() {
 
         <!-- 2. AI Executive Insight Floating Card (3-KPI Strip + Clean Answer) -->
         <section
+          v-if="!partition || activeResult?.status !== 'ok' || showBaselineNoteDetail"
           class="conclusion-block apple-card"
           :class="{
             boundary: !hasPendingVisual && !!activeResult?.status && !['ok','empty'].includes(activeResult.status),

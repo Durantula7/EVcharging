@@ -260,15 +260,15 @@ def _extract_time_slots(question: str) -> tuple[int | None, tuple[int, int] | No
     return None, None, False
 
 
-def _extract_top_n(question: str) -> int | None:
+def extract_top_n(question: str, *, limit: int | None = MAX_TOP_N) -> int | None:
     # For “把前五改成前三”, only the replacement is a requested limit.
     question = re.split(r"(?:改成|换成|改为|换为|调整为)\s*(?=前|top)", question, flags=re.I)[-1]
     for pat in _TOP_N_PATTERNS:
         m = pat.search(question)
         if m:
             parsed = parse_chinese_or_arabic_int(m.group(1))
-            if parsed is not None and parsed > 0:
-                return min(MAX_TOP_N, parsed)
+            if parsed is not None and (parsed > 0 or limit is None):
+                return min(limit, parsed) if limit is not None else parsed
     if any(noun in question for noun in _SINGLE_ENTITY) and any(op in question for op in _EXTREME):
         return 1
     return None
@@ -410,7 +410,7 @@ def extract_slots(
     slots.time_explicit = time_explicit
 
     # 6. TopN
-    slots.top_n = _extract_top_n(re.sub(r"前\s*[一二两三四五六七八九十0-9]+\s*天", "", question))
+    slots.top_n = extract_top_n(re.sub(r"前\s*[一二两三四五六七八九十0-9]+\s*天", "", question))
 
     # 7. Threshold & operator
     pairs = comparisons(question)

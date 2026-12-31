@@ -12,7 +12,7 @@ import {
 import { humanizeClockText } from '../charting/clockFormat';
 import { formatMeasure } from '../charting/format';
 import { isRatioUnit, resolvePrimaryMeasure } from '../charting/compat';
-import { normalizeSpec } from '../charting/spec';
+import { normalizeSpec, rankPartition } from '../charting/spec';
 
 const props = withDefaults(
   defineProps<{
@@ -85,7 +85,10 @@ const isSingleValue = computed(
     Boolean(primaryMeasure.value),
 );
 
-const visibleRows = computed(() => effectiveTable.value.rows.slice(0, props.maxRows));
+const partition = computed(() => rankPartition(activeOutput.value));
+const visibleRows = computed(() =>
+  partition.value ? effectiveTable.value.rows : effectiveTable.value.rows.slice(0, props.maxRows),
+);
 
 // Slot numbers already render as clocks. Preserve the original data for charting and export.
 const visibleColumns = computed(() => {
@@ -227,13 +230,13 @@ function onPickOutput(outputId: string) {
       </div>
     </div>
 
-    <!-- Compact Top-5 inline data table -->
+    <!-- Keep each ranked group intact in the scrollable preview. -->
     <div
       v-if="visibleRows.length && (!singleKpi || visibleColumns.length > 1)"
       class="inline-table-box"
       data-testid="inline-compact-table"
     >
-      <div class="inline-table-scroll">
+      <div class="inline-table-scroll" :class="{ grouped: partition }">
         <table class="inline-table">
           <thead>
             <tr>
@@ -247,7 +250,10 @@ function onPickOutput(outputId: string) {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="(row, rIdx) in visibleRows" :key="rIdx">
+            <tr
+              v-for="(row, rIdx) in visibleRows" :key="rIdx"
+              :class="{ 'group-start': partition && rIdx && visibleRows[rIdx - 1][partition] !== row[partition] }"
+            >
               <td
                 v-for="col in visibleColumns"
                 :key="col.key"
@@ -410,6 +416,9 @@ function onPickOutput(outputId: string) {
   scrollbar-width: thin;
   scrollbar-color: rgba(25, 47, 50, 0.16) transparent;
 }
+.inline-table-scroll.grouped { max-height: 212px; }
+.grouped .inline-table th { position: sticky; top: 0; }
+.inline-table tr.group-start td { border-top: 1px solid var(--rule, #d8e1df); }
 
 .inline-table {
   width: 100%;

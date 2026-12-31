@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from app.agents.formatting import display_decimal
 from app.agents.business import BUSINESS_GUIDE, run_business
 from app.agents.business.contracts import MODELS
-from app.agents.conversation.binding import TurnBounds, UnsupportedGoal
+from app.agents.conversation.binding import TurnBounds
 from app.agents.conversation.delivery import Output, audit, complete_reply, explicit_outputs, metrics
 from app.agents.conversation.forecast_comparison import compare_forecast_errors, forecast_mode_edit, requested_point_comparison
 from app.agents.conversation.history import History
@@ -32,7 +32,7 @@ from app.agents.llm import FALLBACK_NOTICE
 from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
 from app.agents.query.sql import static_dimensions
 from app.agents.query.conditions import (
-    OutsideCoverage, _bind_excerpt, default_observation_day, repair_observation_day, realtime_point,
+    OutsideCoverage, UnsupportedGoal, _bind_excerpt, default_observation_day, repair_observation_day, realtime_point, requested_partition,
 )
 from app.agents.runtime.execution import AuthorizedPorts, SourceConstraint, new_id
 from app.agents.semantic.metrics import METRIC_REGISTRY
@@ -209,7 +209,12 @@ def _concise_query_title(objective: str, ev: dict) -> str:
         suffix = ""
         if intent == "ranking":
             top_n = qspec.get("top_n")
-            if top_n == 1:
+            if by := qspec.get("partition_by"):
+                group = "每日" if by == ["date"] else "各区"
+                entity = "网格" if "grid_id" in qspec["group_by"] else "街镇" if "street" in qspec["group_by"] else "行政区"
+                end = "最低" if qspec.get("direction") == "ASC" else "最高"
+                return f"{group}{entity}{mlabel}{end} {top_n} 名"
+            elif top_n == 1:
                 suffix = "最低" if qspec.get("direction") == "ASC" else "最高"
             elif top_n:
                 suffix = f"Top{top_n}"
@@ -249,7 +254,7 @@ def _query_call_signature(spec, source, context: dict, street_cache=None) -> str
     merged: dict[str, object] = {
         k: v for k, v in (context or {}).items()
         if k in ("district", "street", "grid_id", "date", "date_range", "slot", "slot_window",
-                 "metric", "intent", "group_by", "top_n", "direction", "op", "threshold", "count_of", "compare_districts")
+                 "metric", "intent", "group_by", "partition_by", "top_n", "direction", "op", "threshold", "count_of", "compare_districts")
         and v not in (None, "", [])
     }
     for key, val in (
@@ -257,6 +262,7 @@ def _query_call_signature(spec, source, context: dict, street_cache=None) -> str
         ("date", slots.data_date), ("date_range", list(slots.date_range) if slots.date_range else None),
         ("slot", slots.slot), ("slot_window", list(slots.slot_window) if slots.slot_window else None),
         ("metric", slots.metric), ("top_n", slots.top_n), ("op", slots.op), ("threshold", slots.threshold),
+        ("partition_by", requested_partition(spec.objective)),
         ("count_of", slots.count_of), ("compare_districts", list(slots.compare_districts) if slots.compare_districts else None),
     ):
         if val not in (None, "", []):
@@ -1146,8 +1152,9 @@ class Turn:
                 op, card = action.calls[0], next(iter(h.cards.values()))
                 query = (card.get("semantic") or {}).get("query_spec") or {}
                 table = card.get("table") or {}
-                full_list = (action.return_direct and query.get("intent") == "ranking"
-                             and not table.get("truncated") and len(table.get("rows", [])) == query.get("top_n"))
+                full_list = (query.get("intent") == "ranking" and not table.get("truncated")
+                             and (query.get("partition_by") or (
+                                 action.return_direct and len(table.get("rows", [])) == query.get("top_n"))))
                 if (op.tool == "query_data" and not op.arguments.get("requirements") and not slots.compare_districts
                         and card["status"] == "ok" and not set(card.get("limitations", ())).difference({
                             "本项使用本地样例数据。", "模型未参与本项解读，使用已校验的规则/算子模板。"})
@@ -1176,6 +1183,12 @@ class Turn:
             self.unmet.extend(f"尚未核实{label}" for label in missing)
             if facts:
                 self.answer = complete_reply("" if self.interpretation and not missing else self.answer, facts)
+        if any(c["facts"].get("partition_by") for c in valid):
+            # A group-local position is not a global ordinal. Keep the verified groups intact.
+            self.answer = _verified_summaries(valid)
+            for card in valid:
+                if card["status"] == "partial" and card["facts"].get("partition_by"):
+                    self.unmet.extend(card["limitations"])
         if self.pair_result:
             verdict, comparable = self.pair_result
             self.answer = "\n".join([*(f"{c['evidence'][0]['expected_source']} · {c['answer']}" for c in valid), verdict])

@@ -7,7 +7,7 @@ import re
 from app.agents.business.contracts import MODELS
 from app.agents.conversation.delivery import delivered, triggered
 from app.agents.lexicon import ExtractedSlots, coordinated_grid_ids, extract_slots, negation_context, point_slots
-from app.agents.query.conditions import CITY_NAMES, parse_source_policy
+from app.agents.query.conditions import CITY_NAMES, UnsupportedGoal, check_partition, parse_source_policy
 from app.agents.runtime.execution import DataRequest, Scope, SourceConstraint
 from app.agents.semantic.dimensions import normalize_district
 from app.agents.semantic.metrics import ALL_GRID_TRAFFIC_UNAVAILABLE, TRAFFIC_METRICS, requires_all_grid_traffic
@@ -56,10 +56,6 @@ def _parts(text):
                 start = sep.end()
         if part[start:].strip():
             yield part[start:]
-
-
-class UnsupportedGoal(ValueError):
-    """Permanent capability boundary. A different tool cannot supply this population."""
 
 
 @dataclass(frozen=True)
@@ -119,6 +115,14 @@ class TurnBounds:
     def missing(self, cards) -> list[str]:
         if self.no_reads:
             return []
+        if self.slots.compare_districts and not self.when and set(self.parts) <= {"query_data"}:
+            shown = set()
+            for card in cards:
+                if card.get("status") != "ok" or not card.get("evidence_ids"):
+                    continue
+                shown.update(e["scope"].get("district") for e in card["evidence"])
+                shown.update(row.get("district") for row in (card.get("table") or {}).get("rows", []))
+            return [d + "的比较数据" for d in self.slots.compare_districts if d not in shown]
         if self.when:
             if not self.then or not triggered(self.when, cards):
                 return []
@@ -179,6 +183,8 @@ class TurnBounds:
             parts = [candidates[0][1]]
         if len(parts) == 1 and (len(self.parts) > 1 or self.denied or len(self.parts[name]) > 1):
             text, slots = parts[0].text, parts[0].slots
+        if name == "query_data" and len(parts) <= 1:
+            check_partition(text)
         if requires_all_grid_traffic(text) or requires_all_grid_traffic(spec.objective):
             wanted = set(mentioned_metrics(spec.objective))
             other_metrics = set(mentioned_metrics(text)) - TRAFFIC_METRICS

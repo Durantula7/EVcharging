@@ -13,7 +13,7 @@ import {
 } from '../src/api/chat';
 import { streamMockChatTurn } from '../src/mocks/chatStream';
 import type { ChatStreamEvent, ChatTurnData, ChartSpec, ResultTable } from '../src/api/models';
-import { useDashboardStore } from '../src/stores/dashboard';
+import { destination, selectedLocation, useDashboardStore } from '../src/stores/dashboard';
 import { useChatThreadStore, projectOutput, selectedOutput } from '../src/stores/chatThread';
 import { getMarkCompatibility } from '../src/pages/chat/charting/compat';
 import { applyViewTransform } from '../src/pages/chat/charting/transform';
@@ -397,6 +397,72 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv).toContain('0.1234567');
     expect(csv).toContain('0.0876543');
+  });
+
+  it.each([
+    ['date', 'street', 7, 3],
+    ['district', 'grid_id', 16, 2],
+  ] as const)('keeps every %s ranking intact and locates the exact selected row', async (key, entity, groups, n) => {
+    const Workbench = (await import('@/pages/chat/components/ResultWorkbench.vue')).default;
+    const Inline = (await import('@/pages/chat/components/InlineCompactTable.vue')).default;
+    const date = '2026-09-07';
+    const range: [string, string] | undefined = key === 'date' ? ['2026-09-01', date] : undefined;
+    const link = { page: 'history' as const, metric: 'energy_kwh', date, date_range: range, slot: 0 };
+    const rows = Array.from({ length: groups * n }, (_, i) => {
+      const group = Math.floor(i / n) + 1;
+      return {
+        [key]: key === 'date' ? `2026-09-0${group}` : `${group}区`,
+        group_rank: i % n + 1,
+        [entity]: entity === 'street' ? `街道${i % n}` : `100_${i}`,
+        energy_kwh: 100 * group - i,
+      };
+    });
+    const result = {
+      result_id: 'rank', status: 'ok', answer: '分组排名', sources: [], trace: [], link,
+      map_spec: { ...link, mode: 'grid' }, window: range ? { date_range: range } : { date },
+      semantic: { query_spec: { partition_by: [key] }, metrics: [] },
+      table: { rows, columns: [], row_count: rows.length }, chart_type: 'table',
+      chart_spec: { mark: 'table', encoding: { x: key, y: 'energy_kwh', color: entity }, top_n: n, sort: 'desc' },
+    };
+    const pick = vi.fn();
+    const root = document.createElement('div');
+    const app = createApp(Workbench, {
+      visualTurn: { id: 't', question: '', result, view: { mark: 'line', topN: 1, sort: 'asc' } },
+      onChartPointSelect: pick,
+    });
+    app.mount(root);
+    try {
+      const main = root.querySelector('.canvas-stage')!;
+      const rendered = main.querySelectorAll('tbody tr');
+      expect(rendered).toHaveLength(rows.length);
+      expect(main.querySelectorAll('.group-start')).toHaveLength(groups - 1);
+      expect(rendered[n].children[1].textContent).toBe('1');
+      expect(rendered[n].children[0].textContent).toBe(rows[n][key]);
+      expect(root.querySelector('.mark-segmented, .config-toggle, .question-map')).toBeNull();
+      expect(root.querySelector<HTMLButtonElement>('.jump-btn')?.disabled).toBe(true);
+      rendered[n].querySelector<HTMLButtonElement>('.locate-row')!.click();
+      const route = destination(selectedLocation(link, pick.mock.calls[0][0]));
+      expect(route.path).toBe('/history');
+      expect(route.query.from_date).toBeUndefined();
+      expect(route.query.to_date).toBeUndefined();
+      expect(route.query).toMatchObject(key === 'date'
+        ? { date: '2026-09-02', scope: 'street', street: '街道0' }
+        : { date, scope: 'grid', focus: '2区', grid: '100_2' });
+    } finally { app.unmount(); }
+    const preview = createApp(Inline, { outputs: [result] });
+    preview.mount(root);
+    try {
+      expect(root.querySelectorAll('tbody tr')).toHaveLength(rows.length);
+      expect(root.querySelector('.inline-table-footer')).toBeNull();
+    } finally { preview.unmount(); }
+    const unavailable = createApp(Workbench, {
+      visualTurn: { id: 'u', question: '', result: { ...result, map_spec: null } },
+    });
+    unavailable.mount(root);
+    try {
+      expect(root.querySelector('.locate-row')).toBeNull();
+      expect(root.querySelector<HTMLButtonElement>('.jump-btn')?.disabled).toBe(true);
+    } finally { unavailable.unmount(); }
   });
 
   it('renders decimal half-up across tables, KPIs and chart labels without rounding exported evidence', async () => {

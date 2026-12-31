@@ -13,6 +13,12 @@ export type NormalizedChartData = {
   spec: ChartSpec;
 };
 
+export function rankPartition(result?: ResultViewData | null): 'date' | 'district' | null {
+  const keys = result?.semantic?.query_spec?.partition_by;
+  return Array.isArray(keys) && keys.length === 1 && (keys[0] === 'date' || keys[0] === 'district')
+    ? keys[0] : null;
+}
+
 const TIME_KEYS = new Set(['slot', 'time_label', 'date', 'data_date', 'window_start', 'window_end', 'time']);
 
 const KNOWN_LABELS: Record<string, string> = {
@@ -26,6 +32,7 @@ const KNOWN_LABELS: Record<string, string> = {
   label: '名称',
   series: '系列',
   group_key: '分组',
+  group_rank: '组内名次',
   metric_key: '指标',
   value: '数值',
   pile_count: '充电桩数',
@@ -70,6 +77,7 @@ function sanitizeRows(rows: Record<string, unknown>[]): Record<string, unknown>[
 
 function inferRole(key: string, rows: Record<string, unknown>[], explicitUnit?: string): TableColumn['role'] {
   if (TIME_KEYS.has(key)) return 'time';
+  if (key === 'group_rank') return 'dimension';
   if (explicitUnit) return 'measure';
   for (const row of rows) {
     const val = row[key];

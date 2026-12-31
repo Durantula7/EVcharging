@@ -398,6 +398,21 @@ def _describe_query_output(
             break
 
     interval = window.get("date_range") or conditions.get("date_range")
+    if partitions := conditions.get("partition_by"):
+        key = partitions[0]
+        label = "每天" if key == "date" else "各区"
+        order = "最低" if conditions.get("direction") == "ASC" else "最高"
+        n = conditions["top_n"]
+        period = " 至 ".join(interval) if interval else date_txt.strip()
+        entity = "网格" if "grid_id" in rows[0] else "街镇" if "street" in rows[0] else "行政区"
+        groups = {}
+        for row in rows:
+            place = row.get("grid_id") or ((row.get("district", "") if key != "district" else "") + row.get("street", ""))
+            reading = _format_value(row[primary_metric], unit)
+            groups.setdefault(row[key], []).append(f"{row['group_rank']}. {place} {reading}")
+        facts["partition_by"] = partitions
+        summary = f"{name} {period}，{label}{metric_label}{order}的 {n} 个{entity}，共返回 {len(rows)} 条。"
+        return "\n".join([summary, *(f"{k}　{'、'.join(items)}" for k, items in groups.items())])
     if primary_metric and rows[0].get("slot") is not None and conditions.get("intent") == "ranking":
         direction = "最低" if conditions.get("direction") == "ASC" else "最高"
         if interval and not date_txt:
@@ -951,7 +966,25 @@ def _curve_facts(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def verify_and_build_output(task, *, finding, relevant_evidence, offline=False):
     card = _build_output(task, finding=finding, relevant_evidence=relevant_evidence, offline=offline)
-    return annotate(card, relevant_evidence)
+    card = annotate(card, relevant_evidence)
+    query = (card.get("semantic") or {}).get("query_spec") or {}
+    if query.get("partition_by") and card["status"] in ("ok", "empty"):
+        coverage = card["evidence"][0]["coverage"]
+        short = coverage.get("short_groups", {})
+        card["facts"].update(group_counts=coverage.get("group_counts", {}), short_groups=short)
+        gaps = []
+        if short:
+            names = "、".join(f"{key}（{n} 项）" for key, n in short.items())
+            gaps.append(f"以下分组有效结果不足 {query['top_n']} 项，{names}。")
+        if card["table"]["truncated"]:
+            gaps.append("结果已截断，不能确认各组名次完整。")
+        if card["status"] == "empty":
+            card["status"] = "insufficient"
+        elif gaps:
+            card["status"] = "partial"
+        card["limitations"].extend(gaps)
+        card["answer"] = "\n".join([card["answer"], *gaps])
+    return card
 
 
 def _build_output(
@@ -1447,6 +1480,11 @@ def _build_output(
             unit = definition.unit
             sem_raw = {**sem_raw, "metrics": [dict(key=y_field, label=definition.label, unit=unit)]}
 
+    partition = conditions.get("partition_by")
+    if partition:
+        mark_hint = "table"
+        clean_rows = [{partition[0]: row[partition[0]], "group_rank": row["group_rank"], **row}
+                      for row in clean_rows]
     table, spec = build_table_and_spec(
         clean_rows,
         title=title if title != "数据查询" else (str(task.get("question") or "查询结果")[:40]),
@@ -1475,7 +1513,7 @@ def _build_output(
         facts["intent"] = conditions["intent"]
     if primary_metric:
         facts["primary_metric"] = primary_metric
-        if len(clean_rows) == 1:
+        if len(clean_rows) == 1 and not partition:
             row0 = clean_rows[0]
             if is_forecast_src and primary_metric in ("predicted_kw", "predicted_charge_load_kw"):
                 facts.update({key: row0[key] for key in (
@@ -1505,9 +1543,11 @@ def _build_output(
     if (primary_metric == "charge_load_kw" and not is_forecast_src and window.get("slot") and len(clean_rows) == 1
             and type(observed) is int and type(total) is int and 0 < observed <= total):
         facts.update(observed_count=observed, expected_count=total)
-        answer = f"{answer.rstrip('。')}，实测合计覆盖 {observed:,}/{total:,} 个网格。"
+        basis = f"实测合计覆盖 {observed:,}/{total:,} 个网格"
         if observed < total:
-            answer += "缺测网格未按零计。"
+            basis += "。缺测网格未按零计"
+            facts["population_note"] = basis
+        answer = f"{answer.rstrip('。')}，{basis}。"
     if note := sem_raw.get("population_note"):
         observed, total = coverage.get("observed_grid_slots"), coverage.get("total_grid_slots")
         if observed is not None and total:
@@ -1534,6 +1574,11 @@ def _build_output(
 
     if sem_raw.get("correction"):
         answer = f"{sem_raw['correction'].rstrip('。')}。{answer}"
+    if partition:
+        # The selected row supplies its own date and location. A group report has no global winner.
+        link = {k: v for k, v in (map_spec or {}).items() if k in ("date", "date_range", "slot", "page", "metric")} or None
+        if map_spec:
+            map_spec = {**link, "mode": "grid"}
     certified = bool(ev.get("certified", False))
     semantic = {
         "query_spec": _as_dict(sem_raw.get("query_spec")),

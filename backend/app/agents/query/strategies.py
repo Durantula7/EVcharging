@@ -9,6 +9,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from itertools import groupby
 from typing import Any
 
 
@@ -32,7 +33,7 @@ from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
 from app.agents.runtime.execution import sql_timeout
 from app.agents.semantic.catalog import TABLE_CATALOG
 from app.agents.semantic.compiler import compile_queryspec
-from app.agents.semantic.dimensions import get_default_street_cache
+from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS, get_default_street_cache
 from app.agents.semantic.dsl import QuerySpec
 from app.agents.semantic.metrics import METRIC_REGISTRY, TRAFFIC_METRICS, get_metric
 from app.agents.semantic.parser import parse_rule_based
@@ -507,7 +508,8 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
         slots.metric = "charge_load_kw"
         slots.time_explicit = True
         slots.metric_ambiguous = False
-    if structured and extra.get("group_by") == ["date"] and not (slots.data_date or slots.date_range):
+    if (structured and (extra.get("group_by") == ["date"] or extra.get("partition_by") == ["date"])
+            and not (slots.data_date or slots.date_range)):
         slots.date_range = (VALID_DATE_MIN, VALID_DATE_MAX)
         extra["date_range"] = list(slots.date_range)
     slots_dict = _slots_to_dict(slots)
@@ -982,6 +984,8 @@ def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, A
                 if rule_spec.intent == "ranking":
                     confirmed["top_n"] = rule_spec.limit
                     confirmed["direction"] = rule_spec.order.direction
+                    if rule_spec.partition_by:
+                        confirmed["partition_by"] = list(rule_spec.partition_by)
                 if structured and slots.date_range and rule_spec.group_by == ["date"]:
                     if extra.get("direction"):
                         confirmed["direction"] = extra["direction"]
@@ -1866,6 +1870,51 @@ def _record_aggregate_coverage(rows: list[dict], window: dict, coverage: dict, l
             raise ValueError(f"仅有 {min(values)}/{expected} 个有效{label}，无法核实完整区间的统计结果。")
 
 
+def _inspect_ranking(rows: list[dict], spec: dict, metric: str, coverage: dict, limitations: list[str]) -> None:
+    """Inspect each contiguous partition, including expected groups with no valid readings."""
+    limit = spec["top_n"]
+    partition = (spec.get("partition_by") or [None])[0]
+    counts = {}
+    if partition == "date":
+        start, end = map(date.fromisoformat, spec.get("date_range") or [spec["date"]] * 2)
+        counts = {(start + timedelta(days=i)).isoformat(): 0 for i in range((end - start).days + 1)}
+    elif partition == "district":
+        counts = dict.fromkeys([spec["district"]] if spec.get("district") else SHANGHAI_DISTRICTS, 0)
+    fields = spec["group_by"]
+    if partition:
+        fields = [k for k in ("district", "street", "grid_id") if k in fields]
+    previous = ""
+    for key, members in groupby(rows, key=lambda r: str(r[partition]) if partition else ""):
+        group = list(members)
+        if partition:
+            if key not in counts or key <= previous:
+                raise ValueError("排名分区超出范围、重复或顺序错误。")
+            counts[key] = len(group)
+            previous = key
+            for rank, row in enumerate(group, 1):
+                if type(row.get("group_rank")) is not int or row["group_rank"] != rank:
+                    raise ValueError("组内名次缺失、重复或不连续。")
+                if ("district" in row and row["district"] not in SHANGHAI_DISTRICTS
+                        or "street" in row and (not isinstance(row["street"], str) or not row["street"].strip())
+                        or "grid_id" in row and not re.fullmatch(r"\d+_\d+", str(row["grid_id"]))):
+                    raise ValueError("排名地区或网格标识无效。")
+        if len(group) > limit or any(r.get(metric) is None for r in group):
+            raise ValueError("排名数量超出请求或指标缺失。")
+        keys = [tuple(r[k] for k in fields) for r in group]
+        if len(set(keys)) != len(keys) or any(None in k for k in keys):
+            raise ValueError("排名对象重复或缺少分组键。")
+        values = [_safe_float(r[metric]) for r in group]
+        if None in values or values != sorted(values, reverse=spec["direction"] == "DESC"):
+            raise ValueError("返回的排名顺序或数值无法核实。")
+        if partition and any(values[i] == values[i - 1] and keys[i] < keys[i - 1] for i in range(1, len(group))):
+            raise ValueError("组内并列名次未按实体标识排序。")
+        if not partition and len(group) < limit:
+            limitations.append(f"请求前 {limit} 名，实际只有 {len(group)} 个对象有记录。")
+    if partition:
+        coverage.update(group_counts=counts, short_groups={k: n for k, n in counts.items() if n < limit},
+                        missing_groups=[k for k, n in counts.items() if not n])
+
+
 def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 4: Unified coverage inspection & standardized EvidenceRecord construction."""
     task = _as_dict(state.get("task"))
@@ -1931,7 +1980,8 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
         coverage["observed_windows"] = 0
 
     # Coverage checks apply identically on every retrieval path.
-    if status == "ok" and rows:
+    confirmed = semantic_summary.get("query_spec") or {}
+    if (status == "ok" and rows) or (status == "empty" and confirmed.get("partition_by")):
         try:
             # 1. Truncation check (<= 500 rows)
             if res.get("truncated") or len(rows) > 500:
@@ -1953,10 +2003,9 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     limitations.append(f"共有 {len(rows)} 个建设年份并列，按年份先后展示。")
 
             # 2. All-NULL single-row aggregate cleanup (never treat NULL as 0)
-            point = semantic_summary.get("query_spec") or {}
-            missing_point = (point.get("slot") is not None and point.get("intent") == "aggregate"
+            missing_point = (confirmed.get("slot") is not None and confirmed.get("intent") == "aggregate"
                              and len(rows) == 1 and metric in rows[0] and rows[0][metric] is None)
-            if strategy in ("semantic", "model_sql", "fallback") and (
+            if not confirmed.get("partition_by") and strategy in ("semantic", "model_sql", "fallback") and (
                 missing_point or all(all(v is None for v in row.values()) for row in rows)
             ):
                 if missing_point and strategy == "semantic" and certified:
@@ -1988,7 +2037,6 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     if any(r.get(metric) is None for r in rows):
                         raise ValueError("部分时段没有有效观测值，未将缺测视作零负荷。")
                     coverage["slot_window"] = window["slot_window"]
-                confirmed = semantic_summary.get("query_spec") or {}
                 if confirmed.get("intent") == "time" and confirmed.get("group_by") in (["date", "slot"], ["slot"]):
                     first, last = window.get("slot_window", [1, 96])
                     start, end = map(date.fromisoformat, window.get("date_range") or [window.get("date")] * 2)
@@ -2028,18 +2076,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                         rows = sorted(rows, key=lambda r: float(r[metric]),
                                       reverse=confirmed["direction"] == "DESC")[:confirmed["top_n"]]
                 if confirmed.get("intent") == "ranking":
-                    top_n = confirmed["top_n"]
-                    key_fields = confirmed.get("group_by") or []
-                    if len(rows) > top_n or any(row.get(metric) is None for row in rows):
-                        raise ValueError("排名数量超出请求或指标缺失。")
-                    keys = [tuple(r.get(k) for k in key_fields) for r in rows]
-                    if len(set(keys)) != len(keys) or any(None in key for key in keys):
-                        raise ValueError("排名对象重复或缺少分组键。")
-                    values = [float(row[metric]) for row in rows]
-                    if not all(map(math.isfinite, values)) or values != sorted(values, reverse=confirmed["direction"] == "DESC"):
-                        raise ValueError("返回的排名顺序或数值无法核实。")
-                    if len(rows) < top_n:
-                        limitations.append(f"请求前 {top_n} 名，实际只有 {len(rows)} 个对象有记录。")
+                    _inspect_ranking(rows, confirmed, metric, coverage, limitations)
                 if is_multi_cmp:
                     districts = slots["compare_districts"]
                     if len({r.get("district") for r in rows}) != len(rows):
@@ -2094,7 +2131,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                             coverage.update(grid_count=1, observed_count=1, missing_count=0)
                             # A scalar projection is independent of its physical source.
                             # Retain the validated key in scope/window and quality in coverage.
-                            if not point.get("group_by"):
+                            if not confirmed.get("group_by"):
                                 district, street = rows[0].get("district"), rows[0].get("street")
                                 if (isinstance(street, str) and district
                                         and district in get_default_street_cache().get_districts(street)):

@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import defaultdict
 from contextlib import ExitStack
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
@@ -385,6 +387,106 @@ def test_p2_live_deepseek_mysql(services):
             expect(page.locator(".read-log")).to_contain_text("本轮实际读取 1 次")
             expect(page.locator(".read-log")).not_to_contain_text("Hive")
             _shot(page, "live-hive-disabled")
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("services", ["live_deepseek"], indirect=True)
+@pytest.mark.parametrize("question,partition,entity,groups,n", [
+    ("9月1日至7日，每天充电量最高的三个街道分别是哪些？给出各自的电量。", "date", "street", 7, 3),
+    ("9月7日各区充电量最高的两个网格分别是哪些？列出电量。", "district", "grid_id", 16, 2),
+], ids=["daily-streets", "district-grids"])
+def test_p2_live_deepseek_partition(services, question, partition, entity, groups, n):
+    """Check every rank against the independent history APIs and follow a non-first row."""
+    from playwright.sync_api import expect, sync_playwright
+
+    url, history, _ = services
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel=os.getenv("P2_BROWSER_CHANNEL", "msedge" if os.name == "nt" else None))
+        page = browser.new_page(viewport=dict(width=1440, height=940))
+        page.set_default_timeout(65000)
+        try:
+            page.goto(url)
+            _, data = _ask(page, question, live=True)
+            models = _verified_models(history, data)
+            assert data["status"] == "answered" and not data["unmet"]
+            assert [(r["engine"], r["status"]) for r in data["read_log"]] == [("mysql", "ok")]
+            card, = data["outputs"]
+            assert card["status"] == "ok" and card["sources"] and card["evidence"]
+            assert card["semantic"]["query_spec"]["partition_by"] == [partition]
+            table = card["table"]
+            rows = table["rows"]
+            assert not table["truncated"] and table["row_count"] == len(rows) == groups * n
+            columns = [c["key"] for c in table["columns"]]
+            assert columns[:2] == [partition, "group_rank"] and columns[-2:] == [entity, "energy_kwh"]
+            main = page.locator(".canvas-stage .data-table tbody tr")
+            expect(main).to_have_count(len(rows))
+            expect(page.locator(".inline-table tbody tr")).to_have_count(len(rows))
+            expect(page.locator(".jump-btn")).to_be_disabled()
+            expect(page.locator(".question-map")).to_have_count(0)
+            cells = main.evaluate_all("rows => rows.map(r => Array.from(r.cells, c => c.innerText.trim()))")
+            for row, rendered in zip(rows, cells, strict=True):
+                assert rendered[:-1] == [str(row[k]) for k in columns[:-1]]
+                expected = Decimal(str(round(row["energy_kwh"], 8))).quantize(Decimal(".01"), ROUND_HALF_UP)
+                assert Decimal(rendered[-1].replace(",", "")) == expected
+            _shot(page, "rank-" + partition)
+
+            target = rows[n + 1]
+            day = target.get("date") or card["window"]["date"]
+            with page.expect_response("**/history/heatmap?*") as response:
+                main.nth(n + 1).locator(".locate-row").click()
+            heat = response.value.json()
+            assert heat["meta"]["mode"] == "real" and not heat["meta"]["placeholder"]
+            city = heat["data"]
+            assert city["date"] == day and not city.get("date_range") and city["metric"] == "energy_kwh"
+            assert city["returned_count"] == city["total_count"] == len(city["points"])
+            assert any(p[entity] == target[entity] and (not target.get("district") or p["district"] == target["district"])
+                       for p in city["points"])
+            expect(page.locator(".locate-row[aria-current=location]")).to_have_count(1)
+            expect(page.locator(".map-override-bar")).to_contain_text(target[entity])
+            expect(page.locator(".question-map .map-caption")).to_contain_text(day)
+            caption = ".map-caption" if entity == "street" else ".map-note"
+            expect(page.locator(".question-map " + caption)).to_contain_text(target[entity])
+            expect(page.locator(".question-map")).to_be_in_viewport()
+            _shot(page, "rank-map-" + partition)
+
+            reference = defaultdict(list)
+            if partition == "date":
+                for i in range(1, groups + 1):
+                    date = f"2026-09-0{i}"
+                    reply = page.request.get(url.split("/chat")[0] + "/api/v1/history/rankings",
+                                             params=dict(date=date, kind="street", limit=n)).json()
+                    assert reply["meta"]["mode"] == "real" and reply["data"]["metric"] == "energy_kwh"
+                    reference[date] = [(p["name"], p["value"]) for p in reply["data"]["items"]]
+            else:
+                for point in city["points"]:
+                    if point["value"] is not None:
+                        reference[point["district"]].append((point["grid_id"], point["value"]))
+                for values in reference.values():
+                    values.sort(key=lambda pair: (-pair[1], pair[0]))
+            assert len(reference) == groups
+            assert [(r[partition], r["group_rank"]) for r in rows] == [
+                (group, rank) for group in dict.fromkeys(r[partition] for r in rows) for rank in range(1, n + 1)]
+            for row in rows:
+                key, value = reference[row[partition]][row["group_rank"] - 1]
+                assert row[entity] == key and row["energy_kwh"] == pytest.approx(value, rel=0, abs=1e-6)
+
+            page.locator(".jump-btn").click()
+            page.wait_for_url("**/history**")
+            route = parse_qs(urlparse(page.url).query)
+            assert route["date"] == [day] and route["metric"] == ["energy_kwh"] and route["slot"] == ["0"]
+            assert "from_date" not in route and "to_date" not in route
+            assert route["street" if entity == "street" else "grid"] == [target[entity]]
+            if target.get("district"):
+                assert route["focus"] == [target["district"]]
+            page.locator(".chat-link").click()
+            page.wait_for_url("**/chat")
+            expect(page.locator(".map-override-bar")).to_contain_text(target[entity])
+            expect(main).to_have_count(len(rows))
+            page.reload()
+            expect(main).to_have_count(len(rows), timeout=30000)
+            expect(page.locator(".jump-btn")).to_be_disabled()
+            print("DeepSeek / MySQL ranks", partition, len(rows), models, data["usage"]["stages"], flush=True)
         finally:
             browser.close()
 

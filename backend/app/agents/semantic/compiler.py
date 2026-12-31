@@ -181,6 +181,41 @@ def _reduce_windows(
     return outer.group_by(*keys) if keys else outer
 
 
+def _partition_ranking(query: exp.Select, spec: QuerySpec) -> exp.Select:
+    """Rank completed entity aggregates, retaining every partition's first N rows."""
+    partition = spec.partition_by[0]
+    if partition == "date":
+        if not spec.date and not any(f.field == "date" for f in spec.filters):
+            raise ValueError("逐日排名需要明确日期范围。")
+        size = _required_days(spec.filters)
+    else:
+        size = len(SHANGHAI_DISTRICTS)
+    if size < 1 or size * spec.limit > 500:
+        raise ValueError("预计分组排名结果不在 1 至 500 行范围内，请缩小范围。")
+
+    def order_keys(key: str, table: str):
+        column = exp.column(key, table=table)
+        # MySQL collations can order Chinese names differently from Hive. SQLite
+        # treats BINARY as numeric, so retain the raw text as the final tie-break.
+        if key in ("district", "street"):
+            return [exp.cast(column.copy(), "binary").asc(), column.asc()]
+        return [column.asc()]
+
+    metric = exp.column(spec.metrics[0], table="a")
+    order = metric.desc() if spec.order.direction == "DESC" else metric.asc()
+    entities = set(spec.group_by) - {partition}
+    ties = [term for k in ("district", "street", "grid_id") if k in entities for term in order_keys(k, "a")]
+    rank = exp.Window(this=exp.RowNumber(), partition_by=[exp.column(partition, table="a")],
+                      order=exp.Order(expressions=[order, *ties]))
+    fields = query.named_selects
+    ranked = (exp.select(*(exp.column(k, table="a") for k in fields), exp.alias_(rank, "group_rank"))
+              .from_(query.subquery("a")).where(metric.is_(exp.Null()).not_()))
+    position = exp.column("group_rank", table="r")
+    return (exp.select(*(exp.column(k, table="r") for k in fields), position)
+            .from_(ranked.subquery("r")).where(position <= spec.limit)
+            .order_by(*order_keys(partition, "r"), position.asc()))
+
+
 def compile_queryspec(
     spec: QuerySpec,
     *,
@@ -413,7 +448,9 @@ def compile_queryspec(
             window_summary=window_summary,
         )
 
-    if locked_order is not None:
+    if spec.partition_by:
+        select_ast = _partition_ranking(select_ast, spec)
+    elif locked_order is not None:
         select_ast = select_ast.order_by(locked_order, copy=False)
     elif spec.order is not None and not window_summary:
         order_field = spec.order.field
@@ -434,7 +471,7 @@ def compile_queryspec(
         if group_cols == ["date", "slot"] and order_field == "date":
             select_ast = select_ast.order_by(_col_expr("slot", primary, secondary).asc(), copy=False)
 
-    if spec.limit is not None and not window_summary:
+    if spec.limit is not None and not spec.partition_by and not window_summary:
         select_ast = select_ast.limit(int(spec.limit), copy=False)
 
     sql = select_ast.sql(dialect="mysql", identify=True)

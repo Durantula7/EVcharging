@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.agents.semantic.metrics import METRIC_REGISTRY
 
@@ -70,7 +70,7 @@ ALLOWED_GROUP_BY_FIELDS: frozenset[str] = frozenset(
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-class FilterSpec(BaseModel):
+class FilterSpec(BaseModel, extra="forbid"):
     """Dimension or time filter predicate."""
 
     field: str
@@ -96,7 +96,7 @@ class FilterSpec(BaseModel):
         return list(v) if isinstance(v, (tuple, set)) else v
 
 
-class MeasureFilterSpec(BaseModel):
+class MeasureFilterSpec(BaseModel, extra="forbid"):
     """Measure threshold filter predicate (e.g., load_ratio > 0.01, pile_count > 0)."""
 
     metric: str
@@ -111,29 +111,46 @@ class MeasureFilterSpec(BaseModel):
         return v
 
 
-class OrderSpec(BaseModel):
+class OrderSpec(BaseModel, extra="forbid"):
     """Sort ordering specification."""
 
     field: str
     direction: Literal["ASC", "DESC"] = "DESC"
 
 
-class QuerySpec(BaseModel):
+class QuerySpec(BaseModel, extra="forbid"):
     """Controlled semantic query specification compiled into read-only MySQL AST."""
 
     intent: IntentType
     metrics: list[str] = Field(default_factory=list)
     group_by: list[str] = Field(default_factory=list)
+    partition_by: list[str] = Field(default_factory=list, strict=True)
     filters: list[FilterSpec] = Field(default_factory=list)
     measure_filters: list[MeasureFilterSpec] = Field(default_factory=list)
     threshold_scope: ThresholdScope = "row"
     date: str | None = None
     slot: int | None = None
     order: OrderSpec | None = None
-    limit: int | None = None
+    limit: int | None = Field(default=None, strict=True)
     count_of: str | None = None
     compare_values: list[str] = Field(default_factory=list)
     street_keys: list[tuple[str, str]] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def _partition_ranking(self) -> QuerySpec:
+        if not self.partition_by:
+            return self
+        if (self.intent != "ranking" or len(self.metrics) != 1 or not self.order
+                or self.order.field != self.metrics[0] or not self.limit or self.limit > 20
+                or self.measure_filters or self.count_of or self.street_keys or self.compare_values):
+            raise ValueError("分组排名只支持单指标和每组 1 至 20 项。")
+        keys = set(self.group_by)
+        if (self.partition_by not in (["date"], ["district"]) or len(keys) != len(self.group_by)
+                or not keys.issuperset(self.partition_by)
+                or keys.difference(self.partition_by) not in ({"district"}, {"grid_id"}, {"district", "street"}, {"street"})
+                or ("street" in keys and "district" not in keys)):
+            raise ValueError("按日或按区排名需要完整的地区、街镇或网格标识。")
+        return self
 
     @field_validator("metrics")
     @classmethod

@@ -83,8 +83,8 @@ def compact_schema(schema, defs=None):
 
 
 _DESCRIPTIONS = {
-    "query_data":"历史点查、统计、筛选、曲线及非标准指标。同一范围多指标可合查。单个 15 分钟时段只传 slot。仅在用户指定时约束数据源。",
-    "compare_realtime_load":"仅单个 15 分钟窗的同期比较或实时单查。历史点查用 query_data。",
+    "query_data":"历史点查、统计、筛选、曲线及非标准指标。只给时刻的负荷默认查历史，传 slot。同范围多指标可合查。仅在用户指定时约束数据源。",
+    "compare_realtime_load":"仅用于明确要求实时、最新窗口或同期比较的单个 15 分钟窗。",
     "analyze_forecast_risk":"series 直接返回预测与实测单点或全天曲线。risk 查风险，overview 查评估指标。",
     "diagnose_fault_window":"一次完成连续多段的负荷同期比较、缺测分析与地区分布，默认前五天为基线。",
     "analyze_supply_gap":"仅做供需缺口、闲置与扩容候选网格初筛。街镇与行政区排名用 query_data。",
@@ -109,6 +109,7 @@ def functions():
         props = parameters["properties"]
         if k == "query_data":
             scope = props["scope"]["properties"]
+            scope["district"]["description"] = "仅单区筛选。同指标多区比较一次委派，地区写在 objective，省略此字段。"
             # This action has no realtime or forecast executor.
             props["source"]["properties"]["required"]["enum"] = ["mysql", "hive", "hbase"]
             scope["date"]["description"] = "明确或已确认的观测日。未指定日期的单日查询省略，由系统使用 history_calendar.default_day"

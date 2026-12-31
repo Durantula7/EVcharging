@@ -37,6 +37,7 @@ _COMMON_COLUMN_META: dict[str, tuple[str, str, str]] = {
     "district": ("行政区", "", "dimension"),
     "street": ("街道", "", "dimension"),
     "grid_id": ("网格ID", "", "dimension"),
+    "group_rank": ("组内名次", "", "dimension"),
     "build_year": ("建成年份", "", "dimension"),
     "operator": ("运营商", "", "dimension"),
     "station_id": ("场站ID", "", "dimension"),

@@ -5,6 +5,7 @@ import Icon from '@/components/layout/Icon.vue';
 import type { MapSelection } from '@/stores/dashboard';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartViewConfig } from '../charting/transform';
+import { rankPartition } from '../charting/spec';
 import DataTable from './DataTable.vue';
 import EvidencePanel from './EvidencePanel.vue';
 
@@ -46,6 +47,12 @@ const TAB_ORDER = computed<EvidenceTab[]>(() =>
 const shownTab = computed<EvidenceTab>(() =>
   props.activeTab === 'map' && !props.mapSpec ? 'table' : props.activeTab,
 );
+const partition = computed(() => rankPartition(props.visualTurn?.result));
+const needsRow = computed(() => Boolean(partition.value && !props.mapSpec));
+const panel = ref<HTMLElement>();
+watch(() => props.mapFocusSummary, () => {
+  if (partition.value && shownTab.value === 'map') panel.value?.scrollIntoView?.({ block: 'nearest' });
+}, { flush: 'post' });
 const tabRefs = ref<Partial<Record<EvidenceTab, HTMLButtonElement | null>>>({});
 
 watch(
@@ -83,7 +90,7 @@ function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
 </script>
 
 <template>
-  <section class="evidence-tabs-panel apple-card" aria-label="数据明细与证据区">
+  <section ref="panel" class="evidence-tabs-panel apple-card" aria-label="数据明细与证据区">
     <div class="evidence-head">
       <div class="apple-segmented evidence-segmented" role="tablist" aria-label="分析证据切换">
         <button
@@ -150,8 +157,8 @@ function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
         <button
           type="button"
           class="jump-btn"
-          :disabled="!visualTurn?.result.link || hasPendingVisual"
-          :title="visualTurn?.result.link ? '携带当前区/街道/网格/时段跳转监控大屏' : '跳转监控大屏'"
+          :disabled="!visualTurn?.result.link || hasPendingVisual || needsRow"
+          :title="needsRow ? '请选择带定位图标的街道或网格' : '携带当前区/街道/网格/时段跳转监控大屏'"
           @click="emit('jumpDashboard')"
         >
           <span>定位到大屏 →</span>
@@ -176,7 +183,11 @@ function onTabKeydown(tab: EvidenceTab, e: KeyboardEvent) {
       </div>
 
       <div v-else-if="shownTab === 'table'" class="tab-panel-enter">
-        <DataTable :table="table" :spec="rawDetailSpec" :view="rawDetailView" :max-height="290" />
+        <DataTable
+          :table="table" :spec="rawDetailSpec" :view="rawDetailView" :max-height="290"
+          :result="visualTurn?.result" :pending="hasPendingVisual" :selection="mapSpec"
+          @locate="emit('regionChange', $event)"
+        />
         <div v-if="evidenceFooterText || table.truncated" class="evidence-foot">
           <span v-if="evidenceFooterText" class="source-meta">{{ evidenceFooterText }}</span>
           <span v-if="table.truncated" class="truncated-pill">
