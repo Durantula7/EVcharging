@@ -21,7 +21,7 @@ import { buildEChartsOption } from '../src/pages/chat/charting/echartsOption';
 import { buildCsvContent } from '../src/pages/chat/charting/export';
 import { formatMeasure } from '../src/pages/chat/charting/format';
 import { formatKpiMetric } from '../src/pages/chat/charting/highlights';
-import { readDescription } from '../src/pages/chat/evidence';
+import { outputLabel, readDescription } from '../src/pages/chat/evidence';
 import { WARM_THEME_COLORS } from '../src/pages/chat/charting/theme';
 import AgentPausePanel from '../src/pages/chat/components/AgentPausePanel.vue';
 import AgentTimelineTurn from '../src/pages/chat/components/AgentTimelineTurn.vue';
@@ -435,13 +435,27 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
   it('distinguishes HBase grid point, day scan and daily snapshot in evidence', () => {
     const trace = {tool:'hbase_lookup', engine:'hbase', summary:'读取记录'};
     const params = {lookup_type:'grid_15min', grid_id:'125_120', date:'2026-09-07'};
-    const point = readDescription({...trace, params:{...params, slot:73}});
+    const point = readDescription({...trace, params:{...params, slot:73, rowkey:'125_120|2026-09-07|73'}});
     expect(point).toContain('分时点查');
     expect(point).toContain('18:00');
     expect(point).toContain('125_120');
-    expect(readDescription({...trace, params})).toContain('扫描分时');
+    expect(point).toContain('行键 125_120|2026-09-07|73');
+    expect(readDescription({...trace, params})).not.toContain('行键');
+    const scan = readDescription({...trace, params:{...params, row_prefix:'125_120|2026-09-07|'}});
+    expect(scan).toContain('扫描分时');
+    expect(scan).toContain('扫描前缀 125_120|2026-09-07|');
     expect(readDescription({...trace, params:{lookup_type:'grid_latest'}})).toContain('日快照');
-    expect(readDescription({...trace, params, engine:'mysql'})).toBe(trace.summary);
+    expect(readDescription({...trace, params:{...params, rowkey:'not-a-read'}, engine:'mysql'})).toBe(trace.summary);
+    expect(readDescription({...trace, params, status:'failed', summary:'HBase 未启用'})).toContain('未成功 · HBase 未启用');
+  });
+
+  it('distinguishes reconciliation cards with the same metric and scope', () => {
+    const cards = makeAnsweredTurn('compare').outputs;
+    cards[1].title = cards[0].title;
+    cards[0].trace = [{tool:'sql_query', engine:'mysql', summary:'已核实'}];
+    cards[1].trace = [{tool:'sql_query', engine:'hive', status:'failed', summary:'未启用'}];
+    expect(cards.map(card => outputLabel(card, cards))).toEqual(['MySQL · 全天充电量', 'Hive · 全天充电量']);
+    expect(outputLabel(cards[0], [cards[0]])).toBe('全天充电量');
   });
 
   it('plots the verified baseline only for the matching date and power axes', () => {
@@ -805,6 +819,8 @@ describe('问数交互', () => {
     data.read_log!.push({...data.read_log![0]});
     for (const o of data.outputs) o.trace = [{read_id:'r1', tool:'sql_query', engine:'mysql', step:1,
       strategy:'semantic', status:'ok', summary:'查表', elapsed_ms:4}];
+    data.outputs.push({ ...data.outputs[0], title:'历史查询', result_id:'prior',
+      trace:[{...data.outputs[0].trace[0], status:'skipped'}] });
     const app = createApp(AgentTimelineTurn, {turn:node('log','sess-1',data)});
     app.mount(root);
     try {
@@ -814,6 +830,8 @@ describe('问数交互', () => {
       expect(record).toContain('本轮实际读取 1 次');
       expect(record).toContain('复用 1 次');
       expect(record).toContain('全天充电量、预测风险');
+      expect(record).not.toContain('历史查询');
+      expect(root.querySelector('.model-summary')?.textContent).toContain('数据读取 1 次');
       expect(record).toContain('MySQL');
       expect(record).not.toContain('Hive');
       expect(root.querySelector('.step-list')?.textContent).toContain('累计 10 ms');
@@ -1088,7 +1106,7 @@ describe('问数交互', () => {
         sources: [{ name: 'cpw_app.ads_kpi', mode: 'real' }],
         trace: [
           { tool: 'sql_query', engine: 'mysql', sql: 'SELECT 1', summary: 'ok', read_id: 'r1' },
-          { tool: 'sql_query', engine: 'mysql', summary: '同一读取的另一项统计', read_id: 'r1' },
+          { tool: 'sql_query', engine: 'mysql', sql: 'SELECT 1', summary: '同一读取的另一项统计', read_id: 'r1' },
           { tool: 'sql_query', engine: 'mysql', summary: '复用旧会话', status: 'skipped', read_id: 'r2' },
         ],
         evidence: [{
@@ -1102,10 +1120,22 @@ describe('问数交互', () => {
       expect(rootEv.textContent).toContain('MySQL');
       expect(rootEv.textContent).toContain('请求 Hive');
       expect(rootEv.textContent).toContain('执行日志 · 1 次读取');
+      expect(rootEv.querySelectorAll('.ev-read > .sql-code')).toHaveLength(1);
       expect(rootEv.textContent).not.toContain('sql_query');
     } finally {
       appEv.unmount();
     }
+
+    const failed = document.createElement('div');
+    const failedApp = createApp(EvidencePanel, { result: {
+      status:'unavailable', answer:'没有执行', link:null, sources:[],
+      trace:[{ tool:'sql_query', engine:'hive', status:'failed', sql:'SELECT 1', summary:'Hive 未启用' }],
+    } });
+    failedApp.mount(failed);
+    try {
+      expect(failed.querySelector('.ev-read')?.textContent).toContain('读取未成功 · Hive 未启用');
+      expect(failed.textContent).not.toContain('1 次读取');
+    } finally { failedApp.unmount(); }
 
     // 5. Archived hive_query traces without engine still render the generic SQL label.
     for (const tool of ['sql_query', 'hive_query']) {

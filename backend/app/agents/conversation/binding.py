@@ -112,6 +112,9 @@ class TurnBounds:
         if self.denied and not self.parts:
             self.no_reads = True
         self.local_sources = {}
+        self.pair = bool(not self.no_reads and re.search(r"对账|核对|交叉验证|是否一致|核验两库", text)
+                         and (re.search("mysql", text, re.I) and re.search("hive", text, re.I)
+                              or "双库" in text or "两库" in text))
 
     def missing(self, cards) -> list[str]:
         if self.no_reads:
@@ -129,7 +132,7 @@ class TurnBounds:
         return [item.text for item in targets if not any(delivered(item, card) for card in cards)]
 
     def source_policy(self):
-        policy = SourceConstraint.model_validate(parse_source_policy(self.text))
+        policy = SourceConstraint.model_validate(parse_source_policy(self.text, pair=self.pair))
         # A source explicitly attached to a historical clause cannot also be
         # required of a separately requested live or forecast observation.
         if (policy.required or policy.preferred) and len(self.parts) > 1:

@@ -36,7 +36,9 @@ function submitFreeText() {
         <Icon name="help" :size="16" />
         <strong>{{ pause.followup ? '确认后将另起一轮查询，保留本轮结果' : '需要确认您的查询意图' }}</strong>
       </div>
-      <span v-if="pause.clarify.reason" class="pause-reason">{{ pause.clarify.reason }}</span>
+      <span v-if="pause.clarify.reason && !pause.clarify.question.includes(pause.clarify.reason)" class="pause-reason">
+        {{ pause.clarify.reason }}
+      </span>
     </div>
 
     <p v-if="pause.question" class="pause-reason">{{ pause.question }}</p>

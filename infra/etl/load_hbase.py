@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,7 @@ for _p in (str(REPO_ROOT), str(BACKEND_DIR)):
 from app.config import get_settings  # noqa: E402
 from app.data_sources.hbase_repo import normalize_grid_observation  # noqa: E402
 from app.data_sources.mysql_repo import MySQLRepository  # noqa: E402
+from infra.etl.coverage_manifest import loading  # noqa: E402
 
 
 def _s(v) -> str:
@@ -38,8 +40,9 @@ def _grid_15min_cells(row: dict) -> tuple[bytes, dict[str, str]]:
     return key, {"d:" + name: _s(value) for name, value in normalize_grid_observation(row).items()}
 
 
-def _ensure_tables(conn) -> None:
-    for t in ("cpw:street_15min", "cpw:street_daily", "cpw:grid_latest", "cpw:grid_15min"):
+def _ensure_tables(conn, namespace) -> None:
+    for name in ("street_15min", "street_daily", "grid_latest", "grid_15min"):
+        t = f"{namespace}:{name}"
         if t.encode() not in conn.tables():
             conn.create_table(t, {"d": {}})
             print(f"[hbase] created table {t}", flush=True)
@@ -53,20 +56,28 @@ def main() -> None:
                     help="also load cpw:grid_15min from dws_panel (large table; optional)")
     ap.add_argument("--grid-15min-grid", default="", help="limit grid_15min loading to one grid_id")
     args = ap.parse_args()
+    settings = get_settings()
+    host = args.host or settings.hbase_thrift_host
+    port = args.port or settings.hbase_thrift_port
+    # A manually overridden destination does not certify the serving endpoint.
+    configured = (host, port) == (settings.hbase_thrift_host, settings.hbase_thrift_port)
+    with loading("hbase") if configured else nullcontext():
+        _load(args, settings, host, port)
+
+
+def _load(args, settings, host, port):
     try:
         import happybase  # type: ignore
     except Exception as exc:  # noqa: BLE001
         raise SystemExit("需要 happybase 与 thrift：pip install happybase thrift") from exc
 
-    settings = get_settings()
-    host = args.host or settings.hbase_thrift_host
-    port = args.port or settings.hbase_thrift_port
     repo = MySQLRepository(settings=settings, readonly=False)
     t0 = time.time()
     conn = happybase.Connection(host, port=int(port), timeout=30000)
     conn.open()
     try:
-        _ensure_tables(conn)
+        namespace = settings.hbase_namespace
+        _ensure_tables(conn, namespace)
 
         # ---- street_daily + street_15min (7 days x 226 streets x 96 slots)
         daily_rows = repo.fetch_all(
@@ -83,7 +94,7 @@ def main() -> None:
             " ON s.date=d.date AND s.district=d.district AND s.street=d.street"
             " ORDER BY d.date, d.district, d.street"
         )
-        t_daily = conn.table("cpw:street_daily")
+        t_daily = conn.table(f"{namespace}:street_daily")
         with t_daily.batch(batch_size=500) as b:
             for r in daily_rows:
                 key = f"{r['district']}|{r['street']}|{r['date']}".encode("utf-8")
@@ -133,7 +144,7 @@ def main() -> None:
                 " JOIN dim_grid g ON g.grid_id=p.grid_id GROUP BY g.district, g.street"
             )
         }
-        t_15 = conn.table("cpw:street_15min")
+        t_15 = conn.table(f"{namespace}:street_15min")
         with t_15.batch(batch_size=1000) as b:
             for r in street_15:
                 # date may be datetime.date -> str
@@ -159,7 +170,7 @@ def main() -> None:
             " FROM ads_grid_heatmap h JOIN dim_grid g ON g.grid_id=h.grid_id WHERE h.date=%s ORDER BY h.grid_id",
             (latest,),
         )
-        t_grid = conn.table("cpw:grid_latest")
+        t_grid = conn.table(f"{namespace}:grid_latest")
         with t_grid.batch(batch_size=1000) as b:
             for r in grids:
                 avg_load = float(r["avg_charge_load_kw"]) if r["avg_charge_load_kw"] is not None else None
@@ -200,7 +211,7 @@ def main() -> None:
                     sql += " WHERE p.grid_id = %s"
                     params = (args.grid_15min_grid,)
                 sql += " ORDER BY p.date, p.grid_id, p.slot"
-                t_grid15 = conn.table("cpw:grid_15min")
+                t_grid15 = conn.table(f"{namespace}:grid_15min")
                 count15 = 0
                 with ro.cursor() as cur:
                     cur.execute(sql, params)

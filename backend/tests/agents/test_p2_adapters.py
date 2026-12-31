@@ -154,7 +154,7 @@ def test_sql_timeout_honors_shorter_hive_configuration_and_common_ceiling(config
         assert 0 < exec_mysql.call_args.kwargs["timeout_s"] <= 10
 
 
-def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachable_hive():
+def test_source_status_and_hive_coverage_gate_on_authorized_ports():
     import time
     from app.agents.query.executor import QueryExecutor
     from app.agents.runtime.execution import Access, AuthorizedPorts, Budget, SourceConstraint
@@ -171,8 +171,8 @@ def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachab
         assert tool.source_status("hive") == "unavailable"
         assert conn.call_count == 1
 
-    # When Hive is selected (e.g. via ready probe) but fails as unavailable at execution time,
-    # non-explicit auto source falls back to MySQL through AuthorizedPorts; explicit require_hive never does.
+    # A successful connectivity probe cannot establish historical coverage. With no
+    # proof, route directly to MySQL and never spend a read on a discarded source.
     class FakeUnreachableHivePorts:
         mode = "real"
         sources = ()
@@ -190,6 +190,7 @@ def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachab
 
     fake = FakeUnreachableHivePorts()
     b2 = Budget(Access("s2", "t2"), settings, ModelUsage().model_dump(), time.monotonic() + 30)
+    b2.coverage = SimpleNamespace(status=lambda *_args, **_keys: "unknown")
     auth2 = AuthorizedPorts(fake, b2, SourceConstraint(), "c2")
     task = {
         "business": True, "task_id": "h1", "goal": "history", "question": "history",
@@ -198,21 +199,22 @@ def test_source_status_unwraps_authorized_ports_and_auto_fallback_from_unreachab
     }
     res = asyncio.run(QueryExecutor().ainvoke(
         {"task": task, "turn_id": "t2"},
-        {"configurable": {"ports": auth2, "settings": settings, "deadline": b2.deadline}},
+        {"configurable": {"ports": auth2, "settings": settings, "deadline": b2.deadline, "budget": b2}},
     ))
     ev = res["evidence"]
     assert ev["status"] == "ok" and ev["expected_source"] == "mysql" and ev["engine"] == "mysql"
-    assert fake.calls == ["hive", "mysql"]
-    assert any("回退至 MySQL" in note for note in ev["limitations"])
+    assert fake.calls == ["mysql"] and len(b2.read_log) == 1
+    assert any("覆盖证明" in note for note in ev["limitations"])
 
     # Explicit required_source="hive" must NEVER fallback to MySQL
     fake2 = FakeUnreachableHivePorts()
     b3 = Budget(Access("s3", "t3"), settings, ModelUsage().model_dump(), time.monotonic() + 30)
+    b3.coverage = b2.coverage
     auth3 = AuthorizedPorts(fake2, b3, SourceConstraint(required="hive"), "c3")
     task_req = {**task, "source_hint": "hive", "required_source": "hive"}
     res3 = asyncio.run(QueryExecutor().ainvoke(
         {"task": task_req, "turn_id": "t3"},
-        {"configurable": {"ports": auth3, "settings": settings, "deadline": b3.deadline}},
+        {"configurable": {"ports": auth3, "settings": settings, "deadline": b3.deadline, "budget": b3}},
     ))
     assert res3["evidence"]["status"] == "unavailable" and fake2.calls == ["hive"]
 

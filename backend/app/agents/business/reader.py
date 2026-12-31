@@ -2,16 +2,12 @@
 from __future__ import annotations
 
 import asyncio
-import math
-import time
 from copy import deepcopy
 from typing import Any
 
 from app.agents.query.executor import QueryExecutor
-from app.agents.query.strategies import build_multi_day_history_sql
 from app.agents.runtime.execution import DataRequest, new_id
 from app.agents.semantic.dimensions import get_default_street_cache, normalize_district
-from app.agents.tools import SQL_TOOL_NAME, resolve_sql_tool
 
 Record = dict[str, Any]
 REGION_KEYS = ("district", "street", "grid_id")
@@ -70,17 +66,16 @@ class Reader:
             raise ValueError("存在多个匹配的引用，请明确要复用的结果。")
         return next(iter(candidates.values()), None)
 
-    def engine(self, goal: str) -> str:
+    def _require_read(self, goal):
         if self.cfg.get("allow_reads") is False:
             raise ValueError("本轮不补查，现有结果不足以完成该项。")
-        choices = {"latest": {"realtime"}, "forecast": {"forecast"}}.get(goal, {"hive", "mysql"})
-        available = choices.intersection(self.allowed)
-        if not available:
-            raise ValueError("当前来源限制不能满足该业务动作，未更换来源。")
-        return next(iter(available)) if len(available) == 1 else "auto"
+        needs = {"latest": {"realtime"}, "forecast": {"forecast"}}.get(goal, {"hive", "mysql"})
+        if not self.allowed.intersection(needs):
+            raise ValueError("当前来源限制不允许读取该业务窗口。")
 
-    async def read(self, goal: str, *, window: Record | None = None, **conditions: Any) -> Record:
-        engine = self.engine(goal)
+    async def read(self, goal: str, *, window: Record | None = None, engine: str | None = None,
+                   **conditions: Any) -> Record:
+        self._require_read(goal)
         task = {
             "business": True, "task_id": self.next_id(), "goal": goal,
             "question": goal, "query_spec": self.scope, "extra_params": conditions,
@@ -110,7 +105,7 @@ class Reader:
             return previous
         if self.refs and not latest:
             raise ValueError("所引用结果未包含符合要求的完整起报窗口，未取用新窗口。")
-        self.engine("latest")
+        self._require_read("latest")
         cache = self.cfg.setdefault("window_cache", {})
         requested = None if latest else scope.slot
         day = None if latest else scope.date
@@ -142,51 +137,7 @@ class Reader:
 
     async def coverage_proof(self, history: Record, days: int) -> Record:
         """One aggregate proves set equality when daily observed counts coincide."""
-        self.engine("coverage")
-        window, metric = history["window"], history["metric"]
-        base, spec = build_multi_day_history_sql(self.scope, window, days, False, metric)
-        engine = history["expected_source"]
+        engine = history.get("engine") or history["expected_source"]
         if engine not in self.allowed or engine not in ("hive", "mysql"):
             raise ValueError("无法使用原汇总来源核实网格集合。")
-        filters = ["p.`date` BETWEEN :start_date AND :end_date", "p.slot = :slot", spec.valid_expr]
-        filters += [f"g.{key} = :{key}" for key in REGION_KEYS if key in self.scope]
-        sql = (
-            "SELECT COUNT(DISTINCT p.grid_id) AS union_count, COUNT(*) AS observed_total "
-            "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE "
-            + " AND ".join(filters) + " LIMIT 1"
-        )
-        settings = self.cfg.get("settings")
-        cap = (
-            max(1, min(60, int(getattr(settings, "hive_query_timeout_sec", 30) or 30)))
-            if engine == "hive"
-            else 10
-        )
-        deadline = self.cfg.get("deadline")
-        remaining = max(1, int(math.ceil(deadline - time.monotonic()))) if isinstance(deadline, (int, float)) else cap
-        sql_tool = resolve_sql_tool(self.cfg.get("tools") or {})
-        if sql_tool is None:
-            raise ValueError("当前未注册 SQL 查询工具，无法完成覆盖证明。")
-        result = await sql_tool.aexecute({
-            "engine": engine, "sql": sql, "params": base["params"], "limit": 1,
-            "method": "template", "timeout_s": min(cap, remaining),
-        })
-        task_id = self.next_id()
-        actual_engine = str(result.get("engine") or engine)
-        trace = {
-            "step": 1, "task_id": task_id, "tool": SQL_TOOL_NAME, "strategy": "template", "engine": actual_engine,
-            "sql": result.get("sql", sql), "params": base["params"], "source": result.get("source"),
-            "status": "ok" if result["status"] == "ok" else "failed",
-            "elapsed_ms": result.get("elapsed_ms") or 0.0, "row_count": len(result.get("rows") or []),
-            "summary": "核实各日有效网格并集大小与观测总数",
-        }
-        return {
-            "kind": "coverage", "task_id": task_id, "evidence_id": f"{self.cfg['turn_id']}.{task_id}",
-            "status": result["status"], "error": result.get("error", ""), "metric": metric,
-            "rows": result.get("rows", []), "scope": self.scope, "window": window, "unit": "",
-            "mode": result.get("mode"), "expected_source": actual_engine, "engine": actual_engine,
-            "actual_source": result.get("source"),
-            "sql": result.get("sql", sql), "params": base["params"], "method": "template",
-            "coverage": {"days": days}, "certified": result["status"] == "ok",
-            "trace": trace, "strategy": "template", "data_time": result.get("data_time"),
-            "semantic": {"tables": ["dws_panel", "dim_grid"]},
-        }
+        return await self.read("coverage", engine=engine, window=history["window"], days=days, metric=history["metric"])

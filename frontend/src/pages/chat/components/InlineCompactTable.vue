@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { OUTPUT_STATUS_LABELS } from '../resultStatus';
+import { outputLabel } from '../evidence';
 import { computed } from 'vue';
 import {
   timeLabel,
@@ -203,7 +204,7 @@ function onPickOutput(outputId: string) {
         @click.stop="onPickOutput(item.result_id)"
         @keydown.stop
       >
-        <span>{{ item.title }}</span>
+        <span>{{ outputLabel(item, outputs) }}</span>
         <small v-if="item.status !== 'ok'" class="tab-status">
           {{ OUTPUT_STATUS_LABELS[item.status] || '未完成' }}
         </small>

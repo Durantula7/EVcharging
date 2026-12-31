@@ -305,6 +305,7 @@ class Turn:
         self.filter_context = {}
         self.forecast_edit = {}
         self.source_fallback = {}
+        self.pair_result = None
         self.delegation_question = None
         self.policy = SourceConstraint()
 
@@ -470,6 +471,17 @@ class Turn:
     async def dispatch(self, calls):
         # Bind against the same pre-dispatch history. An invalid sibling has a
         # rejection receipt of its own and never prevents valid siblings running.
+        if self.bounds.pair:
+            # A second model plan is not a second source. Use a single bound request.
+            if any(c.tool != "query_data" for c in calls):
+                self.answer, self.boundary = "双库对账仅支持同口径的历史标准查询。", True
+                return
+            if len(calls) > 1:
+                scopes = [c.arguments.get("scope", {}) for c in calls]
+                if any(scope != scopes[0] for scope in scopes):
+                    self.clarify_with("请指定要在两库核对的同一范围。")
+                    return
+                calls = calls[:1]
         prepared = []
         for invocation in calls:
             try:
@@ -512,6 +524,10 @@ class Turn:
                 self.stage(new_id(), "runtime", "实时来源约束降级", "ok", "改用实时窗口读取，未访问历史表。")
             self.b.reserve_tool(name)
             source = self._source(spec.source, goal.source)
+            if self.bounds.pair:
+                if not {"mysql", "hive"} <= source.allowed() & self.b.policy.sources:
+                    raise PermissionError("本次授权或委派条件不允许同时读取 MySQL 和 Hive。")
+                spec.objective = goal.question
             default_day = None
             if name == "query_data" and self.default_day and not spec.references and not self.offline:
                 scope = spec.scope
@@ -644,7 +660,8 @@ class Turn:
                 args["scope"] = {k:v for k,v in args["scope"].items() if v not in (None,"")}
             args.update(source=source.model_dump(), original_question=self.delegation_question or goal.question,
                         resolved_refs=refs, context=self.context)
-            ports = AuthorizedPorts(self.owner.ports, self.b, source, call_id, read=not self.no_reads)
+            ports = AuthorizedPorts(self.owner.ports, self.b, source, call_id, read=not self.no_reads,
+                                    independent=self.bounds.pair)
             cfg = dict(budget=self.b, bound_source=source, ports=ports, tools=build_default_tool_registry(ports=ports),
                        settings=self.owner.settings, street_cache=self.owner.street_cache,
                        llm_client=self.owner.llm_client, turn_id=self.b.policy.turn_id, call_id=call_id,
@@ -658,7 +675,12 @@ class Turn:
                 if self.filter_context and not refs:
                     args["context"] = {**self.context, **self.filter_context}
                 cfg["default_day"] = default_day
+                cfg["reconcile_sources"] = self.bounds.pair
+                coverage = self.b.coverage if self.bounds.pair else None
                 receipts = await run_data(args, cfg)
+                if coverage is not None:
+                    from app.agents.query.executor import reconciliation
+                    self.pair_result = reconciliation(receipts, coverage)
                 parts = []
                 if self.offline and not conditions:
                     conditions = local_conditions(spec.objective)
@@ -947,6 +969,8 @@ class Turn:
                                history_calendar=dict(coverage=[VALID_DATE_MIN, VALID_DATE_MAX],
                                                      default_day=self.default_day),
                                remaining_reads=self.owner.settings.chat_max_reads-self.b.usage["reads"])
+                if self.bounds.pair:
+                    payload["source_comparison"] = "只委派一次 query_data，不指定单一来源。系统在 MySQL 和 Hive 上分别执行同一份标准计划。"
                 if self.guard_notes:
                     payload["notes"] = list(self.guard_notes)
                 if self.goals and h.cards:
@@ -1110,7 +1134,7 @@ class Turn:
                     h.conditions = h.index[h.focus]["conditions"]
             elif accepted and not h.focus:
                 h.focus = min(accepted, key=lambda k: self.order[k])
-            if self.boundary or self.clarify or self.offline or len(h.cards) == before:
+            if self.pair_result or self.boundary or self.clarify or self.offline or len(h.cards) == before:
                 return
             if (not self.goals and not self.bounds.missing(h.cards.values()) and len(action.calls) == 1 and len(h.cards) == 1
                     and not self.unmet and not self.transient_cards
@@ -1167,6 +1191,13 @@ class Turn:
             self.unmet.extend(f"尚未核实{label}" for label in missing)
             if facts:
                 self.answer = complete_reply(self.answer, facts)
+        if self.pair_result:
+            verdict, comparable = self.pair_result
+            self.answer = "\n".join([*(f"{c['evidence'][0]['expected_source']} · {c['answer']}" for c in valid), verdict])
+            if not comparable:
+                self.unmet.append(verdict)
+        elif self.bounds.pair and not self.clarify:
+            self.unmet.append("未取得可对账的双库执行结果。")
         for c in valid:
             if c["facts"].get("shortfall") and self.answer and "不足" not in self.answer:
                 n = (c.get("table") or {}).get("row_count", 0)

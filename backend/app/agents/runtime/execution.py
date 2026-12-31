@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import cached_property
 from inspect import signature
 import json
 import logging
@@ -101,15 +102,13 @@ def new_id() -> str:
     return uuid4().hex[:16]
 
 
-def sql_timeout(engine: str, settings: Any, requested: float = 10.0) -> float:
-    """MySQL online SQL keeps a 10s hard bound; Hive follows its configured budget."""
-    seconds = float(requested)
+def sql_timeout(engine: str, settings: Any, requested: float | None = None) -> float:
+    """Apply the engine cap within the caller's remaining time budget."""
+    cap = float(getattr(settings, "hive_query_timeout_sec", 30)) if engine == "hive" else 10.0
+    seconds = cap if requested is None else float(requested)
     if not math.isfinite(seconds) or seconds <= 0:
         raise TimeoutError("查询时间预算已用完。")
-    if engine == "hive":
-        configured = float(getattr(settings, "hive_query_timeout_sec", 10) or 10)
-        return min(seconds, configured)
-    return min(10.0, seconds)
+    return min(cap, seconds)
 
 
 @dataclass
@@ -134,6 +133,11 @@ class Budget:
         # Real SQL adapters charge on entry to the driver worker. Mock and
         # non-SQL readers charge immediately before entering the async port.
         self.read_count_lock = Lock()
+
+    @cached_property
+    def coverage(self):
+        from app.data_sources.coverage import snapshot
+        return snapshot()
 
     def check(self):
         if self.cancelled:
@@ -163,13 +167,14 @@ class Budget:
 class AuthorizedPorts:
     """Check access even on hits and coalesce identical reads within a turn."""
 
-    def __init__(self, ports, budget: Budget, source: SourceConstraint, call_id: str, *, read=True):
+    def __init__(self, ports, budget: Budget, source: SourceConstraint, call_id: str, *, read=True, independent=False):
         self._ports = ports
         self.mode = getattr(ports, "mode", "real")
         self.sources = getattr(ports, "sources", ())
         self._budget = budget
         self._allowed = budget.policy.sources & source.allowed() if read else frozenset()
         self.call_id = call_id
+        self.cache_group = call_id if independent else None
         self.attempts = 0
         self.tables_read = set()
         self.sources_read = set()
@@ -184,7 +189,10 @@ class AuthorizedPorts:
         # Strip dynamic timeout_s from dedup key so shrinking turn budget does not bypass
         # in-turn caching or failure memoization (limit and engine remain part of the key).
         key_kwargs = {k: v for k, v in kwargs.items() if k != "timeout_s"}
-        key = json.dumps([method, args, key_kwargs], sort_keys=True, default=str, ensure_ascii=False)
+        # A budget belongs to one turn, access policy and coverage snapshot.
+        # Only the per-action narrowing can still differ within it.
+        key = json.dumps([self.cache_group, sorted(self._allowed), source, method, args, key_kwargs],
+                         sort_keys=True, default=str, ensure_ascii=False)
         start = time.monotonic()
         deadline = min(b.deadline, start + kwargs.get("timeout_s", 10.0))
         async with asyncio.timeout_at(deadline), b.read_locks.setdefault(key, asyncio.Lock()):
@@ -248,8 +256,7 @@ class AuthorizedPorts:
                     rows = response.get("rows") or ()
                     record.update(row_count=len(rows), source=response.get("source"),
                                   status=response.get("status") or ("ok" if rows else "empty"))
-                    if method == "select":
-                        response = {**response, "read_id": record["read_id"]}
+                    response = {**response, "read_id": record["read_id"]}
                 b.cache[key] = (record, deepcopy(response))
                 return response
             except asyncio.CancelledError:
@@ -274,11 +281,8 @@ class AuthorizedPorts:
             raise PermissionError("查询未通过只读访问校验。")
         self.tables_read.update(guard.tables)
         settings = self._budget.settings
-        requested = timeout_s if timeout_s is not None else (
-            float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
-        )
         return await self._read(engine, "select", engine, guard.rewritten_sql, params,
-                                timeout_s=sql_timeout(engine, settings, requested), limit=limit)
+                                timeout_s=sql_timeout(engine, settings, timeout_s), limit=limit)
 
     async def grid_get(self, grid_id):
         return await self._read("hbase", "grid_get", grid_id)

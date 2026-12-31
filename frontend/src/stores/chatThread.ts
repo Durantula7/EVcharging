@@ -704,6 +704,12 @@ export const useChatThreadStore = defineStore('chatThread', {
         const canResume = detail.pause_turn_id === undefined || detail.pause_turn_id === lastNode.id;
         this.pause = canResume && !lastNode.view?.dismissed
           ? pauseFor(lastNode.result, lastNode.question, lastNode.date) : null;
+        if (!this.pause && lastNode.id === this.failedTurnId && (this.failedRequest?.resume || this.failedRequest?.followup)) {
+          this.activeId = lastNode.id;
+          this.error = '';
+          this.failedTurnId = undefined;
+          this.failedRequest = undefined;
+        }
         if (!this.activeId || !this.nodes[this.activeId] || this.nodes[this.activeId].session !== sessionId) {
           this.activeId = lastNode.id;
         }
@@ -849,7 +855,7 @@ export const useChatThreadStore = defineStore('chatThread', {
         const resolvedId = result.turn_id;
         this.pause = pauseFor(result, displayQuestion, requestedDate, req.context);
         // A clarification can accompany a failed read or an already verified card.
-        if (this.pause && !result.outputs.length) return result;
+        if (this.pause && !result.outputs.length && !this.nodes[resolvedId]) return result;
 
         const selected = this.pending.selectedOutputId;
         const primary = result.outputs.find(o => o.result_id === result.primary_result_id) ?? result.outputs[0];

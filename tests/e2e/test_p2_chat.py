@@ -122,7 +122,7 @@ def _shot(page, title):
         page.screenshot(path=folder / f"{title}.png", animations="disabled", timeout=20000)
 
 
-def _ask(page, text, *, online_case=None):
+def _ask(page, text, *, online_case=None, live=False):
     page.get_by_label("输入问题").fill(text)
     page.get_by_label("发送问题").evaluate(
         """button => button.addEventListener('click', () => {
@@ -173,10 +173,11 @@ def _ask(page, text, *, online_case=None):
         data = events[-1]["data"]
         record = dict(question=text, width=page.viewport_size["width"], first_ms=timing["first"],
                       done_ms=timing["done"], status=data["status"])
-        if online_case:
-            record.update(case=online_case, source="SamplePorts", partial_ms=timing.get("partial"),
+        if online_case or live:
+            record.update(case=online_case, source="MySQL" if live else "SamplePorts", partial_ms=timing.get("partial"),
                           model_usage=data.get("usage"), answer=data.get("answer"))
-        with (Path(os.environ["P2_SCREENSHOTS"]) / "sample-timings.ndjson").open("a", encoding="utf-8") as out:
+        file = "live-timings.ndjson" if live else "sample-timings.ndjson"
+        with (Path(os.environ["P2_SCREENSHOTS"]) / file).open("a", encoding="utf-8") as out:
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
     return r.request.post_data_json, events[-1]["data"]
 
@@ -186,6 +187,38 @@ def _saved_turns(history, session_id):
         rows = db.execute("SELECT result_json FROM chat_turns WHERE session_id=? ORDER BY turn_index",
                           (session_id,)).fetchall()
     return [json.loads(row[0]) for row in rows]
+
+
+@pytest.mark.parametrize("services", ["normal"], indirect=True)
+def test_p2_hbase_evidence(services):
+    """Receipts must match the exact point key or scan prefix sent by FastAPI."""
+    from playwright.sync_api import expect, sync_playwright
+
+    url, _, _ = services
+    with sync_playwright() as pw:
+        channel = os.getenv("P2_BROWSER_CHANNEL", "msedge" if os.name == "nt" else None)
+        browser = pw.chromium.launch(channel=channel, headless=True)
+        page = browser.new_page(viewport=dict(width=1440, height=940))
+        try:
+            page.goto(url)
+            for question, field, label, key in [
+                ("用 HBase 查杨浦区长海路街道 9 月 7 日全天负荷", "row_prefix", "扫描前缀", "杨浦区|长海路街道|2026-09-07|"),
+                ("用 HBase 查询网格 125_120 9 月 7 日 18 点充电负荷", "rowkey", "行键", "125_120|2026-09-07|73"),
+            ]:
+                _, data = _ask(page, question)
+                trace, = data["outputs"][0]["trace"]
+                assert trace["engine"] == "hbase" and trace["params"][field] == key
+                assert trace["read_id"] == data["read_log"][0]["read_id"] and data["usage"]["reads"] == 1
+                turn = page.locator(".timeline-turn").last
+                turn.locator(".steps-collapsed-pill").click()
+                expect(turn.locator(".read-log")).to_contain_text(label + " " + key)
+                page.get_by_role("tab", name="SQL 与口径").click()
+                evidence = page.locator(".evidence-embedded")
+                expect(evidence).to_contain_text(label + " " + key)
+                expect(evidence).to_contain_text("执行日志 · 1 次读取")
+                expect(evidence.locator(".sql-code")).to_have_count(0)
+        finally:
+            browser.close()
 
 
 @pytest.mark.parametrize("services", ["hive_timeout", "mixed"], indirect=True)
@@ -223,6 +256,11 @@ def test_p2_hive_switch(services):
                 if mixed:
                     expect(page.get_by_test_id("inline-output-tabs")).to_be_visible()
                     expect(page.locator(".turn-status")).to_contain_text("部分完成")
+                elif action == "decline":
+                    page.get_by_role("tab", name="SQL 与口径").click()
+                    evidence = page.locator(".evidence-embedded")
+                    expect(evidence).to_contain_text("读取未成功")
+                    expect(evidence).to_contain_text(first["outputs"][0]["trace"][0]["summary"])
                 if action == "confirm":
                     page.reload()
                     expect(panel).to_be_visible(timeout=30000)
@@ -285,7 +323,7 @@ def test_p2_live_deepseek_mysql(services):
         try:
             page.goto(url)
             expect(page.get_by_label("输入问题")).to_be_visible(timeout=30000)
-            _, data = _ask(page, "上海市总共有多少根充电桩")
+            _, data = _ask(page, "上海市总共有多少根充电桩", live=True)
             assert data["status"] == "answered" and not data["unmet"]
             usage = data["usage"]
             assert {"main", "data_plan"} <= set(usage["stages"]) and not usage["failures"]
@@ -299,6 +337,13 @@ def test_p2_live_deepseek_mysql(services):
             answer = page.get_by_test_id("turn-full-answer")
             expect(answer).to_be_visible()
             assert str(expected) in answer.inner_text().replace(",", "")
+            trace, = card["trace"]
+            assert trace["read_id"] == data["read_log"][0]["read_id"] and trace["engine"] == "mysql"
+            page.locator(".steps-collapsed-pill").click()
+            expect(page.locator(".read-log")).to_contain_text("本轮实际读取 1 次")
+            page.get_by_role("tab", name="SQL 与口径").click()
+            expect(page.locator(".ev-read > b")).to_contain_text("MySQL")
+            expect(page.locator(".ev-read > .sql-code")).to_have_text(trace["sql"])
             _shot(page, "live-deepseek-mysql")
             print("DeepSeek / MySQL", dict(models=models, stages=usage["stages"], piles=expected,
                                          timing_ms=page.evaluate("window.replyTiming")), flush=True)
@@ -306,6 +351,27 @@ def test_p2_live_deepseek_mysql(services):
             expect(answer).to_be_visible()
             assert str(expected) in answer.inner_text().replace(",", "")
             expect(page.locator(".timeline-turn")).to_have_count(1)
+
+            # The isolated live process deliberately disables the optional Hive
+            # connector. The comparison must keep the single real MySQL receipt.
+            page.get_by_label("新对话", exact=True).click()
+            _, pair = _ask(page, "用 MySQL 和 Hive 对账，9月7日全市18点的充电负荷是否一致？", live=True)
+            assert pair["status"] == "partial" and pair["usage"]["reads"] == 1
+            assert [r["engine"] for r in pair["read_log"]] == ["mysql"]
+            receipts = {o["trace"][0]["engine"]: o for o in pair["outputs"]}
+            assert receipts["mysql"]["status"] == "ok" and receipts["hive"]["status"] == "unavailable"
+            failed = receipts["hive"]["trace"][0]
+            assert failed["status"] == "failed" and not failed.get("read_id")
+            tabs = page.locator(".output-summary .choices")
+            expect(tabs).to_contain_text("MySQL")
+            expect(tabs).to_contain_text("Hive")
+            tabs.get_by_role("button", name="Hive").click()
+            page.get_by_role("tab", name="SQL 与口径").click()
+            expect(page.locator(".evidence-embedded")).to_contain_text(failed["summary"])
+            page.locator(".steps-collapsed-pill").click()
+            expect(page.locator(".read-log")).to_contain_text("本轮实际读取 1 次")
+            expect(page.locator(".read-log")).not_to_contain_text("Hive")
+            _shot(page, "live-hive-disabled")
         finally:
             browser.close()
 

@@ -10,7 +10,7 @@ import {
 } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
-import { engineNames, provenanceBadge, sourceDetail } from '../evidence';
+import { engineNames, hbaseKey, provenanceBadge, sourceDetail, uniqueReads } from '../evidence';
 import { MARK_LABELS, resolveDefaultMark } from '../charting/compat';
 import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
@@ -19,8 +19,6 @@ import MiniChartThumb from './MiniChartThumb.vue';
 import StageProgress from './StageProgress.vue';
 
 const readStatus: Record<string, string> = { ok: '成功', empty: '空结果', failed: '失败', unavailable: '不可用' };
-const linkedResults = (id: string) => props.turn.result.outputs
-  .filter(output => output.trace?.some(step => step.read_id === id)).map(output => output.title).join('、');
 
 const props = withDefaults(
   defineProps<{
@@ -44,9 +42,13 @@ const emit = defineEmits<{
 
 const manualExpanded = ref(false);
 const progress = computed(() => props.turn.result.progress);
-const reads = computed(() => Array.from(new Map(
-  (props.turn.result.read_log ?? []).map(read => [read.read_id, read]),
-).values()));
+const reads = computed(() => uniqueReads(props.turn.result.read_log ?? []).map(read => {
+  const linked = props.turn.result.outputs.flatMap(output => {
+    const step = output.trace?.find(t => t.status !== 'skipped' && t.read_id === read.read_id);
+    return step ? [{ title: output.title, key: hbaseKey(step) }] : [];
+  });
+  return { ...read, key: linked[0]?.key, results: linked.map(item => item.title).join('、') };
+}));
 const runtimeNote = computed(() => progress.value.find(p => p.actor === 'runtime' && p.status === 'ok')?.title);
 const visibleOutputs = computed(() => displayOutputs(props.turn));
 const selected = computed(() => projectOutput(props.turn));
@@ -56,7 +58,8 @@ const modelSummary = computed(() => {
   const u = props.turn.result.usage;
   if (!u) return '';
   const tokens = u.tokens_reported ? ' · ' + u.tokens + ' tokens' : '';
-  return '模型请求 ' + u.calls + ' 次 · 工具调用 ' + u.tool_calls + ' 次 · 数据读取 ' + u.reads + ' 次' + tokens;
+  const count = reads.value.length || u.reads;
+  return '模型请求 ' + u.calls + ' 次 · 工具调用 ' + u.tool_calls + ' 次 · 数据读取 ' + count + ' 次' + tokens;
 });
 const normalized = computed(() => normalizeSpec(selected.value.result));
 const activeOutputId = computed(() => selected.value.result.result_id ?? '');
@@ -129,7 +132,7 @@ function onToggleFavorite() {
       </div>
     </div>
 
-    <div v-if="!turn.result.archived && (progress.length || modelSummary)" class="steps-row">
+    <div v-if="!turn.result.archived && (progress.length || modelSummary || reads.length)" class="steps-row">
       <button
         v-if="!manualExpanded"
         type="button"
@@ -192,7 +195,8 @@ function onToggleFavorite() {
             <span v-if="read.row_count != null"> · {{ read.row_count }} 行</span>
             <span v-if="read.cache_hits"> · 复用 {{ read.cache_hits }} 次</span>
             <span v-if="read.duration_ms != null"> · {{ read.duration_ms }} ms</span>
-            <p v-if="linkedResults(read.read_id)">关联结果 · {{ linkedResults(read.read_id) }}</p>
+            <p v-if="read.key">{{ read.key }}</p>
+            <p v-if="read.results">关联结果 · {{ read.results }}</p>
             <details v-if="read.sql"><summary>查看 SQL</summary><pre>{{ read.sql }}</pre></details>
           </div>
         </details>

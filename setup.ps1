@@ -425,6 +425,12 @@ function Ensure-FlinkJar {
         throw "Flink Kafka Connector JAR 下载失败或文件为空：$JarPath"
     }
 }
+function Update-StoreCoverage([string]$Source, [string]$State = "", [string]$SparkBatch = "") {
+    $verifyArgs = @("-B", "scripts\verify_data_coverage.py", $Source)
+    if ($State) { $verifyArgs += @("--state", $State) }
+    if ($SparkBatch) { $verifyArgs += @("--spark-batch", $SparkBatch) }
+    Invoke-Checked -Exe $VenvPython -Arguments $verifyArgs -Label "更新 $Source 装载范围"
+}
 function Get-DataCoverage {
     $probe = @'
 import json, sys
@@ -518,6 +524,7 @@ function Ensure-MySQLAndData {
         Write-Ok "evcharging-mysql 已就绪（127.0.0.1:$MysqlPort）"
 
         Write-Step "确保 MySQL 库表/只读账号（bootstrap_db.py，非破坏性）"
+        Update-StoreCoverage mysql loading
         Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\bootstrap_db.py") -Label "bootstrap_db.py（建库/建表/规则种子/只读账号）"
 
         $coverage = Get-DataCoverage
@@ -535,6 +542,7 @@ function Ensure-MySQLAndData {
             Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\build_all_tables.py", "--dates", $missingCsv) -Label "build_all_tables.py --dates $missingCsv"
         } else {
             Write-Ok "MySQL 已包含全部 7 天完整离线数据（2026-09-01 ~ 2026-09-07），跳过 ETL，不覆写已有数据"
+            Update-StoreCoverage mysql
         }
 
         if ($forceRun -or $missingDates.Count -gt 0) {
@@ -624,7 +632,8 @@ conn.open()
 try:
     tables = sorted(t.decode() for t in conn.tables())
     out = {'tables': tables}
-    for key, name in [('street_daily', 'cpw:street_daily'), ('street_15min', 'cpw:street_15min'), ('grid_latest', 'cpw:grid_latest')]:
+    for key in ('street_daily', 'street_15min', 'grid_latest'):
+        name = f"{s.hbase_namespace}:{key}"
         out[key] = sum(1 for _ in conn.table(name).scan()) if name in tables else -1
     print(json.dumps(out))
 finally:
@@ -652,6 +661,7 @@ function Get-HBaseProblems {
 }
 function Ensure-HBase {
     Write-Step "HBase 2.6.6 初始化与数据校验（-WithHBase）"
+    Update-StoreCoverage hbase loading
     Ensure-LfFiles -RelativePaths @(
         "infra\hbase\entrypoint.sh",
         "infra\hbase\Dockerfile",
@@ -695,6 +705,7 @@ function Ensure-HBase {
         }
     } else {
         Write-Ok "HBase 已包含完整 7 天数据，跳过重灌"
+        Update-StoreCoverage hbase
     }
     Write-Ok "HBase 行数校验通过：street_daily=$($counts.street_daily), street_15min=$($counts.street_15min), grid_latest=$($counts.grid_latest)"
     Enable-OptionalEnvFlag "HBASE_ENABLED"
@@ -847,21 +858,30 @@ function Get-HiveProblems {
 }
 function Invoke-SparkAdsSync {
     Write-Step "Spark JDBC 回写 Hive ADS → MySQL cpw_app.ads_*（按日期幂等）"
-    Invoke-Checked -Exe "docker" -Arguments @(
-        "compose", "--profile", "spark", "run", "--rm", "--no-deps", "spark",
-        "/opt/spark/bin/spark-submit", "--master", "local[2]", "--driver-memory", "1g",
-        "--jars", "/spark-sync/jars/mysql-connector-j-8.4.0.jar",
-        "/spark-sync/sync_hive_to_mysql.py"
-    ) -Label "Spark JDBC 回写 Hive ADS 到 MySQL（自动）"
-    $sparkCoverage = Get-DataCoverage
-    $sparkMissing = Get-MissingDates -Coverage $sparkCoverage
-    if ($sparkMissing.Count -gt 0) {
-        throw "Spark JDBC 回写后 MySQL ADS 数据不完整，缺失/不完整日期：$($sparkMissing -join ', ')"
+    $upstream = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $TmpDir "data_coverage\hive.json") | ConvertFrom-Json).batch
+    Update-StoreCoverage mysql loading
+    try {
+        Invoke-Checked -Exe "docker" -Arguments @(
+            "compose", "--profile", "spark", "run", "--rm", "--no-deps", "spark",
+            "/opt/spark/bin/spark-submit", "--master", "local[2]", "--driver-memory", "1g",
+            "--jars", "/spark-sync/jars/mysql-connector-j-8.4.0.jar",
+            "/spark-sync/sync_hive_to_mysql.py"
+        ) -Label "Spark JDBC 回写 Hive ADS 到 MySQL（自动）"
+        $sparkCoverage = Get-DataCoverage
+        $sparkMissing = Get-MissingDates -Coverage $sparkCoverage
+        if ($sparkMissing.Count -gt 0) {
+            throw "Spark JDBC 回写后 MySQL ADS 数据不完整，缺失/不完整日期：$($sparkMissing -join ', ')"
+        }
+    } catch {
+        Update-StoreCoverage mysql failed
+        throw
     }
+    Update-StoreCoverage mysql -SparkBatch $upstream
     Write-Ok "Spark JDBC 回写完成，MySQL 7 天 ADS 完整性复核通过"
 }
 function Ensure-Hive {
     Write-Step "Hadoop + Hive on Tez 初始化与数据校验（-WithHive）"
+    Update-StoreCoverage hive loading
     Ensure-LfFiles -RelativePaths $LfMountFiles
     Ensure-JdbcJars
     $hiveSite = Join-Path $RepoRoot "infra\hive\conf-cluster\hive-site.xml"
@@ -965,6 +985,7 @@ function Ensure-Hive {
         }
     } else {
         Write-Ok "Hive 已包含完整 7 天 ODS/DWD/DWS/ADS 与 cpw_app 视图，跳过重算"
+        Update-StoreCoverage hive
     }
     Write-Ok "Hive 数据校验通过：6 个库表齐全、20 张分区表各 7 天、dws_panel=$($probe.counts.dws_panel) 行"
     Invoke-SparkAdsSync

@@ -26,11 +26,13 @@ from app.agents.query.conditions import (
     FAULT_GOALS, OutsideCoverage, apply_conditions, bind_direct_task, reconcile, standard_spec,
 )
 from app.agents.query.errors import display_error
+from app.agents.query.routing import point_kind, route
 from app.agents.query.sql import bind_generated_sql
 from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
 from app.agents.runtime.execution import sql_timeout
 from app.agents.semantic.catalog import TABLE_CATALOG
 from app.agents.semantic.compiler import compile_queryspec
+from app.agents.semantic.dimensions import get_default_street_cache
 from app.agents.semantic.dsl import QuerySpec
 from app.agents.semantic.metrics import METRIC_REGISTRY, TRAFFIC_METRICS, get_metric
 from app.agents.semantic.parser import parse_rule_based
@@ -382,38 +384,6 @@ def build_multi_day_history_sql(
     )
 
 
-def _pick_sql_engine(
-    question: str,
-    source_hint: str,
-    extra: dict[str, Any],
-    tools: dict[str, BaseAgentTool],
-    *,
-    prefer_hive: bool = False,
-    note_sink: list[str] | None = None,
-) -> tuple[str, str]:
-    """Return `(execution_engine, expected_source)` honoring explicit `require_hive`.
-
-    Automatic Hive preference only falls back to MySQL after recording the reason.
-    An explicit Hive request (require_hive / source_hint=hive) never silently switches.
-    """
-    require_hive = bool(extra.get("require_hive"))
-    if require_hive:
-        return "hive", "hive"
-    if source_hint == "mysql":
-        return "mysql", "mysql"
-    if source_hint == "hive":
-        # Even when Hive is not ready, return hive so the execution reports the
-        # truthful source failure instead of silently reading MySQL.
-        return "hive", "hive"
-    if prefer_hive:
-        sql_tool = resolve_sql_tool(tools)
-        if sql_tool is not None and sql_tool.source_status("hive") in ("ready", "mock"):
-            return "hive", "hive"
-        if note_sink is not None:
-            note_sink.append("首选 Hive 当前不可用，已按自动来源改用 MySQL 读取。")
-    return "mysql", "mysql"
-
-
 def _build_model_sql_system_prompt(table_metas: list[Any]) -> str:
     schema_lines: list[str] = []
     for meta in table_metas:
@@ -474,12 +444,25 @@ def _semantic_from_compiled(spec: QuerySpec, compiled: Any, *, certified: bool =
 
 
 async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
-    """Node 1: Select execution strategy & prepare controlled tool/semantic/model_sql inputs."""
+    """Compile a logical request, then authorize one physical read."""
+    cfg = (config or {}).get("configurable") or {}
+    plan = prepare_read(state, cfg)
+    bind_route(plan, state["task"], cfg)
+    return plan
 
-    configurable = (config or {}).get("configurable") or {}
-    tools = _resolve_tools(configurable)
+
+def bind_route(plan: dict, task: dict, cfg: dict) -> None:
+    if not plan.get("error"):
+        try:
+            route(plan, task, cfg, _resolve_tools(cfg))
+        except (ValueError, LookupError) as exc:
+            plan.update(error=str(exc), error_code="UNAVAILABLE" if isinstance(exc, LookupError) else "INVALID_TASK",
+                        actual_source="未执行", certified=False,
+                        params={}, sql=None, display_sql=None)
+
+
+def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, Any]:
     settings = _resolve_settings(configurable)
-
 
     task: QueryTaskInput = _as_dict(state.get("task"))
     question = str(task.get("question") or task.get("original_question") or "").strip()
@@ -501,9 +484,8 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
         condition_error = exc
         extra = {}
     source_hint = extra.get("source") or (source_hint if condition_error else "auto")
-    if source_hint == "auto" and task.get("preferred_source") in ("hive", "mysql") and explicit_goal not in (
-            "forecast", "latest", "grid_latest", "grid_15min"):
-        source_hint = task["preferred_source"]
+    task["source_hint"] = source_hint
+    state["task"] = task
     # Reuse the lexicon result, applying only already-validated business fields.
     slots = replace(raw_slots, **{key: extra[key] for key in (
         "district", "street", "grid_id", "metric", "slot", "compare_districts", "top_n",
@@ -611,7 +593,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             scope and (explicit_goal not in ("gap_top", "gap_idle", "gap_energy") or "grid_id" in scope)
         ) or slots.slot or slots.date_range:
             return _finish_error("该诊断模板不支持指定来源或范围，未扩大范围查询。", code="INVALID_TASK")
-        diag = _build_diagnostic_query(explicit_goal, scope, extra, slots, tools, question, source_hint)
+        diag = _build_diagnostic_query(explicit_goal, scope, extra, slots, source_hint)
         if diag is not None:
 
             diag["slots"] = slots_dict
@@ -621,7 +603,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
     # 2. Controlled Multi-day Same-Slot Historical Summary / Grid Details
     is_history_details = bool(extra.get("details_only") or explicit_goal == "details")
     is_multi_day_history = (
-        explicit_goal in ("history", "details")
+        explicit_goal in ("history", "details", "coverage")
         or is_history_details
         or (
             extra.get("days") is not None
@@ -656,12 +638,16 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             win["slot"] = int(anchor_slot)
         sql_params, mspec = build_multi_day_history_sql(scope, win, days, is_history_details, eff_metric)
         start_date = sql_params["params"]["start_date"]
-        source_notes: list[str] = []
-        engine, expected_source = _pick_sql_engine(
-            question, source_hint, extra, tools, prefer_hive=True, note_sink=source_notes
-        )
-        sql_params["engine"] = engine
-        goal = "details" if is_history_details else "history"
+        goal = "coverage" if explicit_goal == "coverage" else ("details" if is_history_details else "history")
+        if goal == "coverage":
+            filters = ["p.`date` BETWEEN :start_date AND :end_date", "p.slot = :slot", mspec.valid_expr]
+            filters += [f"g.{key} = :{key}" for key in scope]
+            sql_params["sql"] = (
+                "SELECT COUNT(DISTINCT p.grid_id) AS union_count, COUNT(*) AS observed_total "
+                "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id WHERE "
+                + " AND ".join(filters) + " LIMIT 1"
+            )
+        expected_source = source_hint
 
         if start_date < VALID_DATE_MIN or anchor_date > VALID_DATE_MAX:
             return _finish_error(
@@ -693,7 +679,6 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             "unit": mspec.unit,
             "expected_source": expected_source,
             "certified": True,
-            **({"source_note": source_notes[0]} if source_notes else {}),
             "semantic_summary": {
                 "metrics": [{"key": mspec.key, "label": mspec.label, "formula": mspec.formula, "unit": mspec.unit}],
                 "filters": {**scope, "date_range": [start_date, anchor_date], **({"slot": int(anchor_slot)} if anchor_slot is not None else {})},
@@ -904,155 +889,33 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             },
         }
 
-    # 5. Controlled HBase Point Lookup (`street_15min` / `street_daily` / `grid_latest` / `grid_15min`)
-    is_grid_snapshot = explicit_goal == "grid_latest" or extra.get("lookup_type") == "grid_latest"
-    is_grid_15min = explicit_goal in ("grid_15min", "grid_curve") or extra.get("lookup_type") == "grid_15min"
-    is_street_lookup = (
-        explicit_goal in ("curve", "street_daily")
-        or extra.get("lookup_type") in ("street_15min", "street_daily")
-    )
-    if source_hint == "hbase" and not structured:
-        is_grid_snapshot |= bool(scope.get("grid_id"))
-        is_street_lookup |= bool(scope.get("street") and not is_grid_snapshot)
-    daily = (explicit_goal == "street_daily" or extra.get("lookup_type") == "street_daily"
-             or (not structured and metric == "energy_kwh" and "slot" not in (extra.get("group_by") or [])))
-    if is_grid_15min:
-        if (scope.get("street") and not scope.get("grid_id")) or (
-            metric and metric not in {
-                "charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh", "load_ratio", "capacity_kw",
-            }
-        ) or slots.date_range or slots.slot_window or slots.top_n or extra.get("intent") == "ranking" \
-                or extra.get("threshold") is not None:
-            if source_hint == "hbase":
-                return _finish_error("HBase 网格分时接口仅支持单网格、单日点查或负荷 96 段曲线。",
-                                     code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
-            is_grid_15min = False
-    if is_street_lookup and (
-        (metric and metric != ("energy_kwh" if daily else "charge_load_kw"))
-        or (scope.get("district") and not scope.get("street") and extra.get("group_by") == ["slot"])
-        or slots.date_range or slots.slot_window or slots.top_n or extra.get("intent") == "ranking"
-    ):
-        if source_hint == "hbase":
-            return _finish_error("指定的 HBase 街道接口不支持该指标、时段或排名条件。",
-                                 code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
-        is_street_lookup = False
-    if source_hint == "hbase" and not (is_grid_snapshot or is_grid_15min or is_street_lookup):
-        return _finish_error(
-            "HBase 仅支持街道 96 段曲线、街道日汇总、网格最新快照和单网格单日分时点查，请补充街道或网格编号。",
-            code="MISSING_SCOPE",
-            expected_source="hbase",
-            tool_name="hbase_lookup",
-        )
+    # A point request describes a grain. Build the same validated specification
+    # before choosing a key lookup or an equivalent SQL read.
+    lookup = extra.get("lookup_type") or {
+        "grid_latest": "grid_latest", "street_daily": "street_daily", "grid_15min": "grid_15min",
+        "grid_curve": "grid_15min", "curve": "street_15min",
+    }.get(explicit_goal)
+    if not lookup and source_hint == "hbase" and not structured:
+        if scope.get("grid_id"):
+            lookup = "grid_15min" if slots.slot or extra.get("group_by") == ["slot"] else "grid_latest"
+        elif scope.get("street"):
+            lookup = "street_daily" if metric == "energy_kwh" else "street_15min"
+    if lookup:
+        if lookup == "grid_latest" and slots.data_date not in (None, VALID_DATE_MAX):
+            return _finish_error("最新网格快照无法代替历史日数据。", code="OUT_OF_RANGE", out_of_range=True)
+        if lookup == "grid_15min" and not slots.data_date:
+            return _finish_error("网格分时点查必须指定日期。", code="MISSING_SCOPE")
+        metric = metric or {"grid_latest": "avg_charge_load_kw", "street_daily": "energy_kwh"}.get(
+            lookup, "charge_load_kw")
+        slots_dict["metric"] = extra["metric"] = metric
+        if lookup in ("street_15min", "grid_15min") and not slots.slot:
+            extra.setdefault("group_by", ["slot"])
+            extra.setdefault("intent", "time")
+        if (task.get("action") == "lookup_hbase" or source_hint == "hbase") and point_kind(extra) != lookup:
+            return _finish_error("该点查不支持指定的范围、指标或时间粒度。", code="INVALID_TASK")
+        structured = True
 
-    if (is_grid_snapshot or is_grid_15min or is_street_lookup) and source_hint not in ("hive", "mysql"):
-        if is_grid_snapshot and not scope.get("grid_id") or is_grid_15min and not scope.get("grid_id") or (
-            not is_grid_snapshot and not is_grid_15min and not (scope.get("district") and scope.get("street"))
-        ):
-            return _finish_error("HBase 点查缺少街镇或网格编号。", code="MISSING_SCOPE",
-                                 expected_source="hbase", tool_name="hbase_lookup")
-        if (slots.slot is not None and not is_grid_15min) or slots.date_range:
-            return _finish_error("该点查不支持指定的区间或时段。", code="INVALID_TASK",
-                                 expected_source="hbase", tool_name="hbase_lookup")
-        require_hbase = bool(extra.get("require_hbase"))
-        target_date = str(extra.get("date") or slots.data_date or VALID_DATE_MAX)[:10]
-        if is_grid_snapshot:
-            if target_date != VALID_DATE_MAX:
-                return _finish_error(
-                    "网格点查仅提供最新快照，不能代替指定日期的历史记录。",
-                    code="OUT_OF_RANGE",
-                    out_of_range=True,
-                    expected_source="hbase",
-                    tool_name="hbase_lookup",
-                    window={"date": target_date},
-                    goal="grid_latest",
-                )
-            ltype = "grid_latest"
-            hb_params: dict[str, Any] = {
-                "lookup_type": "grid_latest",
-                "grid_id": scope["grid_id"],
-                "require_hbase": require_hbase,
-            }
-            if scope.get("district"):
-                hb_params["district"] = scope["district"]
-            if scope.get("street"):
-                hb_params["street"] = scope["street"]
-            hb_window = {"date": target_date}
-            eff_metric = metric or "avg_charge_load_kw"
-            goal = "grid_latest"
-        elif is_grid_15min:
-            if not (extra.get("date") or slots.data_date or (
-                    isinstance(window_ref, dict) and window_ref.get("requested_date"))):
-                return _finish_error("HBase 网格分时点查必须指定日期。", code="MISSING_SCOPE",
-                                     expected_source="hbase", tool_name="hbase_lookup")
-            slot_req = slots.slot if slots.slot is not None else extra.get("slot")
-            eff_metric = metric or "charge_load_kw"
-            if slot_req is None and eff_metric != "charge_load_kw":
-                return _finish_error("HBase 网格分时全天曲线仅支持充电负荷（charge_load_kw）。",
-                                     code="INVALID_TASK", expected_source="hbase", tool_name="hbase_lookup")
-            ltype = "grid_15min"
-            hb_params = {
-                "lookup_type": "grid_15min",
-                "grid_id": scope["grid_id"],
-                "date": target_date,
-                "require_hbase": require_hbase,
-            }
-            if slot_req is not None:
-                hb_params["slot"] = int(slot_req)
-            hb_window = {"date": target_date, **({"slot": int(slot_req)} if slot_req is not None else {})}
-            goal = "grid_curve" if slot_req is None else "grid_15min"
-        else:
-            ltype = str(extra.get("lookup_type") or ("street_daily" if daily else "street_15min"))
-            hb_params = {
-                "lookup_type": ltype,
-                "district": scope["district"],
-                "street": scope["street"],
-                "date": target_date,
-                "require_hbase": require_hbase,
-            }
-            hb_window = {"date": target_date}
-            eff_metric = "energy_kwh" if ltype == "street_daily" else (metric or "charge_load_kw")
-            goal = "curve" if ltype == "street_15min" else "street_daily"
-
-        eff_unit = _UNIT_BY_METRIC.get(eff_metric, "kW")
-
-        semantic_body: dict[str, Any] = {
-            "metrics": [{"key": eff_metric, "label": (get_metric(eff_metric).label if get_metric(eff_metric) else eff_metric), "unit": eff_unit}],
-            "filters": {**scope, "date": target_date, **({"slot": int(slot_req)} if ltype == "grid_15min" and slot_req is not None else {})},
-            "grain": "slot" if ltype in ("street_15min", "grid_15min") else ("grid" if ltype == "grid_latest" else "street"),
-            "tables": ["dws_panel" if ltype == "grid_15min" else (
-                "ads_grid_heatmap" if ltype == "grid_latest" else (
-                    "ads_street_daily" if ltype == "street_daily" else "dws_panel"))],
-            "certified": True,
-        }
-        if ltype == "grid_15min":
-            semantic_body["query_spec"] = {
-                "date": target_date, "metric": eff_metric, "grid_id": scope["grid_id"],
-                **({"slot": int(slot_req), "intent": "aggregate", "group_by": []}
-                   if goal == "grid_15min" else {"intent": "time", "group_by": ["slot"]}),
-            }
-        return {
-            "strategy": "tool_lookup",
-            "tool_name": "hbase_lookup",
-            "params": hb_params,
-            "sql": None,
-            "display_sql": None,
-            "repair_attempts": 0,
-            "error": "",
-            "error_code": "",
-            "out_of_range": False,
-            "goal": goal,
-            "slots": slots_dict,
-            "scope": scope,
-            "window": hb_window,
-            "metric": eff_metric,
-            "unit": eff_unit,
-            "expected_source": "hbase",
-            "certified": True,
-            "semantic_summary": semantic_body,
-        }
-
-    # No text routing for structured calls. Only the data agent can request generated SQL.
-    engine, expected_source = _pick_sql_engine(question, source_hint, extra, tools)
+    expected_source = source_hint
     default_date = slots.data_date or VALID_DATE_MAX
     wants_open_sql = task.get("action") == "submit_read_query"
     locked_keys = extra.get("street_keys")
@@ -1094,7 +957,9 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
             try:
                 compiled = compile_queryspec(
                     rule_spec, default_date=default_date,
-                    window_summary=engine == "mysql" and configurable.get("window_summary", False),
+                    window_summary=(configurable.get("window_summary", False) and not configurable.get("reconcile_sources")
+                                    and source_hint in ("mysql", "auto") and task.get("preferred_source") != "hive"
+                                    and "mysql" not in (task.get("exclude_sources") or [])),
                 )
             except (KeyError, ValueError):
                 compiled = None
@@ -1152,7 +1017,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
                     "strategy": "semantic" if certified else "fallback",
                     "tool_name": SQL_TOOL_NAME,
                     "params": {"sql": compiled.sql, "params": compiled.params, "limit": 500,
-                               "engine": engine, "method": "semantic"},
+                               "method": "semantic"},
                     "sql": compiled.sql, "display_sql": compiled.display_sql,
                     "repair_attempts": 0, "error": "", "error_code": "", "out_of_range": False,
                     "goal": "locked_streets" if locked_keys else rule_spec.intent,
@@ -1184,7 +1049,7 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
         return {
             "strategy": "model_sql",
             "tool_name": SQL_TOOL_NAME,
-            "params": {"engine": engine, "limit": min(500, max(1, int(settings.nl2sql_max_rows)))},
+            "params": {"limit": min(500, max(1, int(settings.nl2sql_max_rows)))},
             "sql": None,
             "display_sql": None,
             "repair_attempts": 0,
@@ -1228,11 +1093,8 @@ async def _execute_tool_with_budget(
     settings = _resolve_settings(configurable)
     eff_params = dict(params)
     engine = str(eff_params.get("engine") or ENGINES.get(tool_name, "mysql")).lower()
-    default_timeout = (
-        float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
-    )
     is_sql = is_sql_tool(tool_name)
-    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s", default_timeout)) if is_sql else 10.0
+    budget_cap = sql_timeout(engine, settings, eff_params.get("timeout_s")) if is_sql else 10.0
     remaining = _remaining_seconds(configurable, default_budget=budget_cap)
     if remaining <= 0:
         return {"rows": [], "status": "timeout", "engine": engine, "error": f"{summary}超时。", "elapsed_ms": 0.0}
@@ -1264,7 +1126,7 @@ async def _execute_tool_with_budget(
     ports = configurable.get("ports")
     if getattr(ports, "mode", "") == "mock" or engine in getattr(ports, "sources", ()):
         result["mode"] = "mock"
-        if result.get("status") not in ("ok", "empty"):
+        if result.get("status") not in ("ok", "empty") and result.get("error_kind") != "source_mismatch":
             result["source"] = "mock." + (eff_params.get("engine") or engine)
     return result
 
@@ -1398,6 +1260,7 @@ async def _generate_and_execute_model_sql(
     tables = list(res.get("tables") or [])
 
     trace_item = {
+        "read_id": res.get("read_id"),
         "step": int(task.get("step") or 1),
         "task_id": task_id,
         "role": "query",
@@ -1512,10 +1375,6 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     trace_strategy = "template" if (is_sql_tool(tool_name) and strategy != "fallback") else (
         "fallback" if strategy == "fallback" else "lookup"
     )
-    if res.get("fallback_used") and res.get("sql"):
-        engine, trace_strategy = "mysql", "fallback"
-        display_sql = _inline_sql_params(res["sql"], res["params"])
-        params = {"params": res["params"]}
     trace_item = {
         "read_id": res.get("read_id"),
         "step": int(task.get("step") or 1),
@@ -1535,56 +1394,6 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
     }
     trace_list.append(trace_item)
 
-    # Auto-fallback Hive -> MySQL strictly on transport/connection unavailability when Hive was not
-    # explicitly requested and MySQL is not excluded. Never downgrade timeout, rejected, or query_error.
-    extra_params = task.get("extra_params") if isinstance(task.get("extra_params"), dict) else {}
-    excluded_sources = set(task.get("exclude_sources") or [])
-    src_hint = str(task.get("source_hint") or "auto").lower()
-    source_note = ""
-    can_fallback_mysql = (
-        is_sql_tool(tool_name)
-        and engine == "hive"
-        and res_status == "unavailable"
-        and res.get("mode") != "mock"
-        and not bool(extra_params.get("require_hive"))
-        and not task.get("required_source")
-        and src_hint == "auto"
-        and "mysql" not in excluded_sources
-    )
-    if can_fallback_mysql:
-        fb_params = {**params, "engine": "mysql"}
-        fb_res = await _execute_tool_with_budget(
-            tool_name,
-            fb_params,
-            tools=tools,
-            configurable=configurable,
-            summary=summary,
-        )
-        fb_status = str(fb_res.get("status") or "unavailable")
-        if fb_status in ("ok", "empty"):
-            fb_res = {**fb_res, "engine": "mysql", "hive_fallback_used": True}
-            res, res_status = fb_res, fb_status
-            rows = list(res.get("rows") or [])
-            engine = "mysql"
-            expected_source = "mysql"
-            source_note = "首选 Hive 不可达，已自动回退 MySQL 读取。"
-            trace_list.append({
-                "step": int(task.get("step") or 1),
-                "task_id": task_id,
-                "role": "query",
-                "attempt": int(task.get("attempt") or 1) + 1,
-                "tool": tool_name,
-                "engine": "mysql",
-                "strategy": "fallback",
-                "status": "ok" if res_status == "ok" else "empty",
-                "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
-                "row_count": len(rows),
-                "source": str(res.get("source") or tool_name),
-                "summary": f"Hive 不可达，已回退 MySQL 取得 {len(rows)} 行",
-                "sql": display_sql,
-                "params": fb_params.get("params", fb_params),
-            })
-
     err_code = ""
     if res_status == "query_error":
         err_code = "SQL_EXECUTION_ERROR"
@@ -1601,7 +1410,6 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
         "expected_source": expected_source,
         "actual_source": str(res.get("source") or tool_name),
         "trace": trace_list,
-        **({"source_note": source_note} if source_note else {}),
     }
 
 
@@ -2240,6 +2048,10 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     rows.sort(key=lambda r: districts.index(r["district"]))
                 if goal == "latest":
                     rows, unit = _validate_realtime_completed(rows, window, metric, coverage, limitations)
+                elif goal == "coverage":
+                    start, end = semantic_summary["filters"]["date_range"]
+                    coverage["days"] = (date.fromisoformat(end) - date.fromisoformat(start)).days
+                    unit = ""
                 elif goal in ("history", "details"):
                     rows = _validate_multi_day_history(
                         rows, window, params, metric, goal == "details", coverage
@@ -2253,12 +2065,8 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     rows = _validate_published_forecast(rows, window, res, coverage)
                 elif goal == "curve":
                     rows = _validate_street_curve(rows, window, scope, coverage, limitations)
-                    if res.get("fallback_used"):
-                        limitations.append("HBase 未启用，已回退至 MySQL 读取。")
                 elif goal == "grid_curve":
                     rows = _validate_grid_curve(rows, window, scope, coverage, limitations)
-                    if res.get("fallback_used"):
-                        limitations.append("HBase 网格分时不可用，已回退至 MySQL 读取。")
                 elif goal in ("grid_latest", "street_daily", "grid_15min"):
                     target_date = str(window.get("date") or "")[:10]
                     if goal == "grid_15min":
@@ -2281,10 +2089,16 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                             limitations.append("该范围没有有效测量值，未按零计算。")
                         else:
                             coverage.update(grid_count=1, observed_count=1, missing_count=0)
+                            # A scalar projection is independent of its physical source.
+                            # Retain the validated key in scope/window and quality in coverage.
+                            if not point.get("group_by"):
+                                district, street = rows[0].get("district"), rows[0].get("street")
+                                if (isinstance(street, str) and district
+                                        and district in get_default_street_cache().get_districts(street)):
+                                    scope.update(district=district, street=street)
+                                rows = [{metric: rows[0][metric]}]
                     elif target_date and any(r.get("date") and str(r["date"])[:10] != target_date for r in rows):
                         raise ValueError("点查日期与请求不一致。")
-                    if res.get("fallback_used"):
-                        limitations.append("HBase 未启用，已回退至 MySQL 读取。")
                 elif goal == "locked_streets":
                     expected_keys = [
                         (str(pair[0]), str(pair[1]))
@@ -2423,8 +2237,6 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                 population_note="采用全网格日快照口径。" if mode == "mock" else "采用全市 28,110 网格日快照口径。",
             )
     data_time = res.get("data_time") or window.get("date") or slots.get("data_date")
-    if res.get("hive_fallback_used"):
-        limitations.append("Hive 当前不可达，已自动回退至 MySQL 读取。")
     raw_engine = res.get("engine") or (trace_list[-1].get("engine") if trace_list else None) or (
         expected_source if actual_source != "未执行" else None
     )
@@ -2511,13 +2323,11 @@ def _build_diagnostic_query(
     scope: dict[str, str],
     extra: dict[str, Any],
     slots: ExtractedSlots,
-    tools: dict[str, BaseAgentTool],
-    question: str,
     source_hint: str,
 ) -> dict[str, Any] | None:
     """Build certified read-only SQL templates for fault_missing & supply_gap sub-queries."""
     target_date = str(extra.get("date") or slots.data_date or VALID_DATE_MAX)[:10]
-    engine, expected_source = _pick_sql_engine(question, source_hint, extra, tools, prefer_hive=False)
+    expected_source = source_hint
     window = {"date": target_date}
     if explicit_goal in FAULT_GOALS:
         slot_from, slot_to = extra["slot_window"]
@@ -2677,7 +2487,7 @@ def _build_diagnostic_query(
     return {
         "strategy": "tool_lookup",
         "tool_name": SQL_TOOL_NAME,
-        "params": {"sql": sql, "params": params, "limit": limit, "engine": engine, "method": "template"},
+        "params": {"sql": sql, "params": params, "limit": limit, "method": "template"},
         "sql": sql,
         "display_sql": display_sql,
         "repair_attempts": 0,
@@ -2703,6 +2513,8 @@ def _build_diagnostic_query(
 __all__ = [
     "ENGINES",
     "build_multi_day_history_sql",
+    "prepare_read",
+    "bind_route",
     "execute_or_generate_node",
     "inspect_coverage_node",
     "repair_if_needed_node",

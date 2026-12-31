@@ -16,14 +16,17 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
+for _p in (str(REPO_ROOT), str(BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from app.config import get_settings  # noqa: E402
+from infra.etl.coverage_manifest import loading  # noqa: E402
 
 
 def split_sql(text: str) -> list[str]:
@@ -99,17 +102,17 @@ def main() -> None:
         f"(enabled={settings.hive_enabled})",
         flush=True,
     )
-    conn = connect(settings)
-    try:
-        if args.files:
-            for name in [x.strip() for x in args.files.split(",") if x.strip()]:
-                path = Path(args.sql_dir) / name
-                stmts = split_sql(path.read_text(encoding="utf-8"))
-                run_statements(conn, stmts, name)
+    files = [x.strip() for x in args.files.split(",") if x.strip()]
+    writes = files or (args.query and not args.query.lstrip().lower().startswith(("select ", "show ", "describe ")))
+    # Intermediate warehouse builds cannot certify the serving projection.
+    guard = loading("hive", verify="07_cpw_app_views.sql" in files) if writes else nullcontext()
+    with guard, closing(connect(settings)) as conn:
+        for name in files:
+            path = Path(args.sql_dir) / name
+            stmts = split_sql(path.read_text(encoding="utf-8"))
+            run_statements(conn, stmts, name)
         if args.query:
             run_statements(conn, [args.query.strip().rstrip(";")], "query")
-    finally:
-        conn.close()
 
 
 if __name__ == "__main__":

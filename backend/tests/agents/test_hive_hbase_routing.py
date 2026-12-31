@@ -1,12 +1,17 @@
 """D10/D12/D13/X04/X05: Hive routing, grid point HBase routes and explicit-source fallback."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from app.agents.hive.mysql_ro import DataSourceUnavailableError
 from app.agents.llm import LLMClient
 from app.agents.local_ports import SamplePorts
 from app.agents.orchestrator import AgentOrchestrator
+from app.agents.query.executor import QueryExecutor
+from app.agents.tools import build_default_tool_registry
 from app.schemas.chat import ChatResume, ChatTurnRequest
 
 
@@ -61,7 +66,7 @@ async def test_explicit_hive_unavailable_offers_mysql_and_resume_replays_query()
     assert {o.id for o in first.clarify.options} == {"switch_mysql", "keep_hive"}
     assert "Hive" in first.answer and "MySQL" in first.answer
     assert ports.calls == ["hive"]
-    assert first.outputs and first.outputs[0].facts.get("error_kind") == "unavailable"
+    assert first.outputs and first.outputs[0].facts.get("error_kind") == "unreachable"
 
     # Rejecting keeps the explicit Hive constraint: no MySQL read is issued.
     rejected = (await agent.handle_turn(ChatTurnRequest(
@@ -114,6 +119,7 @@ async def test_single_grid_latest_snapshot_routes_to_hbase_grid_latest():
     assert out.status == "ok" and out.trace
     assert out.trace[0].tool == "hbase_lookup" and out.trace[0].engine == "hbase"
     assert "grid_latest" in (out.trace[0].source or "")
+    assert out.trace[0].params["rowkey"] == "125_120" and out.trace[0].read_id
     assert ports.calls and ports.calls[-1]["port"] == "hbase"
 
 
@@ -143,6 +149,7 @@ async def test_single_grid_date_slot_routes_to_hbase_grid_15min_point():
     assert out.status == "ok" and out.trace
     assert out.trace[0].tool == "hbase_lookup" and out.trace[0].engine == "hbase"
     assert "grid_15min" in (out.trace[0].source or "")
+    assert out.trace[0].params["rowkey"] == "100_122|2026-09-02|79" and out.trace[0].read_id
     assert ports.calls and ports.calls[-1]["port"] == "hbase"
     assert "2026-09-02" in out.answer and "19:30" in out.answer
 
@@ -178,8 +185,50 @@ def test_single_grid_day_curve_routes_to_hbase_grid_15min_prefix_scan():
     assert out.status == "ok" and out.trace
     assert out.trace[0].tool == "hbase_lookup" and out.trace[0].engine == "hbase"
     assert "grid_15min" in (out.trace[0].source or "")
+    assert out.trace[0].params["row_prefix"] == "100_122|2026-09-02|" and out.trace[0].read_id
     assert out.table and len(out.table.rows) == 96
     assert ports.calls and ports.calls[-1]["port"] == "hbase"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status,policy,expected", [
+    ("verified", {}, "hbase"),
+    ("unknown", {}, "mysql"),
+    ("unknown", {"preferred_source": "hbase"}, "mysql"),
+    ("unknown", {"required_source": "hbase"}, "hbase"),
+    ("uncovered", {}, "mysql"),
+    ("uncovered", {"required_source": "hbase"}, None),
+    ("verified", {"exclude_sources": ["hbase"]}, "mysql"),
+    ("verified", {"preferred_source": "mysql"}, "mysql"),
+])
+async def test_point_eligibility_is_checked_before_connecting(status, policy, expected):
+    # The synthetic adapter exercises the real-source policy while all reads
+    # remain local. Only the injected coverage object vouches for this key.
+    ports = SamplePorts()
+    ports.mode = "real"
+    tools = build_default_tool_registry(ports)
+    probe = tools["hbase_lookup"].source_status = Mock(return_value="ready")
+    def coverage(engine, table, **keys):
+        if engine == "hbase":
+            assert table == "grid_15min"
+            assert keys["grid_id"] == "100_122" and keys["date"] == "2026-09-07"
+            return status
+        return "verified"
+    cfg = dict(ports=ports, tools=tools, budget=SimpleNamespace(coverage=SimpleNamespace(status=coverage)))
+    task = dict(question="网格 100_122 充电负荷", action="query_standard_metric", **policy,
+                query_spec=dict(grid_id="100_122", date="2026-09-07", slot=79, metric="charge_load_kw"))
+    try:
+        result = (await QueryExecutor().ainvoke({"task": task}, {"configurable": cfg}))["evidence"]
+        assert [call["port"] for call in ports.calls] == ([expected] if expected else [])
+        if expected:
+            assert result["status"] == "ok" and result["rows"] == [{"charge_load_kw": 0}]
+            if expected == "hbase":
+                assert result["scope"] == {"district": "杨浦区", "street": "长海路街道", "grid_id": "100_122"}
+        else:
+            assert result["status"] == "unavailable" and result["actual_source"] == "未执行"
+        assert probe.call_count == int(expected == "hbase" and not policy.get("required_source"))
+    finally:
+        ports.db.close()
 
 
 def test_hive_timeout_keeps_safe_specific_message():

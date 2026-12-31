@@ -168,8 +168,5 @@ def shortcut(history, no_reads):
             if not scope.get("slot") and not scope.get("slot_window") and defaults.get("slot") and not re.search(
                     "全天|全日|曲线|分时|日均|日充电量", q) and slots.get("metric") == "charge_load_kw":
                 scope["slot"] = defaults["slot"]
-        source = {}
-        if scope.get("street") and "全天" in q and not re.search("hbase|mysql|hive",q,re.I):
-            source = {"required":"hbase"}
-        add("query_data", references=refs, source=source)
+        add("query_data", references=refs)
     return dict(action="call", calls=calls, return_direct=True), context

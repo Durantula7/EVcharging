@@ -66,9 +66,6 @@ def _connect(settings, timeout_s):
         conn = hive.Connection(thrift_transport=transport, username=settings.hive_ro_user, database="cpw_app",
                                configuration={"hive.query.timeout.seconds": str(session_timeout),
                                               "hive.resultset.use.unique.column.names": "false"})
-        # After handshake succeeds, widen socket timeout to the query budget so HiveServer2 SQL compilation/poll
-        # does not trip the shorter connect timeout.
-        sock.setTimeout(max(1, int(timeout_s * 1000)))
         conn._hive_socket = sock
         return conn
     except Exception:
@@ -94,17 +91,17 @@ class HiveSessionPool:
             _POOLS.add(self)
 
     def acquire(self, timeout_s: float):
-        now = time.monotonic()
+        deadline = time.monotonic() + timeout_s
         while True:
             with self._lock:
                 if not self._idle:
                     break
                 connection, released_at = self._idle.pop()
-            if self.idle_ttl_sec <= 0 or now - released_at > self.idle_ttl_sec:
+            if self.idle_ttl_sec <= 0 or time.monotonic() - released_at > self.idle_ttl_sec:
                 _close_quietly(connection)
                 continue
             return connection, True
-        return _connect(self.settings, timeout_s), False
+        return _connect(self.settings, _remaining(deadline)), False
 
     def release(self, connection) -> None:
         if connection is None or self.max_size <= 0 or self.idle_ttl_sec <= 0:
@@ -143,11 +140,17 @@ def _close_quietly(connection) -> None:
             connection.close()
 
 
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
 def _set_socket_timeout(connection, timeout_s: float) -> None:
     sock = getattr(connection, "_hive_socket", None)
     if sock is not None:
-        with suppress(Exception):
-            sock.setTimeout(max(1, int(math.ceil(max(0.001, timeout_s) * 1000))))
+        sock.setTimeout(max(1, int(timeout_s * 1000)))
 
 
 def _is_stale_session_error(exc: Exception) -> bool:
@@ -170,28 +173,29 @@ def _is_stale_session_error(exc: Exception) -> bool:
 
 def read_hive(settings, sql, bound_params, timeout_s, limit, pool=None):
     from pyhive.hive import ttypes
+    from thrift.transport.TTransport import TTransportException
 
     started = time.monotonic()
     deadline = started + timeout_s
     attempt = 0
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
+        remaining = _remaining(deadline)
         if pool is not None:
             connection, reused = pool.acquire(remaining)
         else:
             connection, reused = _connect(settings, remaining), False
         cursor = None
-        keep = False
+        keep = submitted = False
         try:
-            _set_socket_timeout(connection, remaining)
+            # Acquiring a lease, handshaking and all RPCs share one deadline.
+            _remaining(deadline)
             cursor = connection.cursor()
+            _set_socket_timeout(connection, _remaining(deadline))
+            submitted = True
             cursor.execute(sql, bound_params or None, async_=True)
             codes = ttypes.TOperationState
             while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
+                _set_socket_timeout(connection, _remaining(deadline))
                 status = cursor.poll(get_progress_update=False).operationState
                 if status == codes.FINISHED_STATE:
                     break
@@ -199,23 +203,28 @@ def read_hive(settings, sql, bound_params, timeout_s, limit, pool=None):
                     raise TimeoutError
                 if status not in (codes.INITIALIZED_STATE, codes.RUNNING_STATE, codes.PENDING_STATE):
                     raise RuntimeError("HiveServer2 未能完成查询")
-                time.sleep(max(0, min(.04, deadline - time.monotonic())))
+                time.sleep(min(.04, _remaining(deadline)))
+            # PyHive fetches metadata lazily when reading cursor.description.
+            _set_socket_timeout(connection, _remaining(deadline))
             columns = [d[0].split(".")[-1].lower() for d in cursor.description]
             if len(columns) != len(set(columns)):
                 raise ValueError("Hive 查询存在同名结果列，请指定唯一别名")
-            if time.monotonic() >= deadline:
-                raise TimeoutError
+            _set_socket_timeout(connection, _remaining(deadline))
             rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchmany(limit + 1)]
-            if time.monotonic() >= deadline:
-                raise TimeoutError
+            _set_socket_timeout(connection, _remaining(deadline))
             keep = True
             return rows, round((time.monotonic() - started) * 1000, 2)
-        except TimeoutError:
-            if cursor:
-                with suppress(Exception):
-                    cursor.cancel()
-            raise
         except Exception as exc:
+            # Thrift wraps socket timeouts. A timeout on a pooled session must
+            # not be mistaken for a stale socket and retried on another lease.
+            if (isinstance(exc, TimeoutError) or time.monotonic() >= deadline or
+                    isinstance(exc, TTransportException) and exc.type == TTransportException.TIMED_OUT):
+                with suppress(Exception):
+                    _set_socket_timeout(connection, max(.001, deadline - time.monotonic()))
+                if submitted:
+                    with suppress(Exception):
+                        cursor.cancel()
+                raise TimeoutError from exc
             if (pool is not None and reused and attempt == 0
                     and _is_stale_session_error(exc) and time.monotonic() < deadline):
                 attempt += 1

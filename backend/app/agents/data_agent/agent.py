@@ -94,7 +94,9 @@ def local_conditions(question: str) -> dict[str, Any]:
         conditions.pop("top_n", None)
         if any(k in question for k in ("最高", "最低", "最多", "最少")):
             conditions["direction"] = "ASC" if "最低" in question or "最少" in question else "DESC"
-    if ("按时段" in question or ("最高" in question and "最低" in question and not slots.date_range)):
+    if ("按时段" in question or ("最高" in question and "最低" in question and not slots.date_range)
+            or (slots.metric == "charge_load_kw" and not slots.slot and not slots.date_range
+                and (slots.grid_id or slots.street) and re.search("全天|曲线|分时", question))):
         conditions.update(intent="time", group_by=["slot"])
         conditions.pop("direction", None)
         conditions.pop("top_n", None)
@@ -240,15 +242,8 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
         if kind in ("street_15min", "street_daily") and not merged_lookup.get("street"):
             raise ValueError("HBase 街道点查缺少 street 范围，请改用 query_standard_metric。")
         confirmed["lookup_type"] = kind
-        goal, hint = _LOOKUPS[kind], "hbase"
+        goal = _LOOKUPS[kind]
     else:
-        available = request.source.allowed() & {"mysql", "hive"}
-        if not available:
-            raise ValueError("指定来源无法执行本次离线统计，未切换数据源。")
-        # Both sources reachable: keep "auto" so a single routing policy applies
-        # to query_data and business reads (standard queries resolve to MySQL;
-        # multi-day history may prefer Hive when it is actually available).
-        hint = "auto" if len(available) == 2 else next(iter(available))
         goal = ""
     if "street_keys" in confirmed:
         if name != "query_standard_metric" or any(
@@ -260,7 +255,7 @@ def _task(call: dict, request: DataRequest, conditions: dict, original: str, ind
     if name == "query_standard_metric" and not (confirmed.get("metric") or spec.get("metric")):
         raise ValueError("标准查询缺少明确指标。")
     return {"task_id": index, "question": request.objective, "original_question": original, "action": name,
-            "query_spec": spec, "goal": goal, "extra_params": confirmed, "source_hint": hint,
+            "query_spec": spec, "goal": goal, "extra_params": confirmed,
             "required_source": source, "preferred_source": request.source.preferred, "exclude_sources": excluded,
             "requirements": [item.model_dump() for item in request.requirements]}
 
@@ -272,10 +267,6 @@ def _local(request: DataRequest, confirmed: dict, original: str = "") -> dict:
     standalone = (len(keys) == 1 and not request.references and not request.requirements
                   and not explicit_outputs(original) and confirmed.get("metric", keys[0]) == keys[0])
     values = local_conditions(original if standalone else request.objective)
-    if request.source.required == "hbase":
-        kind = "grid_latest" if confirmed.get("grid_id") or values.get("grid_id") else (
-            "street_daily" if confirmed.get("metric", values.get("metric")) == "energy_kwh" else "street_15min")
-        return {"tool": "lookup_hbase", "arguments": {"lookup_type": kind, **values}}
     if confirmed.get("street_keys"):
         values = {k: v for k, v in values.items() if k in _SCOPE or k == "metric"}
     if "date_range" in confirmed:
@@ -286,93 +277,6 @@ def _local(request: DataRequest, confirmed: dict, original: str = "") -> dict:
     if not confirmed.get("metric") and not values.get("metric"):
         return {"tool": "need_clarification", "arguments": {"question": "请说明要查询的指标。"}}
     return {"tool": "query_standard_metric", "arguments": values}
-
-
-_HBASE_GRID_LATEST_METRICS = frozenset({
-    "energy_kwh", "avg_charge_load_kw", "load_ratio", "avg_veh_count",
-    "avg_charging_veh_count", "pile_count", "capacity_kw",
-})
-
-
-def _prefer_grid_latest(call: dict | str, request: DataRequest, confirmed: dict) -> dict | str:
-    """Deterministic point route: a single grid's latest daily snapshot uses HBase."""
-    if not isinstance(call, dict) or call.get("tool") not in ("query_standard_metric", "submit_read_query"):
-        return call
-    if "hbase" not in request.source.allowed() or request.requirements or request.references:
-        return call
-    args = call.get("arguments")
-    if not isinstance(args, dict) or args.keys() - _CONDITIONS or "stats" in args:
-        return call
-    merged = {**confirmed, **args}
-    metric = merged.get("metric")
-    grid_id = merged.get("grid_id")
-    if (not isinstance(metric, str) or metric not in _HBASE_GRID_LATEST_METRICS
-            or not isinstance(grid_id, str) or not grid_id.strip()):
-        return call
-    if merged.get("group_by") not in (None, [], ["grid_id"]):
-        return call
-    if merged.get("intent") not in (None, "aggregate"):
-        return call
-    for key in ("slot", "slot_window", "date_range", "threshold", "op", "count_of",
-                "direction", "top_n", "compare_districts", "street_keys"):
-        if merged.get(key) not in (None, "", [], False):
-            return call
-    date = merged.get("date")
-    if date not in (None, "", VALID_DATE_MAX):
-        return call
-    out: dict[str, Any] = {"lookup_type": "grid_latest", "grid_id": grid_id.strip(), "metric": metric}
-    for key in ("district", "street"):
-        if merged.get(key):
-            out[key] = merged[key]
-    if date:
-        out["date"] = date
-    return {"tool": "lookup_hbase", "arguments": out}
-
-
-_HBASE_GRID_15MIN_METRICS = frozenset({
-    "charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh", "load_ratio",
-})
-
-
-def _prefer_grid_15min(call: dict | str, request: DataRequest, confirmed: dict) -> dict | str:
-    """Single grid + explicit date (+ optional slot) is a bounded HBase point/prefix read."""
-    if not isinstance(call, dict) or call.get("tool") not in ("query_standard_metric", "submit_read_query"):
-        return call
-    if "hbase" not in request.source.allowed() or request.requirements or request.references:
-        return call
-    args = call.get("arguments")
-    if not isinstance(args, dict) or args.keys() - _CONDITIONS or "stats" in args:
-        return call
-    merged = {**confirmed, **args}
-    metric, grid_id, date = merged.get("metric"), merged.get("grid_id"), merged.get("date")
-    if (not isinstance(metric, str) or metric not in _HBASE_GRID_15MIN_METRICS
-            or not isinstance(grid_id, str) or not grid_id.strip()
-            or not isinstance(date, str) or not (VALID_DATE_MIN <= date <= VALID_DATE_MAX)):
-        return call
-    if merged.get("date_range") or merged.get("slot_window"):
-        return call
-    for key in ("threshold", "op", "count_of", "direction", "top_n", "compare_districts", "street_keys"):
-        if merged.get(key) not in (None, "", [], False):
-            return call
-    group_by = merged.get("group_by") or []
-    intent = merged.get("intent")
-    slot = merged.get("slot")
-    if slot is not None:
-        if metric == "load_ratio" or group_by not in ([], ["grid_id"]) or intent not in (None, "aggregate"):
-            return call
-        out: dict[str, Any] = {"lookup_type": "grid_15min", "grid_id": grid_id.strip(),
-                               "metric": metric, "date": date, "slot": int(slot)}
-    elif group_by == ["slot"] or intent == "time":
-        # Whole-day single-grid load curve (96 slots, gaps kept as null).
-        if metric != "charge_load_kw":
-            return call
-        out = {"lookup_type": "grid_15min", "grid_id": grid_id.strip(), "metric": metric, "date": date}
-    else:
-        return call
-    for key in ("district", "street"):
-        if merged.get(key):
-            out[key] = merged[key]
-    return {"tool": "lookup_hbase", "arguments": out}
 
 
 def _merge_ordered_calls(calls, keys):
@@ -563,7 +467,10 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
             payload["ordered_entities"] = len(confirmed["street_keys"])
             payload["grouping"] = "程序已按原序绑定全部街镇。每个指标一次 aggregate，不填地点或排名。"
         has_point_scope = bool(confirmed.get("street") or confirmed.get("grid_id"))
-        if "street_keys" in confirmed:
+        if cfg.get("reconcile_sources"):
+            payload["available_tools"] = ["query_standard_metric"]
+            prompt += "\n对账只交一份标准口径计划，系统对两源分别执行。"
+        elif "street_keys" in confirmed:
             payload["available_tools"] = ["query_standard_metric"]
         elif "hbase" in payload["sources"] and (has_point_scope or request.source.required == "hbase"):
             payload["available_tools"] = ["query_standard_metric", "lookup_hbase", "submit_read_query"]
@@ -639,14 +546,12 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 expanded.extend(replacements or [str(exc)])
         if not request.requirements and not request.references:
             expanded = _reduce_intermediate_series(expanded, confirmed, original, hints)
-        def _route_point(candidate):
-            first = _prefer_grid_latest(candidate, request, confirmed)
-            if isinstance(first, dict) and first.get("tool") == "lookup_hbase":
-                return first
-            return _prefer_grid_15min(first, request, confirmed)
-
-        if request.source.preferred not in ("hive", "mysql"):
-            expanded = [_route_point(call) for call in expanded]
+        if cfg.get("reconcile_sources"):
+            if (not expanded or not isinstance(expanded[0], dict)
+                    or expanded[0].get("tool") != "query_standard_metric"
+                    or any(item != expanded[0] for item in expanded[1:])):
+                return [_failure(args, "跨库对账暂只支持一个标准口径的查询，不支持多项统计或自定义 SQL。")]
+            expanded = expanded[:1]
         if len(expanded) + steps > 5:
             expanded = expanded[:4 - steps] + ["剩余统计超出本次工具调用上限，尚未执行。"]
     except OutsideCoverage as exc:
@@ -703,14 +608,19 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         if task["action"] == "submit_read_query" and (decisions >= 3 or not callable(decide)):
             results.append(_failure({**args, "task_id": task["task_id"]}, "本次委派无法继续生成查询。", "unavailable"))
             continue
-        state = await executor.ainvoke(
-            {"task": task, "turn_id": str(args.get("turn_id") or cfg.get("turn_id") or "turn")},
-            config={"configurable": runtime},
-        )
-        ev = {**state["evidence"], "_checks": bindings, "kind": state.get("goal")}
-        if ev.get("error_code") and task["query_spec"].get("op"):
-            ev["_attempt"] = task["query_spec"]
-        results.append(ev)
+        item = {"task": task, "turn_id": str(args.get("turn_id") or cfg.get("turn_id") or "turn")}
+        config = {"configurable": runtime}
+        if cfg.get("reconcile_sources"):
+            if task["action"] != "query_standard_metric":
+                return [_failure(args, "跨库对账暂只支持标准口径查询。")]
+            states = await executor.run_pair(item, config)
+        else:
+            states = [await executor.ainvoke(item, config)]
+        for state in states:
+            ev = {**state["evidence"], "_checks": bindings, "kind": state.get("goal")}
+            if ev.get("error_code") and task["query_spec"].get("op"):
+                ev["_attempt"] = task["query_spec"]
+            results.append(ev)
     return results
 
 

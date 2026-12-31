@@ -2,7 +2,7 @@
 import { OUTPUT_STATUS_LABELS as states } from '../resultStatus';
 import { computed } from 'vue';
 import type { ChatOutput } from '@/api/models';
-import { provenanceBadge } from '../evidence';
+import { outputLabel, provenanceBadge } from '../evidence';
 
 const props = defineProps<{
   outputs: ChatOutput[];
@@ -38,7 +38,7 @@ const sources = computed(() => {
       <button v-for="item of outputs" :key="item.result_id" type="button"
         :aria-pressed="selected.result_id === item.result_id" :data-output="item.result_id"
         @click="$emit('select', item.result_id)">
-        {{ item.title }} <small :class="{warn: item.status !== 'ok'}">{{ states[item.status] }}</small>
+        {{ outputLabel(item, outputs) }} <small :class="{warn: item.status !== 'ok'}">{{ states[item.status] }}</small>
       </button>
     </div>
     <div class="result-meta">

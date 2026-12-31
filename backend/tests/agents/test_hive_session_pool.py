@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from pyhive.hive import ttypes
+from thrift.transport.TTransport import TTransportException
 
 from app.agents.hive.mysql_ro import AgentPorts
 from app.agents.hive.warehouse import (
@@ -115,6 +116,55 @@ def test_pool_retries_once_on_stale_reused_connection():
         assert fresh.executions == 1
     finally:
         pool.close()
+
+
+def test_transport_timeout_on_pooled_session_never_replays():
+    settings = _settings()
+    pool = HiveSessionPool(settings)
+    stale = FakeConnection(execute_error=TTransportException(type=TTransportException.TIMED_OUT))
+    pool.release(stale)
+    with patch("app.agents.hive.warehouse._connect") as connect, pytest.raises(TimeoutError):
+        read_hive(settings, "SELECT COUNT(*) FROM dim_grid", {}, 10, 1, pool)
+    connect.assert_not_called()
+    assert stale.closed and stale.cursors[0].cancelled
+
+
+@pytest.mark.parametrize("late", ["connect", "execute", "poll", "metadata", "fetch", None])
+def test_worker_checks_one_deadline_between_hive_calls(late):
+    settings = _settings()
+    pool = HiveSessionPool(settings)
+    clock = 0
+    calls = []
+    connection = MagicMock()
+    cursor = connection.cursor.return_value
+
+    def step(name, result=None):
+        nonlocal clock
+        calls.append(name)
+        clock += 10 if late == name else 1
+        return result
+
+    cursor.execute.side_effect = lambda *a, **kw: step("execute")
+    finished = SimpleNamespace(operationState=ttypes.TOperationState.FINISHED_STATE)
+    cursor.poll.side_effect = lambda **kw: step("poll", finished)
+    type(cursor).description = PropertyMock(side_effect=lambda: step("metadata", [("n",)]))
+    cursor.fetchmany.side_effect = lambda size: step("fetch", [(28110,)])
+    with (patch("app.agents.hive.warehouse.time", SimpleNamespace(monotonic=lambda: clock)),
+          patch("app.agents.hive.warehouse._connect", side_effect=lambda *a: step("connect", connection))):
+        if late:
+            with pytest.raises(TimeoutError):
+                read_hive(settings, "SELECT COUNT(*) FROM dim_grid", {}, 10, 1, pool)
+            assert calls[-1] == late
+            assert cursor.cancel.called == (late != "connect")
+            connection.close.assert_called_once()
+        else:
+            rows, _ = read_hive(settings, "SELECT COUNT(*) FROM dim_grid", {}, 10, 1, pool)
+            assert rows == [{"n": 28110}]
+            assert [c.args[0] for c in connection._hive_socket.setTimeout.call_args_list] == [
+                9000, 8000, 7000, 6000, 5000,
+            ]
+            connection.close.assert_not_called()
+    pool.close()
 
 
 def test_timeout_discards_connection_and_next_query_reconnects():

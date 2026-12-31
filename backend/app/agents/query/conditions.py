@@ -196,7 +196,7 @@ _REQUIRE_SOURCE = re.compile(rf"(?:{_SOURCE_VERB}|(?:数据)?源[为是：:]|仅
 _ABOUT_SOURCE = re.compile(r"(?:为什么|为何|如何|怎么|是否)[^，,。；;！？!?]*$")
 
 
-def parse_source_policy(text: str) -> dict[str, Any]:
+def parse_source_policy(text: str, *, pair: bool = False) -> dict[str, Any]:
     """Read only explicit source constraints. A negation must never force a connection."""
     required, excluded, preferred = set(), set(), set()
     end = 0
@@ -215,7 +215,13 @@ def parse_source_policy(text: str) -> dict[str, Any]:
             continue
         elif (_REQUIRE_SOURCE.search(prefix) or re.match(r"^(?:来|中|里)?(?:查|读|取数|统计)", suffix)
               or text.strip() == match.group()):
+            if pair and len(names) == 1 and re.search(rf"(?:只|仅)(?:限|允许|能|{_SOURCE_VERB}|\s)*$", prefix):
+                raise ValueError("仅授权一个数据源无法执行双库对账。")
             required.update(names)
+    if pair:
+        if excluded.intersection({"mysql", "hive"}) or required - {"mysql", "hive"}:
+            raise ValueError("双库核对与指定或排除来源冲突。")
+        return {"required": None, "exclude": sorted(excluded | {"hbase"})}
     if len(required) > 1 or required & excluded:
         raise ValueError("指定的数据源相互冲突，请明确本次查询使用哪个数据源。")
     policy = {"required": next(iter(required), None), "exclude": sorted(excluded)}
@@ -621,9 +627,6 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         and "direction" not in conditions
     )
     required = task.get("required_source")
-    excluded = set(task.get("exclude_sources") or [])
-    if "mysql" in excluded:
-        excluded.update(("forecast", "realtime"))
     for text in (() if structured else {original, question}):
         if series or goal in FAULT_GOALS or goal in ("history", "details"):
             for n in _PRIOR_DAYS.findall(text):
@@ -650,8 +653,6 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         if goal not in FAULT_GOALS and conditions.get("source") == "hbase":
             conditions.pop("source")
     source = conditions.get("source") or "auto"
-    if source in excluded or {"latest": "realtime", "forecast": "forecast"}.get(goal) in excluded:
-        raise ValueError("指定的数据源已被排除，未执行查询。")
     if source not in _SOURCES:
         raise ValueError("请求的数据源不在授权范围内。")
     if source == "hbase" and (
@@ -659,29 +660,12 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         or re.search(r"同期|同一?时段|前\s*[0-9一二两三四五六七八九十]+\s*天", original + question)
     ):
         raise ValueError("HBase 仅支持街道曲线、街道日汇总与网格快照，不支持历史同期或实时与预测查询。")
-    if source in {"mysql", "hive"} and goal in ("forecast", "latest", "grid_latest"):
-        raise ValueError("指定的离线数据源无法提供实时完整窗口、预测或网格最新快照。")
+    if source in {"mysql", "hive"} and goal in ("forecast", "latest"):
+        raise ValueError("指定的离线数据源无法提供实时完整窗口或预测。")
     if source in {"realtime", "forecast"} and goal in ("history", "details", "curve", "street_daily", "grid_latest"):
         raise ValueError("指定来源不支持历史同期、街镇曲线或网格快照。")
     if (source == "forecast" and goal == "latest") or (source == "realtime" and goal == "forecast"):
         raise ValueError("实时窗口与预测不能互相替代。")
-    if conditions.get("source") == "hive":
-        conditions["require_hive"] = True
-    if required == "hbase" or (source == "hbase" and "mysql" in excluded):
-        conditions["require_hbase"] = True
-    point = goal in ("curve", "grid_latest", "street_daily", "grid_15min", "grid_curve") or conditions.get("lookup_type")
-    if source == "auto" and point:
-        if "hbase" in excluded:
-            raise ValueError("HBase 已被排除，不能执行点查。")
-        if "mysql" in excluded:
-            conditions.update(source="hbase", require_hbase=True)
-    elif source == "auto" and goal not in ("forecast", "latest"):
-        available = {"mysql", "hive"} - excluded
-        if not available:
-            raise ValueError("没有符合限制的离线数据源。")
-        if len(available) == 1:
-            conditions["source"] = next(iter(available))
-
     window = task.get("window_ref") or {}
     if not isinstance(window, dict):
         raise ValueError("引用的时间窗口无效。")
@@ -689,10 +673,10 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         _date(window["date"])
     if window.get("slot") is not None:
         _bounded(window["slot"], 96, "slot")
-    if goal in ("history", "details"):
+    if goal in ("history", "details", "coverage"):
         put("date", window.get("date"))
         put("slot", window.get("slot"))
-    if goal in ("history", "details", "forecast") and window.get("completed") is False:
+    if goal in ("history", "details", "coverage", "forecast") and window.get("completed") is False:
         raise ValueError("不能引用尚未完成的实时窗口。")
 
     for parsed, text in (() if structured else ((raw, original), (slots, question))):

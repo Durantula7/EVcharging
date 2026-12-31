@@ -183,7 +183,7 @@ def test_generated_hbase_hints_do_not_force_unsupported_district_or_energy_curve
         assert len(result["rows"]) == 96 and all(key in row for row in result["rows"])
 
 
-def test_hbase_planner_suggestion_does_not_prevent_documented_fallback(ports):
+def test_hbase_hint_cannot_authorize_a_hidden_mysql_substitution(ports):
     real_scan = ports.street_scan
 
     async def fallback(*args, **kwargs):
@@ -194,10 +194,9 @@ def test_hbase_planner_suggestion_does_not_prevent_documented_fallback(ports):
     ports.street_scan = fallback
     q = "9月7日长海路街道全天充电负荷曲线"
     result = execute(ports, "用 HBase 查询" + q, original_question=q, goal="curve", source_hint="hbase")
-    assert result["status"] == "ok", result["error"]
+    assert result["status"] == "unavailable" and result["error_kind"] == "source_mismatch"
     assert result["actual_source"] == "mock.mysql.street_15min" and not result["required_source"]
-    assert result["metric"] == "charge_load_kw" and len(result["rows"]) == 96
-    assert any("MySQL" in text for text in result["limitations"])
+    assert result["metric"] == "charge_load_kw" and not result["rows"]
     for text, inherited in (("必须用 HBase " + q, None), ("改成7号", "hbase")):
         refused = execute(ports, q, original_question=text, goal="curve",
                           source_hint="hbase", inherited_source=inherited)
@@ -218,13 +217,18 @@ def test_metric_and_user_source_win_over_hbase_curve_routing(ports):
 
 def test_direct_lookup_and_implicit_channels_obey_the_exclusions(ports):
     cases = [
-        ("不要查询 HBase，9月7日长海路街道全天负荷曲线", dict(extra_params={"lookup_type": "street_15min"})),
-        ("别查 MySQL，查最新负荷", dict(goal="latest")),
-        ("不要走 MySQL，查9月7日杨浦区全天车流量曲线", dict(goal="curve", query_spec={"group_by": ["slot"]})),
+        ("不要查询 HBase，9月7日长海路街道全天负荷曲线", dict(extra_params={"lookup_type": "street_15min"}), "mysql"),
+        ("别查 MySQL，查最新负荷", dict(goal="latest"), None),
+        ("不要走 MySQL，查9月7日杨浦区全天车流量曲线", dict(goal="curve", query_spec={"group_by": ["slot"]}), "hive"),
     ]
-    for question, task in cases:
+    for question, task, eligible in cases:
+        ports.calls.clear()
         result = execute(ports, question, **task)
-        assert result["status"] != "ok" and not ports.calls
+        if eligible is None:
+            assert result["status"] != "ok" and not ports.calls
+        else:
+            assert [c["port"] for c in ports.calls] == [eligible]
+            assert result["status"] == "ok" and len(result["rows"]) == 96
 
 
 def test_excluded_hive_does_not_take_part_in_the_history_route(ports):

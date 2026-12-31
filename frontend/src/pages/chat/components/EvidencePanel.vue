@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
-import type { ResultViewData } from '@/api/models';
+import type { ChatTraceStep, ResultViewData } from '@/api/models';
 import { isUncertifiedResult } from '../charting/highlights';
-import { engineNames, fields, readDescription, provenanceBadge, sourceDetail, windowLabel } from '../evidence';
+import { engineNames, fields, readDescription, provenanceBadge, sourceDetail, uniqueReads, windowLabel } from '../evidence';
 
 const props = withDefaults(
   defineProps<{
@@ -33,18 +33,18 @@ function hasBindings(sql: string) {
   const unquoted = sql.replace(/'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"/g, '');
   return /:\w*[A-Za-z_]\w*|\?|%(?:\(\w+\))?s\b/.test(unquoted);
 }
-const sqlReads = computed(() => {
-  const reads = (props.result.trace ?? []).filter(t => t.sql);
+const traceList = computed(() => uniqueReads(props.result.trace ?? []));
+const sqlReads = computed<ChatTraceStep[]>(() => {
+  const reads = traceList.value.filter(t => t.sql);
   const sql = props.result.sql;
   if (!sql || reads.length > 1) return reads;
-  if (!reads.length) return [{sql, tool: 'SQL', params: undefined, engine: null, task_id: null}];
+  if (!reads.length) return [{sql, tool: 'SQL', summary: ''}];
   return hasBindings(reads[0].sql!) && !hasBindings(sql) ? [{...reads[0], sql}] : reads;
 });
 const sqlText = computed(() => sqlReads.value.map(t => t.sql?.trim().replace(/;$/, '')).join(';\n\n'));
 const copyable = computed(() => !!sqlText.value && !hasBindings(sqlText.value));
-const lookups = computed(() => (props.result.trace ?? []).filter(t => !t.sql));
+const lookups = computed(() => traceList.value.filter(t => !t.sql));
 
-const traceList = computed(() => props.result.trace || []);
 const semantic = computed(() => props.result.semantic);
 const checks = computed(() => props.result.checks || []);
 
@@ -53,7 +53,7 @@ const isUncertified = computed(() => isUncertifiedResult(props.result));
 const summaryCountText = computed(() => {
   const executed = traceList.value.filter(t => t.status !== 'skipped');
   if (executed.length && executed.every(t => t.read_id)) {
-    return new Set(executed.map(t => t.read_id)).size + ' 次读取';
+    return executed.length + ' 次读取';
   }
   // Older traces and skipped steps do not prove a physical read.
   if (traceList.value.length) return traceList.value.length + ' 条执行记录';
@@ -137,7 +137,8 @@ onUnmounted(() => {
       <p v-if="sourceDetail(result, true)" class="muted-note">{{ sourceDetail(result, true) }}</p>
       <p v-if="sqlText && !copyable" class="muted-note">此记录仅提供参数化 SQL，请参照绑定参数核对。</p>
       <div v-for="(read, i) in sqlReads" :key="i" class="ev-read">
-        <b>{{ i + 1 }} · {{ toolLabel(read.tool, read.engine) }}</b>
+        <b>{{ read.status !== 'skipped' && read.read_id || i + 1 }} · {{ toolLabel(read.tool, read.engine) }}</b>
+        <p v-if="read.status === 'failed' || read.status === 'skipped'" class="muted-note">{{ readDescription(read) }}</p>
         <pre class="sql-code">{{ read.sql }}</pre>
         <details v-if="read.params && Object.keys(read.params).length">
           <summary>绑定参数</summary>
@@ -145,7 +146,7 @@ onUnmounted(() => {
         </details>
       </div>
       <p v-for="(read, i) in lookups" :key="'read' + i" class="ev-read">
-        <b>{{ toolLabel(read.tool, read.engine) }} · {{ read.source }}</b>
+        <b>{{ toolLabel(read.tool, read.engine) }}<template v-if="read.source"> · {{ read.source }}</template></b>
         {{ readDescription(read) }}
       </p>
       <p v-if="!sqlText && !lookups.length" class="muted-note">
@@ -222,6 +223,7 @@ onUnmounted(() => {
           <span class="trace-summary">{{ t.summary }}</span>
           <code v-if="t.params && Object.keys(t.params).length">{{ t.params }}</code>
           <span class="trace-meta">
+            <code v-if="t.read_id && t.status !== 'skipped'">{{ t.read_id }}</code>
             <span v-if="t.source" class="trace-source">⊞ {{ t.source }}</span>
             <code v-if="t.row_count != null">{{ t.row_count }} 行</code>
             <code v-if="t.elapsed_ms != null">{{ Math.round(t.elapsed_ms) }} ms</code>

@@ -33,6 +33,19 @@ def test_model_budget_reserves_last_decision():
 
 
 @pytest.mark.anyio
+async def test_read_cache_never_crosses_a_narrower_action_grant():
+    raw, b = SamplePorts(), budget()
+    try:
+        sql = "SELECT COUNT(*) AS pile_count FROM dim_pile_info"
+        first = AuthorizedPorts(raw, b, SourceConstraint(), "c1")
+        second = AuthorizedPorts(raw, b, SourceConstraint(required="mysql"), "c2")
+        assert (await first.select("mysql", sql))["read_id"] != (await second.select("mysql", sql))["read_id"]
+        assert b.usage["reads"] == 2
+    finally:
+        raw.db.close()
+
+
+@pytest.mark.anyio
 async def test_shared_read_budget_authorizes_even_on_cache_hit():
     raw = SamplePorts()
     b = budget(chat_max_reads=1)

@@ -19,6 +19,7 @@ import argparse
 import math
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -34,6 +35,7 @@ for _p in (str(REPO_ROOT), str(BACKEND_DIR)):
 from app.config import get_settings  # noqa: E402
 from app.data_sources.mysql_repo import MySQLRepository  # noqa: E402
 from app.data_sources.path_resolver import DEFAULT_DATES, resolve_dim_files, resolve_ods_file  # noqa: E402
+from infra.etl.coverage_manifest import loading  # noqa: E402
 
 PILE_TYPES: tuple[str, ...] = (
     "v2g_30", "v2g_60", "v2g_120", "v2g_inf", "ac",
@@ -579,11 +581,10 @@ def main() -> None:
 
     dates = list(DEFAULT_DATES) if args.dates.lower() == "all" else [d.strip() for d in args.dates.split(",") if d.strip()]
     settings = get_settings()
-    repo = MySQLRepository(settings=settings, readonly=False)
     t_all = time.time()
-    # DIM CSV files are small (~9 MB); always load them in memory and refresh dim_* tables idempotently.
-    dims = load_dims(repo)
-    summaries = [compute_date(repo, dims, dt) for dt in dates]
+    with loading("mysql"), closing(MySQLRepository(settings=settings, readonly=False)) as repo:
+        dims = load_dims(repo)
+        summaries = [compute_date(repo, dims, dt) for dt in dates]
     print(f"ALL DONE dates={dates} elapsed={time.time()-t_all:.1f}s count={len(summaries)}", flush=True)
 
 

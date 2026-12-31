@@ -2,7 +2,7 @@
 
 Registered exclusively on the backend per 开发与协作指南.md §10.6:
 1. `sql_query`      - Read-only SQL over 18 whitelisted tables (`cpw_ro`/Hive, LIMIT 500; MySQL 10s / Hive configured timeout)
-2. `hbase_lookup`    - Street 96-slot prefix scan / grid snapshot lookup (MySQL fallback)
+2. `hbase_lookup`    - Street or grid point and prefix reads
 3. `realtime_stats`  - Current realtime window & alerts via Role B service/API
 4. `forecast_lookup` - Forecast series, metrics & 4-slot warnings via Role C forecast service
 """
@@ -212,15 +212,11 @@ class BaseAgentTool(ABC):
         """Keep the source label accurate even when the port fails before returning rows."""
         result = await self._read(params)
         engine = self._engine(params)
-        if is_sql_tool(self.tool_name):
-            # Engine is an execution fact, never inferred from the shared tool name.
-            result["engine"] = str(result.get("engine") or engine)
-        elif self.tool_name == "hbase_lookup":
-            result["engine"] = str(result.get("engine") or ("mysql" if result.get("fallback_used") else "hbase"))
+        result.setdefault("engine", engine)
         if (getattr(self._ports, "mode", "") == "mock" or
                 engine in getattr(self._ports, "sources", ())):
             result["mode"] = "mock"
-            if result.get("status") not in ("ok", "empty"):
+            if result.get("status") not in ("ok", "empty") and result.get("error_kind") != "source_mismatch":
                 result["source"] = f"mock.{engine}"
         return result
 
@@ -266,11 +262,7 @@ class SqlQueryTool(BaseAgentTool):
         raw_sql = str(params.get("sql") or "").strip()
         engine = str(params.get("engine") or "mysql").strip().lower()
         settings = self._settings()
-        default_timeout = (
-            float(getattr(settings, "hive_query_timeout_sec", 10) or 10) if engine == "hive" else 10.0
-        )
-        requested_timeout = params.get("timeout_s")
-        timeout_s = sql_timeout(engine, settings, default_timeout if requested_timeout is None else requested_timeout)
+        timeout_s = sql_timeout(engine, settings, params.get("timeout_s"))
         limit = max(1, min(500, int(params.get("limit") or 500)))
         raw_params = params.get("params")
 
@@ -356,18 +348,21 @@ class SqlQueryTool(BaseAgentTool):
                 hive_failure("unavailable", str(exc), sql=rewritten_sql, tables=tables, source=default_source)
                 if engine == "hive" else str(exc)
             )
-            return failure("unavailable", error, error_kind="unavailable", source=default_source,
+            kind = "disabled" if "未启用" in error else "unreachable" if "不可达" in error else "unavailable"
+            return failure("unavailable", error, error_kind=kind, source=default_source,
                            sql=rewritten_sql, tables=tables)
         except PermissionError as exc:
             return failure("rejected", str(exc), error_kind="permission", source="guard",
                            sql=rewritten_sql, tables=tables)
 
         rows = sanitize_rows(list(res.get("rows") or []))
-        if engine == "hive" and not (res.get("mode") == "mock" or res.get("engine") == "hive"
-                                     or str(res.get("source", "")).lower().startswith("hive")):
-            return failure("unavailable", "无法核实 Hive 实际读取来源", error_kind="source_mismatch",
-                           source=str(res.get("source") or "未知"), sql=str(res.get("sql") or rewritten_sql),
-                           tables=tables)
+        if res.get("engine") not in (None, engine) or (
+            engine == "hive" and res.get("mode") != "mock" and res.get("engine") != "hive"
+            and not str(res.get("source", "")).lower().startswith("hive")
+        ):
+            return {**failure("unavailable", "无法核实 SQL 实际读取来源", error_kind="source_mismatch",
+                              source=str(res.get("source") or "未知"), sql=str(res.get("sql") or rewritten_sql),
+                              tables=tables), "read_id": res.get("read_id")}
         return {
             "read_id": res.get("read_id"),
             "rows": rows[:limit],
@@ -385,70 +380,6 @@ class SqlQueryTool(BaseAgentTool):
         }
 
 
-async def _point_lookup_mysql(ports: DataSourcePorts, kind: str, params: dict) -> dict:
-    """Read the exact same key through the caller's authorized SQL port when HBase is disabled."""
-    if kind == "grid_latest":
-        sql = (
-            "SELECT h.date, h.grid_id, d.district, d.street, d.lng, d.lat, "
-            "h.energy_kwh, h.avg_charge_load_kw, h.load_ratio, h.avg_veh_count, "
-            "h.avg_charging_veh_count, h.pile_count, h.capacity_kw, h.valid_slots "
-            "FROM ads_grid_heatmap AS h "
-            "JOIN dim_grid AS d ON h.grid_id = d.grid_id "
-            "WHERE h.grid_id = :p1 "
-            "ORDER BY h.date DESC LIMIT 1"
-        )
-        bindings, limit = {"p1": params["grid_id"]}, 1
-    elif kind == "grid_15min":
-        slot_sql = " AND p.slot = :p3" if params.get("slot") is not None else ""
-        sql = (
-            "SELECT p.date, p.slot, p.grid_id, d.district, d.street, p.charge_load_kw, "
-            "p.station_load_kw, p.pv_gen_kw, p.charge_load_kw * 0.25 AS energy_kwh, "
-            "p.veh_count, p.charging_veh_count, p.pile_occupied, p.capacity_kw, "
-            "CASE WHEN p.capacity_kw > 0 THEN p.charge_load_kw / p.capacity_kw END AS load_ratio, "
-            "p.missing_power, p.missing_vehicle, p.missing_pile "
-            "FROM dws_panel AS p JOIN dim_grid AS d ON p.grid_id = d.grid_id "
-            "WHERE p.grid_id = :p1 AND p.date = :p2" + slot_sql + " ORDER BY p.slot ASC LIMIT 96"
-        )
-        bindings = {"p1": params["grid_id"], "p2": params["date"]}
-        if params.get("slot") is not None:
-            bindings["p3"] = int(params["slot"])
-        limit = 96
-    else:
-        bindings = {"p1": params["district"], "p2": params["street"], "p3": params["date"]}
-        if kind == "street_daily":
-            sql = (
-                "SELECT date, district, street, energy_kwh, pile_count, capacity_kw, load_ratio "
-                "FROM ads_street_daily "
-                "WHERE district = :p1 AND street = :p2 AND date = :p3 "
-                "LIMIT 1"
-            )
-            limit = 1
-        else:
-            sql = (
-                "SELECT p.date, p.slot, "
-                "SUM(p.charge_load_kw) AS charge_load_kw, "
-                "SUM(p.station_load_kw) AS station_load_kw, "
-                "SUM(p.pv_gen_kw) AS pv_gen_kw, "
-                "SUM(p.veh_count) AS veh_count, "
-                "SUM(p.charging_veh_count) AS charging_veh_count, "
-                "SUM(p.capacity_kw) AS capacity_kw, "
-                "SUM(p.charge_load_kw) / NULLIF(SUM(p.capacity_kw), 0) AS load_ratio, "
-                "COUNT(DISTINCT p.grid_id) AS grid_count "
-                "FROM dws_panel AS p "
-                "JOIN dim_grid AS d ON p.grid_id = d.grid_id "
-                "WHERE d.district = :p1 AND d.street = :p2 AND p.date = :p3 "
-                "GROUP BY p.date, p.slot "
-                "ORDER BY p.slot ASC LIMIT 96"
-            )
-            limit = 96
-    guard = validate_sql_ast(sql, max_limit=limit)
-    if not guard.allowed or not guard.rewritten_sql:
-        raise PermissionError("回退查询未通过只读校验。")
-    result = await ports.select("mysql", guard.rewritten_sql, bindings, limit=limit)
-    return {**result, "source": f"HBase 未启用，回退 MySQL ({result.get('source') or 'cpw_app'})",
-            "sql": guard.rewritten_sql, "params": bindings, "engine": "mysql"}
-
-
 class HBaseLookupTool(BaseAgentTool):
     tool_name = "hbase_lookup"
     input_schema = {
@@ -458,7 +389,6 @@ class HBaseLookupTool(BaseAgentTool):
                 "type": "string",
                 "enum": ["street_15min", "street_daily", "grid_latest", "grid_15min"],
             },
-            "require_hbase": {"type": "boolean"},
             "district": {"type": "string"},
             "street": {"type": "string"},
             "grid_id": {"type": "string"},
@@ -469,159 +399,59 @@ class HBaseLookupTool(BaseAgentTool):
     }
 
     async def _read(self, params: dict[str, Any]) -> dict[str, Any]:
-        lookup_type = str(params.get("lookup_type") or "").strip()
-        district = str(params.get("district") or "").strip() or None
-        street = str(params.get("street") or "").strip() or None
-        grid_id = str(params.get("grid_id") or "").strip() or None
-        date = str(params.get("date") or "").strip() or None
-        slot = params.get("slot")
-        if slot is not None:
-            if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= 96:
-                return {
-                    "rows": [], "row_count": 0, "lookup_type": lookup_type,
-                    "district": district, "street": street, "grid_id": grid_id, "date": date, "slot": slot,
-                    "source": "hbase_lookup", "fallback_used": False, "mode": "real",
-                    "data_time": None, "elapsed_ms": 0.0, "status": "invalid_params",
-                    "error": "slot 必须是 1..96 的整数",
-                }
-
-        if lookup_type not in ("street_15min", "street_daily", "grid_latest", "grid_15min"):
-            return {
-                "rows": [],
-                "row_count": 0,
-                "lookup_type": lookup_type,
-                "district": district,
-                "street": street,
-                "grid_id": grid_id,
-                "date": date,
-                "source": "hbase_lookup",
-                "fallback_used": False,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "status": "invalid_params",
-                "error": f"不支持的 lookup_type: {lookup_type!r}",
-            }
-
-        missing_fields: list[str] = []
-        if lookup_type == "grid_latest":
-            if not grid_id:
-                missing_fields.append("grid_id")
-        elif lookup_type == "grid_15min":
-            if not grid_id:
-                missing_fields.append("grid_id")
-            if not date:
-                missing_fields.append("date")
-        else:
-            if not district:
-                missing_fields.append("district")
-            if not street:
-                missing_fields.append("street")
-            if not date:
-                missing_fields.append("date")
-
-        if missing_fields:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "lookup_type": lookup_type,
-                "district": district,
-                "street": street,
-                "grid_id": grid_id,
-                "date": date,
-                "source": "hbase_lookup",
-                "fallback_used": False,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "status": "missing_scope",
-                "missing_fields": missing_fields,
-                "error": f"点查缺少必要范围参数：{', '.join(missing_fields)}",
-            }
-
-        ports = self._get_ports()
         from app.agents.hive.mysql_ro import (
-            DataSourceTimeoutError,
-            DataSourceUnavailableError,
-            HBaseDisabled,
-            HBaseUnreachableError,
+            DataSourceTimeoutError, DataSourceUnavailableError, HBaseDisabled, HBaseUnreachableError,
         )
 
-        try:
-            try:
-                if lookup_type == "grid_latest":
-                    res = await ports.grid_get(grid_id or "")
-                elif lookup_type == "grid_15min":
-                    res = await ports.grid_scan(grid_id or "", date or "", slot=slot)
-                else:
-                    res = await ports.street_scan(
-                        district or "", street or "", date or "", daily=lookup_type == "street_daily",
-                    )
-            except (HBaseDisabled, HBaseUnreachableError):
-                if params.get("require_hbase"):
-                    raise
-                res = await _point_lookup_mysql(ports, lookup_type, params)
-        except DataSourceTimeoutError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "lookup_type": lookup_type,
-                "district": district,
-                "street": street,
-                "grid_id": grid_id,
-                "date": date,
-                "source": "hbase_lookup",
-                "fallback_used": False,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "status": "timeout",
-                "error": str(exc),
-            }
-        except DataSourceUnavailableError as exc:
-            return {
-                "rows": [],
-                "row_count": 0,
-                "lookup_type": lookup_type,
-                "district": district,
-                "street": street,
-                "grid_id": grid_id,
-                "date": date,
-                "source": "hbase_lookup",
-                "fallback_used": False,
-                "mode": "real",
-                "data_time": None,
-                "elapsed_ms": 0.0,
-                "status": "unavailable",
-                "error": str(exc),
-            }
+        kind = str(params.get("lookup_type") or "").strip()
+        scope = {k: str(params.get(k) or "").strip() for k in ("grid_id", "district", "street", "date")}
+        slot = params.get("slot")
+        base = {"lookup_type": kind, **scope, "slot": slot, "source": "hbase_lookup",
+                "mode": "real", "data_time": None, "elapsed_ms": 0.0}
 
+        def fail(status, reason, **extra):
+            return {**base, "rows": [], "row_count": 0, "status": status, "error": reason, **extra}
+
+        keys = {"grid_latest": ("grid_id",), "grid_15min": ("grid_id", "date"),
+                "street_daily": ("district", "street", "date"), "street_15min": ("district", "street", "date")}
+        if kind not in keys or slot is not None and (kind != "grid_15min" or type(slot) is not int or not 1 <= slot <= 96):
+            return fail("invalid_params", "无效的点查类型或时段。")
+        if missing := [k for k in keys[kind] if not scope[k]]:
+            return fail("missing_scope", f"点查缺少必要范围参数 {', '.join(missing)}", missing_fields=missing)
+        if any("|" in scope[k] for k in keys[kind]):
+            return fail("invalid_params", "点查范围包含无效分隔符。")
+
+        ports = self._get_ports()
+        try:
+            if kind == "grid_latest":
+                res = await ports.grid_get(scope["grid_id"])
+            elif kind == "grid_15min":
+                res = await ports.grid_scan(scope["grid_id"], scope["date"], slot=slot)
+            else:
+                res = await ports.street_scan(scope["district"], scope["street"], scope["date"],
+                                              daily=kind == "street_daily")
+        except DataSourceTimeoutError:
+            return fail("timeout", "HBase 点查超时。", error_kind="timeout")
+        except HBaseDisabled:
+            return fail("unavailable", "HBase 数据源未启用。", error_kind="disabled")
+        except HBaseUnreachableError:
+            return fail("unavailable", "HBase 服务不可达。", error_kind="unreachable")
+        except DataSourceUnavailableError as exc:
+            return fail("unavailable", str(exc), error_kind="unavailable")
+
+        source = str(res.get("source") or "")
+        if (res.get("engine") not in (None, "hbase") or "mysql" in source.lower()
+                or "hbase" not in source.lower() and res.get("mode") != "mock"):
+            return fail("unavailable", "无法核实 HBase 实际读取来源。", error_kind="source_mismatch",
+                        source=source, read_id=res.get("read_id"))
         rows = sanitize_rows(list(res.get("rows") or []))
-        source = str(res.get("source") or "hbase_lookup")
-        if lookup_type == "grid_15min":
+        if kind == "grid_15min":
             rows = [normalize_grid_observation(row) for row in rows]
-        fallback_used = ("回退" in source) or ("mysql" in source.lower()) or ("fallback" in source.lower())
-        if params.get("require_hbase") and (fallback_used or ("hbase" not in source.lower() and res.get("mode") != "mock")):
-            return {"rows": [], "status": "unavailable", "source": source, "error": "未取得指定 HBase 数据"}
         return {
-            "rows": rows,
-            "truncated": bool(res.get("truncated")),
-            "row_count": len(rows),
-            "lookup_type": lookup_type,
-            "district": district,
-            "street": street,
-            "grid_id": grid_id,
-            "date": date,
-            "slot": slot,
-            "source": source,
-            "fallback_used": fallback_used,
-            "sql": res.get("sql"),
-            "params": res.get("params"),
-            "engine": res.get("engine"),
-            "mode": str(res.get("mode") or "real"),
-            "data_time": res.get("data_time") or date,
+            **base, "read_id": res.get("read_id"), "rows": rows, "row_count": len(rows),
+            "mode": res.get("mode", "real"), "source": source, "data_time": res.get("data_time"),
+            "truncated": bool(res.get("truncated")), "status": "ok" if rows else "empty",
             "elapsed_ms": float(sanitize_value(res.get("elapsed_ms")) or 0.0),
-            "status": "ok" if rows else "empty",
         }
 
 
@@ -748,6 +578,7 @@ class RealtimeStatsTool(BaseAgentTool):
         return {
             "rows": rows,
             "row_count": len(rows),
+            "read_id": res.get("read_id"),
             "window_start": window_start,
             "window_end": window_end,
             "date": date_val,
@@ -884,6 +715,7 @@ class ForecastLookupTool(BaseAgentTool):
                 "source": FORECAST_MISSING_TABLE_SOURCE,
                 "data_time": target_date,
                 "mode": "placeholder",
+                "read_id": sel.get("read_id"),
                 "elapsed_ms": float(sel.get("elapsed_ms") or 0.0),
                 "placeholder": True,
                 "source_note": FORECAST_MISSING_TABLE_NOTE,
@@ -929,6 +761,7 @@ class ForecastLookupTool(BaseAgentTool):
                 "source": FORECAST_MISSING_TABLE_SOURCE,
                 "data_time": target_date,
                 "mode": "placeholder",
+                "read_id": sel.get("read_id"),
                 "elapsed_ms": float(sel.get("elapsed_ms") or 0.0),
                 "placeholder": True,
                 "source_note": FORECAST_MISSING_TABLE_NOTE,
@@ -988,6 +821,7 @@ class ForecastLookupTool(BaseAgentTool):
             "source": FORECAST_MISSING_TABLE_SOURCE,
             "data_time": target_date,
             "mode": "placeholder",
+            "read_id": sel.get("read_id"),
             "elapsed_ms": float(sel.get("elapsed_ms") or 0.0),
             "placeholder": True,
             "source_note": FORECAST_MISSING_TABLE_NOTE,
@@ -1263,6 +1097,7 @@ class ForecastLookupTool(BaseAgentTool):
             "warnings": warnings,
             "overload_threshold": overload_ratio,
             "queue_threshold": queue_ratio,
+            "read_id": res.get("read_id"),
             "source": source,
             "mode": "placeholder" if placeholder else str(res.get("mode") or "real"),
             "data_time": res.get("data_time") or (target_date if rows and query != "rules" else None),

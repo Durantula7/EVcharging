@@ -51,8 +51,31 @@ export function dataNotice(outputs: ChatOutput[] = []) {
 
 export const engineNames: Record<string, string> = {
   mysql: 'MySQL', hive: 'Hive', hbase: 'HBase', realtime: '实时统计', forecast: '预测结果',
-  unknown: 'SQL 查询',
+  unknown: '来源未知',
 };
+
+// A read ID belongs to one turn. Historical references can reuse the same ID.
+export function uniqueReads<T extends Pick<ChatTraceStep, 'read_id' | 'status'>>(items: T[]) {
+  const seen = new Set<string>();
+  return items.filter(({ read_id, status }) => {
+    if (!read_id || status === 'skipped') return true;
+    if (seen.has(read_id)) return false;
+    seen.add(read_id);
+    return true;
+  });
+}
+
+export function hbaseKey(trace: ChatTraceStep) {
+  if (trace.engine !== 'hbase') return '';
+  const { rowkey, row_prefix } = trace.params ?? {};
+  return rowkey ? '行键 ' + rowkey : row_prefix ? '扫描前缀 ' + row_prefix : '';
+}
+
+export function outputLabel(item: ChatOutput, outputs: ChatOutput[]) {
+  if (!outputs.some(o => o.result_id !== item.result_id && o.title === item.title)) return item.title;
+  const sources = (item.trace ?? []).map(t => engineNames[t.engine ?? '']).filter(Boolean);
+  return [...new Set(sources), item.title].join(' · ');
+}
 const labels: Record<string, string> = {
   district: '行政区', street: '街道', grid_id: '网格', date: '日期', data_date: '业务日期',
   slot: '时段', days: '天数', horizon: '预测步长', rows: '来源行数', start_date: '起始日', end_date: '截止日',
@@ -104,7 +127,7 @@ export function windowLabel(evidence: Evidence) {
 
 export function readDescription(trace: ChatTraceStep) {
   if (trace.status === 'skipped') return trace.summary;
-  if (trace.status === 'failed') return '读取未成功 · ' + trace.summary;
+  if (trace.status === 'failed') return ['读取未成功', trace.summary, hbaseKey(trace)].filter(Boolean).join(' · ');
   const p = trace.params ?? {};
   if (trace.tool === 'hbase_lookup' && (!trace.engine || trace.engine === 'hbase')) {
     const scope = [p.grid_id || p.district, p.street, p.date].filter(Boolean);
@@ -117,7 +140,7 @@ export function readDescription(trace: ChatTraceStep) {
       street_daily: '读取街道日汇总',
     };
     const label = labels[String(p.lookup_type)];
-    if (label) return [label, ...scope, p.rowkey || p.row_prefix].filter(Boolean).join(' · ');
+    if (label) return [label, ...scope, hbaseKey(trace)].filter(Boolean).join(' · ');
   }
   if (trace.tool === 'realtime_stats' && p.query === 'completed') return '读取指定范围内最近一个已完成的 15 分钟窗口，排除未结束的窗口。';
   if (trace.tool === 'forecast_lookup' && p.query === 'published') return '读取已发布的' +

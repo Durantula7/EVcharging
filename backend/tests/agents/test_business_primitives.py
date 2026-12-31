@@ -309,7 +309,7 @@ class ToolsContractAndExecutionTests(unittest.TestCase):
         self.assertEqual(res_t["status"], "timeout")
         self.assertEqual(res_t["rows"], [])
 
-    def test_hbase_lookup_scope_validation_and_mysql_fallback_provenance(self) -> None:
+    def test_hbase_lookup_rejects_an_implicit_mysql_substitution(self) -> None:
         tool = HBaseLookupTool(ports=FakePorts())
         missing_grid = tool.execute({"lookup_type": "grid_latest"})
         self.assertEqual(missing_grid["status"], "missing_scope")
@@ -319,10 +319,11 @@ class ToolsContractAndExecutionTests(unittest.TestCase):
         self.assertEqual(missing_street["status"], "missing_scope")
         self.assertEqual(set(missing_street["missing_fields"]), {"street", "date"})
 
-        ok_grid = tool.execute({"lookup_type": "grid_latest", "grid_id": "125_120"})
-        self.assertEqual(ok_grid["status"], "ok")
-        self.assertTrue(ok_grid["fallback_used"])
-        self.assertIn("HBase 未启用，回退 MySQL", ok_grid["source"])
+        grid = tool.execute({"lookup_type": "grid_latest", "grid_id": "125_120"})
+        self.assertEqual(grid["status"], "unavailable")
+        self.assertEqual(grid["error_kind"], "source_mismatch")
+        self.assertEqual(grid["rows"], [])
+        self.assertIn("回退 MySQL", grid["source"])
 
     def test_realtime_and_forecast_tools_expanded_schemas_and_thresholds(self) -> None:
         ports = FakePorts()

@@ -281,6 +281,8 @@ describe('P2 observations and request boundaries', () => {
     expect(fetcher.mock.calls.map(([,init]) => init.method)).toEqual(['POST','GET','GET']);
     expect(store.pause).toBeNull();
     expect(store.order).toEqual([ids.turn_id,turn_id]);
+    expect(store.activeId).toBe(turn_id);
+    expect(store.error).toBe('');
   });
 
   it.each([

@@ -123,7 +123,7 @@ def test_invalid_grid_is_not_discarded_as_blank(db, invalid):
 
 
 @pytest.mark.parametrize("source", [{"required": "hbase"}, {"exclude": ["mysql"]}, {}])
-def test_disabled_hbase_routes_permitted_fallback_only_through_authorized_ports(db, source):
+def test_disabled_hbase_never_issues_its_own_mysql_read(db, source):
     settings = AgentSettings(_env_file=None, hbase_enabled=False, llm_enabled=False)
     physical = AgentPorts(settings)
     physical.select = AsyncMock(side_effect=db.select)
@@ -135,11 +135,16 @@ def test_disabled_hbase_routes_permitted_fallback_only_through_authorized_ports(
     ev, _ = run(authorized, req, action("lookup_hbase", lookup_type="street_daily"))
     if source:
         assert ev["status"] == "unavailable" and not db.calls
+        if source.get("required") == "hbase":
+            assert ev["error_kind"] == "disabled"
+        else:
+            assert budget.usage["reads"] == 0
         physical.select.assert_not_awaited()
     else:
         assert ev["status"] == "ok" and ev["trace"]["engine"] == "mysql"
-        assert "回退 MySQL" in ev["actual_source"] and "ads_street_daily" in ev["sql"]
-        assert budget.usage["reads"] == 2
+        assert ev["actual_source"] == "mock.mysql" and "ads_street_daily" in ev["sql"]
+        assert budget.usage["reads"] == 1
+        assert ev["trace"]["read_id"] == budget.read_log[0]["read_id"]
         physical.select.assert_awaited_once()
 
 
