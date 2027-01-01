@@ -2038,8 +2038,11 @@ def _build_diagnostic_query(
     elif explicit_goal == "fault_slots":
         # Only the published incident has a matching all-grid numerator; local
         # scopes use their own dim_grid denominator and never borrow citywide numerators.
+        # The same rows also carry attribution columns computed from a per-grid/
+        # per-slot baseline subquery, so no extra read is needed for the why analysis.
         audit = ""
-        params = {"p1": target_date, "p2": slot_from, "p3": slot_to, **region_params}
+        params = {"p1": target_date, "p2": slot_from, "p3": slot_to,
+                  "p5": base_start, "p6": base_end, "p7": days, **region_params}
         tables = ["dws_panel", "dim_grid"]
         if not local_filters and target_date == "2026-09-07" and (slot_from, slot_to) == (69, 80):
             audit = (
@@ -2048,28 +2051,67 @@ def _build_diagnostic_query(
             )
             params["p4"] = "outage_missing_rate_all_observed"
             tables.append("ads_quality")
-        if local_filters:
-            sql = (
-                "SELECT p.slot AS slot, SUM(CASE WHEN p.missing_power = 0 AND p.charge_load_kw IS NOT NULL THEN 0 ELSE 1 END) "
-                "AS missing_power_count, COUNT(*) AS total_grid_slots, "
-                f"(SELECT COUNT(*) FROM dim_grid AS dg WHERE {local_filters.replace('g.', 'dg.')}) AS full_grid_count "
-                "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id "
-                "WHERE p.date = :p1 AND p.slot BETWEEN :p2 AND :p3" + local_where +
-                " GROUP BY p.slot ORDER BY p.slot ASC LIMIT 100"
-            )
-        else:
-            sql = (
-                "SELECT slot, SUM(CASE WHEN missing_power = 0 AND charge_load_kw IS NOT NULL THEN 0 ELSE 1 END) "
-                "AS missing_power_count, COUNT(*) AS total_grid_slots, "
-                f"(SELECT COUNT(*) FROM dim_grid) AS full_grid_count{audit} "
-                "FROM dws_panel WHERE date = :p1 AND slot BETWEEN :p2 AND :p3 "
-                "GROUP BY slot ORDER BY slot ASC LIMIT 100"
-            )
+        valid = "p.missing_power = 0 AND p.charge_load_kw IS NOT NULL"
+        valid2 = "p2.missing_power = 0 AND p2.charge_load_kw IS NOT NULL"
+        baseline_filter = local_where.replace("g.", "g2.")
+        baseline_from = (
+            "FROM dws_panel AS p2 JOIN dim_grid AS g2 ON p2.grid_id = g2.grid_id "
+            if local_filters else "FROM dws_panel AS p2 "
+        )
+        outer_from = (
+            "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id "
+            if local_filters else "FROM dws_panel AS p "
+        )
+        full_count = (
+            f"(SELECT COUNT(*) FROM dim_grid AS dg WHERE {local_filters.replace('g.', 'dg.')})"
+            if local_filters else "(SELECT COUNT(*) FROM dim_grid)"
+        )
+        baseline_cell = (
+            "SELECT p2.grid_id AS grid_id, p2.slot AS slot, "
+            f"AVG(CASE WHEN {valid2} THEN p2.charge_load_kw END) AS baseline_cell_kw, "
+            f"COUNT(DISTINCT CASE WHEN {valid2} THEN p2.date END) AS baseline_valid_days "
+            + baseline_from +
+            "WHERE p2.date BETWEEN :p5 AND :p6 AND p2.slot BETWEEN :p2 AND :p3" + baseline_filter +
+            " GROUP BY p2.grid_id, p2.slot"
+        )
+        sql = (
+            "SELECT p.slot AS slot, "
+            f"SUM(CASE WHEN {valid} THEN 0 ELSE 1 END) AS missing_power_count, "
+            "COUNT(*) AS total_grid_slots, "
+            f"{full_count} AS full_grid_count{audit}, "
+            f"SUM(CASE WHEN {valid} THEN p.charge_load_kw ELSE 0 END) AS observed_load_kw, "
+            f"SUM(CASE WHEN {valid} THEN 0 WHEN b.baseline_cell_kw IS NOT NULL THEN b.baseline_cell_kw ELSE 0 END) AS missing_fill_kw, "
+            f"SUM(CASE WHEN {valid} THEN 0 WHEN b.baseline_cell_kw IS NOT NULL THEN 1 ELSE 0 END) AS missing_fill_cells, "
+            "SUM(CASE WHEN b.baseline_cell_kw IS NOT NULL THEN b.baseline_cell_kw ELSE 0 END) AS baseline_cell_total_kw, "
+            "SUM(CASE WHEN b.baseline_cell_kw IS NOT NULL THEN 1 ELSE 0 END) AS baseline_cell_count, "
+            f"SUM(CASE WHEN {valid} AND b.baseline_cell_kw IS NOT NULL THEN p.charge_load_kw ELSE 0 END) AS comparable_observed_kw, "
+            "SUM(CASE WHEN b.baseline_cell_kw IS NOT NULL THEN b.baseline_cell_kw ELSE 0 END) AS comparable_baseline_kw, "
+            f"SUM(CASE WHEN {valid} AND b.baseline_valid_days = :p7 THEN p.charge_load_kw ELSE 0 END) AS common_target_kw, "
+            f"SUM(CASE WHEN {valid} AND b.baseline_valid_days = :p7 THEN b.baseline_cell_kw ELSE 0 END) AS common_baseline_kw, "
+            f"SUM(CASE WHEN {valid} AND b.baseline_valid_days = :p7 THEN 1 ELSE 0 END) AS common_cell_count, "
+            "SUM(:p7 - COALESCE(b.baseline_valid_days, 0)) AS baseline_missing_days_sum "
+            + outer_from +
+            f"LEFT JOIN ({baseline_cell}) AS b ON p.grid_id = b.grid_id AND p.slot = b.slot "
+            "WHERE p.date = :p1 AND p.slot BETWEEN :p2 AND :p3" + local_where +
+            " GROUP BY p.slot ORDER BY p.slot ASC LIMIT 100"
+        )
         metric, unit = "missing_power_count", "条"
     elif explicit_goal == "fault_districts":
         district_where = f" AND {local_filters}" if local_filters else ""
+        # Citywide keeps the district ranking. Local scopes drill into the next
+        # useful contribution level instead of returning a one-row district list.
+        if scope.get("grid_id") or scope.get("street"):
+            area_expr, level = "g.grid_id", "grid"
+        elif scope.get("district"):
+            area_expr = "CASE WHEN g.street IS NULL OR g.street = '' THEN g.grid_id ELSE g.street END"
+            level = "street"
+        else:
+            area_expr, level = "g.district", "district"
+        # Keep the real district column for bound-scope validation; the
+        # contributor column carries the requested drill-down level.
         sql = (
             "SELECT g.district AS district, "
+            f"{area_expr} AS contributor, '{level}' AS area_level, "
             "SUM(CASE WHEN p.date = :p1 AND p.missing_power = 0 THEN p.charge_load_kw END) / :p6 AS actual_window_load_kw, "
             "SUM(CASE WHEN p.date BETWEEN :p2 AND :p3 AND p.missing_power = 0 THEN p.charge_load_kw END) "
             "/ :p7 AS baseline_window_load_kw, "
@@ -2077,12 +2119,12 @@ def _build_diagnostic_query(
             "OR p.missing_power IS NULL) THEN 1 ELSE 0 END) AS missing_power_count "
             "FROM dws_panel AS p JOIN dim_grid AS g ON p.grid_id = g.grid_id "
             "WHERE p.date BETWEEN :p2 AND :p1 AND p.slot BETWEEN :p4 AND :p5" + district_where +
-            " GROUP BY g.district ORDER BY missing_power_count DESC LIMIT 50"
+            f" GROUP BY g.district, {area_expr} ORDER BY missing_power_count DESC LIMIT 50"
         )
         count = slot_to - slot_from + 1
         params = {"p1": target_date, "p2": base_start, "p3": base_end, "p4": slot_from, "p5": slot_to,
                   "p6": count, "p7": count * days, **region_params}
-        metric, unit, tables, grain = "missing_power_count", "条", ["dws_panel", "dim_grid"], "district"
+        metric, unit, tables, grain = "missing_power_count", "条", ["dws_panel", "dim_grid"], level
     elif explicit_goal in ("gap_top", "gap_idle", "gap_energy"):
         top_n = extra.get("top_n", 10)
         idle = explicit_goal == "gap_idle"

@@ -632,7 +632,7 @@ describe('chat charting helpers: highlights & clockFormat', () => {
       label: '本地规则兜底 · 未认证', tone: 'amber',
     });
     expect(queryMethodInfo('lookup').label).toBe('业务工具查询');
-    expect(queryMethodInfo('analysis').label).toBe('内置分析算子');
+    expect(queryMethodInfo('analysis').label).toBe('固定模板 SQL + 内置算子 · 认证口径');
     expect(queryMethodInfo(undefined).label).toBe('查询方式未记录');
     expect(queryMethodInfo('model_sql').description).toContain('模型根据问题自由编写');
     expect(queryMethodInfo('semantic').description).toContain('非模型自由编写');

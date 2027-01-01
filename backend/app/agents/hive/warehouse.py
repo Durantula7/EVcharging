@@ -34,75 +34,89 @@ def _hive_partition_date(node, params):
     return text.replace("-", "")
 
 
+def _nearest_select(node):
+    parent = node.parent
+    while parent is not None and not isinstance(parent, exp.Select):
+        parent = parent.parent
+    return parent
+
+
 def _add_hive_partition_filters(root, params):
     """Translate cpw_app.dws_panel.date predicates into pruning predicates on dt.
 
     cpw_app.dws_panel derives `date` from the partition column `dt`, so Hive
     cannot prune partitions for `date = ...` / `date BETWEEN ...` alone.
+    Derived tables and scalar subqueries are handled independently as well.
     """
     if not isinstance(root, exp.Select) or not isinstance(params, Mapping):
         return
-    aliases = set()
-    for table in root.find_all(exp.Table):
-        if table.name.lower() == "dws_panel":
-            aliases.add((table.alias_or_name or "").lower())
-    if not aliases:
-        return
-    where = root.args.get("where")
-    if not where:
-        return
+    selects = [root, *(node for node in root.find_all(exp.Select) if node is not root)]
+    for select in selects:
+        aliases = set()
+        for table in select.find_all(exp.Table):
+            if (table.name.lower() == "dws_panel"
+                    and _nearest_select(table) is select):
+                aliases.add((table.alias_or_name or "").lower())
+        if not aliases:
+            continue
+        where = select.args.get("where")
+        if not where:
+            continue
 
-    def belongs(column, aliases_set):
-        if not isinstance(column, exp.Column) or column.name.lower() != "date":
-            return False
-        table = (column.table or "").lower()
-        if table:
-            return table in aliases_set
-        return len(aliases_set) == 1 and "" in aliases_set or len(aliases_set) == 1
+        def belongs(column, aliases_set):
+            if (not isinstance(column, exp.Column) or column.name.lower() != "date"
+                    or _nearest_select(column) is not select):
+                return False
+            table = (column.table or "").lower()
+            if table:
+                return table in aliases_set
+            return len(aliases_set) == 1 and "" in aliases_set or len(aliases_set) == 1
 
-    def dt_column(column):
-        return exp.Column(this=exp.to_identifier("dt"), table=exp.to_identifier(column.table) if column.table else None)
+        def dt_column(column):
+            return exp.Column(this=exp.to_identifier("dt"), table=exp.to_identifier(column.table) if column.table else None)
 
-    if any(isinstance(c, exp.Column) and c.name.lower() == "dt" and
-           ((c.table or "").lower() in aliases or not c.table) for c in where.find_all(exp.Column)):
-        return
-    extras = []
-    for node in where.find_all(exp.Between):
-        col = node.this
-        if not isinstance(col, exp.Column) or not belongs(col, aliases):
+        if any(isinstance(c, exp.Column) and c.name.lower() == "dt"
+               and _nearest_select(c) is select
+               and ((c.table or "").lower() in aliases or not c.table)
+               for c in where.find_all(exp.Column)):
             continue
-        low = _hive_partition_date(node.args.get("low"), params)
-        high = _hive_partition_date(node.args.get("high"), params)
-        if low and high:
-            extras.append(exp.Between(this=dt_column(col), low=exp.Literal.string(low), high=exp.Literal.string(high)))
-    for node in where.find_all(exp.EQ):
-        col, value = node.this, node.expression
-        if not isinstance(col, exp.Column) or not belongs(col, aliases):
-            continue
-        converted = _hive_partition_date(value, params)
-        if converted:
-            extras.append(exp.EQ(this=dt_column(col), expression=exp.Literal.string(converted)))
-    for node in where.find_all(exp.In):
-        col = node.this
-        if not isinstance(col, exp.Column) or not belongs(col, aliases):
-            continue
-        converted = [_hive_partition_date(value, params) for value in node.expressions]
-        if converted and all(converted):
-            extras.append(exp.In(this=dt_column(col), expressions=[exp.Literal.string(v) for v in converted]))
-    for op_name in ("GTE", "GT", "LTE", "LT"):
-        op = getattr(exp, op_name, None)
-        if op is None:
-            continue
-        for node in where.find_all(op):
+        extras = []
+        for node in where.find_all(exp.Between):
+            col = node.this
+            if not isinstance(col, exp.Column) or not belongs(col, aliases):
+                continue
+            low = _hive_partition_date(node.args.get("low"), params)
+            high = _hive_partition_date(node.args.get("high"), params)
+            if low and high:
+                extras.append(exp.Between(this=dt_column(col), low=exp.Literal.string(low), high=exp.Literal.string(high)))
+        for node in where.find_all(exp.EQ):
             col, value = node.this, node.expression
             if not isinstance(col, exp.Column) or not belongs(col, aliases):
                 continue
             converted = _hive_partition_date(value, params)
             if converted:
-                extras.append(op(this=dt_column(col), expression=exp.Literal.string(converted)))
-    if extras:
-        for predicate in extras:
-            root.where(predicate, copy=False)
+                extras.append(exp.EQ(this=dt_column(col), expression=exp.Literal.string(converted)))
+        for node in where.find_all(exp.In):
+            col = node.this
+            if not isinstance(col, exp.Column) or not belongs(col, aliases):
+                continue
+            converted = [_hive_partition_date(value, params) for value in node.expressions]
+            if converted and all(converted):
+                extras.append(exp.In(this=dt_column(col), expressions=[exp.Literal.string(v) for v in converted]))
+        for op_name in ("GTE", "GT", "LTE", "LT"):
+            op = getattr(exp, op_name, None)
+            if op is None:
+                continue
+            for node in where.find_all(op):
+                col, value = node.this, node.expression
+                if not isinstance(col, exp.Column) or not belongs(col, aliases):
+                    continue
+                converted = _hive_partition_date(value, params)
+                if converted:
+                    extras.append(op(this=dt_column(col), expression=exp.Literal.string(converted)))
+        if extras:
+            for predicate in extras:
+                select.where(predicate, copy=False)
 
 
 def hive_sql(sql, params, limit):

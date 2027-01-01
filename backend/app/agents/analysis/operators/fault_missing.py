@@ -389,6 +389,70 @@ class FaultMissingOperator(BaseAnalysisOperator):
                     f"所选时段有 {fault_miss:,} 条网侧缺测，可能影响观测负荷，不能据此断定真实需求下降。"
                 )
 
+        # 2b. Same-grid attribution from fault_slots attribution columns (when available).
+        if buckets["slots"]:
+            slot_source = [
+                r for r in buckets["slots"]
+                if (s := safe_int(r.get("slot"))) is not None and slot_from <= s <= slot_to
+            ]
+            if slot_source and any(safe_float(r.get("comparable_baseline_kw")) is not None for r in slot_source):
+                def _sum_key(key: str) -> float:
+                    return math.fsum(safe_float(r.get(key)) or 0.0 for r in slot_source)
+
+                n_slots = len(slot_source)
+                base_days = safe_int(window.get("baseline_days")) or safe_int(facts.get("baseline_days"))
+                total_positions = sum(safe_int(r.get("total_grid_slots")) or 0 for r in slot_source)
+                baseline_missing_days = _sum_key("baseline_missing_days_sum")
+                target_missing = sum(safe_int(r.get("missing_power_count")) or 0 for r in slot_source)
+                fill_kw = _sum_key("missing_fill_kw")
+                fill_cells = int(round(_sum_key("missing_fill_cells")))
+                comparable_observed = _sum_key("comparable_observed_kw")
+                comparable_baseline = _sum_key("comparable_baseline_kw")
+                if comparable_baseline > 0 and n_slots:
+                    comp_obs_avg = round(comparable_observed / n_slots, 2)
+                    comp_base_avg = round(comparable_baseline / n_slots, 2)
+                    fill_avg = round(fill_kw / n_slots, 2)
+                    adjusted_target_avg = round((comparable_observed + fill_kw) / n_slots, 2)
+                    adjusted_dev = round(adjusted_target_avg - comp_base_avg, 2)
+                    adjusted_pct = round(100.0 * adjusted_dev / comp_base_avg, 2)
+                    baseline_missing_avg = (
+                        round(baseline_missing_days / base_days, 1) if base_days else None
+                    )
+                    baseline_missing_rate = (
+                        round(100.0 * baseline_missing_days / (total_positions * base_days), 2)
+                        if total_positions and base_days else None
+                    )
+                    facts.update(
+                        comparable_observed_avg_kw=comp_obs_avg,
+                        comparable_baseline_avg_kw=comp_base_avg,
+                        missing_fill_avg_kw=fill_avg,
+                        missing_fill_cells=fill_cells,
+                        missing_fill_coverage_pct=(
+                            round(100.0 * fill_cells / target_missing, 1) if target_missing else None
+                        ),
+                        adjusted_target_avg_kw=adjusted_target_avg,
+                        adjusted_deviation_kw=adjusted_dev,
+                        adjusted_deviation_pct=adjusted_pct,
+                        baseline_missing_power_avg=baseline_missing_avg,
+                        baseline_missing_rate_pct=baseline_missing_rate,
+                    )
+                    gap_kw = round(comp_base_avg - comp_obs_avg, 2)
+                    if gap_kw > 0 and fill_avg > 0:
+                        facts["missing_explained_gap_pct"] = round(100.0 * fill_avg / gap_kw, 1)
+                common_cells = int(round(_sum_key("common_cell_count")))
+                if common_cells > 0 and n_slots:
+                    common_target = round(_sum_key("common_target_kw") / n_slots, 2)
+                    common_baseline = round(_sum_key("common_baseline_kw") / n_slots, 2)
+                    if common_baseline > 0:
+                        common_dev = round(common_target - common_baseline, 2)
+                        facts.update(
+                            common_cell_count=common_cells,
+                            common_target_avg_kw=common_target,
+                            common_baseline_avg_kw=common_baseline,
+                            common_deviation_kw=common_dev,
+                            common_deviation_pct=round(100.0 * common_dev / common_baseline, 2),
+                        )
+
         if has_zero_breakdown:
             facts.update(
                 zero_value_count=zero_value_count,
@@ -441,7 +505,7 @@ class FaultMissingOperator(BaseAnalysisOperator):
         if buckets["districts"]:
             dist_out: list[dict[str, Any]] = []
             for r in buckets["districts"]:
-                dname = str(r.get("district") or "").strip()
+                dname = str(r.get("contributor") or r.get("district") or "").strip()
                 if not dname:
                     continue
                 miss_c = safe_int(r.get("missing_power_count")) or 0
@@ -464,8 +528,14 @@ class FaultMissingOperator(BaseAnalysisOperator):
             dist_out.sort(
                 key=lambda x: (-x["missing_power_count"], x["district"])
             )
-            facts["district_ranking"] = dist_out
-            facts["top_missing_districts"] = dist_out[:3]
+            level = str(buckets["districts"][0].get("area_level") or "district")
+            if level == "district":
+                facts["district_ranking"] = dist_out
+                facts["top_missing_districts"] = dist_out[:3]
+            else:
+                facts["contributor_level"] = level
+                facts["contributor_ranking"] = dist_out
+                facts["top_contributors"] = dist_out[:3]
 
         # 5. Dual-capacity diagnostics (all vs normal piles, 2.83% diff)
         dual_cap = _compute_dual_capacity(buckets["capacity"])
@@ -605,6 +675,7 @@ class FaultMissingOperator(BaseAnalysisOperator):
             "fault_window_missing_power", "fault_window_total_positions", "outside_window_missing_power",
             "total_missing_power", "peak_missing_slot", "peak_missing_count", "zero_value_count",
             "positive_value_count", "observed_valid_count", "missing_value_count", "peak_slot",
+            "missing_fill_cells", "common_cell_count",
         )
         if any(facts.get(k) != exp_facts[k] for k in counts if k in exp_facts):
             return False
@@ -615,6 +686,11 @@ class FaultMissingOperator(BaseAnalysisOperator):
             "fault_window_piled_missing_rate", "fault_window_piled_missing_rate_pct",
             "fault_window_full_missing_rate", "fault_window_full_missing_rate_pct", "fault_window_missing_share_pct",
             "actual_window_avg_kw", "baseline_window_avg_kw", "window_deviation_kw", "window_deviation_pct",
+            "comparable_observed_avg_kw", "comparable_baseline_avg_kw", "missing_fill_avg_kw",
+            "missing_fill_coverage_pct", "adjusted_target_avg_kw", "adjusted_deviation_kw",
+            "adjusted_deviation_pct", "baseline_missing_power_avg", "baseline_missing_rate_pct",
+            "missing_explained_gap_pct", "common_target_avg_kw", "common_baseline_avg_kw",
+            "common_deviation_kw", "common_deviation_pct",
             "peak_kw", *capacity,
         )
         if any(not matches_number(facts.get(k), exp_facts[k], abs_tol=1e-2) for k in measures if k in exp_facts):
@@ -636,6 +712,12 @@ class FaultMissingOperator(BaseAnalysisOperator):
             if not isinstance(actual, dict) or any(
                 not matches_number(actual.get(k), exp_facts["dual_capacity"][k], abs_tol=1e-2) for k in capacity
             ):
+                return False
+
+        if "contributor_ranking" in exp_facts:
+            if facts.get("contributor_ranking") != exp_facts["contributor_ranking"]:
+                return False
+            if facts.get("contributor_level") != exp_facts.get("contributor_level"):
                 return False
 
         for row, expected_row in zip(rows, exp_rows):

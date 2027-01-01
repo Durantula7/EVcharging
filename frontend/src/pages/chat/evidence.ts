@@ -63,9 +63,9 @@ const QUERY_METHOD_INFO: Record<string, QueryMethodInfo> = {
   },
   analysis: {
     key: 'analysis',
-    label: '内置分析算子',
-    short: '分析算子',
-    description: '由受控分析算子基于已查证据计算。',
+    label: '固定模板 SQL + 内置算子 · 认证口径',
+    short: '模板 SQL + 算子',
+    description: '先由固定模板 SQL 读取证据，再由受控分析算子按认证口径计算，非模型自由编写。',
     tone: 'teal',
   },
   unknown: {

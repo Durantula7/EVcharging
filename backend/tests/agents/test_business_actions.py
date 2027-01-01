@@ -261,8 +261,50 @@ def test_local_fault_window_diagnostic_uses_the_requested_district_scope(cfg):
     assert facts["full_grid_count"] == 41  # sample dim_grid rows in 杨浦区
     assert all(ev["scope"].get("district") == "杨浦区" for ev in part["evidence"].values())
     assert "杨浦区" in result["answer"] and "全市" not in result["answer"]
+    assert "实际下降共同造成" in result["answer"]
+    assert "可能拉低观测负荷" not in result["answer"]
     assert facts["actual_window_avg_kw"] is not None and facts["baseline_window_avg_kw"] is not None
     assert result["facts"]["actual_window_avg_kw"] != 3930.59  # not the citywide number
+    # Same-grid attribution and street-level breakdown are available for local scopes.
+    assert facts["comparable_baseline_avg_kw"] > 0 and facts["missing_fill_avg_kw"] > 0
+    assert facts["adjusted_deviation_kw"] is not None and facts["missing_explained_gap_pct"] is not None
+    assert facts["common_cell_count"] > 0 and facts["common_deviation_kw"] is not None
+    assert facts["baseline_missing_power_avg"] is not None
+    assert facts["contributor_level"] == "street"
+    assert facts["top_contributors"][0]["district"] == "长海路街道"
+    assert "缺测最集中的街道" in result["answer"]
+
+
+def test_fault_window_attribution_identifies_missing_dominated_drop(cfg):
+    db = cfg["ports"].db
+    db.execute("PRAGMA query_only=OFF")
+    try:
+        with db:
+            db.execute(
+                "UPDATE dws_panel SET charge_load_kw = charge_load_kw * 1.1 "
+                "WHERE date = ? AND slot BETWEEN 69 AND 80 AND missing_power = 0 "
+                "AND grid_id IN (SELECT grid_id FROM dim_grid WHERE district = ?)",
+                (DAY, "杨浦区"),
+            )
+            db.execute(
+                "UPDATE dws_panel SET missing_power = 1, charge_load_kw = NULL "
+                "WHERE date = ? AND slot BETWEEN 69 AND 80 AND grid_id IN ("
+                "SELECT grid_id FROM dim_grid WHERE district = ? ORDER BY grid_id LIMIT 25)",
+                (DAY, "杨浦区"),
+            )
+        part, = call(cfg, FAULT, scope={"date": DAY, "district": "杨浦区"})
+        result = card(part)
+        assert result["status"] == "ok", result["answer"]
+        facts = result["facts"]
+        assert facts["window_deviation_kw"] < 0 and facts["window_deviation_pct"] < -10
+        assert facts["missing_fill_avg_kw"] > abs(facts["window_deviation_kw"])
+        assert facts["adjusted_deviation_kw"] > 0
+        assert facts["missing_explained_gap_pct"] > 100
+        assert "偏低主要来自网侧缺测造成的观测缺口" in result["answer"]
+        assert "有效网格未显示同步下降" in result["answer"]
+        assert facts["common_deviation_kw"] is not None
+    finally:
+        db.execute("PRAGMA query_only=ON")
 
 
 def test_large_results_do_not_turn_a_truncated_sample_into_a_total(cfg):

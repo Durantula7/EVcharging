@@ -1060,8 +1060,9 @@ class Turn:
                         self.stage(cid, "main", "核对问题和证据", "ok", "已逐格核对观测及缺失状态")
                         return
                 if explain and h.cards:
-                    payload["presentation"] = ("用 refs 选全结果。读数只放 answer。interpretation 只写一个待验证的假设，"
-                                               "verification 写验证建议。后两项只用定性语言，不写时间、数值或排名，不对未观测的指标下结论。")
+                    payload["presentation"] = ("用 refs 选全结果。读数只放 answer。若结果已包含同口径归因、缺测回补或同口径对比结论，"
+                                               "直接保留该结论，不要改写成泛泛的不确定猜测。interpretation 只补充未决的原因假设，"
+                                               "verification 写下一步验证建议；后两项只用定性语言，不写时间、数值或排名，不对未观测的指标下结论。")
                 ctx_token = turn_parent.set((cid, "main"))
                 try:
                     raw = await self.decide(MAIN + BUSINESS_GUIDE, payload, "main")

@@ -162,16 +162,53 @@ def _describe_analysis(
         fw = facts.get("fault_window") or [69, 80]
         when = facts.get("fault_window_time") or "17:00-19:45"
         parts = [f"{name} {facts.get('date', '')} {when}（第 {fw[0]} 至 {fw[1]} 段）".strip()]
-        if facts.get("actual_window_avg_kw") is not None and facts.get("baseline_window_avg_kw") is not None:
-            dev_kw = float(facts.get("window_deviation_kw") or 0.0)
-            dev_pct = facts.get("window_deviation_pct")
+        actual_avg = facts.get("actual_window_avg_kw")
+        baseline_avg = facts.get("baseline_window_avg_kw")
+        dev_kw = facts.get("window_deviation_kw")
+        dev_pct = facts.get("window_deviation_pct")
+        if actual_avg is not None and baseline_avg is not None:
+            dev_kw = float(dev_kw or 0.0)
             pct_s = f"（{display_decimal(dev_pct):+.2f}%）" if dev_pct is not None else ""
             baseline = (f"{facts['baseline_start']} 至 {facts['baseline_end']} 同期"
                         if facts.get("baseline_start") else "基准期")
             parts.append(
-                f"观测平均负荷为 {display_decimal(facts['actual_window_avg_kw']):,.2f} kW，"
-                f"{baseline}均值为 {display_decimal(facts['baseline_window_avg_kw']):,.2f} kW，偏差 {display_decimal(dev_kw):+,.2f} kW{pct_s}。"
+                f"观测平均负荷为 {display_decimal(actual_avg):,.2f} kW，"
+                f"{baseline}均值为 {display_decimal(baseline_avg):,.2f} kW，偏差 {display_decimal(dev_kw):+,.2f} kW{pct_s}。"
             )
+            # Direct attribution when the same-grid attribution facts are available.
+            adj_dev = facts.get("adjusted_deviation_kw")
+            adj_pct = facts.get("adjusted_deviation_pct")
+            fill_avg = facts.get("missing_fill_avg_kw")
+            explained = facts.get("missing_explained_gap_pct")
+            if adj_dev is not None:
+                adj_txt = (f"调整后偏差 {display_decimal(adj_dev):+,.2f} kW"
+                           + (f"（{display_decimal(adj_pct):+.2f}%）" if adj_pct is not None else ""))
+                if dev_kw < 0:
+                    if float(adj_dev) >= 0:
+                        conclusion = (
+                            f"偏低主要来自网侧缺测造成的观测缺口：按基准期同网格同时段均值回补缺测后，"
+                            f"{adj_txt}，有效网格未显示同步下降。"
+                        )
+                    elif explained is not None and float(explained) >= 50:
+                        conclusion = (
+                            f"偏低由缺测与有效网格实际下降共同造成：缺测估计解释约 {display_decimal(explained):.0f}% "
+                            f"的观测降幅，{adj_txt}。"
+                        )
+                    elif explained is not None and float(explained) >= 20:
+                        conclusion = (
+                            f"有效网格实际下降是偏低主因，缺测进一步放大观测缺口：缺测估计解释约 "
+                            f"{display_decimal(explained):.0f}%，{adj_txt}。"
+                        )
+                    else:
+                        conclusion = (
+                            f"偏低主要来自有效网格实际负荷下降，缺测影响有限（平均每时段约 "
+                            f"{display_decimal(fill_avg or 0.0):,.2f} kW），{adj_txt}。"
+                        )
+                    parts.append(conclusion)
+                elif dev_kw > 0 and float(adj_dev) < 0:
+                    parts.append(
+                        f"观测偏高但回补缺测后转为偏低（{adj_txt}），目标日缺测掩盖了部分下降。"
+                    )
         if facts.get("fault_window_missing_power") is not None:
             miss_n = int(facts["fault_window_missing_power"])
             piled_pct = facts.get("piled_missing_rate_pct")
@@ -186,13 +223,59 @@ def _describe_analysis(
                 rate_desc.append(f"全量网格实际缺测率 {display_decimal(observed):.2f}%")
             extra = f"（{'，'.join(rate_desc)}）" if rate_desc else ""
             parts.append(f"窗口内网侧累计缺测 {miss_n:,} 条{extra}。")
-            if miss_n and facts.get("baseline_start"):
-                parts.append("缺测可能拉低观测负荷，不能据此认定真实需求下降。")
+            base_miss_avg = facts.get("baseline_missing_power_avg")
+            base_miss_rate = facts.get("baseline_missing_rate_pct")
+            if base_miss_avg is not None:
+                relation = "，目标日缺测明显高于基准期" if miss_n > float(base_miss_avg) else ""
+                rate_txt = (f"、缺测率 {display_decimal(base_miss_rate):.2f}%" if base_miss_rate is not None else "")
+                parts.append(
+                    f"基准期日均缺测 {display_decimal(base_miss_avg):,.1f} 条{rate_txt}{relation}。"
+                )
+            fill_avg = facts.get("missing_fill_avg_kw")
+            fill_cells = facts.get("missing_fill_cells")
+            coverage = facts.get("missing_fill_coverage_pct")
+            adj_target = facts.get("adjusted_target_avg_kw")
+            comp_base = facts.get("comparable_baseline_avg_kw")
+            if fill_avg is not None and adj_target is not None and comp_base is not None:
+                cover_txt = (
+                    f"，覆盖 {int(fill_cells):,} 个缺测网格-时段"
+                    f"（占缺测单元 {display_decimal(coverage):.1f}%）"
+                    if fill_cells is not None and coverage is not None else ""
+                )
+                parts.append(
+                    f"按基准期同网格同时段均值回补缺测，平均每时段影响约 {display_decimal(fill_avg):,.2f} kW{cover_txt}；"
+                    f"可比基准均值（按网格有效日平均）为 {display_decimal(comp_base):,.2f} kW，回补后目标均值为 "
+                    f"{display_decimal(adj_target):,.2f} kW。"
+                )
+            common_cells = facts.get("common_cell_count")
+            common_dev = facts.get("common_deviation_kw")
+            common_pct = facts.get("common_deviation_pct")
+            if common_cells and common_dev is not None:
+                common_dev = float(common_dev)
+                common_pct_s = (f"（{display_decimal(common_pct):+.2f}%）" if common_pct is not None else "")
+                parts.append(
+                    f"在目标日与基准期均完整观测的 {int(common_cells):,} 个网格-时段（同口径）上，"
+                    f"目标均值 {display_decimal(facts.get('common_target_avg_kw')):,.2f} kW，"
+                    f"基准均值 {display_decimal(facts.get('common_baseline_avg_kw')):,.2f} kW，"
+                    f"偏差 {display_decimal(common_dev):+,.2f} kW{common_pct_s}。"
+                )
+            if facts.get("adjusted_deviation_kw") is not None and miss_n:
+                parts.append("回补值为基于基准期网格均值的估算，不能替代真实需求判断。")
         if facts.get("dual_capacity"):
             dc = facts["dual_capacity"]
             parts.append(
                 f"额定容量双口径：全量桩 {display_decimal(dc['all_capacity_kw']):,.2f} kW，正常桩 {display_decimal(dc['normal_capacity_kw']):,.2f} kW，相差 {display_decimal(dc['capacity_diff_pct']):.2f}%。"
             )
+        contributors = facts.get("contributor_ranking") or []
+        contributor_level = facts.get("contributor_level")
+        if contributors and contributors[0].get("missing_power_count"):
+            label = {"street": "街道", "grid": "网格"}.get(str(contributor_level), "行政区")
+            top = [
+                f"{d['district']}({d['missing_power_count']:,} 条)"
+                for d in contributors[:3] if d.get("missing_power_count")
+            ]
+            if top:
+                parts.append(f"缺测最集中的{label}：{'、'.join(top)}。")
         if (not any(scope.get(k) for k in ("district", "street", "grid_id"))
                 and facts.get("district_ranking") and facts["district_ranking"][0]["missing_power_count"]):
             top_d = [f"{d['district']}({d['missing_power_count']:,} 条)" for d in facts["district_ranking"][:3] if d["missing_power_count"]]
