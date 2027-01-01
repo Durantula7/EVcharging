@@ -130,6 +130,19 @@ export type ChatProgressMeta = {
   arguments?: Record<string, unknown>;
   outcomes?: Array<Record<string, unknown>>;
   plans?: string[];
+  subtasks?: Array<{
+    index: number;
+    label: string;
+    short?: string;
+    kind?: string;
+    metric?: string;
+    tool?: string;
+    scope?: string;
+  }>;
+  subtask_index?: number;
+  subtask_label?: string;
+  subagent_index?: number;
+  subagent_total?: number;
   expanded_count?: number;
   reconcile?: boolean;
   sql?: string | null;

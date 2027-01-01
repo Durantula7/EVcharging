@@ -15,7 +15,7 @@ from app.agents.query.conditions import (
     repair_observation_day, requested_partition, scoped_sections,
 )
 from app.agents.query.executor import QueryExecutor
-from app.agents.runtime.observability import summarize_arguments
+from app.agents.runtime.observability import summarize_arguments, turn_subtask
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
 from app.agents.runtime.execution import DataRequest, Scope
 from app.agents.semantic.catalog import TABLE_CATALOG
@@ -369,6 +369,51 @@ def _expand_statistics(call, confirmed):
     return result
 
 
+def _subtask_descriptor(call, confirmed: dict, index: int) -> dict:
+    """Human-readable label for one expanded subtask inside a data-agent delegation."""
+    if not isinstance(call, dict):
+        return {"index": index, "label": str(call)[:40], "short": "未执行", "kind": "error",
+                "metric": "", "tool": "", "scope": ""}
+    args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+    metric_key = str(args.get("metric") or confirmed.get("metric") or "")
+    mdef = get_metric(metric_key) if metric_key else None
+    metric_label = mdef.label if mdef else metric_key
+    intent = str(args.get("intent") or "aggregate")
+    group_by = args.get("group_by") or []
+    if isinstance(group_by, str):
+        group_by = [group_by]
+    if call.get("tool") == "submit_read_query":
+        short, kind_tag = "自定义查询", "sql"
+    elif intent == "ranking":
+        direction = args.get("direction")
+        top_n = args.get("top_n") or 1
+        has_slot = "slot" in group_by
+        if top_n == 1 and direction in ("DESC", "ASC"):
+            short = ("最高时段" if has_slot else "最高值") if direction == "DESC" else ("最低时段" if has_slot else "最低值")
+            kind_tag = "argmax" if direction == "DESC" else "argmin"
+        else:
+            short = f"前 {top_n} 名"
+            kind_tag = "ranking"
+    elif intent == "aggregate":
+        if (args.get("date_range") or confirmed.get("date_range")) and not group_by and metric_key in TIME_ADDITIVE:
+            short, kind_tag = "总和", "sum"
+        elif not group_by:
+            short, kind_tag = "汇总", "agg"
+        else:
+            short, kind_tag = "分组汇总", "group"
+    elif intent == "time":
+        short, kind_tag = "分时序列", "time"
+    elif intent == "filter":
+        short, kind_tag = "条件筛选", "filter"
+    else:
+        short, kind_tag = intent, "other"
+    label = f"{metric_label}{short}" if metric_label and not metric_label.endswith(short) else (short or metric_label)
+    return {
+        "index": index, "label": label, "short": short, "kind": kind_tag,
+        "metric": metric_key, "tool": str(call.get("tool") or ""), "scope": summarize_arguments(args),
+    }
+
+
 def _reduce_intermediate_series(calls, confirmed, original, hints, outputs=None):
     """Push down an unrequested intermediate series for a scoped extrema query.
 
@@ -584,6 +629,9 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
     except ValueError as exc:
         return [_failure(args, str(exc))]
 
+    subtasks = [_subtask_descriptor(item, confirmed, idx) for idx, item in enumerate(expanded, 1)]
+    subtask_labels = {s["index"]: s["label"] for s in subtasks}
+
     notify = cfg.get("on_progress")
     if callable(notify):
         try:
@@ -600,9 +648,13 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                     summary = summarize_arguments(item.get("arguments") or {})
                     plan_parts.append(f"{tool}（{summary}）" if summary else str(tool))
             notify(
-                kind="plan", actor="data", title=f"数据查询计划 · {len(expanded)} 项读取任务",
-                detail=f"计划调用 {len(plan_items)} 个工具 → 展开 {len(expanded)} 个执行任务。",
-                meta={"plans": plan_parts, "expanded_count": len(expanded), "reconcile": reconcile},
+                kind="plan",
+                actor="data",
+                title=(f"数据查询计划 · 拆分 {len(subtasks)} 个子任务" if len(subtasks) > 1
+                       else f"数据查询计划 · {len(expanded)} 项读取任务"),
+                detail=f"计划调用 {len(plan_items)} 个工具 → 拆分 {len(subtasks)} 个子任务执行。",
+                meta={"plans": plan_parts, "subtasks": subtasks,
+                      "expanded_count": len(subtasks), "reconcile": reconcile},
             )
         except Exception:
             pass
@@ -622,47 +674,51 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
     results = []
     for n, call in enumerate(expanded, 1):
         index = task_id if len(expanded) == 1 else f"{task_id}_{n}"
+        st_token = turn_subtask.set((n, subtask_labels.get(n, f"子任务 {n}")))
         try:
-            if isinstance(call, str):
-                raise ValueError(call)
-            # Unknown arguments are rejected before any execution. A single corrected
-            # proposal still goes through the same allowlist, source and scope checks.
-            params = call.get("arguments") if isinstance(call, dict) else None
-            if (isinstance(params, dict) and params.keys() - _CONDITIONS and decisions < 3 and callable(decide)
-                    and ((params.keys() - _CONDITIONS) <= {"filter", "filters", "table", "aggregation"}
-                         or (call.get("tool") == "submit_read_query" and params.keys() - _CONDITIONS == {"query"}))
-                    and call.get("tool") in _READ and not request.requirements):
-                patch = await limited_decide(prompt, {**payload, "correction":{
-                    "unknown_fields": sorted(params.keys() - _CONDITIONS),
-                    "tool":call["tool"], "accepted":{k:v for k,v in params.items() if k in _CONDITIONS},
-                    "reason":"仅修正本项，用允许的平铺业务参数返回单个工具，不传 SQL、表名或嵌套筛选。"
-                }}, "data_plan")
-                if patch and isinstance(patch, dict) and set(patch) == {"tool","arguments"}:
-                    call = patch
-            task = _task(call, request, confirmed, original, index, hints, outputs, cfg.get("default_day"))
-            # Compatibility only. Non-object annotations cannot grant anything.
-            raw = call.get("checks")
-            bindings = validated_checks(raw, request.requirements) if (
-                request.requirements and isinstance(raw, list) and all(isinstance(c, dict) for c in raw)
-            ) else []
-        except (ValueError, TypeError, AttributeError) as exc:
-            cause = str(exc) if type(exc) is ValueError else "数据工具参数格式错误。"
-            results.append(_failure({**args, "task_id": index}, cause))
-            continue
-        if task["action"] == "submit_read_query" and (decisions >= 3 or not callable(decide)):
-            results.append(_failure({**args, "task_id": task["task_id"]}, "本次委派无法继续生成查询。", "unavailable"))
-            continue
-        item = {"task": task, "turn_id": str(args.get("turn_id") or cfg.get("turn_id") or "turn")}
-        config = {"configurable": runtime}
-        if reconcile:
-            states = await executor.run_pair(item, config)
-        else:
-            states = [await executor.ainvoke(item, config)]
-        for state in states:
-            ev = {**state["evidence"], "_checks": bindings, "kind": state.get("goal")}
-            if ev.get("error_code") and task["query_spec"].get("op"):
-                ev["_attempt"] = task["query_spec"]
-            results.append(ev)
+            try:
+                if isinstance(call, str):
+                    raise ValueError(call)
+                # Unknown arguments are rejected before any execution. A single corrected
+                # proposal still goes through the same allowlist, source and scope checks.
+                params = call.get("arguments") if isinstance(call, dict) else None
+                if (isinstance(params, dict) and params.keys() - _CONDITIONS and decisions < 3 and callable(decide)
+                        and ((params.keys() - _CONDITIONS) <= {"filter", "filters", "table", "aggregation"}
+                             or (call.get("tool") == "submit_read_query" and params.keys() - _CONDITIONS == {"query"}))
+                        and call.get("tool") in _READ and not request.requirements):
+                    patch = await limited_decide(prompt, {**payload, "correction":{
+                        "unknown_fields": sorted(params.keys() - _CONDITIONS),
+                        "tool":call["tool"], "accepted":{k:v for k,v in params.items() if k in _CONDITIONS},
+                        "reason":"仅修正本项，用允许的平铺业务参数返回单个工具，不传 SQL、表名或嵌套筛选。"
+                    }}, "data_plan")
+                    if patch and isinstance(patch, dict) and set(patch) == {"tool","arguments"}:
+                        call = patch
+                task = _task(call, request, confirmed, original, index, hints, outputs, cfg.get("default_day"))
+                # Compatibility only. Non-object annotations cannot grant anything.
+                raw = call.get("checks")
+                bindings = validated_checks(raw, request.requirements) if (
+                    request.requirements and isinstance(raw, list) and all(isinstance(c, dict) for c in raw)
+                ) else []
+            except (ValueError, TypeError, AttributeError) as exc:
+                cause = str(exc) if type(exc) is ValueError else "数据工具参数格式错误。"
+                results.append(_failure({**args, "task_id": index}, cause))
+                continue
+            if task["action"] == "submit_read_query" and (decisions >= 3 or not callable(decide)):
+                results.append(_failure({**args, "task_id": task["task_id"]}, "本次委派无法继续生成查询。", "unavailable"))
+                continue
+            item = {"task": task, "turn_id": str(args.get("turn_id") or cfg.get("turn_id") or "turn")}
+            config = {"configurable": runtime}
+            if reconcile:
+                states = await executor.run_pair(item, config)
+            else:
+                states = [await executor.ainvoke(item, config)]
+            for state in states:
+                ev = {**state["evidence"], "_checks": bindings, "kind": state.get("goal")}
+                if ev.get("error_code") and task["query_spec"].get("op"):
+                    ev["_attempt"] = task["query_spec"]
+                results.append(ev)
+        finally:
+            turn_subtask.reset(st_token)
     return results
 
 

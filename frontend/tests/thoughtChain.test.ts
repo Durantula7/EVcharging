@@ -88,7 +88,7 @@ describe('Agent thought chain UI', () => {
     }
   });
 
-  it('shows pre-selection scores, bars, cold start and exclusion reasons for all three engines', () => {
+  it('renders pre-selection scores as one compact card consistent with other process cards', () => {
     const coldRoute: RouteDecision = {
       mode: 'cost',
       chosen: 'mysql',
@@ -107,34 +107,38 @@ describe('Agent thought chain UI', () => {
     const app = createApp(RouteScoreCards, { route: coldRoute });
     app.mount(root);
     try {
-      const cards = root.querySelectorAll('.candidate-card');
-      expect(cards).toHaveLength(3);
-      const hbase = root.querySelector('.candidate-card[data-engine="hbase"]')!;
-      expect(hbase.querySelector('.cand-score-value')?.textContent).toContain('1,270 ms');
+      const compact = root.querySelector('.route-compact-card')!;
+      expect(compact).not.toBeNull();
+      // No bulky nested white candidate cards anymore.
+      expect(root.querySelectorAll('.candidate-card')).toHaveLength(0);
+      const cols = root.querySelectorAll('.rc-col');
+      expect(cols).toHaveLength(3);
+
+      const hbase = root.querySelector('.rc-col[data-engine="hbase"]')!;
+      expect(hbase.querySelector('.rc-score')?.textContent).toBe('1,270 ms');
       expect(hbase.textContent).toContain('冷启动 +1,200 ms');
       expect(hbase.textContent).toContain('冷连接');
       expect(hbase.querySelector('.score-bar')?.getAttribute('style')).toContain('15.9%');
 
-      const mysql = root.querySelector('.candidate-card[data-engine="mysql"]')!;
+      const mysql = root.querySelector('.rc-col[data-engine="mysql"]')!;
       expect(mysql.classList.contains('chosen')).toBe(true);
       expect(mysql.textContent).toContain('本次选择');
 
-      // Side-by-side comparison table compares all three engines cleanly.
       const table = root.querySelector('.route-compare-table')!;
       expect(table.textContent).toContain('基础代价');
       expect(table.textContent).toContain('冷启动开销');
       expect(table.textContent).toContain('1,200 ms');
       expect(table.querySelectorAll('th')).toHaveLength(4);
-      expect(root.querySelectorAll('.candidate-grid .candidate-card')).toHaveLength(3);
+      expect((root.querySelector('.rc-more') as HTMLDetailsElement).open).toBe(false);
     } finally {
       app.unmount();
     }
 
     const unsupported: RouteDecision = {
-      mode: 'cost', chosen: 'mysql', score_ms: 101,
+      mode: 'cost', chosen: 'mysql', score_ms: 101, reason: '任务显式指定来源',
       candidates: [
         { engine: 'mysql', eligible: true, chosen: true, score_ms: 101 },
-        { engine: 'hive', eligible: true, chosen: false, score_ms: 8001 },
+        { engine: 'hive', eligible: false, reason: '当前任务授权或排除规则不允许读取该来源' },
         { engine: 'hbase', eligible: false, reason_code: 'shape_unsupported', reason: '当前指标、范围或统计粒度无匹配的 HBase 行键访问路径' },
       ],
     };
@@ -142,11 +146,89 @@ describe('Agent thought chain UI', () => {
     const app2 = createApp(RouteScoreCards, { route: unsupported });
     app2.mount(root2);
     try {
-      const hbase = root2.querySelector('.candidate-card[data-engine="hbase"]')!;
-      expect(hbase.querySelector('.cand-score-value')?.textContent).toBe('—');
-      expect(hbase.querySelector('[data-testid="exclude-hbase"]')?.textContent).toContain('无匹配的 HBase');
+      const hbaseCol = root2.querySelector('.rc-col[data-engine="hbase"]')!;
+      expect(hbaseCol.querySelector('.rc-score')?.textContent).toBe('—');
+      // Compact header keeps only short reason outside the fold; long reason lives inside the fold.
+      expect(hbaseCol.textContent).toContain('未入选');
+      expect(hbaseCol.textContent).not.toContain('无匹配的 HBase');
+      expect(root2.querySelector('[data-testid="exclude-hbase"]')?.textContent).toContain('无匹配的 HBase');
     } finally {
       app2.unmount();
+    }
+  });
+
+  it('makes split subtasks and parallel data sub-agents explicitly visible', async () => {
+    const progress: ChatProgress[] = [
+      { call_id: 'm1', actor: 'main', kind: 'stage', title: '核对问题和证据', status: 'ok', detail: '决定调用 业务数据查询', meta: {} },
+      {
+        call_id: 'd1', actor: 'data', kind: 'tool', title: '查询业务数据', status: 'ok', meta: { tool: 'query_data' },
+      },
+      {
+        call_id: 'pl', actor: 'data', kind: 'plan', title: '数据查询计划', status: 'ok',
+        meta: {
+          parent_call_id: 'd1', expanded_count: 3,
+          subtasks: [
+            { index: 1, label: '车流量总和', kind: 'sum', scope: '全市' },
+            { index: 2, label: '车流量最高时段', kind: 'argmax', scope: '全市' },
+            { index: 3, label: '车流量最低时段', kind: 'argmin', scope: '全市' },
+          ],
+        },
+      },
+      {
+        call_id: 'r1', actor: 'data', kind: 'route', title: '选源评分 → MySQL', status: 'ok',
+        routes: [{ mode: 'cost', chosen: 'mysql', score_ms: 7482, reason: '评分最低', candidates: [{ engine: 'mysql', chosen: true, score_ms: 7482 }] }],
+        meta: { parent_call_id: 'd1', subtask_index: 1, subtask_label: '车流量总和' },
+      },
+      {
+        call_id: 'ob1', actor: 'data', kind: 'observe', title: '物理读取 MySQL · 2 行', status: 'ok', duration_ms: 5930,
+        meta: { parent_call_id: 'd1', read_id: 'r1', subtask_index: 1, subtask_label: '车流量总和' },
+      },
+      {
+        call_id: 'ob2', actor: 'data', kind: 'observe', title: '复用缓存 r1（MySQL）', status: 'ok',
+        meta: { parent_call_id: 'd1', read_id: 'r1', cached: true, subtask_index: 2, subtask_label: '车流量最高时段' },
+      },
+      {
+        call_id: 'ob3', actor: 'data', kind: 'observe', title: '复用缓存 r1（MySQL）', status: 'ok',
+        meta: { parent_call_id: 'd1', read_id: 'r1', cached: true, subtask_index: 3, subtask_label: '车流量最低时段' },
+      },
+      {
+        call_id: 'd2a', actor: 'data', kind: 'tool', title: '查询业务数据', status: 'ok',
+        meta: { tool: 'query_data', subagent_index: 1, subagent_total: 2 },
+      },
+      {
+        call_id: 'd2b', actor: 'data', kind: 'tool', title: '查询业务数据', status: 'ok',
+        meta: { tool: 'query_data', subagent_index: 2, subagent_total: 2 },
+      },
+    ];
+    const root = document.createElement('div');
+    const app = createApp(StageProgress, { progress, stages: ['main', 'data_plan'] });
+    app.mount(root);
+    try {
+      // 1. Plan explicitly lists the 3 split subtasks.
+      const planList = root.querySelectorAll('[data-testid="subtask-plan-list"] .subtask-plan-item');
+      expect(planList).toHaveLength(3);
+      expect(planList[0].textContent).toContain('车流量总和');
+      expect(planList[1].textContent).toContain('车流量最高时段');
+      expect(planList[2].textContent).toContain('车流量最低时段');
+
+      // 2. Subtask executions are grouped per subtask with clear reuse provenance.
+      const groups = root.querySelectorAll('.subtask-group');
+      expect(groups).toHaveLength(3);
+      expect(groups[0].textContent).toContain('独立物理读取');
+      expect(groups[1].getAttribute('data-reused')).toBe('true');
+      expect(groups[1].querySelector('.subtask-state')?.textContent).toContain('复用子任务 1');
+      expect(groups[1].querySelector('.subtask-name')?.textContent).toBe('车流量最高时段');
+      expect(groups[2].querySelector('.subtask-name')?.textContent).toBe('车流量最低时段');
+      expect(groups[2].querySelector('.subtask-state')?.textContent).toContain('复用子任务 1');
+
+      // 3. Parallel sub-agents are shown under an explicit multi-agent delegation group.
+      const par = root.querySelector('[data-testid="parallel-subagents"]');
+      expect(par).not.toBeNull();
+      expect(par?.textContent).toContain('主 Agent 并行委派 2 个数据查询子 Agent');
+      const actors = [...(par?.querySelectorAll('.macro-actor') ?? [])].map(el => el.textContent);
+      expect(actors).toEqual(['数据子 Agent 1', '数据子 Agent 2']);
+    } finally {
+      app.unmount();
     }
   });
 
@@ -212,7 +294,7 @@ describe('Agent thought chain UI', () => {
       expect(planEl.closest('details')).toBeNull();
       expect(planEl.textContent).toContain('query_standard_metric');
       expect(routeFlow).not.toBeNull();
-      expect(routeFlow.classList.contains('tone-route')).toBe(true);
+      expect(routeFlow.querySelector('.route-compact-card')).not.toBeNull();
       expect(routeFlow.closest('details')).toBeNull();
       expect(routeFlow.querySelector('[data-testid="route-score-cards"]')?.textContent).toContain('HBase');
       expect(observeEl).not.toBeNull();

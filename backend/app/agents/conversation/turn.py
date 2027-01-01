@@ -36,7 +36,7 @@ from app.agents.query.conditions import (
 )
 from app.agents.runtime.execution import AuthorizedPorts, SourceConstraint, new_id
 from app.agents.runtime.observability import (
-    clean_thought, public_arguments, summarize_arguments, summarize_main_decision, tool_label, turn_parent,
+    clean_thought, public_arguments, summarize_arguments, summarize_main_decision, tool_label, turn_parent, turn_subtask,
 )
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.semantic.dsl import describe_bounds
@@ -331,6 +331,10 @@ class Turn:
         if previous and previous.get("status") == "running" and status != "running":
             duration = round(elapsed - previous["elapsed_ms"], 1)
         merged_meta = {**(previous.get("meta") or {}), **(meta or {})}
+        st = turn_subtask.get()
+        if st:
+            merged_meta.setdefault("subtask_index", st[0])
+            merged_meta.setdefault("subtask_label", st[1])
         item = Progress(
             call_id=call_id, actor=actor, title=title, status=status, detail=detail or "",
             elapsed_ms=elapsed, duration_ms=duration, kind=kind or previous.get("kind") or "stage",
@@ -358,6 +362,10 @@ class Turn:
         parent = turn_parent.get()
         if parent:
             info.setdefault("parent_call_id", parent[0])
+        st = turn_subtask.get()
+        if st:
+            info.setdefault("subtask_index", st[0])
+            info.setdefault("subtask_label", st[1])
         duration = None
         if duration_ms is not None:
             duration = round(max(0.0, min(float(duration_ms), elapsed)), 1)
@@ -541,18 +549,25 @@ class Turn:
                 prepared.append(self.bounds.bind(invocation, self.history, self.policy))
             except (PermissionError, ValueError) as exc:
                 prepared.append(exc)
+        data_positions = [pos for pos, inv in enumerate(calls) if inv.tool == "query_data"]
+        subagent_map = {}
+        if len(data_positions) > 1:
+            for seq, pos in enumerate(data_positions, 1):
+                subagent_map[pos] = {"index": seq, "total": len(data_positions)}
         async with asyncio.TaskGroup() as group:
             for position, (invocation, goal) in enumerate(zip(calls, prepared, strict=True)):
-                group.create_task(self.execute(invocation, position, goal))
+                group.create_task(self.execute(invocation, position, goal, subagent_map.get(position)))
 
-    async def execute(self, invocation, position, goal):
+    async def execute(self, invocation, position, goal, subagent=None):
         name = invocation.tool if isinstance(goal, Exception) else goal.name
         args = invocation.arguments
         call_id = new_id()
         title = TITLES.get(name, "工具校验")
         actor = "data" if name == "query_data" and not self.offline else "tool"
-        self.stage(call_id, actor, title, "running", kind="tool",
-                   meta={"tool": name, "arguments": public_arguments(args)})
+        stage_meta = {"tool": name, "arguments": public_arguments(args)}
+        if subagent:
+            stage_meta.update(subagent_index=subagent["index"], subagent_total=subagent["total"])
+        self.stage(call_id, actor, title, "running", kind="tool", meta=stage_meta)
         ctx_token = turn_parent.set((call_id, actor))
         key = None
         owns = False

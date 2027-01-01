@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { ChatProgress } from '@/api/models';
-import { engineNames } from '../evidence';
-import RouteScoreCards from './RouteScoreCards.vue';
+import FlowProcessCard from './FlowProcessCard.vue';
+import type { FlowCardItem, FlowSection } from './flowCardTypes';
 
 const props = withDefaults(
   defineProps<{
@@ -63,6 +63,9 @@ const macroTitle = computed(() => {
 });
 
 const actorLabel = computed(() => {
+  if (isData.value && Number(meta.value.subagent_total) > 1 && meta.value.subagent_index != null) {
+    return `数据子 Agent ${meta.value.subagent_index}`;
+  }
   if (props.item.actor === 'tool' && meta.value.tool === 'query_data') return actorName('data');
   return actorName(props.item.actor);
 });
@@ -79,32 +82,6 @@ const durationLabel = computed(() => {
   return '';
 });
 
-const chosenEngines = computed(() => {
-  const names: string[] = [];
-  for (const child of props.children) {
-    if (kindOf(child) !== 'route') continue;
-    for (const r of child.routes || []) {
-      if (r.chosen && !names.includes(r.chosen)) names.push(r.chosen);
-    }
-  }
-  for (const o of meta.value.outcomes || []) {
-    const e = o?.engine ? String(o.engine) : '';
-    if (e && ['mysql', 'hive', 'hbase'].includes(e) && !names.includes(e)) names.push(e);
-  }
-  return names;
-});
-
-// Unified flow card model: same visual card anatomy, distinct tone per process type.
-type FlowCardItem =
-  | { type: 'thought'; key: string; data: ChatProgress }
-  | { type: 'decision'; key: string; detail: string }
-  | { type: 'plan'; key: string; data: ChatProgress }
-  | { type: 'route'; key: string; data: ChatProgress }
-  | { type: 'sql'; key: string; data: ChatProgress }
-  | { type: 'observe'; key: string; data: ChatProgress }
-  | { type: 'result'; key: string; text: string }
-  | { type: 'note'; key: string; text: string; failed?: boolean };
-
 function toFlowCard(child: ChatProgress): FlowCardItem {
   const k = kindOf(child);
   if (k === 'thought') return { type: 'thought', key: child.call_id, data: child };
@@ -116,28 +93,6 @@ function toFlowCard(child: ChatProgress): FlowCardItem {
   return { type: 'note', key: child.call_id, text, failed: child.status === 'failed' };
 }
 
-const flowCards = computed<FlowCardItem[]>(() => {
-  const list: FlowCardItem[] = props.children.map(toFlowCard);
-  const stageDetail = String(props.item.detail || '').trim();
-  if (!stageDetail || stageDetail === props.item.title) return list;
-
-  if (isMain.value && kind.value === 'stage') {
-    // Causal order: model thinks first (AI thought cards), then makes the tool/answer decision.
-    const decision: FlowCardItem = { type: 'decision', key: `${props.item.call_id}-decision`, detail: stageDetail };
-    let idx = 0;
-    while (idx < list.length && list[idx].type === 'thought') idx++;
-    list.splice(idx, 0, decision);
-    return list;
-  }
-
-  // Tool/data stage detail ("返回 N 项…") is an outcome of execution; skip if physical reads already showed it.
-  const hasPhysicalRead = list.some(c => c.type === 'observe' && !c.data.meta?.cached);
-  if (!hasPhysicalRead) {
-    list.push({ type: 'result', key: `${props.item.call_id}-result`, text: prettyDetail(stageDetail) });
-  }
-  return list;
-});
-
 function prettyDetail(text: string) {
   return text
     .replace(/（mysql）/gi, '（MySQL）')
@@ -145,79 +100,115 @@ function prettyDetail(text: string) {
     .replace(/（hbase）/gi, '（HBase）');
 }
 
-function thoughtTone(p: ChatProgress) {
-  if (p.thought_source === 'rule') return 'tone-rule';
-  if (p.thought_source === 'reasoning') return 'tone-reasoning';
-  return 'tone-thought';
+function cardSubtask(c: FlowCardItem): number | undefined {
+  if (!('data' in c)) return undefined;
+  const v = Number(c.data.meta?.subtask_index);
+  return Number.isInteger(v) && v > 0 ? v : undefined;
 }
 
-function thoughtLabel(t: ChatProgress) {
-  if (t.thought_source === 'rule') return '规则解析';
-  if (t.thought_source === 'reasoning') return '模型推理';
-  return 'AI 思考';
-}
-
-function thoughtContext(t: ChatProgress) {
-  const clean = String(t.title || '')
-    .replace(/^AI 思考\s*·?\s*/, '')
-    .replace(/^模型推理\s*·?\s*/, '')
-    .trim();
-  return clean && clean !== thoughtLabel(t) ? clean : '';
-}
-
-function thoughtBody(t: ChatProgress) {
-  return (t.thought || t.detail || '').trim();
-}
-
-function decisionParts(detail: string) {
-  let label = '决策说明';
-  let rest = detail;
-  if (detail.startsWith('决定调用')) {
-    label = '决定调用';
-    rest = detail.replace(/^决定调用\s*/, '');
-  } else if (detail.startsWith('证据已足够')) {
-    label = '核验结论';
+const planSubtasks = computed(() => {
+  for (const child of props.children) {
+    const list = child.meta?.subtasks;
+    if (kindOf(child) === 'plan' && Array.isArray(list) && list.length) return list;
   }
-  const m = rest.match(/^([^（]+)(?:（([\s\S]*)）)?$/);
-  const primary = (m?.[1] || rest).trim();
-  const sub = (m?.[2] || '').trim();
-  return { label, primary, sub };
-}
+  return [];
+});
 
-function parseCall(text: string) {
-  const m = text.match(/^([a-zA-Z_]+)（([\s\S]*)）$/);
-  if (!m) return { tool: '', label: text, args: '' };
-  const labels: Record<string, string> = {
-    query_standard_metric: '标准指标统计',
-    submit_read_query: '自定义只读查询',
-  };
-  return { tool: m[1], label: labels[m[1]] || m[1], args: m[2] };
-}
+const flowSections = computed<FlowSection[]>(() => {
+  const list: FlowCardItem[] = props.children.map(toFlowCard);
+  const stageDetail = String(props.item.detail || '').trim();
 
-function observeBodyTitle(p: ChatProgress) {
-  if (p.meta?.cached) return `复用读取 ${p.meta.read_id || ''}（${p.meta.engine_label || engineLabelFromTitle(p.title)}）`;
-  return p.title.replace(/^物理读取\s*/, '');
-}
+  if (isMain.value && kind.value === 'stage' && stageDetail && stageDetail !== props.item.title) {
+    // Causal order: AI thoughts first, then the tool/answer decision card.
+    let idx = 0;
+    while (idx < list.length && list[idx].type === 'thought') idx++;
+    list.splice(idx, 0, { type: 'decision', key: `${props.item.call_id}-decision`, detail: stageDetail });
+  } else if (stageDetail && stageDetail !== props.item.title) {
+    const hasPhysicalRead = list.some(c => c.type === 'observe' && !c.data.meta?.cached);
+    if (!hasPhysicalRead) {
+      list.push({ type: 'result', key: `${props.item.call_id}-result`, text: prettyDetail(stageDetail) });
+    }
+  }
 
-function engineLabelFromTitle(title: string) {
-  const m = title.match(/物理读取\s+([^\s·]+)/);
-  return m ? m[1] : '';
-}
+  const subIds = new Set<number>();
+  for (const c of list) {
+    const s = cardSubtask(c);
+    if (s != null) subIds.add(s);
+  }
+  const hasSplit = planSubtasks.value.length > 1 || subIds.size > 1;
+  if (!hasSplit) {
+    return list.map(card => ({ key: card.key, type: 'card', card }) as FlowSection);
+  }
 
-function obsSubText(p: ChatProgress) {
-  if (p.meta?.cached) return `命中本轮 ${p.meta.read_id || ''} 的相同查询结果，未重复访问数据源`;
-  const parts: string[] = [];
-  if (p.meta?.source) parts.push(String(p.meta.source));
-  if (p.meta?.read_ms != null) parts.push(`热读取 ${Math.round(Number(p.meta.read_ms)).toLocaleString('en-US')} ms`);
-  if (p.meta?.connect_ms != null) parts.push(`建连 ${Math.round(Number(p.meta.connect_ms)).toLocaleString('en-US')} ms`);
-  if (p.meta?.error) parts.push(String(p.meta.error));
-  if (parts.length) return parts.join(' · ');
-  return p.detail || '';
-}
+  const pre: FlowSection[] = [];
+  const groups = new Map<number, FlowCardItem[]>();
+  for (const card of list) {
+    const s = cardSubtask(card);
+    if (s == null) pre.push({ key: card.key, type: 'card', card });
+    else {
+      const arr = groups.get(s) || [];
+      if (!groups.has(s)) groups.set(s, arr);
+      arr.push(card);
+    }
+  }
 
-function sqlTables(p: ChatProgress) {
-  const tables = p.meta?.tables;
-  return Array.isArray(tables) && tables.length ? `（${tables.join('、')}）` : '';
+  // Add planned subtasks that emitted no events (e.g. validation failure) so split stays complete.
+  for (const st of planSubtasks.value) {
+    if (!groups.has(st.index)) {
+      groups.set(st.index, [{
+        type: 'note',
+        key: `subtask-${st.index}-empty`,
+        text: '本次未产生可执行结果（参数或条件未通过校验）。',
+      }]);
+    }
+  }
+
+  const readOrigin = new Map<string, number>();
+  const orderedIds = [...groups.keys()].sort((a, b) => a - b);
+  const subSections: FlowSection[] = [];
+  for (const idx of orderedIds) {
+    const cards = (groups.get(idx) || []).map(c => ({ ...c } as FlowCardItem));
+    for (const c of cards) {
+      if (c.type === 'observe' && !c.data.meta?.cached && c.data.meta?.read_id) {
+        const rid = String(c.data.meta.read_id);
+        if (!readOrigin.has(rid)) readOrigin.set(rid, idx);
+      }
+    }
+    let reused = false;
+    let reusedFrom: number | undefined;
+    let note = '已处理';
+    for (const c of cards) {
+      if (c.type === 'observe') {
+        if (!c.data.meta?.cached) {
+          note = '独立物理读取';
+          reused = false;
+          break;
+        }
+        reused = true;
+        const rid = c.data.meta?.read_id ? String(c.data.meta.read_id) : '';
+        const origin = readOrigin.get(rid);
+        if (origin && origin !== idx) {
+          reusedFrom = origin;
+          note = `复用子任务 ${origin} 结果`;
+        } else {
+          note = '复用本轮缓存';
+        }
+      }
+    }
+    for (const c of cards) {
+      if (c.type === 'observe' && c.data.meta?.cached && reusedFrom) c.reusedFrom = reusedFrom;
+    }
+    const label = planSubtasks.value.find(s => s.index === idx)?.label
+      || cards.map(cardSubtaskLabel).find(Boolean)
+      || `统计子任务 ${idx}`;
+    subSections.push({ key: `subtask-${idx}`, type: 'subtask', index: idx, label, note, reused, cards });
+  }
+
+  return [...pre, ...subSections];
+});
+
+function cardSubtaskLabel(c: FlowCardItem) {
+  return 'data' in c ? c.data.meta?.subtask_label : undefined;
 }
 
 const ARG_LABELS: Record<string, string> = {
@@ -264,25 +255,12 @@ const prettyArguments = computed(() => {
 <template>
   <!-- Standalone thought card (used when filtering by thoughts) -->
   <li v-if="isStandaloneThought" class="step-item standalone-item" :data-kind="kind">
-    <div class="flow-card thought-block" :class="thoughtTone(item)" data-testid="thought-bubble" :data-thought-source="item.thought_source || 'model'">
-      <div class="flow-card-head thought-head">
-        <span class="flow-glyph" aria-hidden="true">✦</span>
-        <span class="flow-label">{{ thoughtLabel(item) }}</span>
-        <span v-if="thoughtContext(item)" class="flow-context">{{ thoughtContext(item) }}</span>
-      </div>
-      <p class="thought-text">{{ thoughtBody(item) }}</p>
-    </div>
+    <FlowProcessCard :card="{ type: 'thought', key: item.call_id, data: item }" />
   </li>
 
   <!-- Standalone route card (used when filtering by routes) -->
   <li v-else-if="isStandaloneRoute" class="step-item standalone-item kind-route" :data-kind="kind">
-    <div class="flow-card tone-route">
-      <div class="flow-card-head">
-        <span class="flow-glyph" aria-hidden="true">◎</span>
-        <span class="flow-label">选源评分</span>
-      </div>
-      <RouteScoreCards v-for="(r, idx) in item.routes || []" :key="idx" :route="r" />
-    </div>
+    <FlowProcessCard :card="{ type: 'route', key: item.call_id, data: item }" />
   </li>
 
   <!-- Macro stage card: backbone of the agent flow -->
@@ -305,6 +283,7 @@ const prettyArguments = computed(() => {
         <div class="macro-titles">
           <div class="macro-actor-row">
             <span class="macro-actor" :class="phaseClass">{{ actorLabel }}</span>
+            <span v-if="Number(meta.subagent_total) > 1 && isData" class="parallel-tag">并行 {{ meta.subagent_index }}/{{ meta.subagent_total }}</span>
             <span v-if="item.status === 'running'" class="live-indicator"><i />实时执行中</span>
           </div>
           <h4 class="macro-title">{{ macroTitle }}</h4>
@@ -334,127 +313,21 @@ const prettyArguments = computed(() => {
         </template>
       </div>
 
-      <!-- Chronological colored process cards: thought -> decision, plan, route, SQL, reads -->
-      <div class="flow-stream" :data-testid="flowCards.length ? 'stage-flow-stream' : undefined">
-        <template v-for="card in flowCards" :key="card.key">
-          <!-- 1. AI 思考（蓝紫 / 规则暖米 / 推理淡紫） -->
-          <div
-            v-if="card.type === 'thought'"
-            class="flow-card thought-block"
-            :class="thoughtTone(card.data)"
-            data-testid="thought-bubble"
-            :data-thought-source="card.data.thought_source || 'model'"
-          >
-            <div class="flow-card-head thought-head">
-              <span class="flow-glyph" aria-hidden="true">✦</span>
-              <span class="flow-label">{{ thoughtLabel(card.data) }}</span>
-              <span v-if="thoughtContext(card.data)" class="flow-context">{{ thoughtContext(card.data) }}</span>
+      <div class="flow-stream" data-testid="stage-flow-stream">
+        <template v-for="sec in flowSections" :key="sec.key">
+          <!-- Subtask group: clearly separates split statistics tasks -->
+          <div v-if="sec.type === 'subtask'" class="subtask-group" :data-subtask-index="sec.index" :data-reused="sec.reused">
+            <div class="subtask-head">
+              <span class="subtask-badge">子任务 {{ sec.index }}</span>
+              <span class="subtask-name">{{ sec.label }}</span>
+              <span class="subtask-state" :class="{ reused: sec.reused }">{{ sec.note }}</span>
             </div>
-            <details v-if="card.data.thought_source === 'reasoning' && thoughtBody(card.data).length > 420" class="clean-fold">
-              <summary class="clean-summary">展开完整推理（{{ thoughtBody(card.data).length }} 字）</summary>
-              <p class="thought-text">{{ thoughtBody(card.data) }}</p>
-            </details>
-            <p v-else class="thought-text">{{ thoughtBody(card.data) }}</p>
+            <div class="subtask-body">
+              <FlowProcessCard v-for="c in sec.cards" :key="c.key" :card="c" />
+            </div>
           </div>
 
-          <!-- 2. 决定调用 / 决策结论（品牌青绿） -->
-          <div v-else-if="card.type === 'decision'" class="flow-card tone-decision" data-testid="decision-flow">
-            <div class="flow-card-head">
-              <span class="flow-glyph" aria-hidden="true">➜</span>
-              <span class="flow-label">{{ decisionParts(card.detail).label }}</span>
-            </div>
-            <p class="card-primary">{{ decisionParts(card.detail).primary }}</p>
-            <p v-if="decisionParts(card.detail).sub" class="card-sub">{{ decisionParts(card.detail).sub }}</p>
-          </div>
-
-          <!-- 3. 数据查询计划（浅天蓝） -->
-          <div v-else-if="card.type === 'plan'" class="flow-card tone-plan" data-testid="plan-flow">
-            <div class="flow-card-head">
-              <span class="flow-glyph" aria-hidden="true">☷</span>
-              <span class="flow-label">数据查询计划</span>
-              <span v-if="card.data.meta?.expanded_count != null" class="flow-meta">{{ card.data.meta.expanded_count }} 项任务</span>
-            </div>
-            <ul v-if="card.data.meta?.plans?.length" class="plan-calls">
-              <li v-for="(p, idx) in card.data.meta.plans" :key="idx">
-                <template v-if="parseCall(p).tool">
-                  <span class="plan-tool-name">{{ parseCall(p).label }}</span>
-                  <span class="plan-tool-code">{{ parseCall(p).tool }}</span>
-                  <span v-if="parseCall(p).args" class="plan-tool-args">（{{ parseCall(p).args }}）</span>
-                </template>
-                <template v-else>{{ p }}</template>
-              </li>
-            </ul>
-            <p v-else class="card-sub">{{ card.data.detail }}</p>
-          </div>
-
-          <!-- 4. 选源评分（浅琥珀包裹白底候选卡） -->
-          <div v-else-if="card.type === 'route'" class="flow-card tone-route" data-testid="flow-route">
-            <div class="flow-card-head">
-              <span class="flow-glyph" aria-hidden="true">◎</span>
-              <span class="flow-label">选源评分</span>
-              <span class="flow-meta">选择前对比</span>
-            </div>
-            <RouteScoreCards v-for="(r, idx) in card.data.routes || []" :key="idx" :route="r" />
-          </div>
-
-          <!-- 5. SQL 与安全护栏（浅青蓝） -->
-          <div v-else-if="card.type === 'sql'" class="flow-card tone-sql" :class="{ 'card-failed': card.data.status === 'failed' }" data-testid="sql-flow">
-            <div class="flow-card-head">
-              <span class="flow-glyph" aria-hidden="true">⌘</span>
-              <span class="flow-label">{{ card.data.meta?.is_repair ? 'SQL 修复' : 'SQL 护栏' }}</span>
-              <span v-if="card.data.duration_ms != null" class="flow-meta">{{ fmtDur(card.data.duration_ms) }}</span>
-            </div>
-            <p class="card-primary sql-title">{{ card.data.title }}</p>
-            <p v-if="card.data.detail && card.data.detail !== card.data.title" class="card-sub">{{ card.data.detail }}</p>
-            <details v-if="card.data.meta?.sql" class="clean-fold sql-inline-fold">
-              <summary class="clean-summary">
-                <span>查看 SQL<template v-if="sqlTables(card.data)">{{ sqlTables(card.data) }}</template></span>
-                <svg class="fold-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                  <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </summary>
-              <pre class="sql-pre">{{ card.data.meta.sql }}</pre>
-            </details>
-          </div>
-
-          <!-- 6. 物理读取 / 缓存复用（柔绿，缓存用灰绿） -->
-          <div
-            v-else-if="card.type === 'observe'"
-            class="flow-card tone-observe"
-            :class="{ 'tone-cache': card.data.meta?.cached, 'card-failed': card.data.status === 'failed' }"
-            data-testid="observe-flow"
-          >
-            <div class="flow-card-head">
-              <span class="flow-glyph" aria-hidden="true">{{ card.data.meta?.cached ? '↺' : '✓' }}</span>
-              <span class="flow-label">{{ card.data.meta?.cached ? '缓存复用' : '物理读取' }}</span>
-              <span v-if="card.data.duration_ms != null" class="flow-meta">{{ fmtDur(card.data.duration_ms) }}</span>
-            </div>
-            <p class="card-primary obs-line">{{ observeBodyTitle(card.data) }}</p>
-            <p class="card-sub">{{ obsSubText(card.data) }}</p>
-            <details v-if="card.data.meta?.sql" class="clean-fold sql-inline-fold">
-              <summary class="clean-summary">
-                <span>查看 SQL</span>
-                <svg class="fold-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                  <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </summary>
-              <pre class="sql-pre">{{ card.data.meta.sql }}</pre>
-            </details>
-          </div>
-
-          <!-- 7. 阶段执行结果汇总（柔绿收尾） -->
-          <div v-else-if="card.type === 'result'" class="flow-card tone-result" data-testid="result-flow">
-            <div class="flow-card-head">
-              <span class="flow-glyph" aria-hidden="true">✓</span>
-              <span class="flow-label">执行返回</span>
-            </div>
-            <p class="card-primary">{{ card.text }}</p>
-          </div>
-
-          <!-- 8. 轻量系统/护栏说明（中性灰） -->
-          <div v-else class="flow-card tone-note" :class="{ 'card-failed': card.failed }">
-            <div class="flow-card-body note-text">{{ card.text }}</div>
-          </div>
+          <FlowProcessCard v-else :card="sec.card" />
         </template>
       </div>
 
@@ -472,7 +345,6 @@ const prettyArguments = computed(() => {
 </template>
 
 <style scoped>
-/* Macro backbone card + rail */
 .macro-card {
   position: relative;
   display: flex;
@@ -539,12 +411,21 @@ const prettyArguments = computed(() => {
 
 .macro-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .macro-titles { min-width: 0; display: grid; gap: 3px; }
-.macro-actor-row { display: flex; align-items: center; gap: 8px; }
+.macro-actor-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .macro-actor { font-size: 11px; font-weight: 600; letter-spacing: 0.03em; }
 .macro-actor.phase-main { color: var(--teal, #087c78); }
 .macro-actor.phase-data { color: #2d60a8; }
 .macro-actor.phase-answer { color: #168a62; }
 .macro-actor.phase-system { color: var(--ink-muted, #617575); }
+
+.parallel-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(45, 96, 168, 0.1);
+  color: #2d60a8;
+}
 
 .live-indicator { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--teal, #087c78); }
 .live-indicator i { width: 5px; height: 5px; border-radius: 50%; background: var(--teal, #087c78); box-shadow: 0 0 0 3px rgba(8, 124, 120, 0.15); }
@@ -561,101 +442,75 @@ const prettyArguments = computed(() => {
 .dash-icon { color: var(--ink-muted, #617575); font-size: 12px; }
 .macro-duration { font-size: 11.5px; color: var(--ink-muted, #617575); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-/* Unified colored process cards */
-.flow-stream {
-  margin-top: 10px;
-  display: grid;
-  gap: 8px;
-  align-items: start;
-}
-
-.flow-card {
-  --fc-bg: #f4f6f6;
-  --fc-border: #e3e9e9;
-  --fc-label: #5f7374;
-  border-radius: 11px;
-  border: 1px solid var(--fc-border);
-  background: var(--fc-bg);
-  padding: 9px 12px;
-  min-width: 0;
-}
-
-.flow-card-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 5px;
-}
-
-.flow-glyph { color: var(--fc-label); font-size: 11px; line-height: 1; flex-shrink: 0; }
-.flow-label { font-size: 11px; font-weight: 650; color: var(--fc-label); letter-spacing: 0.01em; }
-.flow-context { font-size: 11px; color: var(--fc-label); opacity: 0.78; }
-.flow-context:before { content: '·'; margin-right: 5px; opacity: 0.6; }
-.flow-meta { margin-left: auto; font-size: 10.5px; color: var(--fc-label); opacity: 0.8; font-variant-numeric: tabular-nums; }
-
-.card-primary { margin: 0; font-size: 12.5px; font-weight: 600; line-height: 1.5; color: var(--ink, #192f32); overflow-wrap: anywhere; }
-.card-sub { margin: 3px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--ink-sub, #3d5250); overflow-wrap: anywhere; }
-.thought-text { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--ink, #192f32); white-space: pre-wrap; overflow-wrap: anywhere; }
-
-/* Tones per process type */
-.tone-thought { --fc-bg: #f0f3fd; --fc-border: #dce4fb; --fc-label: #4558b0; }
-.tone-reasoning { --fc-bg: #f6f0fd; --fc-border: #e8d8f8; --fc-label: #7540ab; }
-.tone-rule { --fc-bg: #fbf6ea; --fc-border: #efe1bf; --fc-label: #8a6926; }
-.tone-decision { --fc-bg: #e9f8f3; --fc-border: #c8eae0; --fc-label: #07756e; }
-.tone-plan { --fc-bg: #edf5fe; --fc-border: #d2e6fb; --fc-label: #2b60a8; }
-.tone-route { --fc-bg: #fdf7ec; --fc-border: #f1e2bf; --fc-label: #94611a; padding: 10px 11px; }
-.tone-sql { --fc-bg: #eef8fa; --fc-border: #cfebf0; --fc-label: #197283; }
-.tone-observe { --fc-bg: #eef8f1; --fc-border: #d1ecd9; --fc-label: #1f7a4b; }
-.tone-cache { --fc-bg: #f3f6f4; --fc-border: #e1e8e4; --fc-label: #5b7370; }
-.tone-cache .card-primary { font-weight: 500; color: var(--ink-sub, #3d5250); font-size: 12px; }
-.tone-result { --fc-bg: #eff9f3; --fc-border: #d4eddd; --fc-label: #1d7a4b; }
-.tone-note { --fc-bg: #f5f7f7; --fc-border: #e6ecec; --fc-label: #667a7b; padding: 7px 10px; }
-
-.card-failed { --fc-bg: #fdf2ec; --fc-border: #f2d6c5; --fc-label: #a2571e; }
-
-/* Keep RouteScoreCards clean inside the amber wrapper */
-.tone-route :deep(.route-score-box) { gap: 8px; }
-.tone-route :deep(.candidate-card) { box-shadow: none; }
-.tone-route :deep(.candidate-card.chosen) { border-color: rgba(8, 124, 120, 0.45); }
-.tone-route :deep(.route-reason) { color: #5d4b2d; }
-
-/* Plan items */
-.plan-calls {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 4px;
-}
-.plan-calls li { line-height: 1.5; overflow-wrap: anywhere; }
-.plan-tool-name { font-size: 12.5px; font-weight: 600; color: var(--ink, #192f32); margin-right: 7px; }
-.plan-tool-code { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 10.5px; color: #4f739c; background: rgba(255, 255, 255, 0.7); padding: 1px 5px; border-radius: 4px; margin-right: 4px; }
-.plan-tool-args { font-size: 11.5px; color: var(--ink-sub, #3d5250); }
-.sql-title { font-weight: 600; }
-
-.note-text { font-size: 11.5px; line-height: 1.5; color: var(--ink-sub, #3d5250); }
-
 .arg-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; margin-top: 8px; font-size: 11px; line-height: 1.45; color: var(--ink-muted, #617575); }
 .arg-sep { color: rgba(25, 47, 50, 0.2); }
 .arg-kv em { font-style: normal; color: var(--ink-muted, #617575); margin-right: 4px; opacity: 0.8; }
 
-.clean-fold { margin-top: 4px; }
-.sql-inline-fold { margin-top: 4px; }
-.clean-summary { list-style: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; font-size: 11px; color: var(--fc-label, var(--ink-muted, #617575)); line-height: 1.4; opacity: 0.88; }
+.flow-stream { margin-top: 10px; display: grid; gap: 8px; align-items: start; }
+
+/* Subtask groups inside the data-agent stage */
+.subtask-group {
+  border: 1px solid rgba(45, 96, 168, 0.14);
+  background: rgba(246, 249, 253, 0.65);
+  border-radius: 12px;
+  padding: 8px 9px 9px;
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+
+.subtask-group[data-reused="true"] {
+  border-color: rgba(25, 47, 50, 0.09);
+  background: rgba(248, 250, 249, 0.75);
+}
+
+.subtask-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 1px;
+}
+
+.subtask-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(43, 96, 168, 0.12);
+  color: #2b60a8;
+}
+
+.subtask-group[data-reused="true"] .subtask-badge {
+  background: rgba(25, 47, 50, 0.08);
+  color: var(--ink-sub, #3d5250);
+}
+
+.subtask-name { font-size: 12px; font-weight: 650; color: var(--ink, #192f32); }
+
+.subtask-state {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #1f7a4b;
+  font-weight: 600;
+}
+.subtask-state.reused { color: var(--ink-muted, #617575); font-weight: 500; }
+
+.subtask-body { display: grid; gap: 7px; min-width: 0; }
+
+.clean-fold { margin-top: 8px; }
+.clean-summary { list-style: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; font-size: 11px; color: var(--ink-muted, #617575); line-height: 1.4; }
 .clean-summary::-webkit-details-marker { display: none; }
-.clean-summary:hover { opacity: 1; text-decoration: underline; text-underline-offset: 3px; }
+.clean-summary:hover { color: var(--teal, #087c78); }
 .fold-chevron { transition: transform 0.15s ease; }
 .clean-fold[open] > .clean-summary .fold-chevron { transform: rotate(180deg); }
-
-.raw-args-fold { margin-top: 8px; }
+.raw-args-fold { padding-top: 7px; border-top: 1px solid rgba(25, 47, 50, 0.06); }
 
 .sql-pre {
   margin: 6px 0 0;
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.88);
-  border: 1px solid rgba(25, 47, 50, 0.07);
+  background: #f2f5f4;
   color: #1f3336;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 11px;
@@ -666,8 +521,6 @@ const prettyArguments = computed(() => {
   overflow: auto;
 }
 
-/* Standalone cards for filtered views */
 .standalone-item { list-style: none; margin: 0 0 8px; padding: 0; border: 0; }
 .standalone-item:before { display: none; }
-.thought-block.standalone { padding: 11px 13px; }
 </style>

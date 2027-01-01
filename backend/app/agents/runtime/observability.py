@@ -14,6 +14,8 @@ from typing import Any
 
 # (parent_call_id, source_kind) for events emitted inside a tool/main decision task.
 turn_parent: ContextVar[tuple[str, str] | None] = ContextVar("p2_trace_parent", default=None)
+# (subtask_index, subtask_label) for events emitted inside one expanded subtask.
+turn_subtask: ContextVar[tuple[int, str] | None] = ContextVar("p2_trace_subtask", default=None)
 
 REASON_CODE_LABELS: dict[str, str] = {
     "eligible": "可入选",

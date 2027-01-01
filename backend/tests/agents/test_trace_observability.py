@@ -212,3 +212,85 @@ async def _run_turn(ports):
     reloaded = ChatTurnData.model_validate(json.loads(json.dumps(result.model_dump(mode="json"))))
     assert [p.model_dump() for p in reloaded.progress] == [p.model_dump() for p in result.progress]
     assert "engine" not in Progress.model_fields
+
+
+@pytest.mark.anyio
+async def test_subtask_split_metadata_and_parallel_subagent_labels(monkeypatch):
+    sample = SamplePorts()
+    monkeypatch.setattr(
+        Budget, "coverage",
+        SimpleNamespace(status=lambda *a, **kw: "verified", batch=lambda *a: "same"),
+        raising=False,
+    )
+    monkeypatch.setattr(sample, "mode", "real")
+    monkeypatch.setattr(sample, "select", _real_select(sample))
+    try:
+        from app.agents.llm import LLMClient
+        from app.agents.orchestrator import AgentOrchestrator
+        from app.schemas.chat import ChatTurnRequest
+
+        # 1) One delegation splitting sum/argmax/argmin into 3 subtasks (explicit MySQL).
+        p_sum = {
+            "tool": "query_standard_metric",
+            "arguments": {
+                "metric": "veh_count", "stats": ["sum", "argmax", "argmin"],
+                "date_range": ["2026-09-01", "2026-09-04"], "group_by": ["date", "slot"],
+            },
+        }
+        step = {"n": 0}
+
+        async def decide_a(system, payload, purpose):
+            if purpose == "data_plan":
+                return p_sum
+            obs = payload.get("observations") or []
+            if not obs:
+                return {"action": "call", "calls": [
+                    {"tool": "query_data", "arguments": {
+                        "objective": "统计9月1日到9月4日全市车流量总和、最高与最低时段",
+                        "source": {"required": "mysql"},
+                    }},
+                ]}
+            return {"action": "answer", "answer": "结果见分项。",
+                    "refs": [o["result_id"] for o in obs if o["status"] in ("ok", "partial")]}
+
+        orch_a = AgentOrchestrator(ports=sample, decide=decide_a, llm_client=LLMClient(enabled=False))
+        data_a = (await orch_a.handle_turn(ChatTurnRequest(
+            contract_version=2, session_id="trace-sub-a", message="统计9月1日到9月4日全市车流量总和、最高与最低时段",
+        ))).data
+        assert data_a.status == "answered", data_a.answer
+        plan_a = next(p for p in data_a.progress if p.kind == "plan" and p.meta.get("subtasks"))
+        subs = plan_a.meta["subtasks"]
+        assert len(subs) == 3
+        assert [s["label"] for s in subs] == ["车流量总和", "车流量最高时段", "车流量最低时段"]
+        parent_id = plan_a.meta["parent_call_id"]
+        scoped = [p for p in data_a.progress
+                  if p.meta.get("parent_call_id") == parent_id and p.meta.get("subtask_index")]
+        assert {p.meta["subtask_index"] for p in scoped} == {1, 2, 3}
+        assert {p.meta["subtask_label"] for p in scoped} == {"车流量总和", "车流量最高时段", "车流量最低时段"}
+
+        # 2) Main agent dispatches two query_data calls in one decision -> two parallel sub-agents.
+        async def decide_b(system, payload, purpose):
+            if purpose == "data_plan":
+                return {
+                    "tool": "query_standard_metric",
+                    "arguments": {"metric": "veh_count", "intent": "aggregate", "district": "杨浦区", "date": "2026-09-07"},
+                }
+            obs = payload.get("observations") or []
+            if not obs:
+                return {"action": "call", "calls": [
+                    {"tool": "query_data", "arguments": {"objective": "杨浦区9月7日车流量"}},
+                    {"tool": "query_data", "arguments": {"objective": "浦东新区9月7日车流量"}},
+                ]}
+            return {"action": "answer", "answer": "结果见分项。",
+                    "refs": [o["result_id"] for o in obs if o["status"] in ("ok", "partial")]}
+
+        orch_b = AgentOrchestrator(ports=sample, decide=decide_b, llm_client=LLMClient(enabled=False))
+        data_b = (await orch_b.handle_turn(ChatTurnRequest(
+            contract_version=2, session_id="trace-sub-b", message="杨浦区和浦东新区9月7日车流量分别是多少",
+        ))).data
+        query_tools = [p for p in data_b.progress if p.kind == "tool" and p.meta.get("tool") == "query_data"]
+        assert len(query_tools) == 2, [p.meta for p in query_tools]
+        assert {p.meta.get("subagent_index") for p in query_tools} == {1, 2}
+        assert all(p.meta.get("subagent_total") == 2 for p in query_tools)
+    finally:
+        sample.db.close()

@@ -120,6 +120,38 @@ const visibleItems = computed(() =>
     ? grouping.value.topLevel
     : props.progress.filter(item => matchesFilter(item, activeFilter.value)),
 );
+
+type RenderRow =
+  | { type: 'single'; key: string; item: ChatProgress }
+  | { type: 'parallel'; key: string; total: number; items: ChatProgress[] };
+
+const renderRows = computed<RenderRow[]>(() => {
+  if (activeFilter.value !== 'all') {
+    return visibleItems.value.map(item => ({ type: 'single', key: item.call_id, item }));
+  }
+  const rows: RenderRow[] = [];
+  let i = 0;
+  while (i < visibleItems.value.length) {
+    const cur = visibleItems.value[i];
+    const total = Number(cur.meta?.subagent_total || 0);
+    if (total > 1) {
+      const batch: ChatProgress[] = [cur];
+      let j = i + 1;
+      while (j < visibleItems.value.length && Number(visibleItems.value[j].meta?.subagent_total || 0) === total) {
+        batch.push(visibleItems.value[j]);
+        j++;
+      }
+      if (batch.length > 1) {
+        rows.push({ type: 'parallel', key: `parallel-${cur.call_id}`, total, items: batch });
+        i = j;
+        continue;
+      }
+    }
+    rows.push({ type: 'single', key: cur.call_id, item: cur });
+    i++;
+  }
+  return rows;
+});
 </script>
 
 <template>
@@ -146,14 +178,33 @@ const visibleItems = computed(() =>
     </div>
 
     <ol v-if="visibleItems.length" class="step-list macro-list" :class="{ 'is-filtered': activeFilter !== 'all' }">
-      <MacroStageCard
-        v-for="item of visibleItems"
-        :key="item.call_id"
-        :item="item"
-        :children="activeFilter === 'all' ? (grouping.descendantsMap[item.call_id] || []) : []"
-        :stages="stages"
-        :step-index="activeFilter === 'all' ? grouping.stepNumbers[item.call_id] : undefined"
-      />
+      <template v-for="row in renderRows" :key="row.key">
+        <!-- Parallel data sub-agents dispatched together by the main agent -->
+        <li v-if="row.type === 'parallel'" class="parallel-group" data-testid="parallel-subagents">
+          <div class="parallel-group-head">
+            <span class="parallel-badge">多子 Agent 并行</span>
+            <span class="parallel-desc">主 Agent 并行委派 {{ row.total }} 个数据查询子 Agent 分头处理</span>
+          </div>
+          <ul class="parallel-items">
+            <MacroStageCard
+              v-for="item of row.items"
+              :key="item.call_id"
+              :item="item"
+              :children="grouping.descendantsMap[item.call_id] || []"
+              :stages="stages"
+              :step-index="grouping.stepNumbers[item.call_id]"
+            />
+          </ul>
+        </li>
+
+        <MacroStageCard
+          v-else
+          :item="row.item"
+          :children="activeFilter === 'all' ? (grouping.descendantsMap[row.item.call_id] || []) : []"
+          :stages="stages"
+          :step-index="activeFilter === 'all' ? grouping.stepNumbers[row.item.call_id] : undefined"
+        />
+      </template>
     </ol>
   </section>
 </template>
@@ -167,6 +218,35 @@ header button { border:1px solid rgba(25,47,50,0.14); border-radius:20px; color:
 
 .step-list { padding:0; margin:10px 0 0; list-style:none; }
 .macro-list.is-filtered { display:grid; gap:8px; }
+
+.parallel-group {
+  list-style: none;
+  margin: 0 0 14px;
+  padding: 10px 10px 4px;
+  border-radius: 15px;
+  border: 1px dashed rgba(45, 96, 168, 0.3);
+  background: rgba(237, 245, 254, 0.55);
+}
+
+.parallel-group-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 0 4px 10px 2px;
+}
+
+.parallel-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffffff;
+  background: #2d60a8;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.parallel-desc { font-size: 12px; font-weight: 600; color: #2d4f7c; }
+.parallel-items { list-style: none; padding: 0; margin: 0; }
 
 /* Segmented filter control instead of heavy outlined pills */
 .trace-filters {
