@@ -40,7 +40,8 @@
 
 .EXAMPLE
     .\start.ps1 -Stop
-    停止由本脚本拉起的前后端、实时消费者、回放生成器进程（加 -StopDocker 一并停止 Docker 容器，保留数据卷）。
+    停止本项目的前后端进程（按 PID 记录、进程命令行与端口清理，含非本脚本启动的 uvicorn/vite 开发进程）、
+    实时消费者、回放生成器进程；加 -StopDocker 一并停止全部 Docker Compose 服务容器（保留数据卷）。
 #>
 
 [CmdletBinding()]
@@ -185,6 +186,68 @@ function Stop-RealtimeProcesses {
     return $stopped
 }
 
+function Get-ProjectDevProcessIds {
+    $rootPattern = [regex]::Escape($RepoRoot)
+    $seen = New-Object 'System.Collections.Generic.HashSet[int]'
+    $targets = @()
+    foreach ($proc in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        if ($proc.ProcessId -eq $PID -or -not $proc.CommandLine) { continue }
+        $name = [string]$proc.Name
+        $cmd = [string]$proc.CommandLine
+        $isTarget = $false
+        # Hidden wrapper windows spawned by start.ps1 (backend/frontend).
+        if ($name -match '^(powershell|pwsh)\.exe$' -and
+            $cmd -match 'EVcharging (Backend|Frontend)' -and $cmd -match $rootPattern) {
+            $isTarget = $true
+        }
+        # Backend reloader parent and worker (uvicorn app.main:app).
+        elseif ($name -match '^pythonw?\.exe$' -and
+            $cmd -match '(?i)(uvicorn|app\.main:app)' -and $cmd -match $rootPattern) {
+            $isTarget = $true
+        }
+        # Frontend Vite node process and its cmd shim.
+        elseif ($name -match '^node\.exe$' -and $cmd -match '(?i)vite' -and $cmd -match $rootPattern) {
+            $isTarget = $true
+        }
+        elseif ($name -match '^cmd\.exe$' -and $cmd -match '(?i)vite' -and
+                $cmd -match "(?i)--port\s+$FrontendPort\b") {
+            $isTarget = $true
+        }
+        if ($isTarget -and $seen.Add([int]$proc.ProcessId)) {
+            $targets += [int]$proc.ProcessId
+        }
+    }
+    # Port fallback for manually started dev servers whose command line omitted the repo path.
+    foreach ($port in @($ApiPort, $FrontendPort)) {
+        foreach ($conn in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+            $owner = [int]$conn.OwningProcess
+            if ($owner -le 0 -or $owner -eq $PID -or -not $seen.Add($owner)) { continue }
+            $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$owner" -ErrorAction SilentlyContinue
+            if ($null -eq $proc -or -not $proc.CommandLine) { continue }
+            $cmd = [string]$proc.CommandLine
+            $matchesPort = if ($port -eq $ApiPort) {
+                $cmd -match '(?i)(uvicorn|app\.main:app)'
+            } else {
+                $cmd -match '(?i)vite'
+            }
+            if ($matchesPort) { $targets += $owner }
+        }
+    }
+    return $targets
+}
+
+function Stop-ProjectDevProcesses {
+    $stopped = 0
+    foreach ($procId in @(Get-ProjectDevProcessIds)) {
+        $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($null -eq $proc) { continue }
+        Stop-ProcessTree $procId
+        Write-Ok "已停止项目开发进程 (PID: $procId, $($proc.ProcessName))"
+        $stopped++
+    }
+    return $stopped
+}
+
 function Get-FlinkWindowJobs {
     try {
         $overview = Invoke-RestMethod -Uri "http://localhost:8081/jobs/overview" -TimeoutSec 5
@@ -302,6 +365,12 @@ function Wait-HttpReady([string]$Url, [int]$TimeoutSec = 30) {
 # --- 停止模式 ---
 if ($Stop) {
     Write-Step "停止 EVcharging 开发服务"
+    $stopCfg = Read-DotEnvPublic -Path $EnvFile
+    $ApiPort = 8000
+    if ($stopCfg.ContainsKey("API_PORT") -and $stopCfg["API_PORT"] -match '^\d+$') {
+        $ApiPort = [int]$stopCfg["API_PORT"]
+    }
+    $FrontendPort = 5173
     [void](Stop-RealtimeConsumerGracefully -StopFile (Join-Path $TmpDir "realtime_consumer.stop") -TimeoutSec 4)
     if (Test-Path -LiteralPath $PidFile) {
         try {
@@ -327,18 +396,19 @@ if ($Stop) {
         }
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     } else {
-        Write-WarnMsg "未找到 $PidFile（如前后端是手动启动的，请直接关闭对应终端窗口）"
+        Write-WarnMsg "未找到 $PidFile，将按项目进程命令行与端口清理前后端。"
     }
     $orphanRealtime = Stop-RealtimeProcesses
     if ($orphanRealtime -gt 0) {
         Write-Ok "已清理额外实时生成器/消费者进程 ($orphanRealtime 个)"
     }
+    [void](Stop-ProjectDevProcesses)
 
     if ($StopDocker) {
-        Write-Step "停止 Docker 容器（保留数据卷）"
+        Write-Step "停止全部 Docker Compose 容器（保留数据卷）"
         Push-Location $RepoRoot
         try {
-            & docker compose --profile realtime stop
+            & docker compose --profile all stop
             if ($LASTEXITCODE -eq 0) {
                 Write-Ok "Docker 容器已停止"
             } else {

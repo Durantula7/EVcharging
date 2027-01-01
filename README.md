@@ -274,12 +274,14 @@ docker compose --profile all config -q
 
 **停止服务**：
 ```powershell
-# 仅停止前后端/实时消费者/回放生成器进程（保留 Docker 容器后台运行）
+# 停止本项目的前后端（含手动启动的 uvicorn/vite 开发进程）、实时消费者、回放生成器（保留 Docker 容器后台运行）
 .\start.ps1 -Stop
 
-# 停止前后端 + 停止 Docker 容器（保留数据卷，下次启动秒起）
+# 停止前后端与实时进程 + 停止全部 Docker Compose 容器（MySQL/实时栈/HBase/Hive 等，保留数据卷，下次启动秒起）
 .\start.ps1 -Stop -StopDocker
 ```
+
+> 说明：`-Stop` 不会停止 Docker Desktop、浏览器或外部 Ollama 服务；不显式指定 `-StopDocker` 时容器保持运行。
 
 #### 手动分步启动（备选）
 ```powershell
