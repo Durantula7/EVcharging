@@ -651,15 +651,6 @@ watch(
     <!-- OpenCode-style session chrome: ghost actions + browser-like conversation tabs -->
     <header class="chat-subheader">
       <div class="sub-left">
-        <RouterLink
-          :to="'/' + store.lastPage"
-          class="chrome-btn back-link"
-          title="返回监控大屏"
-          aria-label="返回大屏"
-        >
-          <Icon name="back" :size="15" />
-          <span class="chrome-label">返回大屏</span>
-        </RouterLink>
         <button
           ref="railToggleRef"
           type="button"
@@ -673,7 +664,6 @@ watch(
           @click="toggleHistoryRail"
         >
           <Icon name="sidebar" :size="16" />
-          <span class="chrome-label">历史</span>
         </button>
       </div>
 

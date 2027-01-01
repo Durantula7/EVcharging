@@ -225,6 +225,12 @@
   color: var(--teal);
 }
 
+.history-toggle {
+  width: 30px;
+  flex: 0 0 auto;
+  padding: 0;
+}
+
 .pill-count {
   display: inline-flex;
   align-items: center;
@@ -1419,10 +1425,6 @@
     gap: 6px;
   }
 
-  .back-link .chrome-label {
-    display: none;
-  }
-
   .session-tab {
     flex-basis: 170px;
     min-width: 120px;
@@ -1558,7 +1560,6 @@
   }
 
   .sub-date-display,
-  .history-toggle .chrome-label,
   .overview-trigger .chrome-label {
     display: none;
   }

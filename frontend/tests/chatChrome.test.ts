@@ -166,15 +166,14 @@ describe('顶部标题与 OpenCode 风格会话 chrome', () => {
       // Only the active session starts as an open tab, and history is hidden by default.
       expect(root.querySelectorAll('.session-tab')).toHaveLength(1);
       expect(root.querySelector('.session-rail')).toBeNull();
-      // Toolbar order: 返回大屏 first, then 历史; the standalone 新对话 button is gone.
+      // Toolbar left side only keeps the icon-only history toggle; no 返回大屏 / 新对话 buttons.
       const left = root.querySelector('.sub-left')!;
-      expect(left.firstElementChild?.classList.contains('back-link')).toBe(true);
-      expect(left.firstElementChild?.textContent?.trim()).toBe('返回大屏');
-      expect(left.children[1]?.classList.contains('history-toggle')).toBe(true);
-      expect(left.querySelector('.new-chat-btn, .new-chat-inline')).toBeNull();
-      expect(Array.from(left.querySelectorAll('span')).map(el => el.textContent?.trim())).toEqual([
-        '返回大屏', '历史',
-      ]);
+      expect(left.children).toHaveLength(1);
+      const historyBtn = left.firstElementChild!;
+      expect(historyBtn.classList.contains('history-toggle')).toBe(true);
+      expect(historyBtn.querySelector('svg')).not.toBeNull();
+      expect(historyBtn.textContent?.trim()).toBe('');
+      expect(root.querySelector('.back-link, .new-chat-btn, .new-chat-inline')).toBeNull();
 
       const railToggle = root.querySelector<HTMLButtonElement>('[data-testid="session-switcher"]')!;
       railToggle.click();
