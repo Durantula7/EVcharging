@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.agents.hive.mysql_ro import DataSourceUnavailableError
+from app.agents.hive.mysql_ro import DataSourceUnavailableError, HBaseUnreachableError
 from app.agents.llm import LLMClient
 from app.agents.local_ports import SamplePorts
 from app.agents.orchestrator import AgentOrchestrator
@@ -230,6 +230,75 @@ async def test_point_eligibility_is_checked_before_connecting(status, policy, ex
         assert probe.call_count == int(expected == "hbase" and not policy.get("required_source"))
     finally:
         ports.db.close()
+
+
+class StaleWarmHBasePorts(SamplePorts):
+    """A warm HBase connection exists in memory but its socket is stale/unreachable."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._hbase_repo = SimpleNamespace(_conn=object())
+
+    async def street_scan(self, *args, **kwargs):
+        await self._record("hbase", **kwargs)
+        raise HBaseUnreachableError("HBase 不可达（TTransportException）")
+
+
+async def _street_curve_decide(system, payload, purpose):
+    if purpose == "data_plan":
+        return {"tool": "query_standard_metric", "arguments": {
+            "metric": "charge_load_kw", "intent": "time", "group_by": ["slot"],
+            "district": "杨浦区", "street": "长海路街道", "date": "2026-09-07",
+        }}
+    obs = payload.get("observations") or []
+    if not obs:
+        return {"action": "call", "calls": [{"tool": "query_data", "arguments": {
+            "objective": "查询杨浦区长海路街道2026年9月7日全天（96段）充电负荷曲线",
+            "scope": {"district": "杨浦区", "street": "长海路街道", "date": "2026-09-07"},
+        }}]}
+    return {"action": "answer", "answer": "已核对全天负荷曲线。",
+            "refs": [o["result_id"] for o in obs if o.get("status") in ("ok", "empty", "partial")]}
+
+
+@pytest.mark.anyio
+async def test_optional_cost_chosen_hbase_failure_falls_back_to_mysql():
+    ports = StaleWarmHBasePorts()
+    data = (await _agent(ports, _street_curve_decide).handle_turn(ChatTurnRequest(
+        contract_version=2, session_id="hbase-auto-fallback", message="看长海路街道 9 月 7 日全天负荷",
+    ))).data
+    assert data.status == "answered", data.answer
+    assert data.unmet == []
+    assert data.usage.reads == 2
+    # The failed HBase attempt and the successful MySQL fallback are both recorded.
+    assert [(r.engine, r.status) for r in (data.read_log or [])] == [
+        ("hbase", "failed"), ("mysql", "ok"),
+    ]
+    out = data.outputs[0]
+    assert out.status == "ok" and out.table and len(out.table.rows) == 96
+    assert [(t.tool, t.status, t.engine) for t in out.trace] == [
+        ("hbase_lookup", "failed", "hbase"), ("sql_query", "ok", "mysql"),
+    ]
+    assert any("自动回退 MySQL" in note for note in out.limitations)
+    titles = [(p.title, p.status) for p in data.progress if p.kind in ("route", "observe")]
+    assert ("选源评分 → HBase", "ok") in titles
+    assert ("物理读取 HBase · 0 行", "failed") in titles
+    assert ("选源评分 → MySQL", "ok") in titles
+    assert any(title.startswith("物理读取 MySQL") and status == "ok" for title, status in titles)
+    ports.db.close()
+
+
+@pytest.mark.anyio
+async def test_explicit_hbase_failure_never_silently_falls_back_to_mysql():
+    ports = StaleWarmHBasePorts()
+    data = (await _agent(ports, _street_curve_decide).handle_turn(ChatTurnRequest(
+        contract_version=2, session_id="hbase-explicit-fallback",
+        message="用 hbase 查长海路街道 9 月 7 日全天负荷",
+    ))).data
+    assert data.status in ("failed", "partial")
+    assert all(r.engine == "hbase" for r in (data.read_log or []))
+    assert not any(r.engine == "mysql" and r.status == "ok" for r in (data.read_log or []))
+    assert any("HBase" in line for line in [data.answer, *data.unmet])
+    ports.db.close()
 
 
 def test_hive_timeout_keeps_safe_specific_message():

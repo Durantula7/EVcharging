@@ -468,6 +468,15 @@ def describe_route(decision: dict[str, Any] | None) -> str:
     return f"{mode} {decision['chosen']}" + (f"：{reason}" if reason else "")
 
 
+_SQL_FALLBACK_KEYS = ("tool_name", "strategy", "goal", "expected_source", "params", "sql", "display_sql")
+
+
+def _remember_sql_fallback(plan: dict) -> None:
+    """Keep the compiled SQL plan so an optional HBase miss can re-route without recompiling."""
+    if plan.get("tool_name") == SQL_TOOL_NAME and plan.get("sql"):
+        plan["_sql_fallback"] = {key: copy.deepcopy(plan.get(key)) for key in _SQL_FALLBACK_KEYS}
+
+
 def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     """Apply authority first, then capability, proof, health and pure cost."""
     budget = cfg.get("budget")
@@ -564,6 +573,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
             path = access_path_by_id(cached.get("path_id"))
             if path is None:
                 raise LookupError("缓存的 HBase 访问路径已不可用。")
+            _remember_sql_fallback(plan)
             compile_hbase_plan(plan, path, spec)
         else:
             plan["params"]["engine"] = plan["expected_source"] = chosen
@@ -758,6 +768,7 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     if chosen == "hbase":
         if hbase_path is None:
             raise LookupError("HBase 访问路径不可用。")
+        _remember_sql_fallback(plan)
         compile_hbase_plan(plan, hbase_path, spec)
     else:
         plan["params"]["engine"] = plan["expected_source"] = chosen

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from itertools import groupby
@@ -1102,6 +1103,65 @@ async def _generate_and_execute_model_sql(
     )
 
 
+async def _retry_after_hbase_failure(
+    state: QueryState,
+    configurable: dict[str, Any],
+    result: dict[str, Any],
+    summary: str,
+) -> dict[str, Any] | None:
+    """Re-route an optional (cost-chosen) HBase miss to the next best engine.
+
+    Explicitly requested HBase never falls back silently. The failed HBase read stays in
+    the read log and trace; only a non-explicit automatic route is retried.
+    """
+    decision = state.get("route_decision") or {}
+    snapshot = state.get("_sql_fallback")
+    res = result.get("tool_result") or {}
+    status = str(res.get("status") or "")
+    error_kind = str(res.get("error_kind") or "")
+    # Only genuine source-health failures may fall back. A source mismatch or a
+    # malformed/invalid HBase response must surface instead of hiding behind MySQL.
+    if (decision.get("mode") != "cost" or decision.get("chosen") != "hbase"
+            or status not in ("unavailable", "timeout")
+            or error_kind not in ("unreachable", "timeout", "disabled")
+            or not isinstance(snapshot, dict) or not snapshot.get("sql")
+            or not isinstance(snapshot.get("params"), dict)):
+        return None
+    task = dict(state.get("task") or {})
+    task["exclude_sources"] = sorted(set(task.get("exclude_sources") or []) | {"hbase"})
+    failed_trace = list(result.get("trace") or [])
+    alt: dict[str, Any] = dict(state)
+    alt.update({key: deepcopy(value) for key, value in snapshot.items()})
+    alt.pop("_sql_fallback", None)
+    alt["route_decision"] = None
+    alt["trace"] = failed_trace
+    for key in ("error", "error_code", "error_kind", "tool_result", "rows", "source_note"):
+        alt.pop(key, None)
+    bind_route(alt, task, configurable)
+    new_decision = alt.get("route_decision") or {}
+    chosen = str(new_decision.get("chosen") or "")
+    if alt.get("error") or not chosen or chosen == "hbase" or alt.get("tool_name") != SQL_TOOL_NAME:
+        return None
+    new_params = dict(alt.get("params") or {})
+    raw_sql = str(new_params.get("sql") or "")
+    guard = validate_sql_ast(raw_sql, max_limit=int(new_params.get("limit") or 500))
+    if (not guard.allowed or not guard.rewritten_sql
+            or not guard.tables <= set(configurable.get("allowed_tables", TABLE_CATALOG))):
+        return None
+    new_params["sql"] = guard.rewritten_sql
+    alt["params"] = new_params
+    display_sql = _inline_sql_params(guard.rewritten_sql, new_params.get("params") or {})
+    label = {"mysql": "MySQL", "hive": "Hive"}.get(chosen, chosen)
+    failure = str(res.get("error") or result.get("error") or "HBase 读取失败").rstrip("。")
+    alt["source_note"] = f"{failure}，已自动回退 {label}。"
+    fallback_result = await _execute_read(
+        alt, configurable, SQL_TOOL_NAME, new_params, display_sql, summary=summary,
+    )
+    state.clear()
+    state.update(alt)
+    return fallback_result
+
+
 async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 2: Execute controlled tool/semantic query OR generate & run model_sql."""
     configurable = (config or {}).get("configurable") or {}
@@ -1154,7 +1214,12 @@ async def execute_or_generate_node(state: QueryState, config: dict[str, Any]) ->
         display_sql = None
 
     summary = str(task.get("summary") or task.get("question") or tool_name)
-    return await _execute_read(state, configurable, tool_name, params, display_sql, summary=summary)
+    result = await _execute_read(state, configurable, tool_name, params, display_sql, summary=summary)
+    if tool_name == "hbase_lookup":
+        fallback = await _retry_after_hbase_failure(state, configurable, result, summary)
+        if fallback is not None:
+            return fallback
+    return result
 
 
 async def repair_if_needed_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
