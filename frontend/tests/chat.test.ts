@@ -1298,6 +1298,34 @@ describe('问数交互', () => {
     }
   });
 
+  it('shows explicit SQL generation method labels in evidence and result badges', async () => {
+    const EvidencePanel = (await import('@/pages/chat/components/EvidencePanel.vue')).default;
+    const cases = [
+      ['model_sql', '模型编写 SQL · 未认证', '模型根据问题自由编写只读 SQL'],
+      ['semantic', '规则编译 SQL · 认证口径', '非模型自由编写'],
+      ['template', '固定模板 SQL · 认证口径', '预置标准查询模板'],
+      ['tool_lookup', 'HBase 点查 · 无 SQL', '直接读取 HBase'],
+      ['fallback', '本地规则兜底 · 未认证', '模型不可用或未形成受控标准口径'],
+    ] as const;
+    for (const [method, label, description] of cases) {
+      const root = document.createElement('div');
+      const app = createApp(EvidencePanel, {
+        result: {
+          status: 'ok', query_method: method, answer: 'ok', link: null,
+          sources: [], trace: [], evidence: [],
+        },
+      });
+      app.mount(root);
+      try {
+        const badge = root.querySelector('[data-testid="query-method-badge"]')!;
+        expect(badge.textContent).toContain(label);
+        expect(root.textContent).toContain(description);
+      } finally {
+        app.unmount();
+      }
+    }
+  });
+
   it('skips archived sessions on initial hydration and after deleting active session', async () => {
     const store = useChatThreadStore();
     const fetcher = vi.fn()

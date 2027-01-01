@@ -2,8 +2,23 @@
 import { computed } from 'vue';
 import type { FlowCardItem } from './flowCardTypes';
 import RouteScoreCards from './RouteScoreCards.vue';
+import { queryMethodInfo } from '../evidence';
 
 const props = defineProps<{ card: FlowCardItem }>();
+
+function planMethod(data: any) {
+  const generation = data?.meta?.generation;
+  return generation ? queryMethodInfo(generation) : null;
+}
+function planMethodLabel(data: any) {
+  return planMethod(data)?.short || '';
+}
+function planMethodTone(data: any) {
+  return planMethod(data)?.tone || 'neutral';
+}
+function planMethodDescription(data: any) {
+  return planMethod(data)?.description || '';
+}
 
 function fmtDur(ms: number) {
   const n = Number(ms);
@@ -134,6 +149,13 @@ function sqlTables(p: any) {
     <div class="flow-card-head">
       <span class="flow-glyph" aria-hidden="true">☷</span>
       <span class="flow-label">数据查询计划</span>
+      <span
+        v-if="planMethodLabel(card.data)"
+        class="plan-method-chip"
+        :class="`tone-${planMethodTone(card.data)}`"
+        :title="planMethodDescription(card.data)"
+        data-testid="plan-generation-badge"
+      >{{ planMethodLabel(card.data) }}</span>
       <span class="flow-meta">{{ subtasksFor(card.data).length > 1 ? `拆分 ${subtasksFor(card.data).length} 个子任务` : `${card.data.meta?.expanded_count ?? 1} 项任务` }}</span>
     </div>
 
@@ -252,6 +274,20 @@ function sqlTables(p: any) {
 .flow-context { font-size: 11px; color: var(--fc-label); opacity: 0.78; }
 .flow-context:before { content: '·'; margin-right: 5px; opacity: 0.6; }
 .flow-meta { margin-left: auto; font-size: 10.5px; color: var(--fc-label); opacity: 0.8; font-variant-numeric: tabular-nums; }
+.plan-method-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.plan-method-chip.tone-teal { color: #076c68; background: rgba(8, 124, 120, 0.12); }
+.plan-method-chip.tone-amber { color: var(--amber, #b26a1e); background: rgba(178, 106, 30, 0.14); }
+.plan-method-chip.tone-blue { color: #2f5f93; background: rgba(47, 95, 147, 0.12); }
+.plan-method-chip.tone-neutral { color: var(--ink-sub, #3d5250); background: rgba(25, 47, 50, 0.08); }
 
 .card-primary { margin: 0; font-size: 12.5px; font-weight: 600; line-height: 1.5; color: var(--ink, #192f32); overflow-wrap: anywhere; }
 .card-sub { margin: 3px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--ink-sub, #3d5250); overflow-wrap: anywhere; }

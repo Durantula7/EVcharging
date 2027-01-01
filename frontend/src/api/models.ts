@@ -530,7 +530,7 @@ export type ChatOutput = ResultViewData & {
   title: string;
   status: 'ok' | 'empty' | 'unavailable' | 'out_of_range' | 'insufficient' | 'partial'
     | 'rejected' | 'timeout' | 'unsupported' | 'unverified';
-  query_method: 'template' | 'semantic' | 'model_sql' | 'tool_lookup' | 'lookup' | 'analysis' | 'unknown';
+  query_method: 'template' | 'semantic' | 'model_sql' | 'tool_lookup' | 'lookup' | 'fallback' | 'analysis' | 'unknown';
   evidence_ids?: string[];
 };
 

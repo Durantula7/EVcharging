@@ -19,7 +19,7 @@ import { useLive } from '@/pages/realtime/useLive';
 import QuestionMap from '@/components/map/QuestionMap.vue';
 import type { ChartSpec, ResultViewData, ResultTable } from '@/api/models';
 import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
-import { provenanceBadge, routeCandidateSummary, routeSummary, sourceDetail } from '@/pages/chat/evidence';
+import { provenanceBadge, queryMethodInfo, routeCandidateSummary, routeSummary, sourceDetail } from '@/pages/chat/evidence';
 import { useChatThreadStore } from '@/stores/chatThread';
 import { extractBaselineFallbackNote } from '@/pages/chat/charting/highlights';
 import { resolveDefaultMark } from '@/pages/chat/charting/compat';
@@ -615,6 +615,27 @@ describe('chat charting helpers: highlights & clockFormat', () => {
     expect(isUncertifiedResult({ ...base, semantic: { metrics: [], certified: false } })).toBe(true);
     expect(isUncertifiedResult({ ...base, query_method: 'model_sql' })).toBe(true);
     expect(isUncertifiedResult({ ...base, trace: [{ strategy: 'llm', summary: 'sql' }] })).toBe(true);
+  });
+
+  it('labels SQL generation method explicitly for model vs rule/template vs HBase vs fallback', () => {
+    expect(queryMethodInfo('model_sql')).toMatchObject({
+      label: '模型编写 SQL · 未认证', short: '模型编写 SQL', tone: 'amber',
+    });
+    expect(queryMethodInfo('semantic')).toMatchObject({
+      label: '规则编译 SQL · 认证口径', short: '规则编译 SQL', tone: 'teal',
+    });
+    expect(queryMethodInfo('template').label).toBe('固定模板 SQL · 认证口径');
+    expect(queryMethodInfo('tool_lookup')).toMatchObject({
+      label: 'HBase 点查 · 无 SQL', tone: 'blue',
+    });
+    expect(queryMethodInfo('fallback')).toMatchObject({
+      label: '本地规则兜底 · 未认证', tone: 'amber',
+    });
+    expect(queryMethodInfo('lookup').label).toBe('业务工具查询');
+    expect(queryMethodInfo('analysis').label).toBe('内置分析算子');
+    expect(queryMethodInfo(undefined).label).toBe('查询方式未记录');
+    expect(queryMethodInfo('model_sql').description).toContain('模型根据问题自由编写');
+    expect(queryMethodInfo('semantic').description).toContain('非模型自由编写');
   });
 
   it('computeKpiHighlights supports backend priority, multi-series time-series fallback, and categorical fallback', () => {

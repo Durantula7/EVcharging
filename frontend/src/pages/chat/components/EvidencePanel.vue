@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import type { ChatTraceStep, ResultViewData } from '@/api/models';
-import { isUncertifiedResult } from '../charting/highlights';
-import { engineNames, fields, readDescription, provenanceBadge, routeCandidateSummary, routeSummary, sourceDetail, uniqueReads, windowLabel } from '../evidence';
+import { engineNames, fields, provenanceBadge, queryMethodInfo, readDescription, routeCandidateSummary, routeSummary, sourceDetail, uniqueReads, windowLabel } from '../evidence';
 
 const props = withDefaults(
   defineProps<{
@@ -50,7 +49,8 @@ const checks = computed(() => props.result.checks || []);
 const primaryRoute = computed(() => props.result.evidence?.find(e => e.route)?.route ?? null);
 const primaryCandidateText = computed(() => (primaryRoute.value?.candidates ?? []).map(routeCandidateSummary).join('；'));
 
-const isUncertified = computed(() => isUncertifiedResult(props.result));
+const methodInfo = computed(() => queryMethodInfo(props.result.query_method));
+const sqlHeading = computed(() => `${sqlText.value ? '查询 SQL' : '读取范围'} · ${methodInfo.value.short}`);
 
 const summaryCountText = computed(() => {
   const executed = traceList.value.filter(t => t.status !== 'skipped');
@@ -107,25 +107,21 @@ onUnmounted(() => {
 
 <template>
   <div class="evidence-embedded" aria-label="SQL 与口径证据">
-    <div class="audit-banner" :class="isUncertified ? 'amber' : 'teal'">
+    <div class="audit-banner" :class="methodInfo.tone">
       <div class="banner-main">
-        <span class="banner-pill">
+        <span class="banner-pill" :title="methodInfo.description" data-testid="query-method-badge">
           <span class="pill-dot" aria-hidden="true" />
-          {{ isUncertified ? 'AI 生成 SQL' : result.semantic?.certified ? '认证语义口径' : '查询依据' }}
+          {{ methodInfo.label }}
         </span>
         <span class="banner-desc">
-          {{
-            isUncertified
-              ? '模型生成 SQL，口径未经认证，请结合下方语句与明细复核'
-              : '请结合数据范围和核验记录复核本项结果'
-          }}
+          {{ methodInfo.description }}
         </span>
       </div>
     </div>
 
     <section class="ev-card">
       <div class="ev-card-head">
-        <h4>{{ sqlText ? '查询 SQL' : '读取范围' }}</h4>
+        <h4>{{ sqlHeading }}</h4>
         <button
           v-if="copyable"
           type="button"
@@ -275,6 +271,14 @@ onUnmounted(() => {
   background: var(--amber-soft, rgba(178, 106, 30, 0.09));
   border-color: rgba(178, 106, 30, 0.2);
 }
+.audit-banner.blue {
+  background: rgba(47, 95, 147, 0.08);
+  border-color: rgba(47, 95, 147, 0.18);
+}
+.audit-banner.neutral {
+  background: rgba(25, 47, 50, 0.05);
+  border-color: rgba(25, 47, 50, 0.12);
+}
 .banner-main {
   display: flex;
   align-items: center;
@@ -309,6 +313,20 @@ onUnmounted(() => {
 }
 .audit-banner.amber .pill-dot {
   background: #D97706;
+}
+.audit-banner.blue .banner-pill {
+  background: rgba(47, 95, 147, 0.14);
+  color: #2F5F93;
+}
+.audit-banner.blue .pill-dot {
+  background: #3D7AB8;
+}
+.audit-banner.neutral .banner-pill {
+  background: rgba(25, 47, 50, 0.08);
+  color: var(--ink-sub, #3D5250);
+}
+.audit-banner.neutral .pill-dot {
+  background: #82938F;
 }
 .banner-desc {
   font-size: 12.5px;

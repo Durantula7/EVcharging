@@ -1,7 +1,7 @@
 """A measurement keeps its role, time, scale and population throughout display."""
 import pytest
 
-from app.agents.evidence.report import verify_and_build_output
+from app.agents.evidence.report import _query_method_for_evidence, verify_and_build_output
 from app.agents.evidence.verify import checked_reply
 from app.services.forecast.evaluation import point
 
@@ -20,6 +20,20 @@ def project(row, *, forecast=True, coverage=None):
 
 def paired():
     return point(73, 9110.1, 10420.3, None, 13650.75, 3, 5, None, None)
+
+
+@pytest.mark.parametrize("evidence,expected", [
+    ({"strategy": "model_sql"}, "model_sql"),
+    ({"strategy": "semantic"}, "semantic"),
+    ({"strategy": "fallback"}, "fallback"),
+    ({"strategy": "tool_lookup", "trace": {"tool": "hbase_lookup"}}, "tool_lookup"),
+    ({"strategy": "tool_lookup", "trace": {"tool": "sql_query"}}, "template"),
+    ({"strategy": "template", "trace": {"tool": "sql_query"}}, "template"),
+    ({"strategy": "tool_lookup", "trace": {"tool": "forecast_lookup"}}, "lookup"),
+    ({"strategy": "lookup", "trace": {"tool": "realtime_stats"}}, "lookup"),
+])
+def test_query_method_distinguishes_model_sql_rules_templates_hbase_and_fallback(evidence, expected):
+    assert _query_method_for_evidence(evidence) == expected
 
 
 def test_paired_difference_and_distinct_historical_denominator_are_both_visible():

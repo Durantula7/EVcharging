@@ -8,6 +8,85 @@ import {
   type RouteDecision,
 } from '@/api/models';
 
+export type QueryMethodTone = 'teal' | 'amber' | 'blue' | 'neutral';
+
+export type QueryMethodInfo = {
+  key: string;
+  label: string;
+  short: string;
+  description: string;
+  tone: QueryMethodTone;
+};
+
+const QUERY_METHOD_INFO: Record<string, QueryMethodInfo> = {
+  semantic: {
+    key: 'semantic',
+    label: '规则编译 SQL · 认证口径',
+    short: '规则编译 SQL',
+    description: '由标准指标目录与语义编译器按规则生成 SQL，非模型自由编写。',
+    tone: 'teal',
+  },
+  template: {
+    key: 'template',
+    label: '固定模板 SQL · 认证口径',
+    short: '固定模板 SQL',
+    description: '由预置标准查询模板生成 SQL，非模型自由编写。',
+    tone: 'teal',
+  },
+  model_sql: {
+    key: 'model_sql',
+    label: '模型编写 SQL · 未认证',
+    short: '模型编写 SQL',
+    description: '由模型根据问题自由编写只读 SQL，已通过只读安全护栏；业务口径未经认证，请结合 SQL 与明细复核。',
+    tone: 'amber',
+  },
+  tool_lookup: {
+    key: 'tool_lookup',
+    label: 'HBase 点查 · 无 SQL',
+    short: 'HBase 点查',
+    description: '按声明式行键/前缀访问路径直接读取 HBase，不生成 SQL。',
+    tone: 'blue',
+  },
+  lookup: {
+    key: 'lookup',
+    label: '业务工具查询',
+    short: '工具查询',
+    description: '由受控业务工具读取，不生成自由 SQL。',
+    tone: 'blue',
+  },
+  fallback: {
+    key: 'fallback',
+    label: '本地规则兜底 · 未认证',
+    short: '本地规则兜底',
+    description: '模型不可用或未形成受控标准口径，由本地规则解析并执行，结果未经模型复核。',
+    tone: 'amber',
+  },
+  analysis: {
+    key: 'analysis',
+    label: '内置分析算子',
+    short: '分析算子',
+    description: '由受控分析算子基于已查证据计算。',
+    tone: 'teal',
+  },
+  unknown: {
+    key: 'unknown',
+    label: '查询方式未记录',
+    short: '方式未知',
+    description: '该结果未记录查询生成方式。',
+    tone: 'neutral',
+  },
+};
+
+export function queryMethodInfo(method?: string | null): QueryMethodInfo {
+  return QUERY_METHOD_INFO[method || 'unknown'] ?? {
+    key: String(method || 'unknown'),
+    label: String(method || '查询方式未记录'),
+    short: String(method || '方式未知'),
+    description: '该结果使用了未登记的查询生成方式。',
+    tone: 'neutral',
+  };
+}
+
 export const sourceModes: Record<string, string> = {
   mock: '样例', replay: '业务回放', placeholder: '占位预测', real: '实际数据源',
 };

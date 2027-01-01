@@ -977,6 +977,31 @@ def verify_and_build_output(task, *, finding, relevant_evidence, offline=False):
     return card
 
 
+def _query_method_for_evidence(ev: dict[str, Any]) -> str:
+    """Keep the generation path explicit: model SQL vs rule/template SQL vs HBase/tools."""
+    strategy = str(ev.get("strategy") or "semantic")
+    traces = ev.get("traces") if isinstance(ev.get("traces"), list) else []
+    trace = ev.get("trace") if isinstance(ev.get("trace"), dict) else {}
+    tools = {
+        str(item.get("tool") or "")
+        for item in [*traces, trace]
+        if isinstance(item, dict) and item.get("tool")
+    }
+    if strategy == "model_sql":
+        return "model_sql"
+    if strategy == "semantic":
+        return "semantic"
+    if strategy == "fallback":
+        return "fallback"
+    if "hbase_lookup" in tools:
+        return "tool_lookup"
+    if tools & {"realtime_stats", "forecast_lookup"} or strategy == "lookup":
+        return "lookup"
+    if strategy == "template":
+        return "template"
+    return "template"
+
+
 def _build_output(
     task: dict[str, Any],
     *,
@@ -1280,11 +1305,7 @@ def _build_output(
     ev = ev_list[0] if ev_list else {}
     ev_status = str(ev.get("status") or "unavailable")
     strategy = str(ev.get("strategy") or "semantic")
-    query_method = (
-        "model_sql"
-        if strategy == "model_sql"
-        else ("semantic" if strategy == "semantic" else ("tool_lookup" if strategy == "tool_lookup" else "template"))
-    )
+    query_method = _query_method_for_evidence(ev)
     window = _as_dict(ev.get("window"))
 
     if ev_status != "ok":

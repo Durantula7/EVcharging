@@ -15,7 +15,7 @@ import {
 import Icon from '@/components/layout/Icon.vue';
 import { useDismissible } from '@/composables/useDismissible';
 import { selectedLocation, type MapSelection } from '@/stores/dashboard';
-import { provenanceBadge } from '../evidence';
+import { provenanceBadge, queryMethodInfo } from '../evidence';
 import { humanizeClockText } from '../charting/clockFormat';
 import { formatMeasure } from '../charting/format';
 import { getMarkCompatibility, isRatioUnit, resolveDefaultMark } from '../charting/compat';
@@ -24,7 +24,6 @@ import {
   computeKpiHighlights,
   extractBaselineFallbackNote,
   formatKpiSub,
-  isUncertifiedResult,
 } from '../charting/highlights';
 import { normalizeSpec, rankPartition } from '../charting/spec';
 import type { ChartViewConfig } from '../charting/transform';
@@ -293,7 +292,7 @@ const displayUnit = computed(() => {
   return u === 'ratio' ? '%' : u;
 });
 
-const isUncertified = computed(() => isUncertifiedResult(activeResult.value));
+const methodInfo = computed(() => queryMethodInfo(activeResult.value?.query_method));
 
 const baselineFallbackNote = computed(() => extractBaselineFallbackNote(activeResult.value));
 
@@ -487,10 +486,12 @@ function onJumpDashboard() {
                 <span
                   v-else
                   class="badge"
-                  :class="isUncertified ? 'badge-amber' : 'badge-teal'"
+                  :class="`badge-${methodInfo.tone}`"
+                  :title="methodInfo.description"
+                  data-testid="query-method-badge"
                 >
                   <span class="badge-dot" aria-hidden="true" />
-                  {{ provenanceBadge(activeResult) || '来源未知' }} · {{ isUncertified ? 'AI 生成 SQL' : activeResult?.semantic?.certified ? '认证口径' : '查询记录' }}
+                  {{ provenanceBadge(activeResult) || '来源未知' }} · {{ methodInfo.label }}
                 </span>
                 <span
                   v-if="baselineFallbackNote && !hasPendingVisual"
@@ -933,6 +934,24 @@ function onJumpDashboard() {
 
 .badge-amber .badge-dot {
   background: #D97706;
+}
+
+.badge-blue {
+  background: rgba(47, 95, 147, 0.10);
+  color: #2F5F93;
+}
+
+.badge-blue .badge-dot {
+  background: #3D7AB8;
+}
+
+.badge-neutral {
+  background: rgba(25, 47, 50, 0.07);
+  color: var(--ink-sub, #3D5250);
+}
+
+.badge-neutral .badge-dot {
+  background: #82938F;
 }
 
 .badge-baseline {

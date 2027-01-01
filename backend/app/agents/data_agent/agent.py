@@ -705,6 +705,15 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                     tool = item.get("tool") or "查询"
                     summary = summarize_arguments(item.get("arguments") or {})
                     plan_parts.append(f"{tool}（{summary}）" if summary else str(tool))
+            plan_tools = {
+                str(item.get("tool") or "")
+                for item in plan_items
+                if isinstance(item, dict)
+            }
+            plan_generation = (
+                "model_sql" if "submit_read_query" in plan_tools
+                else "fallback" if used_local_plan else "semantic"
+            )
             notify(
                 kind="plan",
                 actor="data",
@@ -712,7 +721,8 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                        else f"数据查询计划 · {len(expanded)} 项读取任务"),
                 detail=f"计划调用 {len(plan_items)} 个工具 → 拆分 {len(subtasks)} 个子任务执行。",
                 meta={"plans": plan_parts, "subtasks": subtasks,
-                      "expanded_count": len(subtasks), "reconcile": reconcile},
+                      "expanded_count": len(subtasks), "reconcile": reconcile,
+                      "generation": plan_generation},
             )
         except Exception:
             pass

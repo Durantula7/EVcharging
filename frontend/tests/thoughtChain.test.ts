@@ -243,7 +243,7 @@ describe('Agent thought chain UI', () => {
         call_id: 'tool1', actor: 'data', kind: 'tool', title: '查询业务数据', status: 'ok', duration_ms: 80, elapsed_ms: 92,
         meta: { tool: 'query_data', arguments: { scope: { date: '2026-09-01' }, metric: 'charge_load_kw' } },
       },
-      { call_id: 'pl1', actor: 'data', kind: 'plan', title: '数据查询计划 · 1 项读取任务', status: 'ok', detail: '计划调用 1 个工具', meta: { parent_call_id: 'tool1', plans: ['query_standard_metric（全市 · 指标 charge_load_kw）'], expanded_count: 1 } },
+      { call_id: 'pl1', actor: 'data', kind: 'plan', title: '数据查询计划 · 1 项读取任务', status: 'ok', detail: '计划调用 1 个工具', meta: { parent_call_id: 'tool1', plans: ['query_standard_metric（全市 · 指标 charge_load_kw）'], expanded_count: 1, generation: 'semantic' } },
       { call_id: 'r1', actor: 'data', kind: 'route', title: '选源评分 → HBase', status: 'ok', routes: [routeWithScores()], meta: { parent_call_id: 'tool1' } },
       { call_id: 'ob1', actor: 'data', kind: 'observe', title: '物理读取 HBase · 1 行', status: 'ok', duration_ms: 29.5, meta: { parent_call_id: 'tool1', read_id: 'r1', source: 'cpw:street_15min', sql: 'SELECT 1' } },
     ];
@@ -293,6 +293,7 @@ describe('Agent thought chain UI', () => {
       expect(planEl.classList.contains('tone-plan')).toBe(true);
       expect(planEl.closest('details')).toBeNull();
       expect(planEl.textContent).toContain('query_standard_metric');
+      expect(planEl.querySelector('[data-testid="plan-generation-badge"]')?.textContent).toBe('规则编译 SQL');
       expect(routeFlow).not.toBeNull();
       expect(routeFlow.querySelector('.route-compact-card')).not.toBeNull();
       expect(routeFlow.closest('details')).toBeNull();

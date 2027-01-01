@@ -10,9 +10,8 @@ import {
 } from '@/stores/chatThread';
 import Icon from '@/components/layout/Icon.vue';
 import { humanizeClockText } from '../charting/clockFormat';
-import { engineNames, hbaseKey, provenanceBadge, sourceDetail, uniqueReads } from '../evidence';
+import { engineNames, hbaseKey, provenanceBadge, queryMethodInfo, sourceDetail, uniqueReads } from '../evidence';
 import { MARK_LABELS, resolveDefaultMark } from '../charting/compat';
-import { isUncertifiedResult } from '../charting/highlights';
 import { normalizeSpec } from '../charting/spec';
 import InlineCompactTable from './InlineCompactTable.vue';
 import MiniChartThumb from './MiniChartThumb.vue';
@@ -84,7 +83,7 @@ const modelSummary = computed(() => {
 const normalized = computed(() => normalizeSpec(selected.value.result));
 const activeOutputId = computed(() => selected.value.result.result_id ?? '');
 
-const isUncertified = computed(() => isUncertifiedResult(selected.value.result));
+const methodInfo = computed(() => queryMethodInfo(selected.value.result.query_method));
 
 const cardTitle = computed(() => {
   const title = normalized.value.spec.title?.trim();
@@ -320,10 +319,14 @@ function onToggleFavorite() {
       >
         <div class="card-head">
           <span class="card-title" :title="cardTitle">{{ cardTitle }}</span>
-          <span class="trust-badge" :class="isUncertified ? 'ai-sql' : 'certified'">
+          <span
+            class="trust-badge"
+            :class="`tone-${methodInfo.tone}`"
+            :title="methodInfo.description"
+            data-testid="query-method-badge"
+          >
             <span class="trust-dot" aria-hidden="true" />
-            <span>{{ [provenanceBadge(selected.result) || '来源未知',
-              isUncertified ? 'AI 生成 SQL' : selected.result.semantic?.certified ? '认证口径' : '查询记录'].join(' · ') }}</span>
+            <span>{{ [provenanceBadge(selected.result) || '来源未知', methodInfo.label].join(' · ') }}</span>
           </span>
           <button
             type="button"
@@ -837,22 +840,40 @@ function onToggleFavorite() {
   flex-shrink: 0;
 }
 
-.trust-badge.certified {
+.trust-badge.tone-teal {
   color: #076c68;
   background: var(--teal-soft, rgba(8, 124, 120, 0.09));
 }
 
-.trust-badge.certified .trust-dot {
+.trust-badge.tone-teal .trust-dot {
   background: var(--apple-green, #34c759);
 }
 
-.trust-badge.ai-sql {
+.trust-badge.tone-amber {
   color: var(--amber, #b26a1e);
   background: var(--amber-soft, rgba(178, 106, 30, 0.10));
 }
 
-.trust-badge.ai-sql .trust-dot {
+.trust-badge.tone-amber .trust-dot {
   background: #e5851a;
+}
+
+.trust-badge.tone-blue {
+  color: #2f5f93;
+  background: rgba(47, 95, 147, 0.10);
+}
+
+.trust-badge.tone-blue .trust-dot {
+  background: #3d7ab8;
+}
+
+.trust-badge.tone-neutral {
+  color: var(--ink-sub, #526561);
+  background: rgba(25, 47, 50, 0.07);
+}
+
+.trust-badge.tone-neutral .trust-dot {
+  background: #82938f;
 }
 
 .fav-btn {

@@ -259,7 +259,7 @@ class ChatOutput(BaseModel):
     result_id: str
     title: str
     status: Literal["ok", "empty", "unavailable", "out_of_range", "insufficient", "partial", "rejected", "timeout", "unsupported", "unverified"]
-    query_method: Literal["template", "semantic", "model_sql", "tool_lookup", "lookup", "analysis", "unknown"]
+    query_method: Literal["template", "semantic", "model_sql", "tool_lookup", "lookup", "fallback", "analysis", "unknown"]
     answer: str
     window: dict[str, Any] = Field(default_factory=dict)
     table: ResultTable | None = None

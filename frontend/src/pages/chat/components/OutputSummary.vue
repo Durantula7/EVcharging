@@ -2,7 +2,7 @@
 import { OUTPUT_STATUS_LABELS as states } from '../resultStatus';
 import { computed } from 'vue';
 import type { ChatOutput } from '@/api/models';
-import { outputLabel, provenanceBadge } from '../evidence';
+import { outputLabel, provenanceBadge, queryMethodInfo } from '../evidence';
 
 const props = defineProps<{
   outputs: ChatOutput[];
@@ -12,15 +12,7 @@ const props = defineProps<{
 }>();
 defineEmits<{ select: [key: string]; reference: [] }>();
 
-const methods: Record<string, string> = {
-  template: '标准模板',
-  semantic: '语义编译',
-  model_sql: '模型 SQL',
-  lookup: '工具点查',
-  tool_lookup: '工具点查',
-  analysis: '证据分析',
-  unknown: '未记录查询方式',
-};
+const methodInfo = computed(() => queryMethodInfo(props.selected.query_method));
 const sources = computed(() => {
   const sources = props.selected.sources?.length ? props.selected.sources
     : props.selected.evidence?.map(item => ({name: item.actual_source, mode: item.mode})) ?? [];
@@ -43,7 +35,12 @@ const sources = computed(() => {
     </div>
     <div class="result-meta">
       <span v-if="outputs.length === 1 && selected.status !== 'ok'" class="warn">{{ states[selected.status] }}</span>
-      <span class="method-pill">{{ methods[selected.query_method] ?? selected.query_method }}</span>
+      <span
+        class="method-pill"
+        :class="`tone-${methodInfo.tone}`"
+        :title="methodInfo.description"
+        data-testid="query-method-badge"
+      >{{ methodInfo.label }}</span>
       <span class="origin" :title="sources">{{ sources || '无读取记录' }}</span>
       <button v-if="canReference && ['ok','partial','empty'].includes(selected.status)" type="button"
         class="reference" @click="$emit('reference')">基于此结果追问</button>
@@ -63,7 +60,19 @@ const sources = computed(() => {
 .choices small { font-weight: 400; font-size: 11px; }
 .warn { color: #a2571e; }
 .result-meta { font-size: 12px; color: var(--ink-sub); gap: 10px; white-space: nowrap; }
-.method-pill { color: var(--teal); font-weight: 600; }
+.method-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.method-pill.tone-teal { color: var(--teal); background: rgba(8, 124, 120, 0.10); }
+.method-pill.tone-amber { color: var(--amber, #B26A1E); background: rgba(178, 106, 30, 0.12); }
+.method-pill.tone-blue { color: #2f5f93; background: rgba(47, 95, 147, 0.10); }
+.method-pill.tone-neutral { color: var(--ink-sub); background: rgba(25, 47, 50, 0.07); }
 .reference { flex:none; color:var(--teal); font-weight:600; padding:5px 0; }
 .origin { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 button:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
