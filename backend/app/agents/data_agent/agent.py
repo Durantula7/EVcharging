@@ -15,6 +15,7 @@ from app.agents.query.conditions import (
     repair_observation_day, requested_partition, scoped_sections,
 )
 from app.agents.query.executor import QueryExecutor
+from app.agents.runtime.observability import summarize_arguments
 from app.agents.query.strategies import _FORBIDDEN_OBJECT_RE
 from app.agents.runtime.execution import DataRequest, Scope
 from app.agents.semantic.catalog import TABLE_CATALOG
@@ -30,7 +31,8 @@ _SYSTEM = """只规划当前 objective，question 提供语义，conditions 已�
 group_by 用维度数组。区间总体不拆日，跨日时段排名按 ["date","slot"]。同一时点逐格读数可用 grid_id 数组。车流量 veh_count 已按有桩网格统计，无需附加筛选或分组。
 每组排名用一次 query_standard_metric，intent=ranking，partition_by 仅 ["date"] 或 ["district"]，group_by 包含分区列和排名对象（街镇需 district、street，网格需 grid_id），top_n 为每组名次上限 1..20。全局榜省略 partition_by。
 非标准维度、跨表或自定义统计选 submit_read_query，仍只交业务参数，后续生成 SQL。按需 get_metric_definition(metric) 或 search_schema(query)。
-只选 available_tools 中的读数操作，执行端负责选源。歧义用 need_clarification(question)，无法满足用 unsupported(reason)。"""
+只选 available_tools 中的读数操作，执行端负责选源。歧义用 need_clarification(question)，无法满足用 unsupported(reason)。
+每次返回 JSON 时附带 "thought" 字段，用一句中文（80字以内）说明规划依据：为什么选该指标、意图、时间粒度与分组。thought 仅作说明，不作为工具业务参数。"""
 _MULTI = """
 同一指标多项统计一次提交 {"tool":"query_standard_metric","arguments":{"metric":"指标名","stats":["sum","argmax","argmin"]}}。
 stats 只填本次所需项。峰谷按实际15分钟时段自动带日期，无需另查明细。"""
@@ -478,12 +480,22 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         decide = cfg.get("decide")
         decisions, steps = 0, 0
 
+        used_local_plan = False
+
         async def limited_decide(system, body, purpose):
             nonlocal decisions
             if decisions >= 3 or not callable(decide):
                 return None
             decisions += 1
-            return await decide(system, body, purpose)
+            res = await decide(system, body, purpose)
+            if isinstance(res, dict):
+                res = {k: v for k, v in res.items() if k not in ("thought", "_thought")}
+                if isinstance(res.get("calls"), list):
+                    res["calls"] = [
+                        {k: v for k, v in c.items() if k not in ("thought", "_thought")} if isinstance(c, dict) else c
+                        for c in res["calls"]
+                    ]
+            return res
 
         while True:
             plan = await limited_decide(prompt, payload, "data_plan")
@@ -491,6 +503,7 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                 if callable(decide) and (cfg.get("sql_budget") or {}).get("started"):
                     return [_failure(args, "未能继续核实自定义查询，已保留原统计口径。", "unavailable")]
                 plan = _local(request, confirmed, original, outputs)
+                used_local_plan = True
                 if multi and plan.get("tool") == "query_standard_metric":
                     plan["arguments"] = {"metric": outputs[0].metric, "stats":[x.op for x in outputs],
                                          "group_by": ["date","slot"] if confirmed.get("date_range") else ["slot"]}
@@ -570,6 +583,29 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
         return [_failure(args, "委派条件格式或引用无效。")]
     except ValueError as exc:
         return [_failure(args, str(exc))]
+
+    notify = cfg.get("on_progress")
+    if callable(notify):
+        try:
+            if used_local_plan:
+                notify(
+                    kind="thought", actor="data", title="本地规则规划查询", thought_source="rule",
+                    thought="未获得可用的模型数据计划，改由本地语义规则匹配指标、时间与分组口径。",
+                )
+            plan_items = calls if isinstance(calls, list) else []
+            plan_parts = []
+            for item in plan_items[:5]:
+                if isinstance(item, dict):
+                    tool = item.get("tool") or "查询"
+                    summary = summarize_arguments(item.get("arguments") or {})
+                    plan_parts.append(f"{tool}（{summary}）" if summary else str(tool))
+            notify(
+                kind="plan", actor="data", title=f"数据查询计划 · {len(expanded)} 项读取任务",
+                detail=f"计划调用 {len(plan_items)} 个工具 → 展开 {len(expanded)} 个执行任务。",
+                meta={"plans": plan_parts, "expanded_count": len(expanded), "reconcile": reconcile},
+            )
+        except Exception:
+            pass
 
     executor = QueryExecutor()
     cfg.setdefault("sql_budget", {"remaining": getattr(cfg.get("settings"), "chat_sql_budget", 2)})

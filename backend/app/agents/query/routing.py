@@ -478,12 +478,22 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
     if plan["tool_name"] != SQL_TOOL_NAME:
         if plan["expected_source"] not in allowed:
             raise ValueError("当前来源限制不允许读取该业务窗口。")
-        decision = {"mode": "explicit", "chosen": plan["expected_source"], "reason_code": "capability_bound",
+        bound = plan["expected_source"]
+        fixed_candidates = []
+        for name in ("mysql", "hive", "hbase"):
+            if name == bound:
+                fixed_candidates.append({"engine": name, "eligible": True, "chosen": True,
+                                         "score_ms": None, "cost_ms": None,
+                                         "reason_code": "capability_bound", "reason": "该工具绑定此固定业务通道"})
+            else:
+                fixed_candidates.append({"engine": name, "eligible": False, "chosen": False,
+                                         "score_ms": None, "cost_ms": None,
+                                         "reason_code": "capability_fixed",
+                                         "reason": f"业务工具固定读取 {bound}，不参与三源评分"})
+        decision = {"mode": "explicit", "chosen": bound, "reason_code": "capability_bound",
                     "reason": "该工具绑定固定业务通道", "cost_ms": None, "score_ms": None,
                     "remaining_budget_ms": _remaining_budget_ms(cfg), "budget_exceeded": False,
-                    "features": {}, "candidates": [
-                        {"engine": plan["expected_source"], "eligible": True, "chosen": True,
-                         "reason_code": "capability_bound"}]}
+                    "features": {}, "candidates": fixed_candidates}
         plan["route_decision"] = decision
         return
 
@@ -559,23 +569,26 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
             plan["params"]["engine"] = plan["expected_source"] = chosen
         return
 
-    # Build authority/capability candidate list. Explicit source is a hard constraint.
-    if explicit and explicit != "auto":
-        engine_names = [explicit]
-    else:
-        engine_names = ["mysql", "hive"] + (["hbase"] if hbase_path else [])
-        if preferred:
-            engine_names = [preferred, *[name for name in engine_names if name != preferred]]
+    # Always list all three engines so the UI can explain why each one competed or
+    # was excluded. Only hard-constraint-eligible engines enter the selection map.
+    engine_names = ["mysql", "hive", "hbase"]
+    hard_explicit = bool(explicit and explicit != "auto")
 
     candidates: list[dict[str, Any]] = []
     eligible: dict[str, dict[str, Any]] = {}
     omitted = ""
-    for engine in dict.fromkeys(engine_names):
+    for engine in engine_names:
         if engine not in allowed or engine not in ("mysql", "hive", "hbase"):
-            candidates.append({"engine": engine, "eligible": False, "reason_code": "not_allowed"})
+            candidates.append({"engine": engine, "eligible": False, "reason_code": "not_allowed",
+                               "reason": "当前任务授权或排除规则不允许读取该来源"})
+            continue
+        if hard_explicit and engine != explicit:
+            candidates.append({"engine": engine, "eligible": False, "reason_code": "not_allowed",
+                               "reason": f"任务显式指定仅使用 {explicit}，该来源未参与选源竞争"})
             continue
         if engine == "hbase" and hbase_path is None:
-            candidates.append({"engine": engine, "eligible": False, "reason_code": "shape_unsupported"})
+            candidates.append({"engine": engine, "eligible": False, "reason_code": "shape_unsupported",
+                               "reason": "当前指标、范围或统计粒度无匹配的 HBase 行键访问路径"})
             if explicit == "hbase":
                 raise ValueError("HBase 不支持该范围、指标或统计粒度。")
             continue
@@ -594,8 +607,12 @@ def route(plan: dict, task: dict, cfg: dict, tools: dict) -> None:
                 reason = "coverage_uncovered" if "uncovered" in states else "coverage_unverified"
                 omitted = ("{} 的装载或覆盖校验未通过。".format(engine) if "uncovered" in states else
                            "{} 缺少该范围的覆盖证明。".format(engine))
-                candidates.append({"engine": engine, "eligible": False, "reason_code": reason,
-                                   "reason": omitted})
+                record = {"engine": engine, "eligible": False, "reason_code": reason,
+                          "reason": omitted}
+                if engine == "hbase" and hbase_path is not None:
+                    record.update(access_path_id=hbase_path.id, table=hbase_path.table,
+                                  scan_kind=hbase_path.scan_kind, connection_state=hbase_state)
+                candidates.append(record)
                 continue
         path = hbase_path if engine == "hbase" else None
         cost_info = _estimate(engine, features, policy, custom_sql=custom_sql, path=path)

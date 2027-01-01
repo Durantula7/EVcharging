@@ -127,6 +127,7 @@ class Budget:
     main_attempts: int = 0
     cancelled: bool = False
     routing_cache: dict = field(default_factory=dict)
+    progress_hook: Any = None
 
     def __post_init__(self):
         self.sql.setdefault("remaining", self.settings.chat_sql_budget)
@@ -165,6 +166,49 @@ class Budget:
         return True
 
 
+def _notify_read_progress(budget: "Budget", record: dict, *, cached: bool) -> None:
+    hook = getattr(budget, "progress_hook", None)
+    if not callable(hook) or not record:
+        return
+    try:
+        from app.agents.runtime.observability import turn_parent
+
+        engine = str(record.get("engine") or "")
+        label = {"mysql": "MySQL", "hive": "Hive", "hbase": "HBase"}.get(engine, engine)
+        parent = turn_parent.get()
+        meta = {
+            "read_id": record.get("read_id"),
+            "engine_label": label,
+            "source": record.get("source"),
+            "row_count": record.get("row_count"),
+            "status": record.get("status"),
+            "cached": cached,
+        }
+        if not cached:
+            for key in ("read_ms", "connect_ms", "sql", "error"):
+                if record.get(key) is not None:
+                    meta[key] = record[key]
+        else:
+            meta["cache_hits"] = record.get("cache_hits", 0)
+        if parent:
+            meta["parent_call_id"] = parent[0]
+        else:
+            meta["parent_call_id"] = record.get("call_id")
+        hook(
+            kind="observe",
+            actor="data",
+            status="ok" if record.get("status") in ("ok", "empty") else "failed",
+            title=(f"复用缓存 {record.get('read_id')}（{label}）" if cached else
+                   f"物理读取 {label} · {record.get('row_count') if record.get('row_count') is not None else 0} 行"),
+            detail=(f"命中本轮 {record.get('read_id')} 的相同查询结果，未重复访问数据源。" if cached else
+                    record.get("error") or f"数据源 {record.get('source') or label} 返回，已记录独立读取凭据。"),
+            duration_ms=None if cached else record.get("duration_ms"),
+            meta=meta,
+        )
+    except Exception:
+        logger.debug("read progress hook failed", exc_info=True)
+
+
 class AuthorizedPorts:
     """Check access even on hits and coalesce identical reads within a turn."""
 
@@ -201,6 +245,7 @@ class AuthorizedPorts:
             if key in b.cache:
                 record, data = b.cache[key]
                 record["cache_hits"] = record.get("cache_hits", 0) + 1
+                _notify_read_progress(b, record, cached=True)
                 return deepcopy(data)
             if key in b.failures:
                 # The failure is scoped to this turn. Rephrasing may not retry a timed-out read.
@@ -271,9 +316,13 @@ class AuthorizedPorts:
                     if started:
                         b.failures[key] = TimeoutError("本轮同一读取已超时或取消。")
                 raise
+            except Exception as exc:
+                record["error"] = str(exc)[:200] or type(exc).__name__
+                raise
             finally:
                 if started:
                     record["duration_ms"] = round((time.monotonic() - charged_at) * 1000, 1)
+                    _notify_read_progress(b, record, cached=False)
                 logger.info("p2 read turn=%s call=%s source=%s method=%s elapsed_ms=%.1f",
                             b.policy.turn_id, self.call_id, source, method, 1000*(time.monotonic()-start))
 

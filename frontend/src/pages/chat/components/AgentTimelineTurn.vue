@@ -50,6 +50,25 @@ const reads = computed(() => uniqueReads(props.turn.result.read_log ?? []).map(r
   return { ...read, key: linked[0]?.key, results: linked.map(item => item.title).join('、') };
 }));
 const runtimeNote = computed(() => progress.value.find(p => p.actor === 'runtime' && p.status === 'ok')?.title);
+const thoughtSteps = computed(() => progress.value.filter(p => (p.kind || 'stage') === 'thought'));
+const thoughtCount = computed(() => thoughtSteps.value.length);
+const routeCount = computed(() => progress.value.filter(p => (p.kind || 'stage') === 'route').length);
+const thoughtPreview = computed(() => {
+  const first = thoughtSteps.value.find(p => (p.thought || p.detail || '').trim());
+  const text = String(first?.thought || first?.detail || '').replace(/\s+/g, ' ').trim();
+  return text.length > 96 ? text.slice(0, 95) + '…' : text;
+});
+const chosenEnginesText = computed(() => {
+  const names: string[] = [];
+  const labelMap: Record<string, string> = { mysql: 'MySQL', hive: 'Hive', hbase: 'HBase' };
+  for (const item of progress.value) {
+    for (const route of item.routes || []) {
+      const chosen = route.chosen ? labelMap[route.chosen] || route.chosen : '';
+      if (chosen && !names.includes(chosen)) names.push(chosen);
+    }
+  }
+  return names.join(' / ');
+});
 const visibleOutputs = computed(() => displayOutputs(props.turn));
 const selected = computed(() => projectOutput(props.turn));
 const selectedVisual = computed(() => isVisualResult(selected.value.result));
@@ -172,15 +191,29 @@ function onToggleFavorite() {
         type="button"
         class="steps-collapsed-pill"
         :aria-expanded="false"
-        :aria-label="`展开执行记录，共 ${progress.length} 步`"
+        :aria-label="`展开思维链与执行记录，共 ${progress.length} 步`"
         @click="toggleSteps"
       >
         <span class="capsule-main">
           <span class="capsule-spark" aria-hidden="true">✦</span>
-          <span class="capsule-title">执行记录</span>
+          <span class="capsule-title">思维链</span>
           <span class="pill-sep" aria-hidden="true">·</span>
           <span class="pill-count">{{ progress.length }} 步</span>
-          <span v-if="runtimeNote" class="capsule-source pill-table" :title="runtimeNote">{{ runtimeNote }}</span>
+          <template v-if="thoughtCount">
+            <span class="pill-sep" aria-hidden="true">·</span>
+            <span class="pill-thought-badge">AI 思考 {{ thoughtCount }}</span>
+          </template>
+          <template v-if="routeCount">
+            <span class="pill-sep" aria-hidden="true">·</span>
+            <span class="pill-route-badge">选源评分 {{ routeCount }}</span>
+          </template>
+          <template v-if="chosenEnginesText">
+            <span class="pill-sep" aria-hidden="true">·</span>
+            <span class="capsule-source pill-table" :title="chosenEnginesText">{{ chosenEnginesText }}</span>
+          </template>
+          <template v-else-if="runtimeNote">
+            <span class="capsule-source pill-table" :title="runtimeNote"> · {{ runtimeNote }}</span>
+          </template>
           <template v-else-if="capsuleSource">
             <span class="pill-sep" aria-hidden="true">·</span>
             <span
@@ -205,11 +238,23 @@ function onToggleFavorite() {
         </span>
       </button>
 
-      <div v-else class="steps-expanded">
+      <p
+        v-if="!manualExpanded && thoughtPreview"
+        class="collapsed-thought-preview"
+        data-testid="collapsed-thought-preview"
+        title="点击上方胶囊展开完整思维链"
+        @click="toggleSteps"
+      >
+        <span class="preview-dot" aria-hidden="true" />
+        <span class="preview-label">{{ thoughtSteps[0]?.thought_source === 'rule' ? '规则解析' : '思考预览' }}：</span>
+        <span>{{ thoughtPreview }}</span>
+      </p>
+
+      <div v-if="manualExpanded" class="steps-expanded">
         <div class="steps-expanded-bar">
           <span class="steps-bar-label">
             <span class="capsule-spark" aria-hidden="true">✦</span>
-            <span>执行记录 · {{ progress.length }} 步</span>
+            <span>思维链与执行记录 · {{ progress.length }} 步</span>
           </span>
           <button
             type="button"
@@ -484,6 +529,56 @@ function onToggleFavorite() {
   color: var(--ink-sub, #3d5250);
   font-weight: 500;
   flex-shrink: 0;
+}
+
+.pill-thought-badge {
+  color: #3f54a3;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.pill-route-badge {
+  color: #256b8e;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.collapsed-thought-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin: 1px 6px 0;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: rgba(77, 99, 184, 0.05);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-sub, #3d5250);
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.collapsed-thought-preview .preview-dot {
+  flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #4d63b8;
+  align-self: center;
+}
+
+.collapsed-thought-preview .preview-label {
+  flex-shrink: 0;
+  color: #3f54a3;
+  font-weight: 600;
+}
+
+.collapsed-thought-preview span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .capsule-source {

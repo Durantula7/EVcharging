@@ -141,6 +141,10 @@ class SemanticSummary(BaseModel):
     certified: bool = True
 
 
+ProgressKind = Literal["stage", "thought", "plan", "tool", "route", "sql", "observe", "guard"]
+ThoughtSource = Literal["model", "reasoning", "rule", "system", ""]
+
+
 class Progress(BaseModel):
     call_id: str
     actor: Literal["main", "data", "tool", "runtime"]
@@ -149,6 +153,11 @@ class Progress(BaseModel):
     detail: str = ""
     elapsed_ms: float = 0
     duration_ms: float | None = None
+    kind: ProgressKind = "stage"
+    thought: str = ""
+    thought_source: ThoughtSource = ""
+    routes: list[dict[str, Any]] = Field(default_factory=list)
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReadRecord(BaseModel):
@@ -196,6 +205,7 @@ class TraceStep(BaseModel):
     source: str | None = None
     summary: str
     sql: str | None = None
+    route: dict[str, Any] | None = None
 
 
 class ChatLocation(BaseModel):

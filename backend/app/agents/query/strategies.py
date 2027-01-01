@@ -26,10 +26,11 @@ from app.agents.query.conditions import (
 )
 from app.agents.query.errors import display_error
 from app.agents.query.access_paths import resolve_access_path, validate_hbase_result
-from app.agents.query.routing import begin_inflight, end_inflight, record_latency, route
+from app.agents.query.routing import begin_inflight, describe_route, end_inflight, record_latency, route
 from app.agents.query.sql import bind_generated_sql, transpile_sql
 from app.agents.query.state import EvidenceRecord, QueryState, QueryTaskInput
 from app.agents.runtime.execution import sql_timeout
+from app.agents.runtime.observability import clean_thought, compact_route
 from app.agents.semantic.catalog import TABLE_CATALOG
 from app.agents.semantic.compiler import compile_queryspec
 from app.agents.semantic.dimensions import SHANGHAI_DISTRICTS, get_default_street_cache
@@ -324,6 +325,16 @@ async def select_strategy_node(state: QueryState, config: dict[str, Any]) -> dic
     return plan
 
 
+def _notify_trace(configurable: dict[str, Any], **payload: Any) -> None:
+    emit = configurable.get("on_progress") or getattr(configurable.get("budget"), "progress_hook", None)
+    if not callable(emit):
+        return
+    try:
+        emit(**payload)
+    except Exception:
+        pass
+
+
 def bind_route(plan: dict, task: dict, cfg: dict) -> None:
     if not plan.get("error"):
         try:
@@ -332,6 +343,17 @@ def bind_route(plan: dict, task: dict, cfg: dict) -> None:
             plan.update(error=str(exc), error_code="UNAVAILABLE" if isinstance(exc, LookupError) else "INVALID_TASK",
                         actual_source="未执行", certified=False,
                         params={}, sql=None, display_sql=None)
+    decision = plan.get("route_decision")
+    if isinstance(decision, dict) and decision.get("chosen") and not decision.get("cached"):
+        chosen = str(decision.get("chosen"))
+        label = {"mysql": "MySQL", "hive": "Hive", "hbase": "HBase"}.get(chosen, chosen)
+        _notify_trace(
+            cfg, kind="route", actor="data", status="ok",
+            title=f"选源评分 → {label}",
+            detail=decision.get("reason") or describe_route(decision),
+            routes=[compact_route(decision)],
+            meta={"chosen": chosen, "mode": decision.get("mode"), "cached": False},
+        )
 
 
 def prepare_read(state: QueryState, configurable: dict[str, Any]) -> dict[str, Any]:
@@ -846,6 +868,8 @@ def _query_trace(state, tool, res, params, rows, engine, source, sql, summary):
     for key in ("read_ms", "connect_ms"):
         if res.get(key) is not None:
             trace[key] = float(res[key])
+    if isinstance(state.get("route_decision"), dict):
+        trace["route"] = compact_route(state["route_decision"])
     return trace
 
 
@@ -942,17 +966,30 @@ async def generate_model_sql(
     budget["started"] = True
     llm_out = await configurable["decide"](system_prompt, payload, "sql_repair" if is_repair else "sql")
     if not isinstance(llm_out, dict) or not isinstance(llm_out.get("sql"), str) or not llm_out["sql"].strip():
+        _notify_trace(configurable, kind="sql", status="failed",
+                      title="模型 SQL 未返回有效语句", detail="模型输出为空或缺少 sql 字段，本次自定义 SQL 未执行。")
         if is_repair and state.get("error"):
             # Preserve the original BIND_REJECTED / SQL_EXECUTION_ERROR rather than masking it with EMPTY_SQL.
             return {"repair_attempts": 1}
         return _rejected_sql("EMPTY_SQL", "模型未返回有效 SQL", raw_sql=None, repair_attempts=attempts)
 
+    sql_thought = clean_thought(llm_out.get("thought") or llm_out.get("explanation"), limit=800)
+    if sql_thought:
+        _notify_trace(configurable, kind="thought", actor="data",
+                      title="AI 思考 · SQL 修复" if is_repair else "AI 思考 · SQL 生成思路",
+                      thought=sql_thought, thought_source="model")
+
     raw_sql = llm_out["sql"].strip()
     guard = validate_sql_ast(raw_sql, max_limit=max_rows)
     if not guard.allowed or not guard.rewritten_sql:
-        return _rejected_sql("AST_REJECTED", guard.reason or "未通过 6 关 AST 只读安全护栏校验",
+        reason = guard.reason or "未通过 6 关 AST 只读安全护栏校验"
+        _notify_trace(configurable, kind="sql", status="failed", title="SQL AST 安全护栏未通过",
+                      detail=reason, meta={"sql": raw_sql, "is_repair": is_repair})
+        return _rejected_sql("AST_REJECTED", reason,
                              raw_sql=raw_sql, sql=None, display_sql=None, repair_attempts=attempts)
     if not guard.tables <= set(state["candidate_tables"]):
+        _notify_trace(configurable, kind="sql", status="failed", title="SQL 访问表超出授权候选范围",
+                      detail=f"查询表 {sorted(guard.tables)} 不在本次授权候选表内。")
         return {"error": "模型查询包含本次未授权的物理表。", "error_code": "FORBIDDEN_QUERY", "rows": [],
                 "display_sql": None, "tool_result": {"rows": [], "status": "rejected"}}
 
@@ -964,6 +1001,8 @@ async def generate_model_sql(
             metadata=verified,
         )
     except (ValueError, TypeError) as exc:
+        _notify_trace(configurable, kind="sql", status="failed", title="SQL 口径与参数绑定未通过",
+                      detail=str(exc), meta={"sql": raw_sql, "is_repair": is_repair})
         return _rejected_sql("BIND_REJECTED", str(exc), raw_sql=raw_sql, sql=None,
                              display_sql=None, repair_attempts=attempts)
 
@@ -976,6 +1015,15 @@ async def generate_model_sql(
             sql_for_engine = transpile_sql(bound_sql, "hive")
         except ValueError:
             sql_for_engine = bound_sql
+    table_text = "、".join(sorted(guard.tables or []))
+    _notify_trace(
+        configurable, kind="sql", status="ok",
+        title=("SQL 修复并通过护栏" if is_repair else "SQL 生成并通过安全护栏"),
+        detail=f"只读 SELECT · 表 {table_text} · 绑定参数 {len(bindings)} 个 · LIMIT ≤ {max_rows}"
+               + (" · 同一逻辑 SQL 转换双方言对账" if pair else ""),
+        meta={"sql": display_sql, "tables": sorted(guard.tables or []),
+              "bindings_count": len(bindings), "is_repair": is_repair},
+    )
     return {
         "raw_sql": raw_sql, "sql": bound_sql, "bindings": bindings, "verified": verified,
         "display_sql": display_sql, "max_rows": max_rows, "tables": list(guard.tables or []),
@@ -1131,6 +1179,8 @@ async def repair_if_needed_node(state: QueryState, config: dict[str, Any]) -> di
         return {}
     if not configurable.get("can_repair", lambda: True)():
         return {}
+    _notify_trace(configurable, kind="guard", status="ok", title="护栏诊断：触发 SQL 自动修复",
+                  detail=f"首次模型 SQL 遇到可修复问题：{reason[:180]}。仅修正语法/分组/排序，不改变口径与授权。")
     return await _generate_and_execute_model_sql(state, configurable, is_repair=True)
 
 

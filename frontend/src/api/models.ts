@@ -120,6 +120,39 @@ export type SemanticSummary = {
 
 export type ChatFocus = {turn_id: string; result_id: string};
 
+export type ChatProgressKind =
+  | 'stage' | 'thought' | 'plan' | 'tool' | 'route' | 'sql' | 'observe' | 'guard';
+
+export type ChatThoughtSource = 'model' | 'reasoning' | 'rule' | 'system' | '';
+
+export type ChatProgressMeta = {
+  tool?: string;
+  arguments?: Record<string, unknown>;
+  outcomes?: Array<Record<string, unknown>>;
+  plans?: string[];
+  expanded_count?: number;
+  reconcile?: boolean;
+  sql?: string | null;
+  tables?: string[];
+  read_id?: string | null;
+  source?: string | null;
+  row_count?: number | null;
+  read_ms?: number | null;
+  connect_ms?: number | null;
+  status?: string;
+  cached?: boolean;
+  cache_hits?: number;
+  engine_label?: string;
+  bindings_count?: number;
+  is_repair?: boolean;
+  parent_call_id?: string;
+  purpose?: string;
+  chosen?: string;
+  mode?: string;
+  error?: string;
+  [key: string]: unknown;
+};
+
 export type ChatProgress = {
   call_id: string;
   actor: 'main' | 'data' | 'tool' | 'runtime';
@@ -128,6 +161,11 @@ export type ChatProgress = {
   elapsed_ms?: number | null;
   duration_ms?: number | null;
   detail?: string;
+  kind?: ChatProgressKind;
+  thought?: string;
+  thought_source?: ChatThoughtSource;
+  routes?: RouteDecision[];
+  meta?: ChatProgressMeta;
 };
 
 export type ChatUsage = {
@@ -350,6 +388,7 @@ export type ChatTraceStep = {
   source?: string | null;
   summary: string;
   sql?: string | null;
+  route?: RouteDecision | null;
 };
 
 export type RouteCandidate = {
@@ -363,8 +402,12 @@ export type RouteCandidate = {
   cost_source?: 'prior' | 'telemetry' | string | null;
   telemetry_key?: string | null;
   pressure_ms?: number | null;
+  inflight?: number | null;
+  pool_waiting?: boolean;
+  pool_wait_ms?: number | null;
   budget_fit?: boolean;
   access_path_id?: string | null;
+  lookup?: string | null;
   table?: string | null;
   scan_kind?: string | null;
   connection_state?: 'warm' | 'cold' | 'mock' | string | null;

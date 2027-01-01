@@ -35,6 +35,9 @@ from app.agents.query.conditions import (
     OutsideCoverage, UnsupportedGoal, default_observation_day, repair_observation_day, realtime_point, requested_partition,
 )
 from app.agents.runtime.execution import AuthorizedPorts, SourceConstraint, new_id
+from app.agents.runtime.observability import (
+    clean_thought, public_arguments, summarize_arguments, summarize_main_decision, tool_label, turn_parent,
+)
 from app.agents.semantic.metrics import METRIC_REGISTRY
 from app.agents.semantic.dsl import describe_bounds
 from app.agents.tools import build_default_tool_registry
@@ -317,17 +320,71 @@ class Turn:
         self.pair_result = None
         self.delegation_question = None
         self.policy = SourceConstraint()
+        self.b.progress_hook = self.note
+        self.decide.on_thought = self._on_model_thought
 
-    def stage(self, call_id, actor, title, status, detail=""):
+    def stage(self, call_id, actor, title, status, detail="", *, kind=None, thought="",
+              thought_source="", routes=None, meta=None):
         elapsed = round((time.monotonic() - self.started) * 1000, 1)
-        previous = self.progress.get(call_id)
+        previous = self.progress.get(call_id) or {}
         duration = None
-        if previous and previous["status"] == "running" and status != "running":
+        if previous and previous.get("status") == "running" and status != "running":
             duration = round(elapsed - previous["elapsed_ms"], 1)
-        item = Progress(call_id=call_id, actor=actor, title=title, status=status, detail=detail,
-                        elapsed_ms=elapsed, duration_ms=duration).model_dump()
+        merged_meta = {**(previous.get("meta") or {}), **(meta or {})}
+        item = Progress(
+            call_id=call_id, actor=actor, title=title, status=status, detail=detail or "",
+            elapsed_ms=elapsed, duration_ms=duration, kind=kind or previous.get("kind") or "stage",
+            thought=thought or previous.get("thought") or "",
+            thought_source=thought_source or previous.get("thought_source") or "",
+            routes=routes if routes is not None else previous.get("routes") or [],
+            meta=merged_meta,
+        ).model_dump()
         self.progress[call_id] = item
         self.emit("progress", progress=item)
+
+    def note(self, *, actor="data", kind="stage", title="", status="ok", detail="", thought="",
+             thought_source="", routes=None, meta=None, duration_ms=None, call_id=None):
+        if actor not in ("main", "data", "tool", "runtime"):
+            actor = "data"
+        if kind not in ("stage", "thought", "plan", "tool", "route", "sql", "observe", "guard"):
+            kind = "stage"
+        if thought_source not in ("model", "reasoning", "rule", "system", ""):
+            thought_source = ""
+        if status == "running":
+            status = "ok"
+        cid = call_id or new_id()
+        elapsed = round((time.monotonic() - self.started) * 1000, 1)
+        info = dict(meta or {})
+        parent = turn_parent.get()
+        if parent:
+            info.setdefault("parent_call_id", parent[0])
+        duration = None
+        if duration_ms is not None:
+            duration = round(max(0.0, min(float(duration_ms), elapsed)), 1)
+        item = Progress(
+            call_id=cid, actor=actor, title=title or "思维链记录", status=status, detail=detail or "",
+            elapsed_ms=elapsed, duration_ms=duration, kind=kind, thought=clean_thought(thought, 4000),
+            thought_source=thought_source, routes=list(routes or []), meta=info,
+        ).model_dump()
+        self.progress[cid] = item
+        self.emit("progress", progress=item)
+        return cid
+
+    def _on_model_thought(self, purpose, text, source, tool=None):
+        native = source == "reasoning"
+        prefix = "模型推理" if native else "AI 思考"
+        scope_label = {
+            "main": "任务规划", "data_plan": "查询规划",
+            "sql": "SQL 生成", "sql_repair": "SQL 修复",
+        }.get(purpose, "决策分析")
+        title = f"{prefix} · {scope_label}"
+        if tool:
+            title += f" · 选择{tool_label(tool)}" if not native else f" · {tool_label(tool)}"
+        self.note(
+            actor="main" if purpose == "main" else "data", kind="thought", title=title, status="ok",
+            thought=text, thought_source=source,
+            meta={"purpose": purpose, **({"tool": tool} if tool else {})},
+        )
 
     def clarify_with(self, text):
         self.clarify = DECISION.validate_python(question_for_user(text)).clarify
@@ -494,7 +551,9 @@ class Turn:
         call_id = new_id()
         title = TITLES.get(name, "工具校验")
         actor = "data" if name == "query_data" and not self.offline else "tool"
-        self.stage(call_id, actor, title, "running")
+        self.stage(call_id, actor, title, "running", kind="tool",
+                   meta={"tool": name, "arguments": public_arguments(args)})
+        ctx_token = turn_parent.set((call_id, actor))
         key = None
         owns = False
         repair = None
@@ -506,6 +565,8 @@ class Turn:
                 self.stage(new_id(), "runtime", "实时来源约束降级", "ok", "改用实时窗口读取，未访问历史表。")
             self.b.reserve_tool(name)
             source = self._source(spec.source, goal.source)
+            if call_id in self.progress:
+                self.progress[call_id]["meta"]["arguments"] = public_arguments(args, source)
             if self.bounds.pair:
                 if not {"mysql", "hive"} <= source.allowed() & self.b.policy.sources:
                     raise PermissionError("本次授权或委派条件不允许同时读取 MySQL 和 Hive。")
@@ -581,7 +642,8 @@ class Turn:
                        settings=self.owner.settings, street_cache=self.owner.street_cache,
                        llm_client=self.owner.llm_client, turn_id=self.b.policy.turn_id, call_id=call_id,
                        sql_budget=self.b.sql, deadline=self.b.deadline, window_cache=self.b.windows,
-                       next_id=new_id, allow_reads=not self.no_reads, reconcile_sources=self.bounds.pair)
+                       next_id=new_id, allow_reads=not self.no_reads, reconcile_sources=self.bounds.pair,
+                       on_progress=self.note)
             if not self.offline:
                 cfg["decide"] = self.decide
             conditions = dict(self.context)
@@ -714,7 +776,20 @@ class Turn:
             if success or any(ev.get("actual_source") not in (None, "", "未执行")
                               for part in parts for ev in part["evidence"].values()):
                 self.seen.add(key)
-            self.stage(call_id, actor, title, "ok" if success else "failed", f"返回 {len(parts)} 项")
+            outcomes = []
+            for part in parts:
+                for ev in (part.get("evidence") or {}).values():
+                    if isinstance(ev, dict):
+                        outcomes.append({
+                            "engine": ev.get("engine") or ev.get("expected_source"),
+                            "source": ev.get("actual_source"),
+                            "status": ev.get("status") or "ok",
+                            "rows": len(ev.get("rows") or []),
+                        })
+            engines_used = list(dict.fromkeys(str(o.get("engine")) for o in outcomes if o.get("engine")))
+            extra = f"（{' / '.join(engines_used)}）" if engines_used else ""
+            self.stage(call_id, actor, title, "ok" if success else "failed", f"返回 {len(parts)} 项{extra}",
+                       meta={"outcomes": outcomes[:12]})
             return
         except (PermissionError, ValueError) as exc:
             if isinstance(exc, ValidationError):
@@ -747,6 +822,7 @@ class Turn:
             logger.exception("p2 action failed call=%s", call_id)
             status, message = "unavailable", title+"暂时无法完成。"
         finally:
+            turn_parent.reset(ctx_token)
             if owns:
                 self.inflight.discard(key)
         self.stage(call_id, actor, title, "failed", message)
@@ -916,8 +992,14 @@ class Turn:
                 if explain and h.cards:
                     payload["presentation"] = ("用 refs 选全结果。读数只放 answer。interpretation 只写一个待验证的假设，"
                                                "verification 写验证建议。后两项只用定性语言，不写时间、数值或排名，不对未观测的指标下结论。")
-                raw = await self.decide(MAIN + BUSINESS_GUIDE, payload, "main")
-                self.stage(cid,"main","核对问题和证据","ok" if raw else "failed")
+                ctx_token = turn_parent.set((cid, "main"))
+                try:
+                    raw = await self.decide(MAIN + BUSINESS_GUIDE, payload, "main")
+                finally:
+                    turn_parent.reset(ctx_token)
+                summary = summarize_main_decision(raw)
+                self.stage(cid, "main", "核对问题和证据", "ok" if raw else "failed", summary,
+                           meta={"decision_summary": summary} if summary else {})
                 if not raw and h.cards:
                     self.unmet.append("主模型未能继续核对，以下为已核实的分项。")
                     return
@@ -927,6 +1009,10 @@ class Turn:
                 label = {"payment_required":"模型服务要求付费（402）", "disabled":"未启用模型", "timeout":"模型超时", "unavailable":"模型连接失败",
                          "rate_limit":"模型限流", "parse":"模型解析失败", "budget":"模型额度已用完"}[kind]
                 self.stage(new_id(), "runtime", label + "，本地快捷查询", "ok", f"模型失败：{kind}")
+                digest = summarize_arguments({"scope": hints, "metric": slots.metric, "top_n": slots.top_n})
+                self.note(actor="runtime", kind="thought", thought_source="rule",
+                          title="规则解析（非模型思考）",
+                          thought=f"本轮未使用大模型推理（{label}）。本地规则识别条件：{digest or '按问题文本匹配预设查询'}。")
                 try:
                     raw = shortcut(h, self.no_reads)
                 except OutsideCoverage as exc:

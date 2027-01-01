@@ -1,59 +1,160 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type { ChatProgress } from '@/api/models';
+import ThoughtStepItem from './ThoughtStepItem.vue';
 
 const props = defineProps<{ progress: ChatProgress[]; question?: string; live?: boolean; stages?: string[] }>();
 defineEmits<{ cancel: [] }>();
-const actor = {main: '主 Agent', data: '数据查询 Agent', tool: '工具', runtime: '系统'};
-function actorName(name: ChatProgress['actor']) {
-  if (name === 'data' && !props.stages?.some(s => ['data', 'data_plan', 'sql', 'sql_repair'].includes(s))) return '查询';
-  if (name === 'main' && !props.stages?.includes('main')) return '对话';
-  return actor[name];
-}
-const status = {running: '进行中', ok: '完成', failed: '失败', skipped: '跳过'};
+
+type FilterKey = 'all' | 'thought' | 'route' | 'exec';
+const activeFilter = ref<FilterKey>('all');
+
+watch(
+  () => props.progress.length,
+  () => {
+    // Keep the user's chosen filter; reset only if it points to a category with no entries.
+    if (activeFilter.value === 'thought' && !props.progress.some(p => (p.kind || 'stage') === 'thought')) {
+      activeFilter.value = 'all';
+    }
+  },
+);
+
 const running = computed(() => props.progress.filter(p => p.status === 'running').length);
+const thoughtCount = computed(() => props.progress.filter(p => (p.kind || 'stage') === 'thought').length);
+const routeCount = computed(() => props.progress.filter(p => (p.kind || 'stage') === 'route').length);
+const execCount = computed(() =>
+  props.progress.filter(p => ['plan', 'sql', 'observe', 'guard'].includes(p.kind || 'stage')).length,
+);
+const showFilters = computed(() =>
+  props.progress.length >= 6 || thoughtCount.value > 0 || routeCount.value > 0,
+);
+
+const filterOptions = computed(() => {
+  const options: Array<{ key: FilterKey; label: string }> = [
+    { key: 'all', label: `全部 (${props.progress.length})` },
+  ];
+  if (thoughtCount.value) options.push({ key: 'thought', label: `AI 思考与推理 (${thoughtCount.value})` });
+  if (routeCount.value) options.push({ key: 'route', label: `选源评分 (${routeCount.value})` });
+  if (execCount.value) options.push({ key: 'exec', label: `SQL 与读取 (${execCount.value})` });
+  return options;
+});
+
+function matchesFilter(item: ChatProgress, filter: FilterKey) {
+  const kind = item.kind || 'stage';
+  if (filter === 'all') return true;
+  if (filter === 'thought') return kind === 'thought';
+  if (filter === 'route') return kind === 'route';
+  return ['plan', 'sql', 'observe', 'guard'].includes(kind);
+}
+
+const grouping = computed(() => {
+  const byId = new Map(props.progress.map(p => [p.call_id, p] as const));
+  const childrenMap: Record<string, ChatProgress[]> = {};
+  const attached = new Set<string>();
+
+  function hasCycle(startPid: string, childId: string) {
+    let cursor: string | undefined = startPid;
+    const seen = new Set<string>();
+    for (let depth = 0; cursor && depth < 12; depth++) {
+      if (cursor === childId) return true;
+      if (seen.has(cursor)) return true;
+      seen.add(cursor);
+      cursor = byId.get(cursor)?.meta?.parent_call_id;
+    }
+    return false;
+  }
+
+  for (const item of props.progress) {
+    const pid = item.meta?.parent_call_id;
+    if (!pid || pid === item.call_id || !byId.has(pid)) continue;
+    if (hasCycle(pid, item.call_id)) continue;
+    (childrenMap[pid] ||= []).push(item);
+    attached.add(item.call_id);
+  }
+
+  const topLevel = props.progress.filter(p => !attached.has(p.call_id));
+  return { childrenMap, topLevel };
+});
+
+const visibleItems = computed(() =>
+  activeFilter.value === 'all'
+    ? grouping.value.topLevel
+    : props.progress.filter(item => matchesFilter(item, activeFilter.value)),
+);
+const visibleChildrenMap = computed(() =>
+  activeFilter.value === 'all' ? grouping.value.childrenMap : {},
+);
 </script>
 
 <template>
-  <section class="progress" :class="{live}" aria-label="执行记录">
+  <section class="progress" :class="{live}" aria-label="执行记录与思维链">
     <p v-if="question" class="progress-question">{{ question }}</p>
     <header v-if="live">
       <span role="status">{{ running ? running + ' 项正在执行' : '正在等待结果' }}</span>
       <button type="button" @click="$emit('cancel')">停止生成</button>
     </header>
-    <ol v-if="progress.length" class="step-list">
-      <li v-for="item of progress" :key="item.call_id" class="step-item" :class="item.status">
-        <div class="headline">
-          <span class="actor">{{ actorName(item.actor) }}</span>
-          <strong>{{ item.title }}</strong>
-          <span>{{ status[item.status] }}</span>
-          <span v-if="item.duration_ms != null" class="time">{{ item.duration_ms }} ms</span>
-          <span v-else-if="item.elapsed_ms != null" class="time">累计 {{ item.elapsed_ms }} ms</span>
-        </div>
-        <p v-if="item.detail && item.detail !== item.title">{{ item.detail }}</p>
-      </li>
+
+    <div v-if="showFilters && progress.length" class="trace-filters" role="group" aria-label="思维链分类筛选">
+      <button
+        v-for="opt in filterOptions"
+        :key="opt.key"
+        type="button"
+        class="trace-filter-btn"
+        :class="{ active: activeFilter === opt.key }"
+        :data-filter="opt.key"
+        :aria-pressed="activeFilter === opt.key"
+        @click="activeFilter = opt.key"
+      >
+        {{ opt.label }}
+      </button>
+    </div>
+
+    <ol v-if="visibleItems.length" class="step-list">
+      <ThoughtStepItem
+        v-for="item of visibleItems"
+        :key="item.call_id"
+        :item="item"
+        :children-map="visibleChildrenMap"
+        :stages="stages"
+      />
     </ol>
   </section>
 </template>
 
 <style scoped>
-.progress { min-width:0; overflow-wrap:anywhere; color:var(--ink-sub); font-size:12px; }
-.live { border-radius:14px; padding:14px; background:var(--card-bg); border:1px solid var(--rule); }
-.progress-question { margin:0 0 10px; font-size:14px; color:var(--ink); }
-header,.headline { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap }
-header { justify-content:space-between; color:var(--teal); align-items:center }
-button { border:1px solid var(--rule); border-radius:20px; color:var(--ink); padding:6px 12px; }
+.progress { min-width:0; overflow-wrap:anywhere; color:var(--ink-sub, #3d5250); font-size:12px; }
+.live { border-radius:14px; padding:14px; background:var(--card-bg, #fffefa); border:1px solid var(--rule, rgba(25,47,50,0.12)); }
+.progress-question { margin:0 0 10px; font-size:14px; color:var(--ink, #192f32); }
+header { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--teal, #087c78); }
+header button { border:1px solid var(--rule, rgba(25,47,50,0.14)); border-radius:20px; color:var(--ink, #192f32); padding:6px 12px; background:transparent; cursor:pointer; }
 .step-list { padding:0 0 0 6px; margin:6px 0 0; list-style:none; }
-.step-item { position:relative; padding:4px 0 8px 13px; border-left:1px solid var(--rule); }
-.step-item:last-child { border-color:transparent; padding-bottom:0 }
-.step-item:before { content:''; border-radius:50%; width:7px; height:7px; background:var(--teal);
-  position:absolute; top:10px; left:-4px; }
-.failed:before { background:#a2571e; }
-.running:before { box-shadow:0 0 0 3px #11897926; }
-.skipped:before { background:var(--ink-sub); }
-.headline strong { flex:1; min-width:6em; color:var(--ink); }
-.failed,.failed strong { color:#a2571e; }
-.step-item p { margin:3px 0 0; line-height:1.55; }
-.time { font-variant-numeric: tabular-nums; }
-.actor { color:var(--teal); }
+
+.trace-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.trace-filter-btn {
+  border: 1px solid var(--rule, rgba(25, 47, 50, 0.12));
+  border-radius: 999px;
+  background: var(--card-bg, #fffefa);
+  color: var(--ink-sub, #3d5250);
+  font-size: 11px;
+  padding: 3px 9px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.trace-filter-btn:hover {
+  border-color: rgba(8, 124, 120, 0.32);
+}
+
+.trace-filter-btn.active {
+  background: rgba(8, 124, 120, 0.11);
+  border-color: rgba(8, 124, 120, 0.35);
+  color: var(--teal, #087c78);
+  font-weight: 600;
+}
 </style>
