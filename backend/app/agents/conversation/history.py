@@ -1,8 +1,11 @@
 """Keep dialogue, query conditions, focus and evidence independently."""
 from __future__ import annotations
 
+import json
 import math
+import re
 import time
+import unicodedata
 from copy import deepcopy
 
 from app.agents.formatting import display_decimal
@@ -19,6 +22,55 @@ def _comparison_key(text):
         if term in text:
             return text.replace(term, symbol, 1)
     return text
+
+
+def _canonical_question(text: str) -> str:
+    """Whitespace/punctuation-insensitive question identity (never drops words)."""
+    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    normalized = re.sub(r"\s+", "", normalized)
+    return normalized.strip("。.!！?？;；,，")
+
+
+def _request_fingerprint(text: str) -> str:
+    """Structured request semantics; any added metric/stat/order/scope invalidates reuse."""
+    from app.agents.conversation.delivery import explicit_outputs, metrics, operations
+    from app.agents.lexicon import extract_slots
+    from app.agents.query.conditions import parse_source_policy, scoped_sections
+
+    slots = extract_slots(text)
+    sections = scoped_sections(text)
+    try:
+        source_policy = parse_source_policy(text)
+    except Exception:
+        source_policy = {}
+    goals = explicit_outputs(text, sections)
+    slot_info = {
+        key: getattr(slots, key)
+        for key in (
+            "district", "street", "grid_id", "data_date", "date_range", "slot", "slot_window",
+            "compare_districts", "top_n", "threshold", "count_of", "op", "time_explicit",
+            "metric_ambiguous", "street_candidates", "date_out_of_range",
+        )
+    }
+    payload = {
+        "metrics": sorted(metrics(text)),
+        "ops": sorted(operations(text)),
+        "slots": slot_info,
+        "goals": [
+            [goal.metric, goal.op, sorted((list(k), v) for k, v in goal.scope),
+             sorted((list(k), v) for k, v in goal.predicates)]
+            for goal in goals
+        ],
+        "sections": [
+            [_canonical_question(section_text), section_slots.metric, section_slots.data_date,
+             list(section_slots.date_range or ()), section_slots.district, section_slots.street,
+             section_slots.grid_id, section_slots.slot, list(section_slots.slot_window or ()),
+             section_slots.top_n, section_slots.threshold, section_slots.op]
+            for section_text, section_slots in sections
+        ],
+        "source": source_policy,
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
 
 
 def _round_compact(value):
@@ -185,39 +237,84 @@ class History:
             if card["status"] != "empty" and name != "analyze_curve":
                 self.conditions = conditions
 
-    def reuse_fixed_history(self):
-        """Only an identical, dated, complete request can reuse an earlier historical receipt."""
-        if self.request.resume or self.request.focus_ref or not self.messages or not self.visible(self.focus):
+    def _reusable_turn(self, turn_id: str, result: dict, goals=()):
+        """Validate a prior stored turn as a complete, stable historical receipt set."""
+        if not isinstance(result, dict) or result.get("archived"):
             return None
-        last = self.messages[-1]
-        if last.get("result_id") != self.focus or last.get("unmet"):
+        if result.get("status") != "answered" or result.get("unmet") or result.get("clarify"):
             return None
-        prior_question = last.get("question") or ""
-        if prior_question != self.question and (self.conditions.get("threshold") is None
-                or _comparison_key(prior_question) != _comparison_key(self.question)):
+        # Reconciliation explicitly asks for fresh independent proof; never replay it silently.
+        if result.get("reconciliation_requested") or result.get("reconciliation"):
             return None
-        prior = self.index[self.focus]
-        if not prior["sources"] or not set(prior["sources"]) <= {"mysql", "hive"}:
+        outputs = result.get("outputs") or []
+        if not outputs:
             return None
-        if prior["tool"] not in ("compare_realtime_load", "query_data"):
+        items = []
+        for out in outputs:
+            if not isinstance(out, dict) or out.get("status") != "ok":
+                return None
+            rid = out.get("result_id")
+            if not rid:
+                return None
+            meta = self.index.get(rid)
+            if not meta or not self.visible(rid):
+                return None
+            if meta.get("tool") not in ("query_data", "compare_realtime_load"):
+                return None
+            if not meta.get("sources") or not set(meta["sources"]) <= {"mysql", "hive", "hbase"}:
+                return None
+            if (out.get("facts") or {}).get("data_freshness", {}).get("channel") != "history":
+                return None
+            if (out.get("table") or {}).get("truncated"):
+                return None
+            reference = Reference(result_id=rid, use="facts")
+            try:
+                self.resolve([reference], self.allowed)
+            except (ValueError, PermissionError):
+                return None
+            items.append((deepcopy(out), meta, reference))
+        if goals:
+            from app.agents.conversation.delivery import audit
+            _, missing = audit(goals, [out for out, _, _ in items])
+            if missing:
+                return None
+        return {"turn_id": turn_id, "items": items, "primary": result.get("primary_result_id"),
+                "answer": str(result.get("answer") or "")}
+
+    def reuse_fixed_history(self, goals=()):
+        """Reuse a complete identical fixed-history turn from this session.
+
+        Supports single or multi-output turns. Reuse requires the same canonical
+        question and structured request fingerprint; appending stats such as
+        “最高/排序” changes both and therefore forces a new execution.
+        """
+        if self.request.resume or self.request.followup or self.request.focus_ref or not self.messages:
             return None
-        old = self.store.get_turn(self.sid, prior["turn_id"])
-        result = (old or {}).get("result") or {}
-        if result.get("status") != "answered" or len(result.get("outputs", [])) != 1:
-            return None
-        card = deepcopy(self.card(self.focus))
-        if (card["status"] != "ok" or (card.get("table") or {}).get("truncated")
-                or (card["facts"].get("data_freshness") or {}).get("channel") != "history"):
-            return None
-        reference = Reference(result_id=self.focus, use="facts")
-        try:
-            self.resolve([reference], self.allowed)
-        except (ValueError, PermissionError):
-            return None
-        card["facts"]["reused_from"] = dict(result_id=self.focus, turn_id=prior["turn_id"])
-        card["trace"] = []
-        card["answer"] = "复用上次核验结果 · " + card["answer"].removeprefix("复用上次核验结果 · ")
-        return card, prior, reference
+        current_fp = _request_fingerprint(self.question)
+        for message in reversed(self.messages):
+            if not isinstance(message, dict) or message.get("unmet") or not message.get("result_id"):
+                continue
+            prior_question = str(message.get("question") or "")
+            if not prior_question:
+                continue
+            same_question = _canonical_question(prior_question) == _canonical_question(self.question)
+            legacy_threshold = (
+                self.conditions.get("threshold") is not None
+                and _comparison_key(prior_question) == _comparison_key(self.question)
+            )
+            if not (same_question or legacy_threshold):
+                continue
+            if _request_fingerprint(prior_question) != current_fp:
+                continue
+            turn_id = message.get("turn_id") or (self.index.get(message["result_id"]) or {}).get("turn_id")
+            if not turn_id:
+                continue
+            row = self.store.get_turn(self.sid, str(turn_id))
+            result = (row or {}).get("result") or {}
+            candidate = self._reusable_turn(str(turn_id), result, goals=goals)
+            if candidate:
+                return candidate
+        return None
 
     def select_event(self, ref, text, fact=None):
         """Only verified, adjacent measurements can become the focus of a handover."""
@@ -282,7 +379,8 @@ class History:
             self.messages.pop()
         self.messages.append(dict(question=self.question, answer=data.answer[:800],
                                   unmet=[str(u)[:80] for u in (data.unmet or [])[:3]],
-                                  result_id=data.primary_result_id or self.focus))
+                                  result_id=data.primary_result_id or self.focus,
+                                  turn_id=self.budget.policy.turn_id))
         while len(self.messages)>settings.chat_memory_window:
             old = self.messages.pop(0)
             self.summary = (self.summary + "\n" + old["question"] + " " + ("曾查询数据" if old.get("result_id") else old["answer"][:120]))[-1400:]

@@ -942,15 +942,43 @@ class Turn:
             return
 
         slots = self.bounds.slots
-        if (slots.data_date or slots.date_range) and not self.no_reads and not self.goals and not any(
+        if (slots.data_date or slots.date_range) and not self.no_reads and not self.bounds.pair and not any(
                 t in h.question for t in ("最新", "实时", "重新", "刷新", "预测")):
-            reused = h.reuse_fixed_history()
+            reused = h.reuse_fixed_history(self.goals)
             if reused:
-                card, prior, reference = reused
-                card["result_id"] = new_id()
-                engines = "、".join(prior["sources"])
-                self.stage(new_id(), "runtime", "复用上次历史结果", "skipped", f"来源 {engines}，无需重新读取")
-                self.add_result(card, {}, prior["tool"], prior["conditions"], references=[reference])
+                items = reused["items"]
+                prior_ids = [card.get("result_id") for card, _, _ in items]
+                primary_index = next(
+                    (i for i, rid in enumerate(prior_ids) if rid == reused.get("primary")), 0,
+                )
+                new_ids = []
+                source_names = set()
+                for index, (card, meta, reference) in enumerate(items):
+                    prior_rid = prior_ids[index]
+                    card["result_id"] = new_id()
+                    card["trace"] = []
+                    facts = dict(card.get("facts") or {})
+                    facts["reused_from"] = dict(result_id=prior_rid, turn_id=reused["turn_id"])
+                    card["facts"] = facts
+                    card["answer"] = "复用上次核验结果 · " + str(card.get("answer") or "").removeprefix("复用上次核验结果 · ")
+                    self.add_result(card, {}, meta.get("tool") or "query_data",
+                                    dict(meta.get("conditions") or {}), references=[reference])
+                    self.order[card["result_id"]] = index
+                    new_ids.append(card["result_id"])
+                    source_names.update(meta.get("sources") or [])
+                if new_ids:
+                    h.focus = new_ids[min(primary_index, len(new_ids) - 1)]
+                    focus_entry = h.index.get(h.focus) or {}
+                    if focus_entry.get("tool", "query_data") != "analyze_curve":
+                        h.conditions = dict(focus_entry.get("conditions") or {})
+                engines = "、".join(sorted(source_names)) or "历史结果"
+                detail = f"来源 {engines}，无需重新读取"
+                if len(items) > 1:
+                    detail = f"来源 {engines}，复用 {len(items)} 项核验结果，无需重新读取"
+                self.stage(new_id(), "runtime", "复用上次历史结果", "skipped", detail)
+                prior_answer = str(reused.get("answer") or "").removeprefix("复用上次核验结果 · ")
+                if prior_answer:
+                    self.answer = "复用上次核验结果 · " + prior_answer
                 return
         # Guard 1: Out-of-range date pre-check (0 LLM, 0 SQL)
         if (
