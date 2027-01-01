@@ -17,6 +17,7 @@ import { normalizeSpec } from '../charting/spec';
 import InlineCompactTable from './InlineCompactTable.vue';
 import MiniChartThumb from './MiniChartThumb.vue';
 import StageProgress from './StageProgress.vue';
+import AnswerBody from './AnswerBody.vue';
 
 const readStatus: Record<string, string> = { ok: '成功', empty: '空结果', failed: '失败', unavailable: '不可用' };
 
@@ -340,9 +341,7 @@ function onToggleFavorite() {
         </div>
 
         <p v-if="sourceDetail(selected.result)" class="source-detail">{{ sourceDetail(selected.result) }}</p>
-        <p v-if="fullAnswer" class="card-answer" data-testid="turn-full-answer">
-          {{ fullAnswer }}
-        </p>
+        <AnswerBody v-if="fullAnswer" class="card-answer" data-testid="turn-full-answer" :text="fullAnswer" />
         <p
           v-if="reconNotice"
           class="recon-banner"
@@ -401,7 +400,7 @@ function onToggleFavorite() {
             <span>沪电助手</span>
           </span>
         </div>
-        <p class="direct-answer">{{ fullAnswer }}</p>
+        <AnswerBody class="direct-answer" :text="fullAnswer" />
       </div>
     </div>
   </article>
@@ -740,7 +739,6 @@ function onToggleFavorite() {
   font-size: 13.5px;
   line-height: 1.65;
   color: var(--ink, #173d46);
-  white-space: pre-line;
   overflow-wrap: anywhere;
 }
 .recon-banner {
@@ -980,7 +978,6 @@ function onToggleFavorite() {
   font-size: 13px;
   line-height: 1.58;
   color: var(--ink, #192f32);
-  white-space: pre-line;
   overflow-wrap: anywhere;
 }
 

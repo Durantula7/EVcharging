@@ -32,6 +32,7 @@ group_by 用维度数组。区间总体不拆日，跨日时段排名按 ["date"
 每组排名用一次 query_standard_metric，intent=ranking，partition_by 仅 ["date"] 或 ["district"]，group_by 包含分区列和排名对象（街镇需 district、street，网格需 grid_id），top_n 为每组名次上限 1..20。全局榜省略 partition_by。
 非标准维度、跨表或自定义统计选 submit_read_query，仍只交业务参数，后续生成 SQL。按需 get_metric_definition(metric) 或 search_schema(query)。
 只选 available_tools 中的读数操作，执行端负责选源。歧义用 need_clarification(question)，无法满足用 unsupported(reason)。
+严格按当前 objective 与 question 明确要求规划：不得加入未要求的指标或统计（例如用户没问最高/最低就不要生成排名/峰谷，没问前N就不要设 top_n）。用户要求“每个/各街道（区/网格）”是列举全部分组汇总，用 intent=aggregate + group_by，不要改成 TopN 排名。objective 与 question 冲突时以 question 原文为准。
 每次返回 JSON 时附带 "thought" 字段，用一句中文（80字以内）说明规划依据：为什么选该指标、意图、时间粒度与分组。thought 仅作说明，不作为工具业务参数。"""
 _MULTI = """
 同一指标多项统计一次提交 {"tool":"query_standard_metric","arguments":{"metric":"指标名","stats":["sum","argmax","argmin"]}}。
@@ -414,6 +415,60 @@ def _subtask_descriptor(call, confirmed: dict, index: int) -> dict:
     }
 
 
+_RANK_REQUEST_RE = re.compile(
+    r"前\s*[一二三四五六七八九十百\d]+|top\s*\d+|排名|排行|排序|最[高低大多少]|峰值|谷值|峰时|谷时|"
+    r"哪[个些里]|谁|榜|第\s*[一二三四五六七八九十\d]+\s*名", re.I)
+_GROUP_ALL_RE = re.compile(r"每[个一]?|各|所有|全部|列[出]?|明细|分布|分别|按")
+
+
+def _downgrade_ranking_to_groups(call, original):
+    """'每个街道' is a complete grouped list, never an invented TopN ranking."""
+    args = call.get("arguments")
+    if not isinstance(args, dict):
+        return None
+    group = args.get("group_by") or []
+    if isinstance(group, str):
+        group = [group]
+    entity = [g for g in group if g in ("district", "street", "grid_id")]
+    if not entity or not _GROUP_ALL_RE.search(original):
+        return None
+    new_args = {k: v for k, v in args.items() if k not in ("direction", "top_n", "partition_by")}
+    new_args["intent"] = "aggregate"
+    if "group_by" not in new_args and group:
+        new_args["group_by"] = group
+    return {**call, "arguments": new_args}
+
+
+def _restrict_to_requested(expanded, original, request, confirmed):
+    """Bound the planner to what the delegated question actually asks.
+
+    LLM planners sometimes carry an earlier turn's operations into a new question
+    (e.g. adding a peak-slot ranking to a plain charge-load total), or turn a
+    'every street' list into a Top20 ranking, or duplicate a sibling sub-agent's
+    metric. Enforce the user's text deterministically before any read.
+    """
+    requested = set(metrics(original)) or set(metrics(request.objective))
+    ops = set(operations(original))
+    rank_ok = bool(ops & {"argmax", "argmin"}) or bool(_RANK_REQUEST_RE.search(original))
+    result = []
+    for call in expanded:
+        if not isinstance(call, dict) or call.get("tool") != "query_standard_metric":
+            result.append(call)
+            continue
+        args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+        metric = str(args.get("metric") or confirmed.get("metric") or "")
+        if requested and metric and metric not in requested:
+            continue
+        intent = str(args.get("intent") or "aggregate")
+        if intent == "ranking" and not rank_ok:
+            downgraded = _downgrade_ranking_to_groups(call, original)
+            if downgraded is None:
+                continue
+            call = downgraded
+        result.append(call)
+    return result if result else expanded
+
+
 def _reduce_intermediate_series(calls, confirmed, original, hints, outputs=None):
     """Push down an unrequested intermediate series for a scoped extrema query.
 
@@ -622,6 +677,8 @@ async def _delegate(args: dict, cfg: dict) -> list[dict]:
                           f"当前剩余读取预算 {max(0, max_reads - used)} 次）。", "unsupported")]
         elif len(expanded) + steps > 5:
             expanded = expanded[:4 - steps] + ["剩余统计超出本次工具调用上限，尚未执行。"]
+        if not reconcile:
+            expanded = _restrict_to_requested(expanded, original, request, confirmed)
     except OutsideCoverage as exc:
         return [_failure(args, str(exc), "out_of_range")]
     except (ValidationError, TypeError, AttributeError):

@@ -148,7 +148,15 @@ class TurnBounds:
 
         text, slots = self.text, self.slots
         parts = self.parts.get(name, [])
-        if len(parts) > 1 and name != "query_data":
+        matched_section = None
+        if name == "query_data" and len(self.sections) > 1:
+            # A compound question split into independent data queries: hand each
+            # delegation only its matching clause so a sub-agent cannot plan or
+            # duplicate the sibling clause from the full original question.
+            matched_section = self._match_section(spec)
+            if matched_section:
+                text, slots = matched_section
+        if matched_section is None and len(parts) > 1 and name != "query_data":
             # Match each proposed tuple as a whole, never a cross product of
             # all districts and times mentioned anywhere in the question.
             candidates = []
@@ -161,7 +169,7 @@ class TurnBounds:
             if not candidates or any(s != candidates[0][0] for s, _ in candidates):
                 raise ValueError("请逐项对应原问中的地区、日期和时段。")
             parts = [candidates[0][1]]
-        if len(parts) == 1 and (len(self.parts) > 1 or self.denied or len(self.parts[name]) > 1):
+        if matched_section is None and len(parts) == 1 and (len(self.parts) > 1 or self.denied or len(self.parts[name]) > 1):
             text, slots = parts[0].text, parts[0].slots
         if name == "query_data" and len(parts) <= 1:
             check_partition(text)
@@ -206,6 +214,36 @@ class TurnBounds:
                   and not re.search("滚动|盲测|日前|模式|实验", self.text)):
                 spec.experiment = history.conditions["experiment"]
         return BoundGoal(name, spec, text, slots, policy)
+
+    def _match_section(self, spec):
+        """Bind one query_data proposal to a unique clause when its metric/scope is unambiguous."""
+        from app.agents.conversation.delivery import metrics as _metrics
+
+        objective = str(getattr(spec, "objective", "") or "")
+        obj_metrics = set(_metrics(objective))
+        scope = getattr(spec, "scope", None)
+        metric_matches = []
+        for section_text, section_slots in self.sections:
+            section_metrics = set(_metrics(section_text))
+            if obj_metrics and section_metrics and (obj_metrics & section_metrics):
+                metric_matches.append((section_text, section_slots))
+        if len(metric_matches) == 1:
+            return metric_matches[0]
+        if len(metric_matches) > 1:
+            return None
+        district = getattr(scope, "district", "") if scope is not None else ""
+        street = getattr(scope, "street", "") if scope is not None else ""
+        grid = getattr(scope, "grid_id", "") if scope is not None else ""
+        if district or street or grid:
+            scope_matches = [
+                (section_text, section_slots) for section_text, section_slots in self.sections
+                if (district and section_slots.district == district)
+                or (street and section_slots.street == street)
+                or (grid and section_slots.grid_id == grid)
+            ]
+            if len(scope_matches) == 1:
+                return scope_matches[0]
+        return None
 
 
 def historical_point(text, slots):

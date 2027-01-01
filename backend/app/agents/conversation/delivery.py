@@ -384,6 +384,30 @@ def _complete_stats(answer, facts):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(parts)), extra
 
 
+_GROUP_STATEMENT_PAIR = re.compile(
+    r"([\u4e00-\u9fa5]{2,}(?:区|县|市))?([\u4e00-\u9fa5]{2,}(?:镇|街道|乡|园区|新区|开发区))"
+    r"（([\d,]+(?:\.\d+)?)\s*[^（）]*）"
+)
+
+
+def _group_statement_covered(statement: str, answer: str) -> bool:
+    """A grouped list already rendered as a table/list in the model reply must not be
+    appended again as one long prose sentence by complete_reply."""
+    pairs = _GROUP_STATEMENT_PAIR.findall(statement or "")
+    if len(pairs) < 2:
+        return False
+    body = re.sub(r"\s+", "", (answer or "").replace(",", ""))
+    if not body:
+        return False
+    for _district, short_name, number in pairs:
+        compact_num = number.replace(",", "")
+        if compact_num not in body:
+            return False
+        if short_name and short_name not in body:
+            return False
+    return True
+
+
 def complete_reply(answer, facts):
     # Normalized evidence text is sufficient. Preserve the model's analysis;
     # never assume that citing a card means that its requested value is visible.
@@ -411,6 +435,8 @@ def complete_reply(answer, facts):
         body = answer.replace(",", "")
         missing = []
         for goal, statement in facts.items():
+            if _group_statement_covered(statement, answer):
+                continue
             label = METRIC_REGISTRY[goal.metric].label
             value = statement.rstrip("。").partition("为 ")[-1].replace(",", "")
             if (not value or not any(label in line and value in line for line in body.splitlines())

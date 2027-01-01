@@ -57,6 +57,28 @@ _TRANSIENT_PRE_EXEC_CODES = frozenset({
 _DANGLING_LEAD_RE = re.compile(r"^(?:需要说明|补充说明|需要注意的是|注意|该值|这一数值|以上|其中|另外|此外|注[：:])")
 
 
+_FOLLOWUP_MARKERS = re.compile(
+    r"呢|该[区市县镇街个]|这个|这次|这里|这些|这[些个]?|那[个次里天些]?|上面|上述|前面|刚才|上次|之前|先前|"
+    r"同样|照旧|继续|再[看查问画做]?|换成|改为|改成|换|它们|其中|还有|另外|同一|同上|对比|相比|比上|接着|根据这"
+)
+
+
+def _is_self_contained(question: str, bounds: TurnBounds) -> bool:
+    """A new independent question names its own metric and anchor (date/scope) without anaphora.
+    Such a turn must not inherit the previous turn's active conditions, statistics or results."""
+    if not metrics(question):
+        return False
+    slots = bounds.slots
+    anchored = bool(
+        slots.data_date or slots.date_range or slots.slot or slots.slot_window
+        or slots.district or slots.street or slots.grid_id
+        or "全市" in question or "上海市" in question or "上海" in question
+    )
+    if not anchored:
+        return False
+    return not _FOLLOWUP_MARKERS.search(question)
+
+
 def _parens_balanced(text: str) -> bool:
     pairs = {"(": ")", "（": "）", "[": "]", "【": "】"}
     closers = set(pairs.values())
@@ -294,6 +316,7 @@ class Turn:
         self.decide = Decisions(owner, budget)
         self.offline = not self.decide.available
         self.bounds = TurnBounds(self.history.question, owner.street_cache)
+        self.fresh_topic = _is_self_contained(self.history.question, self.bounds)
         self.no_reads = self.bounds.no_reads
         self.progress = {}
         self.seen = set()
@@ -977,7 +1000,7 @@ class Turn:
             if not self.offline:
                 cid = new_id()
                 self.stage(cid,"main","核对问题和证据","running")
-                payload = dict(h.payload(), question=normalize_calendar_day(h.question),
+                payload = dict(h.payload(include_history=not self.fresh_topic), question=normalize_calendar_day(h.question),
                                no_reads=self.no_reads, scope_hints=hints,
                                history_calendar=dict(coverage=[VALID_DATE_MIN, VALID_DATE_MAX],
                                                      default_day=self.default_day),

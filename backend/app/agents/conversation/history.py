@@ -244,7 +244,13 @@ class History:
                           summary=f"{label}在 {start} 至 {end}，变化量为 {display_decimal(delta):+,.2f} kW。",
                           limitations=card["limitations"])
 
-    def payload(self):
+    def payload(self, *, include_history: bool = True):
+        if not include_history:
+            # A self-contained new question must not inherit the previous turn's
+            # active conditions/focus/results as if they were current constraints.
+            return dict(question=self.question, recent=[], summary="", focus_event=None,
+                        conditions={}, page_defaults=self.context, focus=None, results={},
+                        observations=[compact(c) for c in self.cards.values()], new_topic=True)
         recent = [m if not m.get("result_id") or self.visible(m["result_id"]) else
                   {"question":m["question"], "answer":"原证据不可用，请重新查询。"} for m in self.messages]
         event = self.event if self.visible(self.focus) and self.event.get("result_id")==self.focus else None
