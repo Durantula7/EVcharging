@@ -523,7 +523,8 @@ async def test_wave6_schema_defs_dedup_and_safe_return_direct():
     with pytest.raises(ValidationError):
         DataRequest.model_validate({"objective": "查桩数", "return_direct": True})
 
-    # Clean single query_data with return_direct=True skips the 2nd main LLM synthesis turn
+    # Even a clean single query_data must return to the Main Agent for final
+    # verification and composition; return_direct cannot bypass that step.
     from app.agents.local_ports import SamplePorts
     ports = SamplePorts()
     ports.mode = "real"
@@ -533,10 +534,17 @@ async def test_wave6_schema_defs_dedup_and_safe_return_direct():
         if purpose == "data_plan":
             return {"tool": "query_standard_metric", "arguments": {"metric": "pile_count"}}
         main_calls[0] += 1
+        obs = payload.get("observations") or []
+        if not obs:
+            return {
+                "action": "call",
+                "calls": [{"tool": "query_data", "arguments": {"objective": "查全市充电桩数"}}],
+                "return_direct": True,
+            }
         return {
-            "action": "call",
-            "calls": [{"tool": "query_data", "arguments": {"objective": "查全市充电桩数"}}],
-            "return_direct": True,
+            "action": "answer",
+            "answer": f"上海市共有 {obs[0]['facts']['single_value']} 根充电桩。",
+            "refs": [obs[0]["result_id"]],
         }
 
     # Ensure zero limitations (real mode on card)
@@ -548,7 +556,10 @@ async def test_wave6_schema_defs_dedup_and_safe_return_direct():
 
     ports.select = real_select
     res = (await agent(ports, decide_direct).handle_turn(req("上海市有多少根充电桩"))).data
-    assert res.status == "answered" and main_calls[0] == 1 and "250" in res.answer
+    assert res.status == "answered" and main_calls[0] == 2 and "250" in res.answer
+    main_steps = [p for p in res.progress if p.actor == "main" and p.kind == "stage"]
+    assert len(main_steps) == 2
+    assert any("证据已足够" in p.detail for p in main_steps)
 
     # Conditional recompute wording (O01) blocks return_direct so main LLM runs step 2
     main_calls_o01 = [0]

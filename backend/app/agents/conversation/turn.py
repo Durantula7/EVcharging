@@ -1228,23 +1228,10 @@ class Turn:
                 h.focus = min(accepted, key=lambda k: self.order[k])
             if self.pair_result or self.source_fallback or self.boundary or self.clarify or self.offline or len(h.cards) == before:
                 return
-            # Only a self-contained scalar or explicitly requested, complete list may stand alone.
-            if ((action.return_direct or not self.owner.decide) and len(action.calls) == len(h.cards) == 1
-                    and len(metrics(h.question)) <= 1
-                    and not (explain or self.goals or self.bounds.when or self.unmet or self.transient_cards
-                             or self.bounds.missing(h.cards.values()))):
-                op, card = action.calls[0], next(iter(h.cards.values()))
-                query = (card.get("semantic") or {}).get("query_spec") or {}
-                table = card.get("table") or {}
-                full_list = (query.get("intent") == "ranking" and not table.get("truncated")
-                             and (query.get("partition_by") or (
-                                 action.return_direct and len(table.get("rows", [])) == query.get("top_n"))))
-                if (op.tool == "query_data" and not op.arguments.get("requirements") and not slots.compare_districts
-                        and card["status"] == "ok" and not set(card.get("limitations", ())).difference({
-                            "本项使用本地样例数据。", "模型未参与本项解读，使用已校验的规则/算子模板。"})
-                        and (card["facts"].get("single_value") is not None or full_list)
-                        and card["query_method"] in ("semantic", "template", "tool_lookup")):
-                    return
+            # Always return to the Main Agent after a read so it verifies the
+            # evidence and composes the final answer in its own visible step.
+            # `return_direct` is retained only as an ignored legacy field on
+            # replayed/adaptor decisions; it no longer bypasses the final step.
         self.unmet.append("本轮决策额度已用完。")
 
     def finish(self, stop=None):

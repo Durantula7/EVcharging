@@ -31,7 +31,11 @@ def test_grid_snapshot_sql(ports, case, tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CHAT_HISTORY_DB_PATH", str(tmp_path / "history.sqlite"))
     async def decide(_system, payload, purpose):
         if purpose == "main":
+            obs = payload.get("observations") or []
             q = payload["question"]
+            if obs:
+                return dict(action="answer", answer=obs[-1]["answer"],
+                            refs=[o["result_id"] for o in obs])
             if case == "M06" and q in SNAPSHOTS[case][1:]:
                 focus = payload["focus"]
                 assert "浦东新区" in focus["answer"]
