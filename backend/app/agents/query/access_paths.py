@@ -26,8 +26,15 @@ _SLOT_METRICS = frozenset({
     "charge_load_kw", "veh_count", "charging_veh_count", "energy_kwh",
     "load_ratio", "capacity_kw",
 })
+_CITY_DAILY_METRICS = frozenset({
+    "energy_kwh", "peak_load_kw", "load_ratio", "capacity_kw", "pile_count",
+})
+_DISTRICT_DAILY_METRICS = frozenset({
+    "energy_kwh", "load_ratio", "capacity_kw", "pile_count",
+})
 _STREET_GROUPS = ((), ("street",), ("district", "street"))
 _GRID_GROUPS = ((), ("grid_id",))
+_AREA_GROUPS = ((), ("district",))
 
 Validator = Callable[
     ["HBaseAccessPath", list[dict[str, Any]], dict[str, Any], dict[str, Any], str,
@@ -96,6 +103,52 @@ def validate_street_point(
     return rows, status
 
 
+def validate_area_point(
+    path: "HBaseAccessPath",
+    rows: list[dict[str, Any]],
+    window: dict[str, Any],
+    scope: dict[str, Any],
+    metric: str,
+    coverage: dict[str, Any],
+    limitations: list[str],
+    status: str,
+) -> tuple[list[dict[str, Any]], str]:
+    """Validate one city/district point row and project grid coverage evidence."""
+    target_date = str(window.get("date") or "")[:10]
+    slot_req = window.get("slot")
+    if len(rows) != 1:
+        raise ValueError("HBase 区域点查应返回唯一记录。")
+    row = rows[0]
+    district_req = str((scope or {}).get("district") or "")
+    if (not target_date or slot_req is None
+            or str(row.get("date") or "")[:10] != target_date
+            or int(row.get("slot") or 0) != int(slot_req)
+            or (district_req and str(row.get("district") or "") != district_req)):
+        raise ValueError("HBase 区域点查的日期、时段或行政区与请求不一致。")
+    grid_count = missing_count = None
+    if {"grid_count", "missing_count"} <= set(path.required_metadata_columns):
+        try:
+            grid_count = int(row.get("grid_count"))
+            missing_count = int(row.get("missing_count"))
+        except (TypeError, ValueError):
+            grid_count = missing_count = None
+    if (grid_count is not None and grid_count > 0
+            and missing_count is not None and 0 <= missing_count <= grid_count):
+        coverage.update(grid_count=grid_count, expected_count=grid_count,
+                        observed_count=grid_count - missing_count,
+                        missing_count=missing_count)
+    else:
+        limitations.append("HBase 区域点查缺少网格覆盖计数，未按全量覆盖处理。")
+    if row.get(metric) is None or (grid_count is not None and missing_count == grid_count):
+        rows = []
+        status = "empty"
+        limitations.append("该范围没有有效测量值，未按零计算。")
+    else:
+        rows = [{k: row.get(k) for k in ("date", "slot", "district", metric)
+                 if row.get(k) is not None}]
+    return rows, status
+
+
 @dataclass(frozen=True)
 class HBaseAccessPath:
     """One declarative HBase lookup/scan capability."""
@@ -107,7 +160,7 @@ class HBaseAccessPath:
     goal: str
     scan_kind: str                 # point | prefix_scan
     cost_tier: str                 # point | curve
-    scope: str                     # grid | street
+    scope: str                     # grid | street | district | city
     key_fields: tuple[str, ...]
     metrics: frozenset[str]
     group_by: tuple[tuple[str, ...], ...]
@@ -131,6 +184,12 @@ class HBaseAccessPath:
                 return False
         elif self.scope == "street":
             if not spec.get("street") or spec.get("grid_id"):
+                return False
+        elif self.scope == "district":
+            if not spec.get("district") or spec.get("street") or spec.get("grid_id"):
+                return False
+        elif self.scope == "city":
+            if any(spec.get(key) for key in ("district", "street", "grid_id")):
                 return False
         else:
             return False
@@ -240,6 +299,56 @@ HBASE_ACCESS_PATHS: tuple[HBaseAccessPath, ...] = (
         include_date=True, include_slot=False, rowkey_template="{district}|{street}|{date}",
         coverage_fields=("date", "date_range"),
     ),
+    HBaseAccessPath(
+        id="city_15min_curve", legacy_kind="city_15min", lookup_type="city_15min",
+        table="city_15min", goal="curve", scan_kind="prefix_scan", cost_tier="curve",
+        scope="city", key_fields=(), metrics=frozenset({"charge_load_kw"}),
+        group_by=(("slot",),), intent=None, slot_rule="forbidden", date_rule="required",
+        include_date=True, include_slot=False, prefix_template="{date}|",
+        expected_rows=96, coverage_fields=("date", "date_range"),
+    ),
+    HBaseAccessPath(
+        id="city_point", legacy_kind="city_point", lookup_type="city_15min",
+        table="city_15min", goal="city_point", scan_kind="point", cost_tier="point",
+        scope="city", key_fields=(), metrics=frozenset({"charge_load_kw"}),
+        group_by=((),), intent="aggregate", slot_rule="required", date_rule="required",
+        include_date=True, include_slot=True, rowkey_template="{date}|{slot:02d}",
+        required_metadata_columns=("grid_count", "missing_count"),
+        coverage_fields=("date", "date_range"), validator=validate_area_point,
+    ),
+    HBaseAccessPath(
+        id="city_daily", legacy_kind="city_daily", lookup_type="city_daily",
+        table="city_daily", goal="city_daily", scan_kind="point", cost_tier="point",
+        scope="city", key_fields=(), metrics=_CITY_DAILY_METRICS,
+        group_by=((),), intent="aggregate", slot_rule="forbidden", date_rule="required",
+        include_date=True, include_slot=False, rowkey_template="{date}",
+        coverage_fields=("date", "date_range"),
+    ),
+    HBaseAccessPath(
+        id="district_15min_curve", legacy_kind="district_15min", lookup_type="district_15min",
+        table="district_15min", goal="curve", scan_kind="prefix_scan", cost_tier="curve",
+        scope="district", key_fields=("district",), metrics=frozenset({"charge_load_kw"}),
+        group_by=(("slot",),), intent=None, slot_rule="forbidden", date_rule="required",
+        include_date=True, include_slot=False, prefix_template="{district}|{date}|",
+        expected_rows=96, coverage_fields=("date", "date_range"),
+    ),
+    HBaseAccessPath(
+        id="district_point", legacy_kind="district_point", lookup_type="district_15min",
+        table="district_15min", goal="district_point", scan_kind="point", cost_tier="point",
+        scope="district", key_fields=("district",), metrics=frozenset({"charge_load_kw"}),
+        group_by=_AREA_GROUPS, intent="aggregate", slot_rule="required", date_rule="required",
+        include_date=True, include_slot=True, rowkey_template="{district}|{date}|{slot:02d}",
+        required_metadata_columns=("grid_count", "missing_count"),
+        coverage_fields=("date", "date_range"), validator=validate_area_point,
+    ),
+    HBaseAccessPath(
+        id="district_daily", legacy_kind="district_daily", lookup_type="district_daily",
+        table="district_daily", goal="district_daily", scan_kind="point", cost_tier="point",
+        scope="district", key_fields=("district",), metrics=_DISTRICT_DAILY_METRICS,
+        group_by=_AREA_GROUPS, intent="aggregate", slot_rule="forbidden", date_rule="required",
+        include_date=True, include_slot=False, rowkey_template="{district}|{date}",
+        coverage_fields=("date", "date_range"),
+    ),
 )
 
 _PATHS_BY_ID = {path.id: path for path in HBASE_ACCESS_PATHS}
@@ -318,5 +427,5 @@ def validate_hbase_result(
 __all__ = [
     "HBASE_ACCESS_PATHS", "HBaseAccessPath", "access_path_by_id", "access_path_for_goal",
     "compile_hbase_plan", "hbase_required_metadata_columns", "match_access_paths",
-    "resolve_access_path", "validate_hbase_result", "validate_street_point",
+    "resolve_access_path", "validate_area_point", "validate_hbase_result", "validate_street_point",
 ]

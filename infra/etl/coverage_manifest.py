@@ -100,7 +100,12 @@ def hbase_tables(conn, namespace="cpw"):
     names = set(conn.tables())
     tables = {}
     metadata_by_table = hbase_required_metadata_columns()
-    for name in ("street_daily", "street_15min", "grid_latest", "grid_15min"):
+    expected_entities = {
+        "grid_latest": 28110, "city_daily": 1, "city_15min": 1,
+        "district_daily": 16, "district_15min": 16,
+    }
+    for name in ("street_daily", "street_15min", "grid_latest", "grid_15min",
+                 "city_15min", "city_daily", "district_15min", "district_daily"):
         table = f"{namespace}:{name}"
         tables[name] = {}
         if table.encode() not in names:
@@ -115,21 +120,39 @@ def hbase_tables(conn, namespace="cpw"):
             if day not in DAYS or any(cells.get(flag) not in (b"0", b"1") for flag in flags):
                 continue
             if metadata and any(cells.get(column) in (None, b"") for column in metadata):
-                # Street point routing needs grid_count/missing_count coverage metadata.
                 continue
             raw_slot = cells.get(b"d:slot", b"")
             slot = int(raw_slot) if timed and raw_slot.isdigit() else (0 if timed else 1)
-            suffix = (f"|{day}" if name != "grid_latest" else "") + (f"|{slot:02d}" if timed else "")
-            raw = key.decode()
-            if not raw.endswith(suffix) or not 1 <= slot <= 96:
+            if not 1 <= slot <= 96:
                 continue
-            seen[day][raw.removesuffix(suffix)] |= 1 << (slot - 1)
+            raw = key.decode()
+            if name == "grid_latest":
+                if not raw:
+                    continue
+                entity = raw
+            elif name == "city_daily":
+                if raw != day:
+                    continue
+                entity = "__city__"
+            elif name == "city_15min":
+                if raw != f"{day}|{slot:02d}":
+                    continue
+                entity = "__city__"
+            else:
+                suffix = f"|{day}" + (f"|{slot:02d}" if timed else "")
+                if not raw.endswith(suffix):
+                    continue
+                entity = raw.removesuffix(suffix)
+                if not entity:
+                    continue
+            seen[day][entity] |= 1 << (slot - 1)
         mask = (1 << 96) - 1 if timed else 1
+        expected = expected_entities.get(name, 226)
         for day, rows in seen.items():
-            complete = [key for key, bits in rows.items() if key and bits == mask]
+            complete = [key for key, bits in rows.items() if bits == mask]
             if name == "grid_15min":
                 tables[name][day] = complete
-            elif len(complete) == len(rows) == (28110 if name == "grid_latest" else 226):
+            elif len(complete) == len(rows) == expected:
                 tables[name][day] = True
     return tables
 

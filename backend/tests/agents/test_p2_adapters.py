@@ -347,3 +347,53 @@ def test_hbase_tool_surfaces_total_read_and_connect_timings():
             assert out["connect_ms"] == 0.0 and out["connection_reused"] is True
     finally:
         ports._reset_hbase_repo()
+
+
+def test_agent_ports_city_and_district_scans_map_rows_and_reject_bad_keys():
+    class FakeRepo:
+        connected = True
+
+        def scan_city_15min(self, data_date, *, slot=None):
+            return [dict(rowkey=f"{data_date}|73", date=data_date, slot=73,
+                         charge_load="1234.5", grid_count="5000", missing_count="10")]
+
+        def scan_district_15min(self, district, data_date, *, slot=None):
+            return [dict(rowkey=f"{district}|{data_date}|73", date=data_date, district=district,
+                         slot=73, charge_load="31000", grid_count="238", missing_count="4")]
+
+        def get_city_daily(self, data_date):
+            return [dict(rowkey=data_date, date=data_date, energy_kwh="2465487.45",
+                         load_ratio="0.0143")]
+
+        def get_district_daily(self, district, data_date):
+            return [dict(rowkey=f"{district}|{data_date}", date=data_date, district=district,
+                         energy_kwh="12345.0", load_ratio="0.02")]
+
+        def close(self):
+            pass
+
+    ports = AgentPorts(AgentSettings(hbase_enabled=True))
+    fake = FakeRepo()
+    ports._hbase_repo = fake
+    try:
+        city = asyncio.run(ports.city_scan(DAY, slot=73))
+        assert city["source"] == "HBase cpw:city_15min"
+        assert float(city["rows"][0]["charge_load_kw"]) == 1234.5
+        assert int(city["rows"][0]["grid_count"]) == 5000
+        district = asyncio.run(ports.district_scan("杨浦区", DAY, slot=73))
+        assert district["source"] == "HBase cpw:district_15min"
+        assert float(district["rows"][0]["charge_load_kw"]) == 31000.0
+        city_daily = asyncio.run(ports.city_scan(DAY, daily=True))
+        assert city_daily["source"] == "HBase cpw:city_daily"
+        assert float(city_daily["rows"][0]["energy_kwh"]) == 2465487.45
+        district_daily = asyncio.run(ports.district_scan("杨浦区", DAY, daily=True))
+        assert district_daily["source"] == "HBase cpw:district_daily"
+        assert district_daily["rows"][0]["district"] == "杨浦区"
+
+        fake.scan_district_15min = lambda district, data_date, *, slot=None: [dict(
+            rowkey=f"虹口区|{data_date}|73", date=data_date, district="虹口区", slot=73,
+            charge_load="1", grid_count="1", missing_count="0")]
+        with pytest.raises(DataSourceUnavailableError, match="行键与业务字段不一致"):
+            asyncio.run(ports.district_scan("杨浦区", DAY, slot=73))
+    finally:
+        ports._reset_hbase_repo()

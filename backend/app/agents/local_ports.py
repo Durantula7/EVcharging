@@ -197,6 +197,49 @@ class SamplePorts:
             rows.pop(70)
         return self._result("hbase.street_daily" if daily else "hbase.street_15min", rows, date)
 
+    async def district_scan(self, district, date, *, daily=False, slot=None):
+        record = {"district": district, "date": date, "daily": daily}
+        if slot is not None:
+            record["slot"] = slot
+        await self._record("hbase", **record)
+        sql = ("SELECT * FROM ads_district_supply WHERE district=? AND date=?" if daily else
+               """SELECT date, district, slot, sum(charge_load_kw) charge_load_kw,
+                  count(*) grid_count, sum(missing_power) missing_count
+                  FROM dws_panel JOIN dim_grid USING(grid_id) WHERE district=? AND date=?
+                  GROUP BY slot ORDER BY slot""")
+        rows = self._rows(sql, (district, date))
+        if slot is not None:
+            try:
+                rows = [row for row in rows if int(row.get("slot") or 0) == int(slot)]
+            except (TypeError, ValueError):
+                rows = []
+        if rows and self.scenario == "duplicate":
+            rows[-1] = rows[0]
+        if rows and self.scenario == "missing_slot" and slot is None:
+            rows.pop(70)
+        return self._result("hbase.district_daily" if daily else "hbase.district_15min", rows, date)
+
+    async def city_scan(self, date, *, daily=False, slot=None):
+        record = {"date": date, "daily": daily}
+        if slot is not None:
+            record["slot"] = slot
+        await self._record("hbase", **record)
+        sql = ("SELECT * FROM ads_kpi WHERE date=?" if daily else
+               """SELECT date, slot, sum(charge_load_kw) charge_load_kw,
+                  count(*) grid_count, sum(missing_power) missing_count
+                  FROM dws_panel WHERE date=? GROUP BY slot ORDER BY slot""")
+        rows = self._rows(sql, (date,))
+        if slot is not None:
+            try:
+                rows = [row for row in rows if int(row.get("slot") or 0) == int(slot)]
+            except (TypeError, ValueError):
+                rows = []
+        if rows and self.scenario == "duplicate":
+            rows[-1] = rows[0]
+        if rows and self.scenario == "missing_slot" and slot is None:
+            rows.pop(70)
+        return self._result("hbase.city_daily" if daily else "hbase.city_15min", rows, date)
+
     async def grid_scan(self, grid_id, date, *, slot=None):
         await self._record("hbase", grid_id=grid_id, date=date, slot=slot)
         sql = (

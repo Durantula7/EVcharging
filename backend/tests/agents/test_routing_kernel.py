@@ -103,7 +103,7 @@ def test_narrow_history_and_seven_day_scan_use_mysql_while_twelve_day_uses_hive(
         ports.db.close()
 
 
-def test_single_day_city_scan_still_uses_mysql():
+def test_single_day_city_curve_matches_registered_hbase_path_when_warm():
     ports = SamplePorts()
     try:
         filters = {"date": DAY}
@@ -112,10 +112,23 @@ def test_single_day_city_scan_still_uses_mysql():
             window={"date": DAY}, filters=filters,
         )
         decision = _route(ports, plan)
-        assert plan["expected_source"] == "mysql"
-        costs = {c["engine"]: c["cost_ms"] for c in decision["candidates"] if c.get("eligible")}
-        assert costs["mysql"] < costs["hive"]
-        assert decision["features"]["days"] == 1 and decision["features"]["slots"] == 96
+        assert plan["expected_source"] == "hbase" and plan["tool_name"] == "hbase_lookup"
+        assert plan["goal"] == "curve"
+        assert plan["params"]["lookup_type"] == "city_15min"
+        assert plan["params"]["row_prefix"] == f"{DAY}|"
+        assert decision["chosen"] == "hbase" and decision["mode"] == "cost"
+        assert decision["access_path_id"] == "city_15min_curve"
+        assert decision["resolved_access_path_id"] == "city_15min_curve"
+        assert decision["features"]["access_path_id"] == "city_15min_curve"
+
+        # The same route still falls back to SQL when HBase is not authorized.
+        excluded = _plan(
+            spec={"metric": "charge_load_kw", "intent": "time", "group_by": ["slot"], "date": DAY},
+            window={"date": DAY}, filters=filters,
+        )
+        decision = _route(ports, excluded, {"source_hint": "auto", "exclude_sources": ["hbase"]})
+        assert excluded["expected_source"] == "mysql" and decision["chosen"] == "mysql"
+        assert decision["access_path_id"] is None
     finally:
         ports.db.close()
 

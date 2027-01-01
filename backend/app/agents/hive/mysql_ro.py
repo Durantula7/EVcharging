@@ -447,6 +447,14 @@ class AgentPorts:
                         raw = repo.get_street_daily(*keys)
                     elif kind == "grid_15min":
                         raw = repo.scan_grid_15min(keys[0], keys[1], slot=slot)
+                    elif kind == "city_daily":
+                        raw = repo.get_city_daily(*keys)
+                    elif kind == "district_daily":
+                        raw = repo.get_district_daily(*keys)
+                    elif kind == "city_15min":
+                        raw = repo.scan_city_15min(keys[0], slot=slot)
+                    elif kind == "district_15min":
+                        raw = repo.scan_district_15min(keys[0], keys[1], slot=slot)
                     elif slot is None:
                         raw = repo.scan_street_15min(*keys)
                     else:
@@ -477,7 +485,7 @@ class AgentPorts:
                 for values in raw:
                     row = {k: (None if v == "" else v) for k, v in values.items()}
                     key = "|".join(keys)
-                    if kind == "street_15min":
+                    if kind in ("street_15min", "district_15min", "city_15min"):
                         key += f"|{int(row['slot']):02d}"
                         for field, name in (("charge_load", "charge_load_kw"), ("station_load", "station_load_kw"),
                                             ("pv_gen", "pv_gen_kw"), ("num_vehicle", "veh_count"),
@@ -488,9 +496,15 @@ class AgentPorts:
                         # The legacy d:charge_load column is 96 * daily mean. It is not instantaneous power.
                         for legacy in ("charge_load", "xzq_name", "jd_name", "pile_cnt", "veh", "chg"):
                             row.pop(legacy, None)
-                    if (row.get("rowkey") != key or not row.get("date") or
-                            (kind != "grid_latest"
-                             and tuple(row.get(k) for k in ("district", "street", "date")) != keys)):
+                    valid = row.get("rowkey") == key and bool(row.get("date"))
+                    if valid and kind in ("street_daily", "street_15min"):
+                        valid = tuple(row.get(k) for k in ("district", "street", "date")) == keys
+                    elif valid and kind in ("district_daily", "district_15min"):
+                        valid = tuple(row.get(k) for k in ("district", "date")) == keys
+                    elif valid and kind in ("city_daily", "city_15min"):
+                        valid = str(row.get("date")) == keys[0]
+                    if (not valid or (slot is not None and kind.endswith("_15min")
+                                      and int(row.get("slot") or 0) != int(slot))):
                         raise DataSourceUnavailableError("HBase 行键与业务字段不一致")
                     rows.append(row)
         except (TimeoutError, socket.timeout) as exc:
@@ -547,6 +561,32 @@ class AgentPorts:
             if "HBase 点查失败" in str(exc):
                 raise DataSourceUnavailableError(str(exc).replace("HBase 点查失败", "HBase 网格点查失败")) from exc
             raise
+
+    async def city_scan(self, date: str, *, daily: bool = False,
+                        slot: int | None = None) -> PortQueryResult:
+        day = str(date or "")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            raise ValueError("无效的 HBase 城市日期")
+        if slot is not None and (daily or not isinstance(slot, int) or isinstance(slot, bool)
+                                 or not 1 <= slot <= 96):
+            raise ValueError("无效的 HBase 城市时段")
+        if not self.settings.hbase_enabled:
+            raise HBaseDisabled("HBase 未启用。")
+        return await self._hbase("city_daily" if daily else "city_15min", day, slot=slot)
+
+    async def district_scan(self, district: str, date: str, *, daily: bool = False,
+                            slot: int | None = None) -> PortQueryResult:
+        name, day = str(district or ""), str(date or "")
+        if not name or "|" in name or len(name) > 100:
+            raise ValueError("无效的 HBase 行政区")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            raise ValueError("无效的 HBase 行政区日期")
+        if slot is not None and (daily or not isinstance(slot, int) or isinstance(slot, bool)
+                                 or not 1 <= slot <= 96):
+            raise ValueError("无效的 HBase 行政区时段")
+        if not self.settings.hbase_enabled:
+            raise HBaseDisabled("HBase 未启用。")
+        return await self._hbase("district_daily" if daily else "district_15min", name, day, slot=slot)
 
     async def realtime_read(
         self,

@@ -174,13 +174,22 @@ def test_compound_user_request_with_rewritten_whole_day_series(ports, name, key)
 
 
 def test_generated_hbase_hints_do_not_force_unsupported_district_or_energy_curves(ports):
-    for scope, name, key in [("杨浦区", "充电负荷", "charge_load_kw"), ("长海路街道", "充电量", "energy_kwh")]:
-        q = f"9月7日{scope}全天{name}曲线"
-        result = execute(ports, q, original_question=q, goal="curve",
-                         query_spec={"metric": key, "group_by": ["slot"], "source": "hbase"})
-        assert result["status"] == "ok", result["error"]
-        assert not result["required_source"] and result["actual_source"] == "mock.mysql"
-        assert len(result["rows"]) == 96 and all(key in row for row in result["rows"])
+    # District charge-load curves now have a declared HBase projection; the hint
+    # only enters cost routing. Street energy curves remain SQL-only.
+    q = "9月7日杨浦区全天充电负荷曲线"
+    result = execute(ports, q, original_question=q, goal="curve",
+                     query_spec={"metric": "charge_load_kw", "group_by": ["slot"], "source": "hbase"})
+    assert result["status"] == "ok", result["error"]
+    assert not result["required_source"] and result["actual_source"] == "mock.hbase.district_15min"
+    assert len(result["rows"]) == 96
+    assert all(set(row) == {"slot", "charge_load_kw"} for row in result["rows"])
+
+    q = "9月7日长海路街道全天充电量曲线"
+    result = execute(ports, q, original_question=q, goal="curve",
+                     query_spec={"metric": "energy_kwh", "group_by": ["slot"], "source": "hbase"})
+    assert result["status"] == "ok", result["error"]
+    assert not result["required_source"] and result["actual_source"] == "mock.mysql"
+    assert len(result["rows"]) == 96 and all("energy_kwh" in row for row in result["rows"])
 
 
 def test_hbase_hint_cannot_authorize_a_hidden_mysql_substitution(ports):

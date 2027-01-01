@@ -175,6 +175,10 @@ export function readDescription(trace: ChatTraceStep) {
       grid_latest: '读取网格最新日快照',
       street_15min: '按街道和日期扫描分时记录',
       street_daily: '读取街道日汇总',
+      district_15min: slot ? '区县分时点查' : '按区和日期扫描分时记录',
+      district_daily: '读取区县日汇总',
+      city_15min: slot ? '全市分时点查' : '按全市和日期扫描分时记录',
+      city_daily: '读取全市日汇总',
     };
     const label = labels[String(p.lookup_type)];
     if (label) return [label, ...scope, hbaseKey(trace)].filter(Boolean).join(' · ');

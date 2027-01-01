@@ -217,7 +217,8 @@ docker compose logs --tail 30 hbase
 # 2) Python 客户端（可选依赖）
 .\.venv\Scripts\python.exe -m pip install happybase thrift
 
-# 3) 灌入三张 HBase 表（约 60 秒：street_daily 1,582 / street_15min 151,872 / grid_latest 28,110）
+# 3) 灌入 HBase 服务表（约 2 分钟，幂等）：street_daily 1,582 / street_15min 151,872 / grid_latest 28,110 /
+#    city_15min 672 / city_daily 7 / district_15min 10,752 / district_daily 112
 .\.venv\Scripts\python.exe infra\etl\load_hbase.py
 
 # 4) 开启 HBase 模式（.env 中 HBASE_ENABLED=true），重启 uvicorn 后：

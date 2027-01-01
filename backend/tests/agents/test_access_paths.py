@@ -20,6 +20,7 @@ from app.agents.query.access_paths import (
 
 DAY = "2026-09-07"
 STREET = {"district": "杨浦区", "street": "长海路街道"}
+DISTRICT = {"district": "杨浦区"}
 
 
 def _spec(**overrides):
@@ -40,6 +41,15 @@ def _spec(**overrides):
     (_spec(**STREET, group_by=["slot"], intent="time"), "street_15min_curve"),
     (_spec(**STREET, metric="energy_kwh"), "street_daily"),
     (_spec(**STREET, metric="energy_kwh", group_by=["district", "street"]), "street_daily"),
+    (_spec(group_by=["slot"], intent="time"), "city_15min_curve"),
+    (_spec(slot=73), "city_point"),
+    (_spec(metric="energy_kwh"), "city_daily"),
+    (_spec(metric="peak_load_kw", group_by=[]), "city_daily"),
+    (_spec(**DISTRICT, group_by=["slot"], intent="time"), "district_15min_curve"),
+    (_spec(**DISTRICT, slot=73), "district_point"),
+    (_spec(**DISTRICT, slot=73, group_by=["district"]), "district_point"),
+    (_spec(**DISTRICT, metric="energy_kwh"), "district_daily"),
+    (_spec(**DISTRICT, metric="energy_kwh", group_by=["district"]), "district_daily"),
 ])
 def test_registry_matches_supported_shapes(spec, expected):
     matches = match_access_paths(spec)
@@ -66,6 +76,11 @@ def test_registry_matches_supported_shapes(spec, expected):
     _spec(**STREET, slot=73, top_n=3),
     _spec(grid_id="125_120", group_by=["slot"], intent="time", date_range=[DAY, DAY]),
     {"metric": "charge_load_kw", "intent": "aggregate"},
+    _spec(group_by=["slot"], intent="time", date_range=["2026-09-01", DAY]),
+    _spec(slot=73, date_range=["2026-09-01", DAY]),
+    _spec(**DISTRICT, metric="energy_kwh", group_by=["district", "street"]),
+    _spec(**DISTRICT, metric="pile_count", slot=73),
+    _spec(metric="grid_count"),
 ])
 def test_registry_rejects_unsupported_or_blocked_shapes(spec):
     assert match_access_paths(spec) == []
@@ -128,8 +143,69 @@ def test_generic_key_compiler_covers_point_prefix_and_daily_paths():
 
 
 def test_required_metadata_columns_are_derived_from_paths():
-    assert hbase_required_metadata_columns() == {"street_15min": ("grid_count", "missing_count")}
+    assert hbase_required_metadata_columns() == {
+        "street_15min": ("grid_count", "missing_count"),
+        "city_15min": ("grid_count", "missing_count"),
+        "district_15min": ("grid_count", "missing_count"),
+    }
     assert access_path_for_goal("street_point").required_metadata_columns == ("grid_count", "missing_count")
+    assert access_path_for_goal("city_point").required_metadata_columns == ("grid_count", "missing_count")
+    assert access_path_for_goal("district_point").required_metadata_columns == ("grid_count", "missing_count")
+
+
+def test_city_and_district_keys_compile_from_the_same_descriptor_rules():
+    curve = resolve_access_path(_spec(group_by=["slot"], intent="time"))
+    assert curve.compile_params({}, {"date": DAY}, {}) == {
+        "lookup_type": "city_15min", "date": DAY, "row_prefix": f"{DAY}|",
+    }
+    point = resolve_access_path(_spec(slot=73))
+    assert point.compile_params({}, {"date": DAY, "slot": 73}, {}) == {
+        "lookup_type": "city_15min", "date": DAY, "slot": 73, "rowkey": f"{DAY}|73",
+    }
+    daily = resolve_access_path(_spec(metric="energy_kwh"))
+    assert daily.compile_params({}, {"date": DAY}, {}) == {
+        "lookup_type": "city_daily", "date": DAY, "rowkey": DAY,
+    }
+    district_curve = resolve_access_path(_spec(**DISTRICT, group_by=["slot"], intent="time"))
+    assert district_curve.compile_params(DISTRICT, {"date": DAY}, {}) == {
+        "lookup_type": "district_15min", "district": "杨浦区", "date": DAY,
+        "row_prefix": f"杨浦区|{DAY}|",
+    }
+    district_daily = resolve_access_path(_spec(**DISTRICT, metric="pile_count"))
+    assert district_daily.compile_params(DISTRICT, {"date": DAY}, {}) == {
+        "lookup_type": "district_daily", "district": "杨浦区", "date": DAY,
+        "rowkey": f"杨浦区|{DAY}",
+    }
+
+
+def test_area_point_validators_project_grid_coverage_and_reject_mismatches():
+    row = {"date": DAY, "slot": 73, "district": "杨浦区", "charge_load_kw": 31000.0,
+           "grid_count": 16, "missing_count": 2}
+    coverage, limitations = {}, []
+    rows, status = validate_hbase_result("district_point", [row], {"date": DAY, "slot": 73},
+                                         DISTRICT, "charge_load_kw", coverage, limitations, "ok")
+    assert status == "ok" and rows == [{"date": DAY, "slot": 73, "district": "杨浦区",
+                                        "charge_load_kw": 31000.0}]
+    assert coverage == {"grid_count": 16, "expected_count": 16, "observed_count": 14, "missing_count": 2}
+    assert limitations == []
+
+    coverage, limitations = {}, []
+    city_row = {k: v for k, v in row.items() if k != "district"}
+    rows, status = validate_hbase_result("city_point", [city_row], {"date": DAY, "slot": 73},
+                                         {}, "charge_load_kw", coverage, limitations, "ok")
+    assert status == "ok" and rows == [{"date": DAY, "slot": 73, "charge_load_kw": 31000.0}]
+    assert coverage["grid_count"] == 16 and limitations == []
+
+    coverage, limitations = {}, []
+    rows, status = validate_hbase_result("district_point", [{**row, "missing_count": 16}],
+                                         {"date": DAY, "slot": 73}, DISTRICT, "charge_load_kw",
+                                         coverage, limitations, "ok")
+    assert status == "empty" and rows == [] and coverage["observed_count"] == 0
+    assert any("未按零计算" in note for note in limitations)
+
+    with pytest.raises(ValueError, match="日期、时段或行政区"):
+        validate_hbase_result("district_point", [{**row, "district": "虹口区"}],
+                              {"date": DAY, "slot": 73}, DISTRICT, "charge_load_kw", {}, [], "ok")
 
 
 def test_street_point_validator_projects_grid_coverage_and_empties_fully_missing():

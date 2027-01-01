@@ -368,7 +368,8 @@ class HBaseLookupTool(BaseAgentTool):
         "properties": {
             "lookup_type": {
                 "type": "string",
-                "enum": ["street_15min", "street_daily", "grid_latest", "grid_15min"],
+                "enum": ["street_15min", "street_daily", "grid_latest", "grid_15min",
+                         "city_15min", "city_daily", "district_15min", "district_daily"],
             },
             "district": {"type": "string"},
             "street": {"type": "string"},
@@ -395,9 +396,12 @@ class HBaseLookupTool(BaseAgentTool):
             return {**base, "rows": [], "row_count": 0, "status": status, "error": reason, **extra}
 
         keys = {"grid_latest": ("grid_id",), "grid_15min": ("grid_id", "date"),
-                "street_daily": ("district", "street", "date"), "street_15min": ("district", "street", "date")}
+                "street_daily": ("district", "street", "date"), "street_15min": ("district", "street", "date"),
+                "city_daily": ("date",), "city_15min": ("date",),
+                "district_daily": ("district", "date"), "district_15min": ("district", "date")}
+        timed_kinds = ("grid_15min", "street_15min", "city_15min", "district_15min")
         if kind not in keys or slot is not None and (
-                kind not in ("grid_15min", "street_15min") or type(slot) is not int or not 1 <= slot <= 96):
+                kind not in timed_kinds or type(slot) is not int or not 1 <= slot <= 96):
             return fail("invalid_params", "无效的点查类型或时段。")
         if missing := [k for k in keys[kind] if not scope[k]]:
             return fail("missing_scope", f"点查缺少必要范围参数 {', '.join(missing)}", missing_fields=missing)
@@ -417,9 +421,17 @@ class HBaseLookupTool(BaseAgentTool):
                 except TypeError:
                     # Compatibility with older in-process test doubles without a slot kwarg.
                     res = await ports.street_scan(scope["district"], scope["street"], scope["date"], daily=False)
-            else:
+            elif kind in ("street_15min", "street_daily"):
                 res = await ports.street_scan(scope["district"], scope["street"], scope["date"],
                                               daily=kind == "street_daily")
+            elif kind == "city_15min":
+                res = await ports.city_scan(scope["date"], daily=False, slot=slot)
+            elif kind == "city_daily":
+                res = await ports.city_scan(scope["date"], daily=True)
+            elif kind == "district_15min":
+                res = await ports.district_scan(scope["district"], scope["date"], daily=False, slot=slot)
+            else:
+                res = await ports.district_scan(scope["district"], scope["date"], daily=True)
         except DataSourceTimeoutError:
             return fail("timeout", "HBase 点查超时。", error_kind="timeout")
         except HBaseDisabled:
@@ -437,7 +449,7 @@ class HBaseLookupTool(BaseAgentTool):
         rows = sanitize_rows(list(res.get("rows") or []))
         if kind == "grid_15min":
             rows = [normalize_grid_observation(row) for row in rows]
-        elif kind == "street_15min" and slot is not None:
+        elif kind in ("street_15min", "city_15min", "district_15min") and slot is not None:
             rows = [row for row in rows if int(row.get("slot") or 0) == int(slot)]
         return {
             **base, "read_id": res.get("read_id"), "rows": rows, "row_count": len(rows),

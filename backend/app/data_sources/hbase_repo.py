@@ -5,6 +5,10 @@ Tables (namespace cpw, column family `d`):
 - cpw:street_daily  rowkey = district|street|date
 - cpw:grid_latest   rowkey = grid_id (last day snapshot)
 - cpw:grid_15min    rowkey = grid_id|date|slot(2 digits) (optional loader table)
+- cpw:city_15min    rowkey = date|slot(2 digits)
+- cpw:city_daily    rowkey = date
+- cpw:district_15min rowkey = district|date|slot(2 digits)
+- cpw:district_daily rowkey = district|date
 
 Local stack runs self-built Apache HBase 2.6.6 (infra/hbase, standalone, Thrift 9090).
 When HBase is disabled/unreachable callers fall back to MySQL and keep an honest `source`.
@@ -58,7 +62,7 @@ def _decode_row(row: dict[bytes, bytes]) -> dict[str, Any]:
 
 
 class HBaseRepository:
-    """Prefix-scan `cpw:street_15min` and single-point `cpw:street_daily` / `cpw:grid_latest`."""
+    """Point lookups and narrow prefix scans for street/grid and city/district projections."""
 
     def __init__(
         self,
@@ -212,3 +216,49 @@ class HBaseRepository:
             rows.append(item)
         rows.sort(key=lambda r: int(r.get("slot") or 0))
         return rows
+
+    def scan_city_15min(self, data_date: str, *, slot: int | None = None) -> list[dict[str, Any]]:
+        """City-wide 96-slot curve or one slot point."""
+        return self._scan_area_15min("city_15min", data_date, slot=slot)
+
+    def scan_district_15min(self, district: str, data_date: str,
+                            *, slot: int | None = None) -> list[dict[str, Any]]:
+        """District-wide 96-slot curve or one slot point."""
+        return self._scan_area_15min("district_15min", data_date, slot=slot, district=district)
+
+    def _scan_area_15min(self, table_name: str, data_date: str, *,
+                         slot: int | None = None, district: str | None = None) -> list[dict[str, Any]]:
+        table = self._table(table_name)
+        prefix_parts = ([district] if district is not None else []) + [data_date]
+        base = "|".join(prefix_parts) + "|"
+        if slot is not None:
+            rowkey = f"{base}{int(slot):02d}".encode("utf-8")
+            data = table.row(rowkey)
+            items = [(rowkey, data)] if data else []
+        else:
+            items = list(table.scan(row_prefix=base.encode("utf-8")))
+        rows: list[dict[str, Any]] = []
+        for key, data in items:
+            item = _decode_row(data)
+            item["rowkey"] = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+            rows.append(item)
+        rows.sort(key=lambda r: int(r.get("slot") or 0))
+        return rows
+
+    def get_city_daily(self, data_date: str) -> list[dict[str, Any]]:
+        rowkey = str(data_date).encode("utf-8")
+        data = self._table("city_daily").row(rowkey)
+        if not data:
+            return []
+        item = _decode_row(data)
+        item["rowkey"] = str(data_date)
+        return [item]
+
+    def get_district_daily(self, district: str, data_date: str) -> list[dict[str, Any]]:
+        key = f"{district}|{data_date}"
+        data = self._table("district_daily").row(key.encode("utf-8"))
+        if not data:
+            return []
+        item = _decode_row(data)
+        item["rowkey"] = key
+        return [item]

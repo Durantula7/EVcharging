@@ -41,7 +41,8 @@ def _grid_15min_cells(row: dict) -> tuple[bytes, dict[str, str]]:
 
 
 def _ensure_tables(conn, namespace) -> None:
-    for name in ("street_15min", "street_daily", "grid_latest", "grid_15min"):
+    for name in ("street_15min", "street_daily", "grid_latest", "grid_15min",
+                 "city_15min", "city_daily", "district_15min", "district_daily"):
         t = f"{namespace}:{name}"
         if t.encode() not in conn.tables():
             conn.create_table(t, {"d": {}})
@@ -159,6 +160,68 @@ def _load(args, settings, host, port):
                     "d:pile_cnt": _s(pile_cnt_by_street.get((str(r["district"]), str(r["street"])), 0)),
                 })
         print(f"[hbase] cpw:street_15min rows={len(street_15)} elapsed={time.time()-t0:.1f}s", flush=True)
+
+        # ---- district_15min + city_15min (16 districts / city x 7 days x 96 slots)
+        district_15 = repo.fetch_all(
+            "SELECT p.date, g.district, p.slot,"
+            " SUM(p.charge_load_kw) AS charge_load, SUM(p.station_load_kw) AS station_load,"
+            " SUM(p.pv_gen_kw) AS pv_gen, SUM(p.veh_count) AS num_vehicle,"
+            " SUM(p.charging_veh_count) AS num_charging, SUM(p.pile_occupied) AS pile_occupied,"
+            " SUM(p.capacity_kw) AS capacity_kw, COUNT(*) AS grid_count,"
+            " SUM(p.missing_power) AS missing_count"
+            " FROM dws_panel p JOIN dim_grid g ON p.grid_id = g.grid_id"
+            " GROUP BY p.date, g.district, p.slot"
+            " ORDER BY p.date, g.district, p.slot"
+        )
+        t_district15 = conn.table(f"{namespace}:district_15min")
+        with t_district15.batch(batch_size=1000) as b:
+            for r in district_15:
+                key = f"{r['district']}|{_s(r['date'])}|{int(r['slot']):02d}".encode("utf-8")
+                b.put(key, {
+                    "d:date": _s(r["date"]), "d:district": _s(r["district"]),
+                    "d:slot": _s(r["slot"]), "d:charge_load": _s(r["charge_load"]),
+                    "d:station_load": _s(r["station_load"]), "d:pv_gen": _s(r["pv_gen"]),
+                    "d:num_vehicle": _s(r["num_vehicle"]), "d:num_charging": _s(r["num_charging"]),
+                    "d:pile_occupied": _s(r["pile_occupied"]), "d:capacity_kw": _s(r["capacity_kw"]),
+                    "d:grid_count": _s(r["grid_count"]), "d:missing_count": _s(r["missing_count"]),
+                })
+        print(f"[hbase] cpw:district_15min rows={len(district_15)} elapsed={time.time()-t0:.1f}s", flush=True)
+
+        city_15 = repo.fetch_all(
+            "SELECT p.date, p.slot,"
+            " SUM(p.charge_load_kw) AS charge_load, SUM(p.station_load_kw) AS station_load,"
+            " SUM(p.pv_gen_kw) AS pv_gen, SUM(p.veh_count) AS num_vehicle,"
+            " SUM(p.charging_veh_count) AS num_charging, SUM(p.pile_occupied) AS pile_occupied,"
+            " SUM(p.capacity_kw) AS capacity_kw, COUNT(*) AS grid_count,"
+            " SUM(p.missing_power) AS missing_count"
+            " FROM dws_panel p GROUP BY p.date, p.slot ORDER BY p.date, p.slot"
+        )
+        city_fields = ("charge_load", "station_load", "pv_gen", "num_vehicle", "num_charging",
+                       "pile_occupied", "capacity_kw", "grid_count", "missing_count")
+        t_city15 = conn.table(f"{namespace}:city_15min")
+        with t_city15.batch(batch_size=1000) as b:
+            for r in city_15:
+                key = f"{_s(r['date'])}|{int(r['slot']):02d}".encode("utf-8")
+                b.put(key, {
+                    "d:date": _s(r["date"]), "d:slot": _s(r["slot"]),
+                    **{f"d:{field}": _s(r[field]) for field in city_fields},
+                })
+        print(f"[hbase] cpw:city_15min rows={len(city_15)} elapsed={time.time()-t0:.1f}s", flush=True)
+
+        kpi_rows = repo.fetch_all("SELECT * FROM ads_kpi ORDER BY date")
+        t_city_daily = conn.table(f"{namespace}:city_daily")
+        with t_city_daily.batch(batch_size=100) as b:
+            for r in kpi_rows:
+                b.put(_s(r["date"]).encode("utf-8"), {"d:" + k: _s(v) for k, v in r.items()})
+        print(f"[hbase] cpw:city_daily rows={len(kpi_rows)} elapsed={time.time()-t0:.1f}s", flush=True)
+
+        supply_rows = repo.fetch_all("SELECT * FROM ads_district_supply ORDER BY date, district")
+        t_district_daily = conn.table(f"{namespace}:district_daily")
+        with t_district_daily.batch(batch_size=200) as b:
+            for r in supply_rows:
+                key = f"{r['district']}|{_s(r['date'])}".encode("utf-8")
+                b.put(key, {"d:" + k: _s(v) for k, v in r.items()})
+        print(f"[hbase] cpw:district_daily rows={len(supply_rows)} elapsed={time.time()-t0:.1f}s", flush=True)
 
         # ---- grid_latest: last day (2026-09-07) 28,110 snapshot
         latest_date_row = repo.fetch_one("SELECT MAX(date) AS d FROM ads_grid_heatmap")

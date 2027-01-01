@@ -178,7 +178,7 @@ class ChatApiTests(unittest.TestCase):
 
     def test_with_heartbeat_api_streaming_and_fault_termination_rules(self) -> None:
         # 1. End-to-end ASGI streaming with heartbeat using patched short heartbeat interval
-        orc = AgentOrchestrator(ports=SamplePorts(delays={"mysql":0.14}), settings=AgentSettings(llm_enabled=False))
+        orc = AgentOrchestrator(ports=SamplePorts(delays={"hbase":0.14}), settings=AgentSettings(llm_enabled=False))
         with (
             patch("app.api.v1.chat.get_default_orchestrator", return_value=orc),
             patch.object(chat_api, "DEFAULT_HEARTBEAT_SEC", 0.04),

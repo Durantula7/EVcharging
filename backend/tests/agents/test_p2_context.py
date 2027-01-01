@@ -78,8 +78,10 @@ def test_course_basics_against_base_tables(ports):
             assert data["status"] == "answered", (question, data["answer"])
             out = data["outputs"][0]
             assert out["table"] and out["status"] == "ok"
-            assert out["query_method"] == "semantic" and out["evidence"][0]["mode"] == "mock"
-            assert ports.calls[-1]["port"] == "mysql"
+            port = ports.calls[-1]["port"]
+            assert port in ("mysql", "hbase")
+            assert out["query_method"] == ("tool_lookup" if port == "hbase" else "semantic")
+            assert out["evidence"][0]["mode"] == "mock"
             expected = [tuple(row) for row in ports.db.execute(sql)]
             actual = [tuple(row.values()) for row in out["table"]["rows"]]
             if question == REWRITES[7]:

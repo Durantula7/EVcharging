@@ -13,7 +13,7 @@
       7. 校验 MySQL 中 2026-09-01 ~ 2026-09-07 全部 7 天 dws_panel + ADS 完整性；
          只补齐缺失/不完整的日期，完整日期已有数据不覆写；除非显式传入 -Force
       8. 导入/校验预测快照（已有批次不覆盖），完成后提示手动运行 start.bat（本脚本不启动服务）
-      9. 可选 -WithHBase：启动 HBase + 导入/校验 7 天三张表
+      9. 可选 -WithHBase：启动 HBase + 导入/校验 7 天街道/网格与区/市投影表
       10. 可选 -WithHive：启动 Hadoop/Hive + HDFS 数据/Tez + Hive ODS→DWD→DWS→ADS 全量校验/导入，
           随后自动执行 Spark JDBC 按日期幂等回写 MySQL 7 张 ads_* 并复核完整性
 
@@ -31,7 +31,7 @@
 
 .EXAMPLE
     .\setup.bat -WithHBase
-    额外启动 HBase 容器、导入/校验 cpw:street_daily / street_15min / grid_latest（三张表 7 天数据）。
+    额外启动 HBase 容器、导入/校验 cpw:street_daily / street_15min / grid_latest 以及城市/区县投影（city_15min / city_daily / district_15min / district_daily）全部 7 天数据。
 
 .EXAMPLE
     .\setup.bat -WithHive
@@ -634,7 +634,8 @@ try:
     tables = sorted(t.decode() for t in conn.tables())
     out = {'tables': tables, 'metadata_ok': {}}
     required = hbase_required_metadata_columns()
-    for key in ('street_daily', 'street_15min', 'grid_latest'):
+    for key in ('street_daily', 'street_15min', 'grid_latest',
+                'city_15min', 'city_daily', 'district_15min', 'district_daily'):
         name = s.hbase_namespace + ':' + key
         out[key] = sum(1 for _ in conn.table(name).scan()) if name in tables else -1
         columns = required.get(key) or ()
@@ -658,7 +659,10 @@ finally:
 }
 function Get-HBaseProblems {
     param($Counts)
-    $expected = [ordered]@{ "street_daily" = 1582; "street_15min" = 151872; "grid_latest" = 28110 }
+    $expected = [ordered]@{
+        "street_daily" = 1582; "street_15min" = 151872; "grid_latest" = 28110
+        "city_15min" = 672; "city_daily" = 7; "district_15min" = 10752; "district_daily" = 112
+    }
     $problems = New-Object System.Collections.Generic.List[string]
     foreach ($k in $expected.Keys) {
         $value = 0
@@ -741,7 +745,7 @@ function Ensure-HBase {
     $problems = Get-HBaseProblems -Counts $counts
     if ($problems.Count -gt 0) {
         Write-Step "HBase 数据不完整，执行 infra\etl\load_hbase.py 灌入全部 7 天数据"
-        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\load_hbase.py") -Label "load_hbase.py（MySQL ADS/dws → HBase 三张表）"
+        Invoke-Checked -Exe $VenvPython -Arguments @("-B", "infra\etl\load_hbase.py") -Label "load_hbase.py（MySQL ADS/dws → HBase 服务表与区/市投影）"
         $counts = Get-HBaseCounts
         $problems = Get-HBaseProblems -Counts $counts
         if ($problems.Count -gt 0) {
@@ -751,7 +755,7 @@ function Ensure-HBase {
         Write-Ok "HBase 已包含完整 7 天数据，跳过重灌"
         Update-StoreCoverage hbase
     }
-    Write-Ok "HBase 行数校验通过：street_daily=$($counts.street_daily), street_15min=$($counts.street_15min), grid_latest=$($counts.grid_latest)"
+    Write-Ok "HBase 行数校验通过：street_daily=$($counts.street_daily), street_15min=$($counts.street_15min), grid_latest=$($counts.grid_latest), city_15min=$($counts.city_15min), city_daily=$($counts.city_daily), district_15min=$($counts.district_15min), district_daily=$($counts.district_daily)"
     Enable-OptionalEnvFlag "HBASE_ENABLED"
 }
 function Ensure-JdbcJars {
@@ -1048,7 +1052,7 @@ if ($DryRun) {
     Write-Host "  7) 校验全部 7 天（2026-09-01 ~ 2026-09-07）dws_panel + 7 ADS + 4 DIM 完整性；只补齐缺失日期，不覆写完整日期；-Force 才全量重灌"
     Write-Host "  8) 导入/校验预测快照（已有批次不覆盖）"
     if ($WithHBase) {
-        Write-Host "  9) -WithHBase：检查/下载 HBase tarball，启动 evcharging-hbase，校验/灌入 3 张表并确认容器 healthy"
+        Write-Host "  9) -WithHBase：检查/下载 HBase tarball，启动 evcharging-hbase，校验/灌入街道/网格与区/市投影表并确认容器 healthy"
     }
     if ($WithHive) {
         Write-Host "  9) -WithHive：检查 JDBC 驱动，启动 Hadoop/Hive 容器，校验/上传 HDFS 7 天 ODS + DIM + Tez，校验/构建 Hive ODS→DWD→DWS→ADS→视图，并由 Spark JDBC 自动幂等回写 MySQL 7 张 ads_* 后复核完整性"

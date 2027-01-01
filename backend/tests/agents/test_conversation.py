@@ -579,7 +579,9 @@ async def test_wave6_semantic_split_source_inheritance_and_model_required_strip(
     r1 = (await a.handle_turn(req("只用 Hive 查 9 月 7 日全市充电量", sid="split-req"))).data
     assert r1.status == "answered" and ports.calls[-1]["port"] == "hive"
     r2 = (await a.handle_turn(req("昨天呢", sid="split-req"))).data
-    assert r2.status == "answered" and ports.calls[-1]["port"] == "mysql"
+    # Automatic routing now has a city-daily HBase projection; the point is that
+    # the previous turn's explicit Hive constraint is not inherited.
+    assert r2.status == "answered" and ports.calls[-1]["port"] == "hbase"
 
     # 2. Turn 1 explicit exclude=hbase -> Turn 2 "昨天呢" DOES inherit exclude=["hbase"]
     ports2 = SamplePorts()
@@ -691,12 +693,18 @@ async def test_wave6_four_hard_guards_and_memory_hygiene():
     ok_turn = (await a_mem.handle_turn(req("杨浦区 9 月 7 日充电量", sid="mem-empty"))).data
     ok_rid = ok_turn.primary_result_id
     orig_sel = ports_ok.select
+    orig_city = ports_ok.city_scan
 
     async def empty_select(*args, **kwargs):
         res = await orig_sel(*args, **kwargs)
         return {**res, "rows": []}
 
+    async def empty_city_scan(*args, **kwargs):
+        res = await orig_city(*args, **kwargs)
+        return {**res, "rows": []}
+
     ports_ok.select = empty_select
+    ports_ok.city_scan = empty_city_scan
     empty_turn = (await a_mem.handle_turn(req("9 月 7 日全市充电量", sid="mem-empty"))).data
     assert empty_turn.outputs and empty_turn.outputs[0].status == "empty"
     from app.agents.storage import get_chat_history_store

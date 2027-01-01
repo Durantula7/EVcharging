@@ -191,6 +191,53 @@ def test_hbase_street_point_coverage_requires_access_path_metadata_columns():
     assert host.hbase_tables(Complete())["street_15min"] == {day: True}
 
 
+def test_hbase_city_and_district_tables_require_complete_slots_and_metadata():
+    day = DAYS[0]
+
+    class Connection:
+        def __init__(self, defect=None):
+            self.defect = defect
+            self.name = ""
+
+        def tables(self):
+            return [b"cpw:city_15min", b"cpw:district_15min", b"cpw:city_daily", b"cpw:district_daily"]
+
+        def table(self, name):
+            self.name = name
+            return self
+
+        def scan(self, **kwargs):
+            if self.name == "cpw:city_15min":
+                for slot in range(1, 97):
+                    cells = {b"d:date": day.encode(), b"d:slot": str(slot).encode(),
+                             b"d:grid_count": b"5000", b"d:missing_count": b"10"}
+                    if self.defect == "city_meta" and slot == 5:
+                        cells.pop(b"d:missing_count")
+                    yield f"{day}|{slot:02d}".encode(), cells
+            elif self.name == "cpw:district_15min":
+                for d in range(16):
+                    for slot in range(1, 97):
+                        if self.defect == "district_slot" and d == 0 and slot == 96:
+                            continue
+                        cells = {b"d:date": day.encode(), b"d:slot": str(slot).encode(),
+                                 b"d:grid_count": b"238", b"d:missing_count": b"4"}
+                        yield f"D{d:02d}|{day}|{slot:02d}".encode(), cells
+            elif self.name == "cpw:city_daily":
+                yield day.encode(), {b"d:date": day.encode(), b"d:energy_kwh": b"1.0"}
+            elif self.name == "cpw:district_daily":
+                for d in range(16):
+                    name = f"D{d:02d}"
+                    yield f"{name}|{day}".encode(), {b"d:date": day.encode(), b"d:district": name.encode()}
+
+    tables = host.hbase_tables(Connection())
+    assert tables["city_15min"] == {day: True} and tables["district_15min"] == {day: True}
+    assert tables["city_daily"] == {day: True} and tables["district_daily"] == {day: True}
+    broken = host.hbase_tables(Connection("city_meta"))
+    assert broken["city_15min"] == {} and broken["district_15min"] == {day: True}
+    missing = host.hbase_tables(Connection("district_slot"))
+    assert missing["district_15min"] == {} and missing["city_15min"] == {day: True}
+
+
 def test_source_snapshot_fingerprint_tracks_raw_metadata(tmp_path):
     (tmp_path / "dim").mkdir()
     (tmp_path / "ods").mkdir()

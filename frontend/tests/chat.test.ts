@@ -512,6 +512,11 @@ describe('Charting engine (compat, transform, echartsOption, export)', () => {
     expect(scan).toContain('扫描分时');
     expect(scan).toContain('扫描前缀 125_120|2026-09-07|');
     expect(readDescription({...trace, params:{lookup_type:'grid_latest'}})).toContain('日快照');
+    expect(readDescription({...trace, params:{lookup_type:'district_15min', district:'杨浦区', date:'2026-09-07', row_prefix:'杨浦区|2026-09-07|'}})).toContain('按区和日期扫描分时记录');
+    expect(readDescription({...trace, params:{lookup_type:'district_15min', district:'杨浦区', date:'2026-09-07', slot:73}})).toContain('区县分时点查');
+    expect(readDescription({...trace, params:{lookup_type:'district_daily', district:'杨浦区', date:'2026-09-07'}})).toContain('读取区县日汇总');
+    expect(readDescription({...trace, params:{lookup_type:'city_15min', date:'2026-09-07', row_prefix:'2026-09-07|'}})).toContain('按全市和日期扫描分时记录');
+    expect(readDescription({...trace, params:{lookup_type:'city_daily', date:'2026-09-07'}})).toContain('读取全市日汇总');
     expect(readDescription({...trace, params:{...params, rowkey:'not-a-read'}, engine:'mysql'})).toBe(trace.summary);
     expect(readDescription({...trace, params, status:'failed', summary:'HBase 未启用'})).toContain('未成功 · HBase 未启用');
   });

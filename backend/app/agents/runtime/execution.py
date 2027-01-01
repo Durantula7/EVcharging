@@ -346,6 +346,12 @@ class AuthorizedPorts:
     async def street_scan(self, district, street, date, *, daily=False, slot=None):
         return await self._read("hbase", "street_scan", district, street, date, daily=daily, slot=slot)
 
+    async def city_scan(self, date, *, daily=False, slot=None):
+        return await self._read("hbase", "city_scan", date, daily=daily, slot=slot)
+
+    async def district_scan(self, district, date, *, daily=False, slot=None):
+        return await self._read("hbase", "district_scan", district, date, daily=daily, slot=slot)
+
     async def realtime_read(self, kind, filters=None):
         return await self._read("realtime", "realtime_read", kind, filters)
 

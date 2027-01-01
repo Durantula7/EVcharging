@@ -1565,6 +1565,33 @@ def _inspect_ranking(rows: list[dict], spec: dict, metric: str, coverage: dict, 
                         missing_groups=[k for k, n in counts.items() if not n])
 
 
+def _project_hbase_area_rows(
+    goal: str,
+    params: dict[str, Any],
+    rows: list[dict[str, Any]],
+    confirmed: dict[str, Any],
+    metric: str,
+) -> list[dict[str, Any]]:
+    """Project new area/city projections to the same columns the SQL compiler emits."""
+    lookup = str(params.get("lookup_type") or "")
+    if lookup not in ("city_15min", "district_15min", "city_daily", "district_daily"):
+        return rows
+    if goal == "curve":
+        fields: tuple[str, ...] = ("slot", metric)
+    elif goal == "district_point":
+        # Fixed district points expose their key dimensions like the SQL path;
+        # city points have no spatial key and return the scalar metric only.
+        fields = ("date", "slot", "district", metric)
+    elif goal == "city_point":
+        fields = (metric,)
+    elif goal in ("city_daily", "district_daily"):
+        dims = tuple(k for k in (confirmed.get("group_by") or ()) if k in ("district",))
+        fields = (*dims, metric)
+    else:
+        return rows
+    return [{k: row.get(k) for k in dict.fromkeys(fields)} for row in rows]
+
+
 def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str, Any]:
     """Node 4: Unified coverage inspection & standardized EvidenceRecord construction."""
     task = _as_dict(state.get("task"))
@@ -1746,7 +1773,7 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                 elif (hbase_validated := validate_hbase_result(
                         goal, rows, window, scope, metric, coverage, limitations, status)) is not None:
                     rows, status = hbase_validated
-                elif goal in ("grid_latest", "street_daily", "grid_15min"):
+                elif goal in ("grid_latest", "street_daily", "grid_15min", "city_daily", "district_daily"):
                     target_date = str(window.get("date") or "")[:10]
                     if goal == "grid_15min":
                         slot_req = window.get("slot")
@@ -1862,6 +1889,8 @@ def inspect_coverage_node(state: QueryState, config: dict[str, Any]) -> dict[str
                     if res.get("stale") or first.get("stale"):
                         window["stale"] = True
                         limitations.append("实时统计已过期（stale），仅显示最后一次观测。")
+                if status == "ok" and rows:
+                    rows = _project_hbase_area_rows(goal, params, rows, confirmed, metric)
         except (TypeError, KeyError, ValueError, OverflowError) as exc:
             status = "insufficient"
             msg = str(exc)

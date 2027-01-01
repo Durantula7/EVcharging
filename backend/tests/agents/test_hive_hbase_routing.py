@@ -394,3 +394,80 @@ async def test_street_single_day_slot_routes_to_hbase_point_and_preserves_covera
     assert f"覆盖 {out.facts['observed_count']}/{out.facts['expected_count']} 个网格" in out.answer
     assert ports.calls and ports.calls[-1]["port"] == "hbase"
     ports.db.close()
+
+
+def _standard_decide(arguments, objective):
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": arguments}
+        obs = payload.get("observations") or []
+        if not obs:
+            scope = {k: v for k, v in arguments.items()
+                     if k in ("district", "street", "grid_id", "date", "slot")}
+            return {"action": "call", "calls": [{"tool": "query_data", "arguments": {
+                "objective": objective, "scope": scope,
+            }}]}
+        return {"action": "answer", "answer": obs[0]["answer"], "refs": [obs[0]["result_id"]]}
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case,arguments,message,lookup,field,value,length", [
+    ("district_curve",
+     {"metric": "charge_load_kw", "intent": "time", "group_by": ["slot"],
+      "district": "杨浦区", "date": "2026-09-07"},
+     "杨浦区 2026-09-07 全天充电负荷曲线", "district_15min", "row_prefix",
+     "杨浦区|2026-09-07|", 96),
+    ("city_curve",
+     {"metric": "charge_load_kw", "intent": "time", "group_by": ["slot"], "date": "2026-09-07"},
+     "全市 2026-09-07 全天充电负荷曲线", "city_15min", "row_prefix",
+     "2026-09-07|", 96),
+    ("district_point",
+     {"metric": "charge_load_kw", "intent": "aggregate", "group_by": [],
+      "district": "杨浦区", "date": "2026-09-07", "slot": 73},
+     "杨浦区 2026-09-07 18:00 的充电负荷", "district_15min", "rowkey",
+     "杨浦区|2026-09-07|73", 1),
+    ("city_point",
+     {"metric": "charge_load_kw", "intent": "aggregate", "group_by": [],
+      "date": "2026-09-07", "slot": 73},
+     "全市 2026-09-07 18:00 的充电负荷", "city_15min", "rowkey",
+     "2026-09-07|73", 1),
+    ("district_daily",
+     {"metric": "energy_kwh", "intent": "aggregate", "group_by": ["district"],
+      "district": "杨浦区", "date": "2026-09-07"},
+     "杨浦区 2026-09-07 的充电量", "district_daily", "rowkey",
+     "杨浦区|2026-09-07", 1),
+    ("city_daily",
+     {"metric": "energy_kwh", "intent": "aggregate", "group_by": [], "date": "2026-09-07"},
+     "全市 2026-09-07 的充电量", "city_daily", "rowkey",
+     "2026-09-07", 1),
+])
+async def test_area_and_city_hbase_paths_route_and_return_verified_rows(
+    case, arguments, message, lookup, field, value, length,
+):
+    ports = SamplePorts()
+    data = (await _agent(ports, _standard_decide(arguments, message)).handle_turn(
+        ChatTurnRequest(contract_version=2, session_id=f"hbase-{case}", message=message)
+    )).data
+    assert data.status == "answered", (case, data.answer)
+    out = data.outputs[0]
+    assert out.status == "ok" and out.trace, (case, out)
+    trace = out.trace[0]
+    assert trace.tool == "hbase_lookup" and trace.engine == "hbase"
+    assert trace.params["lookup_type"] == lookup and trace.params[field] == value
+    assert f"hbase.{lookup}" in (trace.source or "") or f"cpw:{lookup}" in (trace.source or "")
+    assert out.table and len(out.table.rows) == length
+    assert ports.calls and ports.calls[-1]["port"] == "hbase"
+    if lookup.endswith("_15min"):
+        assert out.evidence[0].route["chosen"] == "hbase"
+        assert out.evidence[0].route["access_path_id"] == (
+            "district_15min_curve" if case == "district_curve" else
+            "city_15min_curve" if case == "city_curve" else
+            "district_point" if case == "district_point" else "city_point"
+        )
+    else:
+        assert out.evidence[0].route["access_path_id"] == lookup
+    if case == "district_point":
+        assert out.facts["single_value"] is not None
+        assert 0 < out.facts["observed_count"] <= out.facts["expected_count"]
+    ports.db.close()
