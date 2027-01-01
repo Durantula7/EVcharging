@@ -29,7 +29,9 @@ from app.agents.chart import slot_to_time_label
 from app.agents.evidence.verify import _CURVE_CLAIM, _SUPERLATIVE_RE, checked_reply_detail, has_empirical_claim
 from app.agents.evidence.report import _format_value, verify_and_build_output
 from app.agents.llm import FALLBACK_NOTICE
-from app.agents.lexicon import VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, normalize_calendar_day
+from app.agents.lexicon import (
+    VALID_DATE_MAX, VALID_DATE_MIN, extract_slots, is_city_scope, normalize_calendar_day,
+)
 from app.agents.query.sql import static_dimensions
 from app.agents.query.conditions import (
     OutsideCoverage, UnsupportedGoal, default_observation_day, repair_observation_day, realtime_point, requested_partition,
@@ -975,6 +977,8 @@ class Turn:
                 detail = f"来源 {engines}，无需重新读取"
                 if len(items) > 1:
                     detail = f"来源 {engines}，复用 {len(items)} 项核验结果，无需重新读取"
+                if reused.get("match") == "semantic":
+                    detail += "（语义等价匹配）"
                 self.stage(new_id(), "runtime", "复用上次历史结果", "skipped", detail)
                 prior_answer = str(reused.get("answer") or "").removeprefix("复用上次核验结果 · ")
                 if prior_answer:
@@ -1005,7 +1009,7 @@ class Turn:
                 and slots.op and (slots.threshold is not None or prior.get("threshold") is not None)
                 and slots.metric in (None, "grid_count")
                 and not (slots.district or slots.street or slots.grid_id or slots.data_date or slots.date_range
-                         or slots.slot or slots.slot_window or "全市" in h.question)):
+                         or slots.slot or slots.slot_window or is_city_scope(h.question, slots))):
             self.filter_context = {k:prior[k] for k in ("metric","count_of","date","date_range","slot","slot_window",
                                                       "district","street","grid_id") if k in prior}
             self.filter_context.update(op=slots.op, threshold=slots.threshold if slots.threshold is not None else prior["threshold"])

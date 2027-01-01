@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.agents.conversation.history import _normalize_reuse_text, _request_fingerprint
 from app.agents.llm import LLMClient
 from app.agents.local_ports import SamplePorts
 from app.agents.orchestrator import AgentOrchestrator
@@ -208,6 +209,109 @@ async def test_adding_extreme_or_sort_terms_invalidates_reuse_and_runs_new_query
         assert all(o.facts.get("reused_from") for o in q2_repeat.outputs)
     finally:
         ports.db.close()
+
+
+async def test_city_and_stat_synonyms_reuse_without_reads_or_model_calls():
+    agent, ports, counts = make_agent()
+    try:
+        first = await _ask(agent, "reuse-city-alias", Q1_SUM)
+        assert first.status == "answered" and first.usage.reads == 1
+        first_id = first.outputs[0].result_id
+        variants = [
+            "查询统计9月1日到9月7日上海市的车流量总和",
+            "查询统计9月1日到9月7日上海车流量合计",
+            "查询统计2026-09-01至2026-09-07上海市车流量总计",
+            "请问9月1日到9月7日全上海市车流量总和是多少？",
+        ]
+        prior_id = first_id
+        for variant in variants:
+            counts.update(main=0, plan=0)
+            again = await _ask(agent, "reuse-city-alias", variant)
+            assert again.status == "answered", (variant, again.answer)
+            assert again.usage.reads == 0 and again.usage.tool_calls == 0, variant
+            assert counts == {"main": 0, "plan": 0}, variant
+            # Each equivalent repeat may reuse the immediately preceding verified receipt.
+            assert again.outputs[0].facts["reused_from"]["result_id"] == prior_id
+            prior_id = again.outputs[0].result_id
+            detail = next(p.detail for p in again.progress if p.title == "复用上次历史结果")
+            assert "语义等价匹配" in detail and "无需重新读取" in detail
+    finally:
+        ports.db.close()
+
+
+async def test_city_alias_reuses_multi_output_turn_but_extra_requirement_reruns():
+    agent, ports, counts = make_agent()
+    try:
+        first = await _ask(agent, "reuse-city-multi", Q1_FULL)
+        assert first.status == "answered" and len(first.outputs) == 3
+        first_ids = [o.result_id for o in first.outputs]
+
+        counts.update(main=0, plan=0)
+        second = await _ask(
+            agent, "reuse-city-multi",
+            "查询统计9月1日到9月7日上海市的车流量总和、最高与最低时段",
+        )
+        assert second.status == "answered" and len(second.outputs) == 3
+        assert second.usage.reads == 0 and counts == {"main": 0, "plan": 0}
+        assert [o.facts["reused_from"]["result_id"] for o in second.outputs] == first_ids
+        assert [o.facts["reused_from"]["turn_id"] for o in second.outputs] == [first.turn_id] * 3
+
+        counts.update(main=0, plan=0)
+        changed = await _ask(
+            agent, "reuse-city-multi",
+            "查询统计9月1日到9月7日上海市的车流量总和、最高与最低时段排序",
+        )
+        assert counts["main"] > 0 and counts["plan"] > 0
+        assert changed.usage.reads == 1
+        assert all("reused_from" not in (o.facts or {}) for o in changed.outputs)
+    finally:
+        ports.db.close()
+
+
+async def test_city_alias_never_merges_a_local_district_scope():
+    agent, ports, counts = make_agent()
+    try:
+        first = await _ask(agent, "reuse-city-local", "查询统计9月1日到9月7日上海市杨浦区车流量总和")
+        assert first.status == "answered" and first.usage.reads == 1
+        counts.update(main=0, plan=0)
+
+        city = await _ask(agent, "reuse-city-local", Q1_SUM)
+        assert counts["main"] > 0 and counts["plan"] > 0
+        assert city.usage.reads == 1
+        assert all("reused_from" not in (o.facts or {}) for o in city.outputs)
+
+        counts.update(main=0, plan=0)
+        local_alias = await _ask(agent, "reuse-city-local", "查询统计2026-09-01到2026-09-07上海杨浦区车流量合计")
+        assert local_alias.usage.reads == 1
+        assert counts["main"] > 0 and counts["plan"] > 0
+        assert all("reused_from" not in (o.facts or {}) for o in local_alias.outputs)
+    finally:
+        ports.db.close()
+
+
+@pytest.mark.parametrize("left,right", [
+    (Q1_SUM, "查询统计9月1日到9月7日上海市的车流量总和、最高与最低时段"),
+    (Q1_SUM, "查询统计9月1日到9月7日上海市每个街道的车流量总和"),
+    (Q1_SUM, "查询统计9月1日到9月8日上海市车流量总和"),
+    (Q1_SUM, "查询统计9月1日到9月7日上海市杨浦区车流量总和"),
+    (Q1_SUM, "查询统计9月1日到9月7日上海市车流量总和从高到低排序"),
+    ("查询统计9月1日到9月7日上海市杨浦区车流量总和", "查询统计9月1日到9月7日全市杨浦区车流量总和"),
+])
+def test_reuse_normalization_never_erases_semantic_changes(left, right):
+    assert (_request_fingerprint(left), _normalize_reuse_text(left)) != (
+        _request_fingerprint(right), _normalize_reuse_text(right)
+    )
+
+
+@pytest.mark.parametrize("left,right", [
+    (Q1_SUM, "查询统计9月1日到9月7日上海市的车流量总和"),
+    (Q1_SUM, "查询统计9月1日到9月7日上海车流量合计"),
+    (Q1_SUM, "查询统计2026-09-01至2026-09-07上海市车流量总计"),
+    (Q1_FULL, "查询统计9月1日到9月7日上海市的车流量总和、最高与最低时段"),
+])
+def test_reuse_normalization_covers_equivalent_surface_forms(left, right):
+    assert _request_fingerprint(left) == _request_fingerprint(right)
+    assert _normalize_reuse_text(left) == _normalize_reuse_text(right)
 
 
 async def test_incomplete_previous_turn_is_not_reused():

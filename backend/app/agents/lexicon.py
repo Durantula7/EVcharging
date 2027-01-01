@@ -455,6 +455,30 @@ def extract_slots(
     return slots
 
 
+_CITY_SCOPE_RE = re.compile(r"上海全市|全上海市|全上海|上海市|全市|上海")
+
+
+def is_city_scope(text: str, slots: ExtractedSlots | None = None) -> bool:
+    """Explicit whole-city wording with no local district/street/grid anchor."""
+    value = str(text or "")
+    if not value or not _CITY_SCOPE_RE.search(value):
+        return False
+    slots = slots or extract_slots(value)
+    return not (slots.district or slots.street or slots.grid_id or slots.street_candidates)
+
+
+def mask_time_expressions(text: str) -> str:
+    """Blank recognized date/time spans after their values are captured in slots."""
+    value = _normalize_hours(str(text or ""))
+    for pattern in (
+        _DATE_RANGE_RE, _HHMM_RANGE_RE, _HOUR_RANGE_RE, _SLOT_RANGE_RE,
+        _FULL_DATE_RE, _MONTH_DAY_ZH_RE, _MONTH_DAY_DASH_RE,
+        _HHMM_SINGLE_RE, _HOUR_SINGLE_RE, _SLOT_SINGLE_RE,
+    ):
+        value = pattern.sub(" ", value)
+    return value
+
+
 __all__ = [
     "ExtractedSlots",
     "MAX_TOP_N",
@@ -463,5 +487,7 @@ __all__ = [
     "VALID_DATE_MIN",
     "extract_slots",
     "hour_to_slot",
+    "is_city_scope",
+    "mask_time_expressions",
     "percent_to_ratio",
 ]

@@ -10,7 +10,8 @@ from typing import Any, Callable
 
 from app.agents.lexicon import (
     MAX_TOP_N, VALID_DATE_MAX, VALID_DATE_MIN, ExtractedSlots, comparison_groups, comparisons,
-    coordinated_grid_ids, extract_slots, extract_top_n, negation_context, percentage_values, point_slots,
+    coordinated_grid_ids, extract_slots, extract_top_n, is_city_scope, negation_context, percentage_values,
+    point_slots,
 )
 from app.agents.runtime.execution import SourceConstraint
 from app.agents.semantic.catalog import TABLE_COLUMNS
@@ -446,12 +447,13 @@ def clauses(original: str, street_cache=None):
                 metric = get_metric(item.metric)
                 if not item.time_explicit and metric and "dws_panel" in metric.table_exprs:
                     item.slot, item.slot_window, item.time_explicit = anchor.slot, anchor.slot_window, anchor.time_explicit
-                if not (item.district or item.street or item.grid_id or item.street_candidates or "全市" in text):
+                if not (item.district or item.street or item.grid_id or item.street_candidates
+                        or is_city_scope(text, item)):
                     item.district, item.street, item.grid_id = anchor.district, anchor.street, anchor.grid_id
                     item.street_candidates, item.compare_districts = anchor.street_candidates, anchor.compare_districts
-                    if "全市" in previous:
+                    if is_city_scope(previous, anchor):
                         text = "全市" + text
-            if item.metric and (coordinates(item) or "全市" in text):
+            if item.metric and (coordinates(item) or is_city_scope(text, item)):
                 prior = text, item
             yield text, item
 
@@ -461,7 +463,7 @@ def scoped_sections(original: str, parts=None) -> list[tuple[str, ExtractedSlots
         return []
     result = []
     for text, item in clauses(original) if parts is None else parts:
-        if not item.metric or not (coordinates(item) or "全市" in text):
+        if not item.metric or not (coordinates(item) or is_city_scope(text, item)):
             continue
         # A list of IDs at the same historical instant is a set of
         # separate observations. Bind the read to exactly one member.
@@ -489,7 +491,7 @@ def _bind_excerpt(original: str, c: dict[str, Any], sections=None) -> tuple[str,
                     and ("实时" in part) != (c.get("channel") == "realtime")):
                 continue
             coords = coordinates(item)
-            if "全市" in part and not area.intersection(coords) and area.intersection(requested):
+            if is_city_scope(part, item) and not area.intersection(coords) and area.intersection(requested):
                 continue
             if any(requested[k] != coords[k] for k in requested.keys() & coords.keys()):
                 continue
@@ -538,7 +540,7 @@ def _bind_user_conditions(task: dict[str, Any], c: dict[str, Any], put: Callable
             raise ValueError("查询地区不在原问比较范围内。")
         if not c.get("district"):
             put("compare_districts", raw.compare_districts)
-    if "全市" in text and not (raw.district or raw.street or raw.grid_id) and any(
+    if is_city_scope(text, raw) and any(
         k in c for k in ("district", "street", "grid_id", "compare_districts")
     ):
         raise ValueError("全市查询不能缩小到单个地区或网格。")
@@ -853,7 +855,7 @@ def reconcile(task: dict[str, Any], slots: ExtractedSlots, normalize_metric: Cal
         raise ValueError("街镇重名，请补充所属行政区。")
     if conditions.pop("city", False) and any(k in conditions for k in ("district", "street", "grid_id")):
         raise ValueError("全市范围与地区条件冲突。")
-    if "全市" in original and not (raw.district or raw.street or raw.grid_id) and any(
+    if is_city_scope(original, raw) and any(
         key in conditions for key in ("district", "street", "grid_id", "compare_districts")
     ):
         raise ValueError("全市查询不能缩小到单个地区或网格。")

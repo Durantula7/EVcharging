@@ -12,7 +12,7 @@ import re
 
 from app.agents.formatting import display_decimal
 from app.agents.chart import slot_to_time_label
-from app.agents.lexicon import comparison_groups, extract_slots, negation_context
+from app.agents.lexicon import comparison_groups, extract_slots, is_city_scope, negation_context
 from app.agents.semantic.dsl import describe_bounds, threshold_scope
 from app.agents.query.conditions import scoped_sections
 from app.agents.semantic.metrics import METRIC_REGISTRY, TIME_ADDITIVE
@@ -54,7 +54,8 @@ def delivered(target, card):
     region = {k: getattr(slots, k) for k in ("district", "street", "grid_id") if getattr(slots, k)}
     if not any(ev.get("certified") and ev.get("evidence_id") in card["evidence_ids"]
                and all(ev["scope"].get(k) == value for k, value in region.items())
-               and ("全市" not in part or region or not ev["scope"]) for ev in card.get("evidence", [])):
+               and (not is_city_scope(part, slots) or region or not ev["scope"])
+               for ev in card.get("evidence", [])):
         return False
     facts = card.get("facts") or {}
     if name == "analyze_forecast_risk":
@@ -109,7 +110,7 @@ class Output:
         scope = {"date": slots.data_date, "slot": slots.slot, "district": slots.district,
                  "street": slots.street, "grid_id": slots.grid_id,
                  "date_range": tuple(slots.date_range or ()), "slot_window": tuple(slots.slot_window or ())}
-        if "全市" in text and not any(scope[k] for k in ("district","street","grid_id")):
+        if is_city_scope(text, slots) and not any(scope[k] for k in ("district","street","grid_id")):
             scope["city"] = True
         return cls(key, op, tuple((k,v) for k,v in scope.items() if v))
 

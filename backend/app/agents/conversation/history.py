@@ -31,10 +31,48 @@ def _canonical_question(text: str) -> str:
     return normalized.strip("。.!！?？;；,，")
 
 
+_CITY_REUSE_ALIASES = ("上海全市", "全上海市", "全上海", "上海市", "全市", "上海")
+_REUSE_PUNCT_RE = re.compile(r"[，,；;：:！!？?、]")
+_REUSE_POLITE_RE = re.compile(r"^(?:请问一下|请问|麻烦|请)")
+_REUSE_HELP_RE = re.compile(r"^帮我")
+_REUSE_VERB_RE = re.compile(r"^(?:查询统计|查询一下|查一下|查询|统计|查)")
+_REUSE_SUFFIX_RE = re.compile(r"(?:是多少呢|是多少|为多少|呢|吗)$")
+
+
+def _normalize_reuse_text(text: str, slots=None) -> str:
+    """Canonical wording for same-question reuse; keeps every unparsed semantic word.
+
+    Only proven-equivalent surface forms are rewritten (whole-city aliases,
+    recognized date/time spans, statistic synonyms, leading/trailing filler).
+    Dates and metrics are compared through the structured fingerprint, while
+    any remaining word (排序、每个街道、最高时段 etc.) still blocks reuse.
+    """
+    from app.agents.conversation.delivery import TERMS
+    from app.agents.lexicon import extract_slots, is_city_scope, mask_time_expressions
+
+    slots = slots or extract_slots(str(text or ""))
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    value = mask_time_expressions(value)
+    value = re.sub(r"\s+", "", value)
+    value = _REUSE_PUNCT_RE.sub("", value).strip("。.")
+    no_local = not (slots.district or slots.street or slots.grid_id or slots.street_candidates)
+    if no_local and is_city_scope(text, slots):
+        for alias in _CITY_REUSE_ALIASES:
+            value = value.replace(alias, "全市")
+    for op, canonical in (("sum", "总和"), ("argmax", "最高"), ("argmin", "最低")):
+        for term in sorted(TERMS[op], key=len, reverse=True):
+            value = value.replace(term, canonical)
+    value = value.replace("的", "")
+    value = _REUSE_POLITE_RE.sub("", value)
+    value = _REUSE_HELP_RE.sub("", value)
+    value = _REUSE_VERB_RE.sub("", value)
+    return _REUSE_SUFFIX_RE.sub("", value)
+
+
 def _request_fingerprint(text: str) -> str:
     """Structured request semantics; any added metric/stat/order/scope invalidates reuse."""
     from app.agents.conversation.delivery import explicit_outputs, metrics, operations
-    from app.agents.lexicon import extract_slots
+    from app.agents.lexicon import extract_slots, is_city_scope
     from app.agents.query.conditions import parse_source_policy, scoped_sections
 
     slots = extract_slots(text)
@@ -55,6 +93,7 @@ def _request_fingerprint(text: str) -> str:
     payload = {
         "metrics": sorted(metrics(text)),
         "ops": sorted(operations(text)),
+        "city": is_city_scope(text, slots),
         "slots": slot_info,
         "goals": [
             [goal.metric, goal.op, sorted((list(k), v) for k, v in goal.scope),
@@ -62,10 +101,11 @@ def _request_fingerprint(text: str) -> str:
             for goal in goals
         ],
         "sections": [
-            [_canonical_question(section_text), section_slots.metric, section_slots.data_date,
+            [_normalize_reuse_text(section_text, section_slots), section_slots.metric, section_slots.data_date,
              list(section_slots.date_range or ()), section_slots.district, section_slots.street,
              section_slots.grid_id, section_slots.slot, list(section_slots.slot_window or ()),
-             section_slots.top_n, section_slots.threshold, section_slots.op]
+             section_slots.top_n, section_slots.threshold, section_slots.op,
+             is_city_scope(section_text, section_slots)]
             for section_text, section_slots in sections
         ],
         "source": source_policy,
@@ -291,18 +331,21 @@ class History:
         if self.request.resume or self.request.followup or self.request.focus_ref or not self.messages:
             return None
         current_fp = _request_fingerprint(self.question)
+        current_text = _normalize_reuse_text(self.question)
+        current_canonical = _canonical_question(self.question)
         for message in reversed(self.messages):
             if not isinstance(message, dict) or message.get("unmet") or not message.get("result_id"):
                 continue
             prior_question = str(message.get("question") or "")
             if not prior_question:
                 continue
-            same_question = _canonical_question(prior_question) == _canonical_question(self.question)
+            exact_question = _canonical_question(prior_question) == current_canonical
+            semantic_question = _normalize_reuse_text(prior_question) == current_text
             legacy_threshold = (
                 self.conditions.get("threshold") is not None
                 and _comparison_key(prior_question) == _comparison_key(self.question)
             )
-            if not (same_question or legacy_threshold):
+            if not (exact_question or semantic_question or legacy_threshold):
                 continue
             if _request_fingerprint(prior_question) != current_fp:
                 continue
@@ -313,6 +356,7 @@ class History:
             result = (row or {}).get("result") or {}
             candidate = self._reusable_turn(str(turn_id), result, goals=goals)
             if candidate:
+                candidate["match"] = "exact" if exact_question else "semantic"
                 return candidate
         return None
 

@@ -7,7 +7,9 @@ import re
 from app.agents.business.contracts import MODELS, LoadComparison
 from app.agents.conversation.pending_offer import is_short_affirm
 from app.agents.conversation.delivery import delivered, triggered
-from app.agents.lexicon import ExtractedSlots, coordinated_grid_ids, extract_slots, negation_context, point_slots
+from app.agents.lexicon import (
+    ExtractedSlots, coordinated_grid_ids, extract_slots, is_city_scope, negation_context, point_slots,
+)
 from app.agents.query.conditions import (
     CITY_NAMES, READ_DENIAL, UnsupportedGoal, check_partition, clauses, coordinates, parse_source_policy, realtime_point,
     scoped_sections, subject,
@@ -69,10 +71,11 @@ class TurnBounds:
                 # A metric alone can qualify the preceding request, as in
                 # "预测与实际负荷". Only an independently scoped query counts.
                 if name == "query_data" and not (local.metric and (
-                        "历史" in part or "全市" in part or local.district or local.grid_id
+                        "历史" in part or is_city_scope(part, local) or local.district or local.grid_id
                         or local.data_date or local.date_range or local.slot or local.slot_window)):
                     continue
-                if not any(getattr(local, k) for k in _REGION) and "全市" not in part and not self.slots.compare_districts:
+                if (not any(getattr(local, k) for k in _REGION) and not is_city_scope(part, local)
+                        and not self.slots.compare_districts):
                     local = replace(local, **{k: getattr(self.slots, k) for k in _REGION})
                 self.parts.setdefault(name, []).append(_Target(name, part, local))
         if self.denied and not self.parts:
@@ -258,7 +261,7 @@ def _scope(name, spec, text, slots):
         if local or scope.street or scope.grid_id:
             raise ValueError("全市请求与局部查询范围冲突，请核实地区。")
         scope.district = ""
-    if not local and re.search("全市|全上海", text) and any(getattr(scope, k) for k in _REGION):
+    if not local and is_city_scope(text, slots) and any(getattr(scope, k) for k in _REGION):
         raise ValueError("原问明确查询全市范围，不能附带局部行政区、街镇或网格筛选。")
     # General queries already reconcile their metric, predicates and optional
     # district lists with the original question in the semantic compiler.
