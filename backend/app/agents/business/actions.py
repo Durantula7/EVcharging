@@ -230,8 +230,8 @@ async def _risk(req: ForecastRisk, reader: Reader) -> list[Record]:
 
 async def _fault(req: FaultWindow, reader: Reader) -> list[Record]:
     scope = req.scope
-    if reader.scope or scope.date_range or scope.slot or reader.refs:
-        raise ValueError("故障窗口仅支持全市指定日期与时段范围，局部异常请查询对应负荷曲线。")
+    if scope.date_range or scope.slot or reader.refs:
+        raise ValueError("故障窗口仅支持指定日期与连续时段范围，不接受日期区间、单时段或引用结果。")
     target = date.fromisoformat(scope.date or VALID_DATE_MAX)
     if req.baseline_start or req.baseline_end:
         if not req.baseline_start or not req.baseline_end or "baseline_days" in req.model_fields_set:

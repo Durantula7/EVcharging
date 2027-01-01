@@ -90,7 +90,7 @@ _DESCRIPTIONS = {
     "query_data":"历史点查、统计、筛选、曲线及非标准指标。只给时刻的负荷默认查历史，传 slot。同范围多指标可合查。仅在用户指定时约束数据源。",
     "compare_realtime_load":"仅用于明确要求实时、最新窗口或同期比较的单个 15 分钟窗。",
     "analyze_forecast_risk":"series 直接返回预测与实测单点或全天曲线。risk 查风险，overview 查评估指标。",
-    "diagnose_fault_window":"一次完成连续多段的负荷同期比较、缺测分析与地区分布，默认前五天为基线。",
+    "diagnose_fault_window":"一次完成连续多段的负荷同期比较、缺测分析与地区分布，默认前五天为基线；支持全市、行政区、街道或网格范围。",
     "analyze_supply_gap":"仅做供需缺口、闲置与扩容候选网格初筛。街镇与行政区排名用 query_data。",
     "analyze_curve":"纯计算，只能用已有的历史曲线。无法读最新数据，无法补取缺失日期。",
     "answer":"给出带事实引用的最终答复。action 为 answer 或 boundary。",

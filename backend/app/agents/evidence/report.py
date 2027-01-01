@@ -161,7 +161,7 @@ def _describe_analysis(
     if operator_id == "fault_missing":
         fw = facts.get("fault_window") or [69, 80]
         when = facts.get("fault_window_time") or "17:00-19:45"
-        parts = [f"{facts.get('date', '')} {when}（第 {fw[0]} 至 {fw[1]} 段）".strip()]
+        parts = [f"{name} {facts.get('date', '')} {when}（第 {fw[0]} 至 {fw[1]} 段）".strip()]
         if facts.get("actual_window_avg_kw") is not None and facts.get("baseline_window_avg_kw") is not None:
             dev_kw = float(facts.get("window_deviation_kw") or 0.0)
             dev_pct = facts.get("window_deviation_pct")
@@ -169,7 +169,7 @@ def _describe_analysis(
             baseline = (f"{facts['baseline_start']} 至 {facts['baseline_end']} 同期"
                         if facts.get("baseline_start") else "基准期")
             parts.append(
-                f"全市观测平均负荷为 {display_decimal(facts['actual_window_avg_kw']):,.2f} kW，"
+                f"观测平均负荷为 {display_decimal(facts['actual_window_avg_kw']):,.2f} kW，"
                 f"{baseline}均值为 {display_decimal(facts['baseline_window_avg_kw']):,.2f} kW，偏差 {display_decimal(dev_kw):+,.2f} kW{pct_s}。"
             )
         if facts.get("fault_window_missing_power") is not None:
@@ -193,7 +193,8 @@ def _describe_analysis(
             parts.append(
                 f"额定容量双口径：全量桩 {display_decimal(dc['all_capacity_kw']):,.2f} kW，正常桩 {display_decimal(dc['normal_capacity_kw']):,.2f} kW，相差 {display_decimal(dc['capacity_diff_pct']):.2f}%。"
             )
-        if facts.get("district_ranking") and facts["district_ranking"][0]["missing_power_count"]:
+        if (not any(scope.get(k) for k in ("district", "street", "grid_id"))
+                and facts.get("district_ranking") and facts["district_ranking"][0]["missing_power_count"]):
             top_d = [f"{d['district']}({d['missing_power_count']:,} 条)" for d in facts["district_ranking"][:3] if d["missing_power_count"]]
             parts.append(f"缺测较多的行政区：{'、'.join(top_d)}。")
         return "".join(parts)

@@ -64,7 +64,7 @@ def test_closed_actions_reject_unregistered_fields_and_bounds_before_read(cfg):
         (RISK, {"method": "risk", "experiment": "blind"}),
         (LOAD, {"baseline_days": 7}), (LOAD, {"scope": {"street": "长海路街道", "district": "浦东新区"}}),
         (LOAD, {"scope": {"slot_window": [1, 2]}}), (LOAD, {"sample_policy": "dynamic"}),
-        (FAULT, {"scope": SCOPE}), (FAULT, {"scope": {"date": "2026-09-04"}, "baseline_days": 4}),
+        (FAULT, {"scope": {"date": "2026-09-04"}, "baseline_days": 4}),
         (FAULT, {"scope": {"slot": 69}}), (FAULT, {"scope": {"slot_window": [80, 69]}}),
         (FAULT, {"scope": {"slot_window": [1, 97]}}), (FAULT, {"source": {"required": "hbase"}}),
         (FAULT, {"baseline_start": "2026-09-02", "baseline_end": "2026-09-06", "baseline_days": 4}),
@@ -250,6 +250,19 @@ def test_risk_actual_batch_and_horizon_missing_queue_is_unknown(cfg):
     queue, = call(cfg, RISK, resolved_refs=list(part["evidence"].values()), risk_type="queue", horizon=4)
     assert "无法判断排队风险" in card(queue)["answer"]
     assert ports(cfg) == ["realtime", "forecast"]
+
+
+def test_local_fault_window_diagnostic_uses_the_requested_district_scope(cfg):
+    part, = call(cfg, FAULT, scope={"date": DAY, "district": "杨浦区"})
+    result = card(part)
+    assert result["status"] == "ok"
+    facts = result["facts"]
+    assert facts["date"] == DAY and facts["fault_window"] == [69, 80]
+    assert facts["full_grid_count"] == 41  # sample dim_grid rows in 杨浦区
+    assert all(ev["scope"].get("district") == "杨浦区" for ev in part["evidence"].values())
+    assert "杨浦区" in result["answer"] and "全市" not in result["answer"]
+    assert facts["actual_window_avg_kw"] is not None and facts["baseline_window_avg_kw"] is not None
+    assert result["facts"]["actual_window_avg_kw"] != 3930.59  # not the citywide number
 
 
 def test_large_results_do_not_turn_a_truncated_sample_into_a_total(cfg):

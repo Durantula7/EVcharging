@@ -112,7 +112,7 @@ async def test_city_alias_cannot_expand_access(scope, expected):
 
 
 @pytest.mark.anyio
-async def test_diagnostic_permission_survives_a_prior_local_observation():
+async def test_local_fault_diagnostic_runs_after_a_prior_local_observation():
     async def decide(system, payload, purpose):
         if purpose == "data_plan":
             return dict(tool="query_standard_metric", arguments=dict(metric="charge_load_kw", intent="time",
@@ -124,10 +124,12 @@ async def test_diagnostic_permission_survives_a_prior_local_observation():
     ports = SamplePorts()
     runner = agent(ports, decide)
     first = (await runner.handle_turn(req("9月7日杨浦区第69至80段负荷为什么异常？"))).data
-    assert first.status == "clarify" and first.usage.reads == 1 and first.outputs[0].status == "ok"
-    ports.calls.clear()
-    second = (await runner.handle_turn(req("不扩大范围", resume=dict(turn_id=first.turn_id,choice_id="stop")))).data
-    assert second.status == "answered" and "未读取全市" in second.answer and not ports.calls
+    assert first.status == "answered" and first.clarify is None
+    fault_cards = [o for o in first.outputs if o.query_method == "analysis"]
+    assert fault_cards and fault_cards[0].status == "ok"
+    assert all(ev.scope.get("district") == "杨浦区" for ev in fault_cards[0].evidence)
+    assert "杨浦区" in fault_cards[0].answer and "全市" not in fault_cards[0].answer
+    assert first.usage.reads >= 5  # one local curve read + four local fault reads
 
 
 @pytest.mark.anyio

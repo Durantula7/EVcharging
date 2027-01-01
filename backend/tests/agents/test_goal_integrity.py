@@ -194,6 +194,45 @@ async def test_confirmed_source_switch_overrides_source_in_delegated_text(ports)
     assert result.outputs[0].facts["primary_metric"] == "veh_count"
 
 
+async def test_confirmed_source_switch_returns_to_main_for_final_verification(ports):
+    ports.scenario = "hive_timeout"
+    question = "用 Hive 查询 9月1日全市车流量的总量"
+    seen = []
+
+    async def decide(system, payload, purpose):
+        seen.append((purpose, payload.get("answer_only"), payload.get("remaining_reads"),
+                     len(payload.get("observations") or [])))
+        if purpose == "data_plan":
+            return {"tool": "query_standard_metric", "arguments": {
+                "metric": "veh_count", "intent": "aggregate", "date": "2026-09-01", "group_by": [],
+            }}
+        obs = payload.get("observations") or []
+        if not obs:
+            return {"action": "call", "calls": [{
+                "tool": "query_data",
+                "arguments": {"objective": question, "scope": {"date": "2026-09-01"}},
+            }]}
+        return {"action": "answer", "answer": obs[0]["answer"], "refs": [obs[0]["result_id"]]}
+
+    agent = AgentOrchestrator(ports=ports, decide=decide, llm_client=LLMClient(enabled=False))
+    first = await ask(agent, question)
+    assert first.status == "clarify" and first.clarify.slot == "source_fallback"
+    seen.clear()
+    ports.calls.clear()
+    result = await ask(agent, "改用 MySQL 重试",
+                       resume=ChatResume(turn_id=first.turn_id, choice_id="switch_mysql"))
+    assert result.status == "answered" and result.turn_id == first.turn_id
+    assert [c["port"] for c in ports.calls] == ["mysql"]
+    # The resumed turn does not re-plan or re-read; it still runs Main Agent final verification.
+    assert seen[0][0] == "data_plan"
+    assert seen[-1] == ("main", True, 0, 1)
+    assert any(purpose == "main" for purpose, *_ in seen)
+    assert result.usage.calls == 2 and result.usage.stages == ["data_plan", "main"]
+    main_stages = [p for p in result.progress if p.actor == "main" and p.kind == "stage"]
+    assert len(main_stages) == 1 and "证据已足够" in main_stages[0].detail
+    assert result.outputs[0].facts["primary_metric"] == "veh_count"
+
+
 @pytest.mark.parametrize("unit", ["万kWh", "万 kWh", "亿千瓦时"])
 async def test_unverified_scaled_reading_is_never_published(ports, unit):
     agent = scripted(ports, answer=f"全市当天充电量约 999.99 {unit}。")

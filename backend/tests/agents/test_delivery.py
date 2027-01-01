@@ -175,8 +175,7 @@ async def test_same_fixed_comparison_reuses_valid_evidence_only():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("choice", ["city", "stop"])
-async def test_district_diagnostic_never_silently_expands_to_city(choice):
+async def test_district_diagnostic_runs_locally_instead_of_expanding_to_city():
     ports = SamplePorts()
     async def decide(system, payload, purpose):
         return dict(action="call", calls=[dict(tool="diagnose_fault_window",
@@ -185,10 +184,11 @@ async def test_district_diagnostic_never_silently_expands_to_city(choice):
     def request(**kwargs):
         return ChatTurnRequest(contract_version=2, session_id="local-fault", **kwargs)
     first = (await agent.handle_turn(request(message="9月7日杨浦区第69至80段负荷为什么异常？"))).data
-    assert first.status == "clarify" and not first.usage.reads
-    second = (await agent.handle_turn(request(message=choice, resume={"turn_id":first.turn_id,"choice_id":choice}))).data
-    assert second.usage.reads == (4 if choice == "city" else 0)
-    assert second.status == "answered"
+    assert first.status == "answered" and first.clarify is None
+    assert first.usage.reads == 4
+    card, = first.outputs
+    assert "杨浦区" in card.answer and "全市" not in card.answer
+    assert card.evidence and all(ev.scope.get("district") == "杨浦区" for ev in card.evidence)
 
 
 @pytest.mark.anyio
@@ -489,3 +489,24 @@ async def test_rejected_interpretation_never_disappears_behind_completed_statist
         assert data.status == "answered"
         if repair == "ok":
             assert interpretation in data.answer
+
+
+@pytest.mark.anyio
+async def test_offline_local_low_load_question_answers_for_the_requested_district():
+    ports = SamplePorts()
+    try:
+        agent = AgentOrchestrator(ports=ports, llm_client=LLMClient(enabled=False))
+        data = (await agent.handle_turn(ChatTurnRequest(
+            contract_version=2, session_id="offline-local-low",
+            message="杨浦区 2026-09-07 傍晚负荷为什么偏低",
+        ))).data
+        assert data.status == "answered" and data.clarify is None, data.answer
+        card, = data.outputs
+        assert card.query_method == "analysis" and card.status == "ok"
+        assert "杨浦区" in card.answer and "全市" not in card.answer
+        assert "3,930.59" not in card.answer and "2,497.09" in card.answer
+        assert card.facts["full_grid_count"] == 41
+        assert all(ev.scope.get("district") == "杨浦区" for ev in card.evidence)
+        assert data.usage.reads == 4
+    finally:
+        ports.db.close()

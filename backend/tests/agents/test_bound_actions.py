@@ -103,15 +103,15 @@ async def test_denied_goal_does_not_authorize_a_model_proposal_for_it(ports):
     assert len(ports.calls) == 1 and ports.calls[0]["port"] == "mysql"
 
 
-async def test_city_confirmation_keeps_original_target_window(ports):
+async def test_local_fault_diagnostic_keeps_original_scope_and_window(ports):
     agent = scripted(ports, proposal("diagnose_fault_window", "诊断异常"))
-    first = await ask(agent, "9月6日杨浦区第73至76段负荷为什么异常？")
-    assert not ports.calls and first.status == "clarify" and first.clarify.slot == "fault_scope"
-    result = await ask(agent, "改查全市", resume=ChatResume(turn_id=first.turn_id, choice_id="city"))
-    assert result.turn_id == first.turn_id and result.status == "answered", result.answer
+    result = await ask(agent, "9月6日杨浦区第73至76段负荷为什么异常？")
+    assert result.status == "answered", result.answer
     card, = result.outputs
     assert card.facts["date"] == "2026-09-06" and card.facts["fault_window"] == [73, 76]
-    assert all(not ev.scope for ev in card.evidence)
+    assert card.evidence and all(ev.scope.get("district") == "杨浦区" for ev in card.evidence)
+    assert "杨浦区" in card.answer
+    assert result.clarify is None
 
 
 async def test_conflicting_model_reference_cannot_replace_a_clicked_card(ports):

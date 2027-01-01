@@ -631,21 +631,6 @@ class Turn:
                     repair = ("static_group", dimensions, frozenset(metrics(spec.objective)),
                               without_period.model_dump_json(), source.model_dump_json())
                 raise ValueError("委派的观测期超出覆盖范围。若原问只按静态属性分组，请省略观测日期后重试。")
-            if name == "diagnose_fault_window" and not self.history.confirmed_city:
-                if spec.scope.district or spec.scope.street or spec.scope.grid_id:
-                    self.history.pending_city = {k: v for k, v in spec.model_dump(exclude_unset=True).items()
-                                                 if k in {"baseline_days", "baseline_start", "baseline_end"}}
-                    self.history.pending_city["scope"] = spec.scope.model_dump(
-                        include={"date", "slot_window"}, exclude_none=True)
-                    self.history.pending_city["source"] = source.model_dump()
-                    self.clarify = ClarifyPayload(
-                        question="目前故障窗口诊断仅覆盖全市。是否改查全市？",
-                        reason="局部范围需要单独授权扩大", slot="fault_scope",
-                        options=[{"id":"city","label":"改查全市"},{"id":"stop","label":"不扩大范围"}],
-                        allow_free_text=False,
-                    )
-                    self.stage(call_id, actor, title, "skipped", "等待确认，未扩大范围")
-                    return
             if name == "compare_realtime_load":
                 if not spec.references and historical_point(self.history.question, q_slots):
                     repair = self._repair_key(spec, source, spec.metric)
@@ -897,55 +882,66 @@ class Turn:
 
     async def run(self):
         h = self.history
+        self.resumed_verification = False
         if h.reply and ("pending_source_switch" in h.pause or "pending_city" in h.pause):
             await self._continue_action()
-            return
-        try:
-            self.policy = self.bounds.source_policy()
-            # Requiring the same source is an explicit user decision. A simple
-            # date follow-up may retain exclusions but never pins a prior engine.
-            if (self.policy == SourceConstraint() and h.focus and h.visible(h.focus)
-                    and re.search(r"(?:数据源|来源)(?:[、和与及](?:日期|时间|地点|范围|地区))*(?:照旧|不变|同上)", h.question)):
-                self.policy = SourceConstraint.model_validate(h.conditions.get("source") or {})
-            elif self.policy == SourceConstraint() and re.match(
-                r"^(?:换成|改成|全市呢|它们|昨天呢|前一天呢|重新排名|那.{1,12}呢)", h.question
-            ):
-                prev_exclude = (h.conditions.get("source") or {}).get("exclude") or []
-                if prev_exclude:
-                    self.policy = SourceConstraint(exclude=list(prev_exclude))
-        except ValueError:
-            if not self.no_reads:
-                self.clarify_with("请确认本次允许使用的数据来源。")
+            # A confirmed host action already dispatched its bound tool. In an
+            # online turn it still returns to the Main Agent for final evidence
+            # verification and answer composition; it must not re-plan or reuse
+            # history, and no reads remain in that final pass.
+            published = any(c.get("status") in PUBLISHED for c in h.cards.values())
+            if (self.offline or self.clarify or self.source_fallback or self.answer
+                    or not published):
                 return
-        h.allowed = self.policy.allowed() & self.b.policy.sources
-        if h.request.focus_ref and not h.visible(h.request.focus_ref.result_id):
-            self.answer, self.boundary = "所选结果已失效或与本次来源限制不符，请重新选择。", True
-            return
-
-        active_offer = valid_offer(h.pending_offer)
-        h.pending_offer = None
-        if is_short_reject(h.question) and active_offer:
-            self.answer = "好的，暂不按共同网格复算。"
-            return
-        if is_short_affirm(h.question):
-            if h.pause and active_offer:
-                self.answer, self.boundary = "有多个待确认操作，请明确要重算的范围与来源。", True
-                return
-            if active_offer:
-                self.policy = SourceConstraint.model_validate(active_offer.arguments.get("source") or {})
-                h.allowed = self.policy.allowed() & self.b.policy.sources
-                offer_refs = active_offer.arguments.get("references") or []
-                if all(h.visible(r.get("result_id")) for r in offer_refs if isinstance(r, dict)):
-                    await self.dispatch([Invocation(tool=active_offer.tool, arguments=dict(active_offer.arguments))])
+            self.resumed_verification = True
+        if not self.resumed_verification:
+            try:
+                self.policy = self.bounds.source_policy()
+                # Requiring the same source is an explicit user decision. A simple
+                # date follow-up may retain exclusions but never pins a prior engine.
+                if (self.policy == SourceConstraint() and h.focus and h.visible(h.focus)
+                        and re.search(r"(?:数据源|来源)(?:[、和与及](?:日期|时间|地点|范围|地区))*(?:照旧|不变|同上)", h.question)):
+                    self.policy = SourceConstraint.model_validate(h.conditions.get("source") or {})
+                elif self.policy == SourceConstraint() and re.match(
+                    r"^(?:换成|改成|全市呢|它们|昨天呢|前一天呢|重新排名|那.{1,12}呢)", h.question
+                ):
+                    prev_exclude = (h.conditions.get("source") or {}).get("exclude") or []
+                    if prev_exclude:
+                        self.policy = SourceConstraint(exclude=list(prev_exclude))
+            except ValueError:
+                if not self.no_reads:
+                    self.clarify_with("请确认本次允许使用的数据来源。")
                     return
-                self.answer, self.boundary = "原比对窗口已失效或与当前来源限制不符，请重新查询。", True
+            h.allowed = self.policy.allowed() & self.b.policy.sources
+            if h.request.focus_ref and not h.visible(h.request.focus_ref.result_id):
+                self.answer, self.boundary = "所选结果已失效或与本次来源限制不符，请重新选择。", True
                 return
-            self.answer = "请说明您想查询的具体区域、日期和指标，例如「浦东新区 9 月 7 日充电量前 5 街道」。"
-            return
+
+            active_offer = valid_offer(h.pending_offer)
+            h.pending_offer = None
+            if is_short_reject(h.question) and active_offer:
+                self.answer = "好的，暂不按共同网格复算。"
+                return
+            if is_short_affirm(h.question):
+                if h.pause and active_offer:
+                    self.answer, self.boundary = "有多个待确认操作，请明确要重算的范围与来源。", True
+                    return
+                if active_offer:
+                    self.policy = SourceConstraint.model_validate(active_offer.arguments.get("source") or {})
+                    h.allowed = self.policy.allowed() & self.b.policy.sources
+                    offer_refs = active_offer.arguments.get("references") or []
+                    if all(h.visible(r.get("result_id")) for r in offer_refs if isinstance(r, dict)):
+                        await self.dispatch([Invocation(tool=active_offer.tool, arguments=dict(active_offer.arguments))])
+                        return
+                    self.answer, self.boundary = "原比对窗口已失效或与当前来源限制不符，请重新查询。", True
+                    return
+                self.answer = "请说明您想查询的具体区域、日期和指标，例如「浦东新区 9 月 7 日充电量前 5 街道」。"
+                return
 
         slots = self.bounds.slots
-        if (slots.data_date or slots.date_range) and not self.no_reads and not self.bounds.pair and not any(
-                t in h.question for t in ("最新", "实时", "重新", "刷新", "预测")):
+        if (not self.resumed_verification and (slots.data_date or slots.date_range)
+                and not self.no_reads and not self.bounds.pair and not any(
+                t in h.question for t in ("最新", "实时", "重新", "刷新", "预测"))):
             reused = h.reuse_fixed_history(self.goals)
             if reused:
                 items = reused["items"]
@@ -986,7 +982,8 @@ class Turn:
                 return
         # Guard 1: Out-of-range date pre-check (0 LLM, 0 SQL)
         if (
-            slots.date_out_of_range
+            not self.resumed_verification
+            and slots.date_out_of_range
             and not self.no_reads
             and not re.fullmatch(r"(你好|您好|谢谢|嗨|再见|hello|hi)[！!。]*", h.question, re.I)
             and not re.search(r"什么意思|什么是|怎么定义|口径是什么|公式", h.question)
@@ -997,7 +994,9 @@ class Turn:
             )
             self.boundary = True
             return
-        self.bounds.forecast_edit = forecast_mode_edit(h, slots) if not self.no_reads else {}
+        self.bounds.forecast_edit = (
+            forecast_mode_edit(h, slots) if not self.no_reads and not self.resumed_verification else {}
+        )
         if len(self.bounds.forecast_edit.get("points", ())) > 1:
             # Use the same missing-output feedback and final proof check as other compound requests.
             scope = dict(self.bounds.forecast_edit["scope"], experiment=self.bounds.forecast_edit["experiment"])
@@ -1005,7 +1004,8 @@ class Turn:
                                 for t in self.bounds.forecast_edit["points"])
         # A threshold-only edit retains the measured quantity, not the COUNT output column.
         prior = h.conditions
-        if (h.visible(h.focus) and prior.get("intent") == "filter" and prior.get("count_of") == "grid_id"
+        if (not self.resumed_verification and h.visible(h.focus)
+                and prior.get("intent") == "filter" and prior.get("count_of") == "grid_id"
                 and slots.op and (slots.threshold is not None or prior.get("threshold") is not None)
                 and slots.metric in (None, "grid_count")
                 and not (slots.district or slots.street or slots.grid_id or slots.data_date or slots.date_range
@@ -1025,7 +1025,7 @@ class Turn:
             hints.pop("slot", None)
             hints.update(self.bounds.forecast_edit["scope"], experiment=self.bounds.forecast_edit["experiment"])
         explain = INTERPRETATION.search(h.question)
-        final_only = False
+        final_only = self.resumed_verification
         for _ in range(self.b.settings.chat_max_decisions):
             self.b.check()
             raw = None
@@ -1110,7 +1110,8 @@ class Turn:
                 self.clarify = action.clarify
                 return
             if isinstance(action, Answer):
-                if h.cards and not (self.no_reads or self.offline or self.feedback_sent or self.unmet):
+                if h.cards and not (self.no_reads or self.offline or self.feedback_sent or self.unmet
+                                    or self.resumed_verification):
                     gaps = self.bounds.missing(h.cards.values()) + audit(self.goals, h.cards.values())[1]
                     if gaps and self._feedback("尚缺证据：" + "、".join(gaps) + "。只补明确要求的缺项，不重试失败来源。"):
                         continue

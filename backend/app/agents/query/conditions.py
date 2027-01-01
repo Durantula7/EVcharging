@@ -217,9 +217,10 @@ def _slot_window(value: Any) -> tuple[int, int]:
 
 def _fault_conditions(c: dict[str, Any]) -> None:
     allowed = {"date", "days", "slot_window", "fault_slot_from", "fault_slot_to", "metric",
-               "baseline_start", "baseline_end", "source", "require_hive", "city"}
+               "baseline_start", "baseline_end", "source", "require_hive", "city",
+               "district", "street", "grid_id"}
     if c.keys() - allowed or c.get("metric", "charge_load_kw") != "charge_load_kw":
-        raise ValueError("该诊断仅支持全市指定日期和时段的充电负荷与网侧缺测，未扩大范围查询。")
+        raise ValueError("该诊断仅支持指定日期和时段的充电负荷与网侧缺测，未扩大范围查询。")
     first, last = _slot_window(c.get("slot_window", [c.get("fault_slot_from", 69), c.get("fault_slot_to", 80)]))
     if (first, last) != (c.get("fault_slot_from", first), c.get("fault_slot_to", last)):
         raise ValueError("诊断时段与原问不一致。")
