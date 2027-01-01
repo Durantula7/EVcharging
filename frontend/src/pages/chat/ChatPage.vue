@@ -30,23 +30,60 @@ import StageProgress from './components/StageProgress.vue';
 import OutputSummary from './components/OutputSummary.vue';
 import { topicQuestions, questions } from './questions';
 
-type PopoverKind = 'sessions' | 'overview' | 'prompts' | null;
+type PopoverKind = 'overview' | 'prompts' | null;
+
+type SessionTabItem = {
+  id: string;
+  title: string;
+  turnCount: number;
+  archived?: boolean;
+};
+
+const DEFAULT_INPUT_EXAMPLE = '浦东新区充电量前 5 街道？';
 
 const route = useRoute();
 const router = useRouter();
 const store = useDashboardStore();
 const chatThread = useChatThreadStore();
 
+function tabStorageKey(): string {
+  return `evcharging.chatOpenTabs.v1.${chatThread.loadedDemo ? 'demo' : 'api'}`;
+}
+
+function loadStoredTabs(): { ids: string[]; drafts: string[] } {
+  const current = chatThread.session;
+  const clean = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === 'string' && Boolean(item))
+      : [];
+  try {
+    const raw = sessionStorage.getItem(tabStorageKey());
+    const parsed = raw ? JSON.parse(raw) : null;
+    const list = Array.isArray(parsed) ? clean(parsed) : clean(parsed?.ids);
+    const drafts = Array.isArray(parsed) ? [] : clean(parsed?.drafts);
+    const ids = [...new Set([...list, ...(current ? [current] : [])])].slice(-30);
+    return { ids, drafts: drafts.filter((id) => ids.includes(id)) };
+  } catch {
+    return { ids: current ? [current] : [], drafts: [] };
+  }
+}
+
 const draft = ref('');
 const drawerOpen = ref(false);
 const activePopover = ref<PopoverKind>(null);
+const railOpen = ref(typeof window !== 'undefined' ? window.innerWidth >= 1440 : true);
+const historyQuery = ref('');
+const initialOpenTabs = loadStoredTabs();
+const openTabIds = ref<string[]>(initialOpenTabs.ids);
+const draftTabIds = ref<string[]>(initialOpenTabs.drafts);
 const mobileTab = ref<'timeline' | 'workbench'>('timeline');
 const editor = ref<HTMLTextAreaElement>();
 const timelineScroll = ref<HTMLElement>();
+const sessionStripRef = ref<HTMLElement>();
 const mapOverride = ref<MapOverridePayload | null>(null);
 
-const sessionAnchorRef = ref<HTMLElement>();
-const sessionTriggerRef = ref<HTMLButtonElement>();
+const historyRailRef = ref<HTMLElement>();
+const railToggleRef = ref<HTMLButtonElement>();
 const overviewAnchorRef = ref<HTMLElement>();
 const overviewTriggerRef = ref<HTMLButtonElement>();
 const promptAnchorRef = ref<HTMLElement>();
@@ -138,6 +175,67 @@ const favoriteItems = computed<TurnNode[]>(() => {
     .reverse();
 });
 
+const openTabs = computed<SessionTabItem[]>(() => {
+  const byId = new Map(sessions.value.map((s) => [s.id, s]));
+  return openTabIds.value
+    .map((id): SessionTabItem | null => {
+      const summary = byId.get(id);
+      if (summary) {
+        return {
+          id,
+          title: summary.title || '新对话',
+          turnCount: summary.turnCount,
+          archived: summary.archived,
+        };
+      }
+      if (draftTabIds.value.includes(id) || id === chatThread.session) {
+        const isCurrent = id === chatThread.session;
+        return {
+          id,
+          title: isCurrent ? currentSessionTitle.value || '新对话' : '新对话',
+          turnCount: isCurrent ? sessionTurns.value.length : 0,
+          archived: isCurrent ? chatThread.archived : false,
+        };
+      }
+      return null;
+    })
+    .filter((tab): tab is SessionTabItem => Boolean(tab));
+});
+
+const filteredSessions = computed(() => {
+  const q = historyQuery.value.trim().toLowerCase();
+  if (!q) return sessions.value;
+  return sessions.value.filter((s) => s.title.toLowerCase().includes(q));
+});
+
+const composerHint = computed(() => {
+  if (chatThread.pause) return '请先完成上方澄清';
+  if (chatThread.pending) return '查询中…';
+  return draft.value.trim() ? 'Enter 发送' : 'Tab 填入示例 · Enter 发送';
+});
+
+watch(
+  () => chatThread.session,
+  (id) => {
+    if (id && !openTabIds.value.includes(id)) {
+      openTabIds.value = [...openTabIds.value.slice(-29), id];
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  [openTabIds, draftTabIds],
+  ([ids, drafts]) => {
+    try {
+      sessionStorage.setItem(tabStorageKey(), JSON.stringify({ ids, drafts }));
+    } catch {
+      // Open-tab persistence is best-effort only.
+    }
+  },
+  { deep: true },
+);
+
 watch(
   [() => chatThread.activeId, () => visualTurn.value?.id, () => shownOutput.value?.result_id],
   () => {
@@ -170,7 +268,6 @@ const overviewError = computed(() => (overviewFetchError.value ? '全市指标�
 
 const activePopoverOpen = computed(() => activePopover.value !== null);
 const activePopoverContainer = computed(() => {
-  if (activePopover.value === 'sessions') return sessionAnchorRef.value;
   if (activePopover.value === 'overview') return overviewAnchorRef.value;
   if (activePopover.value === 'prompts') return promptAnchorRef.value;
   return undefined;
@@ -179,11 +276,21 @@ const activePopoverContainer = computed(() => {
 useDismissible({
   open: activePopoverOpen,
   container: activePopoverContainer,
-  ignore: [sessionAnchorRef, overviewAnchorRef, promptAnchorRef],
+  ignore: [overviewAnchorRef, promptAnchorRef],
   onDismiss: () => {
     activePopover.value = null;
   },
   restoreFocusTo: lastPopoverTrigger,
+});
+
+useDismissible({
+  open: railOpen,
+  container: historyRailRef,
+  closeOnOutside: false,
+  onDismiss: () => {
+    railOpen.value = false;
+  },
+  restoreFocusTo: railToggleRef,
 });
 
 useDismissible({
@@ -261,13 +368,13 @@ function togglePopover(kind: Exclude<PopoverKind, null>) {
     activePopover.value = null;
     return;
   }
-  lastPopoverTrigger.value =
-    kind === 'sessions'
-      ? sessionTriggerRef.value
-      : kind === 'overview'
-        ? overviewTriggerRef.value
-        : promptTriggerRef.value;
+  lastPopoverTrigger.value = kind === 'overview' ? overviewTriggerRef.value : promptTriggerRef.value;
   activePopover.value = kind;
+}
+
+function toggleHistoryRail() {
+  railOpen.value = !railOpen.value;
+  if (railOpen.value) activePopover.value = null;
 }
 
 function closeOverlays() {
@@ -307,6 +414,7 @@ onActivated(() => {
 onDeactivated(() => {
   pageActive.value = false;
   closeOverlays();
+  railOpen.value = false;
 });
 
 onUnmounted(() => {
@@ -323,7 +431,11 @@ function startOver() {
   draft.value = '';
   closeOverlays();
   chatThread.startOver();
+  if (!draftTabIds.value.includes(chatThread.session)) {
+    draftTabIds.value = [...draftTabIds.value, chatThread.session];
+  }
   mobileTab.value = 'timeline';
+  if (typeof window !== 'undefined' && window.innerWidth < 1024) railOpen.value = false;
   nextTick(() => editor.value?.focus());
 }
 
@@ -354,17 +466,69 @@ function onSelectTurn(turnId: string) {
 }
 
 async function onSwitchSession(sessionId: string) {
-  if (chatThread.pending) return;
+  if (chatThread.pending || sessionId === chatThread.session) {
+    if (sessionId === chatThread.session && typeof window !== 'undefined' && window.innerWidth < 1024) {
+      railOpen.value = false;
+    }
+    return;
+  }
   mapOverride.value = null;
   activePopover.value = null;
-  await chatThread.switchSession(sessionId);
+  const isDraftTab =
+    openTabIds.value.includes(sessionId) && !sessions.value.some((s) => s.id === sessionId);
+  await chatThread.switchSession(sessionId, { allowEmptyDraft: isDraftTab });
+  if (typeof window !== 'undefined' && window.innerWidth < 1024) railOpen.value = false;
   if (!disposed) scrollTimelineToBottom();
+}
+
+async function closeTab(sessionId: string) {
+  if (chatThread.pending || chatThread.deleting.has(sessionId)) return;
+  const visibleIds = openTabs.value.map((tab) => tab.id);
+  const index = visibleIds.indexOf(sessionId);
+  if (index < 0) return;
+  const nextVisible = visibleIds.filter((id) => id !== sessionId);
+  openTabIds.value = openTabIds.value.filter((id) => id !== sessionId);
+  draftTabIds.value = draftTabIds.value.filter((id) => id !== sessionId);
+  if (sessionId !== chatThread.session) return;
+  const neighbor = nextVisible[index] ?? nextVisible[index - 1];
+  if (neighbor) {
+    await onSwitchSession(neighbor);
+  } else {
+    startOver();
+  }
+}
+
+function onTabAuxClick(sessionId: string, e: MouseEvent) {
+  if (e.button !== 1) return;
+  e.preventDefault();
+  void closeTab(sessionId);
+}
+
+function onTabKeydown(e: KeyboardEvent) {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+  const tabs = Array.from(
+    sessionStripRef.value?.querySelectorAll<HTMLButtonElement>('button[role="tab"]') ?? [],
+  );
+  if (!tabs.length) return;
+  e.preventDefault();
+  const current = tabs.indexOf(e.currentTarget as HTMLButtonElement);
+  const nextIndex =
+    e.key === 'Home'
+      ? 0
+      : e.key === 'End'
+        ? tabs.length - 1
+        : (current + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+  tabs[nextIndex]?.focus();
 }
 
 async function onDeleteSession(sessionId: string) {
   if (chatThread.pending) return;
   mapOverride.value = null;
   await chatThread.deleteSession(sessionId);
+  if (chatThread.deleted.has(sessionId)) {
+    openTabIds.value = openTabIds.value.filter((id) => id !== sessionId);
+    draftTabIds.value = draftTabIds.value.filter((id) => id !== sessionId);
+  }
 }
 
 function openFavoriteTurn(turnId: string) {
@@ -429,7 +593,25 @@ function onJumpDashboard(turn: WorkbenchTurn) {
   void router.push(destination({ ...target, date: target.date ?? turn.date ?? chatThread.date }));
 }
 
+function fillExampleDraft(): boolean {
+  if (draft.value.trim() || chatThread.pending || chatThread.pause || chatThread.archived) return false;
+  draft.value = DEFAULT_INPUT_EXAMPLE;
+  nextTick(() => {
+    const el = editor.value;
+    if (!el) return;
+    const end = el.value.length;
+    el.setSelectionRange(end, end);
+  });
+  return true;
+}
+
 function handleKey(e: KeyboardEvent) {
+  if (
+    e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing
+  ) {
+    if (fillExampleDraft()) e.preventDefault();
+    return;
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     void askQuestion(draft.value);
@@ -466,116 +648,105 @@ watch(
     class="chat-workspace p2-current"
     aria-label="智能问数工作台"
   >
-    <!-- 42px Translucent Apple Sub-header -->
+    <!-- OpenCode-style session chrome: ghost actions + browser-like conversation tabs -->
     <header class="chat-subheader">
       <div class="sub-left">
+        <button
+          ref="railToggleRef"
+          type="button"
+          class="chrome-btn history-toggle"
+          :class="{ active: railOpen }"
+          title="历史对话侧栏"
+          aria-label="历史对话侧栏"
+          :aria-expanded="railOpen"
+          aria-controls="session-rail"
+          data-testid="session-switcher"
+          @click="toggleHistoryRail"
+        >
+          <Icon name="sidebar" :size="16" />
+          <span class="chrome-label">历史</span>
+        </button>
         <RouterLink
           :to="'/' + store.lastPage"
-          class="sub-link"
+          class="chrome-btn back-link"
           title="返回监控大屏"
           aria-label="返回大屏"
         >
-          <Icon name="back" :size="14" class="sub-ic" />
-          <span>返回大屏</span>
+          <Icon name="back" :size="15" />
+          <span class="chrome-label">返回大屏</span>
         </RouterLink>
         <button
           type="button"
-          class="sub-btn new-chat-btn"
+          class="chrome-btn new-chat-btn new-chat-inline"
           title="新对话"
           aria-label="新对话"
           :disabled="!!chatThread.pending"
           @click="startOver"
         >
-          <Icon name="new" :size="14" class="sub-ic" />
-          <span>新对话</span>
+          <Icon name="new" :size="15" />
+          <span class="chrome-label">新对话</span>
         </button>
       </div>
 
-      <div class="sub-center">
-        <!-- Session Switcher Popover -->
-        <div ref="sessionAnchorRef" class="popover-anchor" data-popover-root>
+      <div ref="sessionStripRef" class="session-strip" role="tablist" aria-label="会话标签栏">
+        <div
+          v-for="tab in openTabs"
+          :key="tab.id"
+          class="session-tab"
+          :class="{ active: tab.id === chatThread.session, archived: tab.archived }"
+          :data-session-id="tab.id"
+          @auxclick="onTabAuxClick(tab.id, $event)"
+        >
           <button
-            ref="sessionTriggerRef"
             type="button"
-            class="sub-pill session-trigger"
-            :class="{ open: activePopover === 'sessions' }"
-            :aria-expanded="activePopover === 'sessions'"
-            data-testid="session-switcher"
-            @click="togglePopover('sessions')"
+            role="tab"
+            class="session-tab-main"
+            :aria-selected="tab.id === chatThread.session"
+            :tabindex="tab.id === chatThread.session ? 0 : -1"
+            :title="`${tab.title}${tab.turnCount ? ` · ${tab.turnCount} 轮` : ''}`"
+            @click="onSwitchSession(tab.id)"
+            @keydown="onTabKeydown"
           >
-            <Icon name="history" :size="13" class="sub-ic" />
-            <span class="session-prefix">会话:</span>
-            <span class="session-label">{{ currentSessionTitle }}</span>
-            <small v-if="sessionTurns.length" class="pill-count">{{ sessionTurns.length }}</small>
-            <span class="caret" aria-hidden="true">▾</span>
+            <Icon name="chat" :size="13" class="session-tab-icon" />
+            <span class="session-tab-title">{{ tab.title }}</span>
           </button>
-
-          <Transition name="apple-pop">
-            <section
-              v-if="activePopover === 'sessions'"
-              class="popover-panel session-popover"
-              role="dialog"
-              aria-label="历史会话列表"
-            >
-              <div class="popover-head">
-                <strong>历史会话</strong>
-                <button
-                  type="button"
-                  class="popover-action"
-                  :disabled="!!chatThread.pending"
-                  @click="startOver"
-                >
-                  + 新对话
-                </button>
-              </div>
-              <div v-if="sessions.length" class="session-list">
-                <div
-                  v-for="s in sessions"
-                  :key="s.id"
-                  class="session-row"
-                  :class="{ current: s.id === chatThread.session }"
-                >
-                  <button
-                    type="button"
-                    class="session-pick"
-                    :disabled="!!chatThread.pending || chatThread.deleting.has(s.id)"
-                    @click="onSwitchSession(s.id)"
-                  >
-                    <span class="session-pick-title">{{ s.title }}</span>
-                    <small class="session-pick-meta">
-                      {{ s.archived ? '归档 · ' : '' }}{{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
-                    </small>
-                  </button>
-                  <button
-                    type="button"
-                    class="session-del"
-                    :disabled="!!chatThread.pending || chatThread.deleting.has(s.id)"
-                    aria-label="删除会话"
-                    title="删除此会话"
-                    @click.stop="onDeleteSession(s.id)"
-                  >
-                    <Icon name="close" :size="13" />
-                  </button>
-                </div>
-              </div>
-              <p v-else class="popover-empty">暂无历史会话记录</p>
-            </section>
-          </Transition>
+          <button
+            type="button"
+            class="session-tab-close"
+            :disabled="!!chatThread.pending"
+            :aria-label="`关闭标签：${tab.title}`"
+            title="关闭标签（不删除会话）"
+            @click.stop="closeTab(tab.id)"
+          >
+            <Icon name="close" :size="12" />
+          </button>
         </div>
+        <button
+          type="button"
+          class="new-tab-btn"
+          title="新建会话标签"
+          aria-label="新建会话标签"
+          :disabled="!!chatThread.pending"
+          @click="startOver"
+        >
+          <Icon name="new" :size="15" />
+        </button>
+      </div>
 
-        <!-- Expandable Citywide Overview Pill Popover -->
+      <div class="sub-right">
+        <!-- Expandable Citywide Overview Popover -->
         <div ref="overviewAnchorRef" class="popover-anchor" data-popover-root>
           <button
             ref="overviewTriggerRef"
             type="button"
-            class="sub-pill overview-trigger"
-            :class="{ open: activePopover === 'overview' }"
+            class="chrome-btn overview-trigger"
+            :class="{ active: activePopover === 'overview' }"
             :aria-expanded="activePopover === 'overview'"
             data-testid="overview-pill"
             @click="togglePopover('overview')"
           >
-            <Icon name="city" :size="13" class="sub-ic" />
-            <span>全市概览</span>
+            <Icon name="city" :size="14" class="sub-ic" />
+            <span class="chrome-label">全市概览</span>
             <span class="caret" aria-hidden="true">▾</span>
           </button>
 
@@ -612,9 +783,7 @@ watch(
             </section>
           </Transition>
         </div>
-      </div>
 
-      <div class="sub-right">
         <span class="sub-date-display" title="当前展示数据日期">
           <Icon name="calendar" :size="13" class="sub-ic" />
           <span>{{ turnDate }}</span>
@@ -623,13 +792,13 @@ watch(
         <button
           ref="favDrawerBtnRef"
           type="button"
-          class="sub-btn fav-drawer-btn"
+          class="chrome-btn fav-drawer-btn"
           aria-label="收藏夹"
           :aria-expanded="drawerOpen"
           @click="drawerOpen = true; activePopover = null"
         >
-          <Icon name="star" :size="13" class="sub-ic" />
-          <span>收藏夹</span>
+          <Icon name="star" :size="14" class="sub-ic" />
+          <span class="chrome-label">收藏夹</span>
           <small v-if="favoriteItems.length" class="pill-count">{{ favoriteItems.length }}</small>
         </button>
       </div>
@@ -663,6 +832,97 @@ watch(
         图表与证据
       </button>
     </div>
+
+    <div class="chat-body" :class="{ 'rail-open': railOpen }">
+      <!-- OpenCode-style history sidebar -->
+      <aside
+        v-if="railOpen"
+        id="session-rail"
+        ref="historyRailRef"
+        class="session-rail"
+        aria-label="历史会话列表"
+      >
+        <div class="rail-head">
+          <div class="rail-title">
+            <Icon name="history" :size="14" />
+            <strong>历史对话</strong>
+            <small>{{ sessions.length }}</small>
+          </div>
+          <button
+            type="button"
+            class="rail-new-btn"
+            title="新对话"
+            aria-label="侧栏新建对话"
+            :disabled="!!chatThread.pending"
+            @click="startOver"
+          >
+            <Icon name="new" :size="13" />
+            <span>新对话</span>
+          </button>
+        </div>
+
+        <label class="rail-search">
+          <Icon name="search" :size="13" />
+          <input
+            v-model="historyQuery"
+            type="search"
+            placeholder="搜索历史对话…"
+            aria-label="搜索历史对话"
+          />
+          <button
+            v-if="historyQuery"
+            type="button"
+            aria-label="清空搜索"
+            @click="historyQuery = ''"
+          >
+            <Icon name="close" :size="11" />
+          </button>
+        </label>
+
+        <div class="rail-list">
+          <div v-if="filteredSessions.length" class="rail-section-label">最近会话</div>
+          <div
+            v-for="s in filteredSessions"
+            :key="s.id"
+            class="rail-item"
+            :class="{ current: s.id === chatThread.session }"
+            :data-session-id="s.id"
+          >
+            <button
+              type="button"
+              class="rail-item-main"
+              :disabled="!!chatThread.pending || chatThread.deleting.has(s.id)"
+              @click="onSwitchSession(s.id)"
+            >
+              <span class="rail-item-title">{{ s.title }}</span>
+              <small class="rail-item-meta">
+                {{ s.archived ? '归档 · ' : '' }}{{ s.date }} · {{ s.turnCount }} 轮{{ s.lastTime ? ` · ${s.lastTime}` : '' }}
+              </small>
+            </button>
+            <button
+              type="button"
+              class="session-del"
+              :disabled="!!chatThread.pending || chatThread.deleting.has(s.id)"
+              aria-label="删除会话"
+              title="删除会话记录"
+              @click.stop="onDeleteSession(s.id)"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <p v-if="!filteredSessions.length" class="rail-empty">
+            {{ historyQuery.trim() ? '没有匹配的会话' : '暂无历史会话记录' }}
+          </p>
+        </div>
+
+        <div class="rail-foot">点击对话在标签页打开 · × 仅关闭标签</div>
+      </aside>
+      <div
+        v-if="railOpen"
+        class="rail-backdrop"
+        aria-hidden="true"
+        @click="railOpen = false"
+      ></div>
 
     <!-- Main Dual-Column Workspace (34% Left Rail / 66% Right Workbench) -->
     <div class="chat-columns" :data-mobile-tab="mobileTab">
@@ -787,6 +1047,7 @@ watch(
               rows="2"
               maxlength="500"
               aria-label="输入问题"
+              title="未输入时按 Tab 自动填入示例，Enter 发送"
               :placeholder="
                 chatThread.pause
                   ? '请先完成上方的澄清确认…'
@@ -858,7 +1119,7 @@ watch(
                 </Transition>
               </div>
 
-              <span class="composer-hint">Enter 发送</span>
+              <span class="composer-hint">{{ composerHint }}</span>
 
               <button
                 type="submit"
@@ -909,6 +1170,7 @@ watch(
           @retry-overview="retryOverview"
         />
       </section>
+    </div>
     </div>
 
     <!-- Favorites Drawer -->

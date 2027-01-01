@@ -2,6 +2,7 @@
 defineProps<{ name: string; size?: number }>();
 const paths: Record<string, string> = {
   columns: 'M3 20h18M5 16V9h3v7M11 16V4h3v12M17 16v-5h3v5',
+  sidebar: 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm5 0v16',
   scatter: 'M3 3v18h18M6 15h.5M10 11h.5M12 16h.5M13 7h.5M17 11h.5M20 5h.5',
   bias: 'M2 12h20M5 12V5h3v7M11 12v7h3v-7M17 12V8h3v4',
   distribution:'M3 20h18M5 16v-3M9 16V8m4 8V4m4 12V9m4 7v-2',

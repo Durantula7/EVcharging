@@ -37,7 +37,7 @@ function toggleFull() {
         <path d="M19 44 39 33V12l-8-4v21L17 37Z" fill="#54a39b" />
         <path d="M26 10 13 25h7l-4 10 13-16h-7z" fill="#205656" />
       </svg>
-      <h1>上海市车桩网充电服务运行监测平台</h1>
+      <h1 title="上海市车桩网充电服务运行监测平台">上海市车桩网充电服务运行监测平台</h1>
       <span class="banks" aria-hidden="true">
         <Skyline bank="bund" />
         <Skyline bank="lujiazui" />
@@ -90,8 +90,8 @@ function toggleFull() {
 <style scoped>
 .mast {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) max-content minmax(0, 1fr);
-  column-gap: 22px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 20px;
   align-items: center;
   background: var(--bg-surface, #faf9f5);
   color: var(--ink, #192f32);
@@ -118,7 +118,7 @@ function toggleFull() {
   color: inherit;
   gap: 11px;
   min-width: 0;
-  width: fit-content;
+  width: auto;
   max-width: 100%;
 }
 
@@ -130,19 +130,21 @@ h1 {
   font:
     650 22px/1.3 var(--font-serif, 'Songti SC', 'STSong', 'SimSun', Georgia, serif);
   letter-spacing: 1.15px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .banks {
-  flex: 0 1 240px;
+  flex: 0 0 auto;
+  width: 190px;
   min-width: 0;
-  margin-left: 4px;
+  margin-left: 6px;
 }
 
 .sidebar {
+  justify-self: center;
   height: 100%;
-  gap: 32px;
+  gap: 28px;
 }
 
 .sidebar a {
@@ -241,8 +243,11 @@ h1 {
     font-size: 19px;
     letter-spacing: 0.6px;
   }
+  .banks {
+    width: 150px;
+  }
   .sidebar {
-    gap: 23px;
+    gap: 22px;
   }
   .sidebar a {
     font-size: 15px;
@@ -263,17 +268,22 @@ h1 {
   }
   h1 {
     font-size: 16px;
+    letter-spacing: 0.2px;
   }
   .sidebar {
     justify-self: center;
-    gap: 18px;
+    gap: 16px;
+  }
+  .sidebar a {
+    font-size: 14px;
+    gap: 6px;
   }
   .source {
     font-size: 13px;
   }
 }
 
-@media (max-width: 1200px) {
+@media (max-width: 1120px) {
   h1 {
     display: none;
   }

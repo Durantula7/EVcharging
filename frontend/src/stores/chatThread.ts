@@ -1023,7 +1023,7 @@ export const useChatThreadStore = defineStore('chatThread', {
       this.open(id);
     },
 
-    async switchSession(sessionId: string): Promise<void> {
+    async switchSession(sessionId: string, options?: { allowEmptyDraft?: boolean }): Promise<void> {
       if (this.pending || !sessionId || this.deleting.has(sessionId) || this.deleted.has(sessionId)) return;
       const seq = ++switchSeq;
       this.focus = null;
@@ -1042,6 +1042,14 @@ export const useChatThreadStore = defineStore('chatThread', {
         this.error = '';
         this.persist();
         if (isDemoStorage()) return;
+      } else if (options?.allowEmptyDraft) {
+        // Open browser-like draft tabs have no turns or server record yet.
+        this.session = sessionId;
+        this.activeId = '';
+        this.pause = null;
+        this.error = '';
+        this.persist();
+        return;
       }
 
       if (!isDemoStorage()) {
