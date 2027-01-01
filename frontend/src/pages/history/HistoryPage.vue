@@ -600,12 +600,13 @@ function commit() {
             </div>
             <button
               type="button"
-              class="why"
+              class="area-help"
               aria-label="查看供需匹配口径"
+              title="查看供需匹配口径"
               :aria-expanded="explain === 'supply'"
               @click.stop="toggleExplain('supply', $event)"
             >
-              口径 ?
+              ?
             </button>
           </div>
           <Transition name="apple-pop">
@@ -662,11 +663,30 @@ function commit() {
             <small :class="{ warn: outage }"
               >{{ live ? '离线 · ' : '' }}{{ outage ? '17:00–20:00 故障' : '全天监测' }}</small
             >
+            <button
+              type="button"
+              class="area-help"
+              aria-label="查看数据质量口径"
+              title="查看数据质量口径"
+              :aria-expanded="explain === 'quality'"
+              @click.stop="toggleExplain('quality', $event)"
+            >
+              ?
+            </button>
           </div>
           <div class="row">
             <span>故障窗口全量缺测率</span><b>{{ number('outage_missing_rate_all_observed') }}</b>
           </div>
-          <small>缺测不补零 · 容量含全部状态的桩</small>
+          <Transition name="apple-pop">
+            <div
+              v-if="explain === 'quality'"
+              :ref="(el) => setTipRef('quality', el)"
+              class="tip"
+              role="note"
+            >
+              缺测不补零 · 容量含全部状态的桩
+            </div>
+          </Transition>
         </section>
       </aside>
     </div>

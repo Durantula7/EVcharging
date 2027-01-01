@@ -174,6 +174,8 @@ describe('顶部标题与 OpenCode 风格会话 chrome', () => {
       expect(historyBtn.querySelector('svg')).not.toBeNull();
       expect(historyBtn.textContent?.trim()).toBe('');
       expect(root.querySelector('.back-link, .new-chat-btn, .new-chat-inline')).toBeNull();
+      // 收藏夹 drawer entry and drawer are removed.
+      expect(root.querySelector('.fav-drawer-btn, [aria-label="收藏夹"], .favorites-drawer')).toBeNull();
 
       const railToggle = root.querySelector<HTMLButtonElement>('[data-testid="session-switcher"]')!;
       railToggle.click();

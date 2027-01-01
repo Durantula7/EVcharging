@@ -142,7 +142,7 @@ h1 {
 }
 
 .sidebar {
-  justify-self: center;
+  justify-self: start;
   height: 100%;
   gap: 28px;
 }
@@ -271,7 +271,7 @@ h1 {
     letter-spacing: 0.2px;
   }
   .sidebar {
-    justify-self: center;
+    justify-self: start;
     gap: 16px;
   }
   .sidebar a {

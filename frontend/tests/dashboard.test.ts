@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createApp, nextTick } from 'vue';
 import { readFileSync, existsSync } from 'node:fs';
 import { useDashboardStore, destination } from '../src/stores/dashboard';
+import { useChatThreadStore } from '../src/stores/chatThread';
 import { format, timeLabel } from '../src/api/models';
 import { request } from '../src/api/request';
 import samples from '../src/mocks/v12.json';
@@ -161,6 +162,18 @@ it.skipIf(!ready)(
         el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
         await nextTick();
       };
+      // Right rail: compact headers with circular help icons, no inline 口径 text or 缺测不补零 note.
+      expect(root.querySelector('.why')).toBeNull();
+      expect(root.querySelector('.right')?.textContent).not.toContain('缺测不补零 · 容量含全部状态的桩');
+      expect(root.querySelectorAll('.structure .stack')).toHaveLength(2);
+      expect(root.querySelector('.match .area-help')?.textContent?.trim()).toBe('?');
+      expect(root.querySelector('.quality .area-help')?.textContent?.trim()).toBe('?');
+      await click('.match .area-help');
+      expect(root.querySelector('.match .tip')).not.toBeNull();
+      await click('.quality .area-help');
+      expect(root.querySelector('.quality .tip')?.textContent).toContain('缺测不补零 · 容量含全部状态的桩');
+      await click('.quality .area-help');
+      expect(root.querySelector('.quality .area-help')?.getAttribute('aria-expanded')).toBe('false');
       expect(root.querySelectorAll('header .skyline')).toHaveLength(2);
       expect(root.querySelector('.switches button:nth-child(2)')?.getAttribute('aria-pressed')).toBe('true');
       expect(root.querySelector('.view-options')).toBeNull();
@@ -257,6 +270,9 @@ it.skipIf(!ready)(
       root.querySelector<HTMLButtonElement>('.evidence-actions button.fav-btn')!.click();
       await nextTick();
       expect(root.querySelector('.evidence-actions button.fav-btn.saved')?.textContent).toContain('已收藏');
+      const chatStore = useChatThreadStore(pinia);
+      const favoritedId = chatStore.activeId;
+      expect(favoritedId).toBeTruthy();
       root.querySelector<HTMLButtonElement>('.new-tab-btn')!.click();
       await nextTick();
       expect(root.querySelectorAll('[aria-label="精选分析示例"] .starter-card')).toHaveLength(4);
@@ -266,11 +282,11 @@ it.skipIf(!ready)(
         expect(root.querySelector('article.timeline-turn .result-card')).not.toBeNull();
         expect(root.querySelector('.progress.live')).toBeNull();
       });
-      root.querySelector<HTMLButtonElement>('[aria-label="收藏夹"]')!.click();
-      await nextTick();
-      root.querySelector<HTMLButtonElement>('.favorites-drawer .fav-record-main')!.click();
-      await nextTick();
-      expect(root.querySelector('.single')?.textContent).toContain('138.8');
+      expect(root.querySelector('[aria-label="收藏夹"], .fav-drawer-btn')).toBeNull();
+      expect(root.querySelector('.favorites-drawer')).toBeNull();
+      expect(chatStore.nodes[favoritedId]?.favorite).toBe(true);
+      chatStore.focusTurn(favoritedId);
+      await vi.waitFor(() => expect(root.querySelector('.single')?.textContent).toContain('138.8'));
       root.querySelector<HTMLButtonElement>('.follow-strip .follow-chip')!.click();
       await vi.waitFor(() => {
         expect(root.querySelector('.conclusion-text')?.textContent).toContain('18:15');

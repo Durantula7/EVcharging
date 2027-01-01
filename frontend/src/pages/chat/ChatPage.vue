@@ -11,7 +11,6 @@ import {
   projectOutput,
   selectedOutput,
   useChatThreadStore,
-  type TurnNode,
 } from '@/stores/chatThread';
 import { destination, selectedLocation, useDashboardStore } from '@/stores/dashboard';
 import Icon from '@/components/layout/Icon.vue';
@@ -69,7 +68,6 @@ function loadStoredTabs(): { ids: string[]; drafts: string[] } {
 }
 
 const draft = ref('');
-const drawerOpen = ref(false);
 const activePopover = ref<PopoverKind>(null);
 const railOpen = ref(false);
 const historyQuery = ref('');
@@ -90,9 +88,6 @@ const promptAnchorRef = ref<HTMLElement>();
 const promptTriggerRef = ref<HTMLButtonElement>();
 const lastPopoverTrigger = ref<HTMLElement>();
 
-const drawerPanelRef = ref<HTMLElement>();
-const drawerCloseBtnRef = ref<HTMLButtonElement>();
-const favDrawerBtnRef = ref<HTMLButtonElement>();
 const mobileTabRefs = ref<Array<HTMLButtonElement | null>>([]);
 
 const stats: ReadonlyArray<readonly [string, string]> = [
@@ -167,13 +162,6 @@ const turnDate = computed(
 
 const hasPendingPartialVisual = computed(() => Boolean(chatThread.pending?.outputs.length));
 const followUpSuggestions = computed(() => focusedTurn.value?.result.follow_up_questions?.slice(0, 2) ?? []);
-
-const favoriteItems = computed<TurnNode[]>(() => {
-  return chatThread.order
-    .map((id) => chatThread.nodes[id])
-    .filter((n): n is TurnNode => Boolean(n && n.favorite))
-    .reverse();
-});
 
 const openTabs = computed<SessionTabItem[]>(() => {
   const byId = new Map(sessions.value.map((s) => [s.id, s]));
@@ -293,23 +281,6 @@ useDismissible({
   restoreFocusTo: railToggleRef,
 });
 
-useDismissible({
-  open: drawerOpen,
-  container: drawerPanelRef,
-  onDismiss: () => {
-    drawerOpen.value = false;
-  },
-  restoreFocusTo: favDrawerBtnRef,
-});
-
-watch(drawerOpen, (open) => {
-  if (open) {
-    nextTick(() => {
-      drawerCloseBtnRef.value?.focus();
-    });
-  }
-});
-
 function applyTimelineBottom() {
   const el = timelineScroll.value;
   if (!el) return;
@@ -379,7 +350,6 @@ function toggleHistoryRail() {
 
 function closeOverlays() {
   activePopover.value = null;
-  drawerOpen.value = false;
 }
 
 function setMobileTabRef(index: number, el: unknown) {
@@ -529,14 +499,6 @@ async function onDeleteSession(sessionId: string) {
     openTabIds.value = openTabIds.value.filter((id) => id !== sessionId);
     draftTabIds.value = draftTabIds.value.filter((id) => id !== sessionId);
   }
-}
-
-function openFavoriteTurn(turnId: string) {
-  if (chatThread.pending) return;
-  mapOverride.value = null;
-  drawerOpen.value = false;
-  chatThread.focusTurn(turnId);
-  scrollTimelineToBottom();
 }
 
 async function askQuestion(text: string) {
@@ -767,19 +729,6 @@ watch(
           <Icon name="calendar" :size="13" class="sub-ic" />
           <span>{{ turnDate }}</span>
         </span>
-
-        <button
-          ref="favDrawerBtnRef"
-          type="button"
-          class="chrome-btn fav-drawer-btn"
-          aria-label="收藏夹"
-          :aria-expanded="drawerOpen"
-          @click="drawerOpen = true; activePopover = null"
-        >
-          <Icon name="star" :size="14" class="sub-ic" />
-          <span class="chrome-label">收藏夹</span>
-          <small v-if="favoriteItems.length" class="pill-count">{{ favoriteItems.length }}</small>
-        </button>
       </div>
     </header>
 
@@ -1152,57 +1101,6 @@ watch(
     </div>
     </div>
 
-    <!-- Favorites Drawer -->
-    <Transition name="drawer-slide">
-      <div v-if="drawerOpen" class="drawer-overlay" @click.self="drawerOpen = false">
-        <section
-          ref="drawerPanelRef"
-          class="favorites-drawer"
-          role="dialog"
-          aria-modal="true"
-          aria-label="收藏夹"
-        >
-          <div class="drawer-head">
-            <h2>收藏夹</h2>
-            <button
-              ref="drawerCloseBtnRef"
-              type="button"
-              class="drawer-close"
-              aria-label="关闭收藏夹"
-              @click="drawerOpen = false"
-            >
-              <Icon name="close" :size="15" />
-            </button>
-          </div>
-          <p v-if="!favoriteItems.length" class="drawer-empty">
-            收藏的分析结果会显示在这里，点击任意记录即可回到对应图表与证据。
-          </p>
-          <div v-else class="drawer-list">
-            <div v-for="turn in favoriteItems" :key="turn.id" class="fav-record">
-              <button
-                type="button"
-                class="fav-record-main"
-                :disabled="!!chatThread.pending"
-                @click="openFavoriteTurn(turn.id)"
-              >
-                <small>{{ turn.date }} · {{ turn.time }}</small>
-                <span>{{ turn.question }}</span>
-              </button>
-              <button
-                type="button"
-                class="fav-unstar"
-                :disabled="turn.result.archived"
-                aria-label="取消收藏"
-                title="取消收藏"
-                @click="onToggleFavorite(turn.id)"
-              >
-                <Icon name="star" :size="14" />
-              </button>
-            </div>
-          </div>
-        </section>
-      </div>
-    </Transition>
   </main>
 </template>
 
