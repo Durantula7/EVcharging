@@ -166,6 +166,15 @@ describe('顶部标题与 OpenCode 风格会话 chrome', () => {
       // Only the active session starts as an open tab, and history is hidden by default.
       expect(root.querySelectorAll('.session-tab')).toHaveLength(1);
       expect(root.querySelector('.session-rail')).toBeNull();
+      // Toolbar order: 返回大屏 first, then 历史; the standalone 新对话 button is gone.
+      const left = root.querySelector('.sub-left')!;
+      expect(left.firstElementChild?.classList.contains('back-link')).toBe(true);
+      expect(left.firstElementChild?.textContent?.trim()).toBe('返回大屏');
+      expect(left.children[1]?.classList.contains('history-toggle')).toBe(true);
+      expect(left.querySelector('.new-chat-btn, .new-chat-inline')).toBeNull();
+      expect(Array.from(left.querySelectorAll('span')).map(el => el.textContent?.trim())).toEqual([
+        '返回大屏', '历史',
+      ]);
 
       const railToggle = root.querySelector<HTMLButtonElement>('[data-testid="session-switcher"]')!;
       railToggle.click();

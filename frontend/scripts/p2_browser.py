@@ -239,7 +239,7 @@ def check(page, url, calls):
     expect(page.locator(".data-table-shell tbody tr")).to_have_count(96)
     print("PASS F5 full daily curve and detailed table")
 
-    page.locator(".new-chat-btn").click()
+    page.locator(".new-tab-btn").click()
     draft.fill("杨浦区")
     with page.expect_response(lambda r: r.url.endswith("/chat/turn")) as response:
         draft.press("Enter")

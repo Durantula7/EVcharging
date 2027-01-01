@@ -225,14 +225,6 @@
   color: var(--teal);
 }
 
-.new-chat-btn {
-  color: var(--ink);
-}
-
-.new-chat-btn svg {
-  color: var(--teal);
-}
-
 .pill-count {
   display: inline-flex;
   align-items: center;

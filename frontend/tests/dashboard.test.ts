@@ -257,7 +257,7 @@ it.skipIf(!ready)(
       root.querySelector<HTMLButtonElement>('.evidence-actions button.fav-btn')!.click();
       await nextTick();
       expect(root.querySelector('.evidence-actions button.fav-btn.saved')?.textContent).toContain('已收藏');
-      root.querySelector<HTMLButtonElement>('.new-chat-btn')!.click();
+      root.querySelector<HTMLButtonElement>('.new-tab-btn')!.click();
       await nextTick();
       expect(root.querySelectorAll('[aria-label="精选分析示例"] .starter-card')).toHaveLength(4);
       root.querySelector<HTMLButtonElement>('[aria-label="精选分析示例"] .starter-card:nth-child(2)')!.click();
