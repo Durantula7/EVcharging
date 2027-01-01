@@ -7,25 +7,16 @@ const props = defineProps<{ route: RouteDecision }>();
 
 const REASON_LABELS: Record<string, string> = {
   eligible: '可入选',
-  not_allowed: '来源约束不允许',
-  shape_unsupported: '无 HBase 访问路径',
+  not_allowed: '约束未允许',
+  shape_unsupported: '无访问路径',
   coverage_uncovered: '数据未覆盖',
-  coverage_unverified: '覆盖证明未通过',
-  over_budget: '预计超出剩余预算',
-  source_unavailable: '数据源当前不可用',
-  capability_bound: '工具固定业务通道',
-  capability_fixed: '工具已绑定固定通道',
-  explicit_source: '显式指定来源',
+  coverage_unverified: '覆盖未验证',
+  over_budget: '超剩余预算',
+  source_unavailable: '数据源不可用',
+  capability_bound: '固定业务通道',
+  capability_fixed: '绑定固定通道',
+  explicit_source: '显式指定',
   preferred_source: '偏好来源',
-};
-
-const COMPONENT_LABELS: Record<string, string> = {
-  base_ms: '基础启动开销',
-  scan_ms: '扫描行代价',
-  join_ms: 'JOIN 代价',
-  join_factor: 'JOIN 规模系数',
-  custom_sql_ms: '自定义 SQL 代价',
-  cold_start_ms: '冷连接附加开销',
 };
 
 type CandidateRow = RouteCandidate & { placeholder?: boolean };
@@ -59,10 +50,8 @@ const modeLabel = computed(() => {
   const mode = props.route.mode;
   if (mode === 'explicit') return '显式指定';
   if (mode === 'preferred') return '偏好来源';
-  return '纯代价评分';
+  return '代价评分';
 });
-
-const chosenName = computed(() => engineNames[props.route.chosen ?? ''] ?? props.route.chosen ?? '未知');
 
 function isChosen(c: RouteCandidate) {
   return Boolean(c.chosen || (props.route.chosen && c.engine === props.route.chosen));
@@ -90,57 +79,80 @@ function barClass(c: CandidateRow) {
 }
 
 function excludeReason(c: CandidateRow) {
-  if (c.placeholder || c.reason_code === 'not_recorded') return '历史记录未包含该引擎的评分快照。';
+  if (c.placeholder || c.reason_code === 'not_recorded') return '历史记录未保存该引擎评分。';
   if (c.reason) return c.reason;
   return REASON_LABELS[c.reason_code ?? ''] ?? c.reason_code ?? '不可用';
 }
 
-function connLabel(state?: string | null) {
-  if (state === 'warm') return '热连接';
-  if (state === 'cold') return '冷连接';
-  if (state === 'mock') return '本地样例';
-  return state || '';
-}
+const showScoreHint = computed(() => orderedCandidates.value.some(c => c.score_ms != null));
 
-function reasonTag(c: CandidateRow) {
+function shortTag(c: CandidateRow) {
   if (isChosen(c)) return '本次选择';
-  if (c.reason_code && c.reason_code !== 'eligible') {
-    return REASON_LABELS[c.reason_code] ?? c.reason_code;
-  }
-  return c.eligible === false ? '未入选' : '候选';
+  if (c.eligible !== false) return '候选';
+  return '未入选';
 }
 
-function componentEntries(c: CandidateRow) {
-  const rows: Array<{ label: string; value: string }> = [];
-  if (c.cost_ms != null) rows.push({ label: '基础代价（混合后）', value: `${fmtNum(c.cost_ms)} ms` });
-  const comps = c.components ?? {};
-  for (const key of ['base_ms', 'scan_ms', 'join_ms', 'custom_sql_ms', 'cold_start_ms']) {
-    const value = comps[key];
-    if (value != null && Number.isFinite(Number(value)) && (key !== 'custom_sql_ms' || Number(value) > 0)) {
-      rows.push({ label: COMPONENT_LABELS[key], value: `${fmtNum(value)} ms` });
-    }
-  }
-  if (c.cold_start_ms != null && Number(c.cold_start_ms) > 0 && comps.cold_start_ms == null) {
-    rows.push({ label: COMPONENT_LABELS.cold_start_ms, value: `+${fmtNum(c.cold_start_ms)} ms` });
-  }
-  if (Number(c.pressure_ms) > 0) {
-    rows.push({ label: `并发排队压力（在途 ${c.inflight ?? 0}）`, value: `+${fmtNum(c.pressure_ms)} ms` });
-  }
-  return rows;
+function conclusionTag(c: CandidateRow) {
+  if (isChosen(c)) return '本次选择';
+  if (c.eligible !== false) return '可入选';
+  return REASON_LABELS[c.reason_code ?? ''] ?? '未入选';
+}
+
+function microFact(c: CandidateRow) {
+  if (c.eligible === false) return '';
+  const parts = [`代价 ${fmtNum(c.cost_ms)}`];
+  if (Number(c.pressure_ms) > 0) parts.push(`压力 +${fmtNum(c.pressure_ms)}`);
+  return parts.join(' · ');
+}
+
+function coldFact(c: CandidateRow) {
+  if (c.eligible === false) return '';
+  if (Number(c.cold_start_ms) > 0) return `冷连接 · 冷启动 +${fmtNum(c.cold_start_ms)} ms`;
+  if (c.connection_state === 'warm') return '热连接 · 无冷启动';
+  return '';
+}
+
+function hasBreakdown(c: CandidateRow) {
+  return !c.placeholder && (c.score_ms != null || Boolean(c.reason_code));
+}
+
+function cellCost(c: CandidateRow) {
+  return c.cost_ms != null ? `${fmtNum(c.cost_ms)} ms` : '—';
+}
+
+function cellCold(c: CandidateRow) {
+  if (c.cold_start_ms != null && Number(c.cold_start_ms) > 0) return `+${fmtNum(c.cold_start_ms)} ms`;
+  if (c.connection_state === 'warm') return '0 ms（热态）';
+  return '—';
+}
+
+function cellPressure(c: CandidateRow) {
+  return c.pressure_ms != null ? `${fmtNum(c.pressure_ms)} ms` : '—';
+}
+
+function cellSource(c: CandidateRow) {
+  if (c.cost_source === 'telemetry') return '实测校准';
+  if (c.cost_source === 'prior') return '静态先验';
+  return '—';
+}
+
+function cellConn(c: CandidateRow) {
+  const state = c.connection_state === 'warm' ? '热连接' : c.connection_state === 'cold' ? '冷连接' : '';
+  const path = c.access_path_id || '';
+  if (state && path) return `${state} · ${path}`;
+  return state || path || (c.table || '—');
 }
 </script>
 
 <template>
   <div class="route-score-box" data-testid="route-score-cards">
-    <div class="route-summary-line">
-      <span class="route-mode-pill">{{ modeLabel }}</span>
-      <span class="route-chosen-text">选定 <b>{{ chosenName }}</b></span>
-      <span v-if="route.cached" class="route-mini-tag">本轮缓存决策</span>
-      <span v-if="route.remaining_budget_ms != null" class="route-remaining">
+    <div class="route-meta-line">
+      <span class="route-mode">{{ modeLabel }}<template v-if="showScoreHint"> · 分数越低越优</template></span>
+      <span v-if="route.cached" class="route-cached">复用本轮决策</span>
+      <span v-if="route.remaining_budget_ms != null" class="route-budget">
         剩余预算 {{ (Number(route.remaining_budget_ms) / 1000).toFixed(1) }} s
       </span>
     </div>
-    <p v-if="route.reason" class="route-reason">{{ route.reason }}</p>
 
     <div class="candidate-grid">
       <div
@@ -154,151 +166,156 @@ function componentEntries(c: CandidateRow) {
       >
         <div class="cand-head">
           <b class="cand-name">{{ engineNames[c.engine] ?? c.engine }}</b>
-          <span class="cand-tag" :class="{ 'tag-chosen': isChosen(c), 'tag-warn': c.eligible === false && c.reason_code === 'source_unavailable' }">
-            {{ reasonTag(c) }}
-          </span>
+          <span class="cand-tag" :class="{ 'tag-chosen': isChosen(c) }">{{ shortTag(c) }}</span>
         </div>
 
-        <div class="cand-score-row">
+        <div class="cand-score-block">
           <strong class="cand-score-value">{{ scoreText(c) }}</strong>
-          <span class="cand-score-caption">
-            {{ c.score_ms == null ? '无评分' : c.eligible === false ? '参考评分 · 未入选' : '综合评分（越低越优）' }}
-          </span>
+          <span class="cand-score-caption">{{ c.score_ms == null ? '未参与评分' : c.eligible === false ? '参考评分' : '综合评分' }}</span>
         </div>
 
         <div class="score-track" aria-hidden="true">
           <div class="score-bar" :class="barClass(c)" :style="{ width: barWidth(c) }" />
         </div>
 
-        <div v-if="c.score_ms != null || c.connection_state || c.access_path_id || (route.resolved_access_path_id && c.engine === 'hbase')" class="cand-chips">
-          <span v-if="c.connection_state" class="cand-chip">{{ connLabel(c.connection_state) }}</span>
-          <span v-if="Number(c.cold_start_ms) > 0" class="cand-chip chip-warn">
-            冷启动 +{{ fmtNum(c.cold_start_ms) }} ms
-          </span>
-          <span v-else-if="c.connection_state === 'warm'" class="cand-chip chip-ok">热态无冷启动</span>
-          <span v-if="c.score_ms != null" class="cand-chip">
-            {{ c.cost_source === 'telemetry' ? '实测校准' : '静态先验' }}
-          </span>
-          <span v-if="c.budget_fit === false" class="cand-chip chip-warn">超剩余预算</span>
-          <span v-if="c.access_path_id || (c.engine === 'hbase' && route.resolved_access_path_id)" class="cand-chip chip-mono">
-            {{ c.access_path_id || route.resolved_access_path_id }}
-          </span>
-        </div>
-
-        <p v-if="c.eligible === false" class="cand-exclude" :data-testid="`exclude-${c.engine}`">
+        <p v-if="microFact(c)" class="cand-micro">{{ microFact(c) }}</p>
+        <p v-if="coldFact(c)" class="cand-cold" :class="{ 'cold-warn': Number(c.cold_start_ms) > 0 }">{{ coldFact(c) }}</p>
+        <p
+          v-if="c.eligible === false"
+          class="cand-exclude"
+          :title="excludeReason(c)"
+          :data-testid="`exclude-${c.engine}`"
+        >
           {{ excludeReason(c) }}
         </p>
-        <p v-else class="cand-live-facts">
-          基础 {{ fmtNum(c.cost_ms) }} ms + 压力 {{ fmtNum(c.pressure_ms ?? 0) }} ms
-          <template v-if="c.observed_ms != null"> · EWMA {{ fmtNum(c.observed_ms) }} ms（{{ c.observed_samples ?? 0 }} 次）</template>
-        </p>
-
-        <details v-if="!c.placeholder && (c.score_ms != null || c.components)" class="cand-detail">
-          <summary>评分构成明细</summary>
-          <ul class="breakdown-list">
-            <li v-for="item in componentEntries(c)" :key="item.label">
-              <span>{{ item.label }}</span>
-              <b>{{ item.value }}</b>
-            </li>
-          </ul>
-          <p class="formula-note">
-            综合评分 = 基础代价（含冷启动/实测混合） + 并发压力 = <b>{{ scoreText(c) }}</b>
-          </p>
-          <p v-if="c.observed_ms != null" class="formula-note">
-            同类负载实测 EWMA：{{ fmtNum(c.observed_ms) }} ms（{{ c.observed_samples ?? 0 }} 个样本）· 评分桶 {{ c.telemetry_key }}
-          </p>
-          <p v-if="c.table" class="formula-note">
-            HBase 表 {{ c.table }} · 扫描方式 {{ c.scan_kind || 'point' }}<template v-if="c.lookup"> · {{ c.lookup }}</template>
-          </p>
-        </details>
+        <p v-else-if="c.budget_fit === false" class="cand-cold cold-warn">超出当前剩余预算</p>
       </div>
     </div>
+
+    <p v-if="route.reason" class="route-reason">{{ route.reason }}</p>
+
+    <details v-if="orderedCandidates.some(hasBreakdown)" class="clean-fold route-breakdown-fold">
+      <summary class="clean-summary">
+        <span>三引擎评分构成对比</span>
+        <svg class="fold-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </summary>
+      <div class="table-wrap">
+        <table class="route-compare-table">
+          <thead>
+            <tr>
+              <th>评分项</th>
+              <th v-for="c in orderedCandidates" :key="c.engine" :class="{ 'col-chosen': isChosen(c) }">
+                {{ engineNames[c.engine] ?? c.engine }}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>综合评分</td>
+              <td v-for="c in orderedCandidates" :key="'s-' + c.engine" :class="{ 'col-chosen': isChosen(c), strong: isChosen(c) }">
+                {{ scoreText(c) }}
+              </td>
+            </tr>
+            <tr>
+              <td>基础代价</td>
+              <td v-for="c in orderedCandidates" :key="'b-' + c.engine">{{ cellCost(c) }}</td>
+            </tr>
+            <tr>
+              <td>冷启动开销</td>
+              <td v-for="c in orderedCandidates" :key="'c-' + c.engine">{{ cellCold(c) }}</td>
+            </tr>
+            <tr>
+              <td>并发压力</td>
+              <td v-for="c in orderedCandidates" :key="'p-' + c.engine">{{ cellPressure(c) }}</td>
+            </tr>
+            <tr>
+              <td>代价来源</td>
+              <td v-for="c in orderedCandidates" :key="'src-' + c.engine">{{ cellSource(c) }}</td>
+            </tr>
+            <tr>
+              <td>连接与路径</td>
+              <td v-for="c in orderedCandidates" :key="'path-' + c.engine" class="cell-wrap">{{ cellConn(c) }}</td>
+            </tr>
+            <tr>
+              <td>候选结论</td>
+              <td v-for="c in orderedCandidates" :key="'r-' + c.engine" class="cell-wrap" :title="c.eligible === false ? excludeReason(c) : ''">
+                {{ conclusionTag(c) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-for="c in orderedCandidates.filter(x => x.observed_ms != null)" :key="'ewma-' + c.engine" class="ewma-note">
+        {{ engineNames[c.engine] ?? c.engine }} 同类负载实测 EWMA {{ fmtNum(c.observed_ms) }} ms（{{ c.observed_samples ?? 0 }} 个样本）
+      </p>
+    </details>
   </div>
 </template>
 
 <style scoped>
 .route-score-box {
-  margin-top: 6px;
-  padding: 10px 11px;
-  border-radius: 12px;
-  background: rgba(248, 251, 249, 0.85);
-  border: 1px solid rgba(25, 47, 50, 0.08);
   display: grid;
-  gap: 7px;
+  gap: 9px;
+  min-width: 0;
 }
 
-.route-summary-line {
+.route-meta-line {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  font-size: 12px;
-  color: var(--ink-sub, #3d5250);
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ink-muted, #617575);
 }
 
-.route-mode-pill {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(8, 124, 120, 0.1);
-  color: var(--teal, #087c78);
+.route-mode {
   font-weight: 600;
-  font-size: 11px;
+  color: var(--ink-sub, #3d5250);
+  letter-spacing: 0.02em;
 }
 
-.route-chosen-text b {
-  color: var(--ink, #192f32);
+.route-cached {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(25, 47, 50, 0.06);
+  font-size: 10.5px;
 }
 
-.route-mini-tag {
-  font-size: 11px;
-  color: var(--ink-muted, #617575);
-  border: 1px solid var(--rule, rgba(25, 47, 50, 0.12));
-  border-radius: 999px;
-  padding: 1px 7px;
-}
-
-.route-remaining {
+.route-budget {
   margin-left: auto;
-  font-size: 11px;
-  color: var(--ink-muted, #617575);
   font-variant-numeric: tabular-nums;
-}
-
-.route-reason {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--ink, #192f32);
 }
 
 .candidate-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
 .candidate-card {
-  border: 1px solid var(--rule, rgba(25, 47, 50, 0.12));
-  border-radius: 10px;
-  padding: 8px 9px;
-  background: var(--card-bg, #fffefa);
+  border: 1px solid rgba(25, 47, 50, 0.1);
+  border-radius: 11px;
+  padding: 10px 11px;
+  background: #ffffff;
   display: grid;
-  gap: 5px;
+  gap: 6px;
   align-content: start;
+  min-width: 0;
 }
 
 .candidate-card.chosen {
-  border: 1.5px solid var(--teal, #087c78);
-  box-shadow: 0 0 0 2px rgba(8, 124, 120, 0.1);
-  background: rgba(240, 250, 247, 0.75);
+  border-color: rgba(8, 124, 120, 0.5);
+  background: rgba(244, 251, 249, 0.95);
+  box-shadow: 0 1px 3px rgba(8, 124, 120, 0.06);
 }
 
-.candidate-card.ineligible:not(.placeholder) {
-  background: rgba(250, 249, 246, 0.8);
+.candidate-card.ineligible {
+  background: rgba(249, 250, 249, 0.85);
 }
 
 .candidate-card.placeholder {
-  opacity: 0.65;
+  opacity: 0.6;
   border-style: dashed;
 }
 
@@ -306,45 +323,43 @@ function componentEntries(c: CandidateRow) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
 }
 
 .cand-name {
   font-size: 12.5px;
+  font-weight: 600;
   color: var(--ink, #192f32);
 }
 
 .cand-tag {
   font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(25, 47, 50, 0.06);
   color: var(--ink-muted, #617575);
   white-space: nowrap;
 }
 
 .cand-tag.tag-chosen {
+  padding: 1px 6px;
+  border-radius: 999px;
   background: var(--teal, #087c78);
   color: #fff;
   font-weight: 600;
+  font-size: 10px;
 }
 
-.cand-tag.tag-warn {
-  background: rgba(180, 95, 20, 0.12);
-  color: #9a5313;
-}
-
-.cand-score-row {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 8px;
+.cand-score-block {
+  display: grid;
+  gap: 1px;
 }
 
 .cand-score-value {
-  font-size: 17px;
+  font-size: 20px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   color: var(--ink, #192f32);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .chosen .cand-score-value {
@@ -357,7 +372,7 @@ function componentEntries(c: CandidateRow) {
 }
 
 .score-track {
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: rgba(25, 47, 50, 0.07);
   overflow: hidden;
@@ -370,67 +385,148 @@ function componentEntries(c: CandidateRow) {
 }
 
 .bar-chosen { background: var(--teal, #087c78); }
-.bar-candidate { background: #6d8ea0; }
-.bar-muted { background: #b7c2c4; }
+.bar-candidate { background: #7a97a3; }
+.bar-muted { background: #c4cdcf; }
 
-.cand-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.cand-chip {
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: rgba(25, 47, 50, 0.05);
-  color: var(--ink-sub, #3d5250);
-}
-
-.chip-warn { background: rgba(180, 95, 20, 0.11); color: #9a5313; }
-.chip-ok { background: rgba(8, 124, 120, 0.1); color: var(--teal, #087c78); }
-.chip-mono { font-family: var(--font-mono, ui-monospace, monospace); }
-
-.cand-exclude,
-.cand-live-facts {
+.cand-micro,
+.cand-cold {
   margin: 0;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--ink-muted, #617575);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--ink-sub, #3d5250);
+  font-variant-numeric: tabular-nums;
+}
+
+.cold-warn {
+  color: #9a5a18;
+  font-weight: 500;
 }
 
 .cand-exclude {
-  color: #7a5a35;
-}
-
-.cand-detail summary {
+  margin: 0;
   font-size: 11px;
-  color: var(--teal, #087c78);
-  cursor: pointer;
-  user-select: none;
+  line-height: 1.45;
+  color: #7b654c;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
-.breakdown-list {
-  list-style: none;
-  margin: 5px 0;
-  padding: 0;
-  display: grid;
-  gap: 3px;
-  font-size: 11px;
-}
-
-.breakdown-list li {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
+.route-reason {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
   color: var(--ink-sub, #3d5250);
 }
 
-.formula-note {
-  margin: 4px 0 0;
-  font-size: 10.5px;
-  line-height: 1.45;
+.clean-fold {
+  border-top: 1px dashed rgba(25, 47, 50, 0.1);
+  padding-top: 6px;
+}
+
+.clean-summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11.5px;
   color: var(--ink-muted, #617575);
+}
+
+.clean-summary::-webkit-details-marker {
+  display: none;
+}
+
+.clean-summary:hover {
+  color: var(--teal, #087c78);
+}
+
+.fold-chevron {
+  transition: transform 0.15s ease;
+}
+
+.clean-fold[open] > .clean-summary .fold-chevron {
+  transform: rotate(180deg);
+}
+
+.table-wrap {
+  margin-top: 7px;
+  overflow-x: auto;
+  border: 1px solid rgba(25, 47, 50, 0.08);
+  border-radius: 9px;
+  background: #ffffff;
+}
+
+.route-compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  color: var(--ink-sub, #3d5250);
+  font-variant-numeric: tabular-nums;
+}
+
+.route-compare-table th,
+.route-compare-table td {
+  padding: 6px 9px;
+  text-align: left;
+  border-bottom: 1px solid rgba(25, 47, 50, 0.06);
+  vertical-align: top;
+}
+
+.route-compare-table tr:last-child td {
+  border-bottom: none;
+}
+
+.route-compare-table th {
+  background: rgba(248, 250, 249, 0.9);
+  font-weight: 600;
+  color: var(--ink, #192f32);
+  white-space: nowrap;
+}
+
+.route-compare-table td:first-child {
+  color: var(--ink-muted, #617575);
+  white-space: nowrap;
+}
+
+.route-compare-table .col-chosen {
+  color: var(--teal, #087c78);
+  background: rgba(8, 124, 120, 0.03);
+}
+
+.route-compare-table td.strong {
+  font-weight: 700;
+}
+
+.route-compare-table td.cell-wrap {
+  max-width: 150px;
   overflow-wrap: anywhere;
+}
+
+.ewma-note {
+  margin: 5px 0 0;
+  font-size: 10.5px;
+  color: var(--ink-muted, #617575);
+}
+
+@media (max-width: 640px) {
+  .candidate-grid { gap: 6px; }
+  .candidate-card { padding: 8px 8px; border-radius: 10px; gap: 5px; }
+  .cand-name { font-size: 12px; }
+  .cand-tag { font-size: 10px; }
+  .cand-tag.tag-chosen { padding: 1px 5px; font-size: 9.5px; }
+  .cand-score-value { font-size: 17px; letter-spacing: -0.03em; }
+  .cand-score-caption { font-size: 10px; }
+  .cand-micro, .cand-cold { font-size: 10px; }
+  .cand-exclude { font-size: 10.5px; -webkit-line-clamp: 4; }
+  .route-compare-table th, .route-compare-table td { padding: 5px 6px; font-size: 10.5px; }
+  .route-compare-table td.cell-wrap { max-width: 96px; }
+}
+
+@media (max-width: 370px) {
+  .candidate-grid { grid-template-columns: 1fr; }
 }
 </style>

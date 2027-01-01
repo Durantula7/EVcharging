@@ -275,18 +275,23 @@ function onToggleFavorite() {
         <p v-if="modelSummary" class="model-summary">{{ modelSummary }}</p>
         <StageProgress :progress="progress" :stages="turn.result.usage?.stages" />
         <details v-if="reads.length" class="read-log">
-          <summary>本轮实际读取 {{ reads.length }} 次</summary>
-          <div v-for="read in reads" :key="read.read_id">
-            <b>{{ read.read_id }} · {{ engineNames[read.engine] ?? read.engine }}</b>
-            {{ read.source }} · {{ readStatus[read.status] ?? read.status }}
-            <span v-if="read.row_count != null"> · {{ read.row_count }} 行</span>
-            <span v-if="read.cache_hits"> · 复用 {{ read.cache_hits }} 次</span>
-            <span v-if="read.duration_ms != null"> · {{ durationText(Number(read.duration_ms)) }}</span>
-            <span v-if="read.connect_ms"> · 冷连接 {{ durationText(Number(read.connect_ms)) }}</span>
-            <span v-if="read.connect_ms && read.read_ms != null"> · 热读取 {{ durationText(Number(read.read_ms)) }}</span>
-            <p v-if="read.key">{{ read.key }}</p>
-            <p v-if="read.results">关联结果 · {{ read.results }}</p>
-            <details v-if="read.sql"><summary>查看 SQL</summary><pre>{{ read.sql }}</pre></details>
+          <summary class="read-log-summary">
+            <span>本轮实际读取 {{ reads.length }} 次</span>
+            <svg class="read-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </summary>
+          <div class="read-log-list">
+            <div v-for="read in reads" :key="read.read_id" class="read-log-item">
+              <div class="read-line-main">
+                <b>{{ read.read_id }} · {{ engineNames[read.engine] ?? read.engine }}</b>
+                <span>{{ readStatus[read.status] ?? read.status }}<template v-if="read.row_count != null"> · {{ read.row_count }} 行</template><template v-if="read.cache_hits"> · 复用 {{ read.cache_hits }} 次</template><template v-if="read.duration_ms != null"> · {{ durationText(Number(read.duration_ms)) }}</template><template v-if="read.connect_ms"> · 冷连接 {{ durationText(Number(read.connect_ms)) }}</template><template v-if="read.connect_ms && read.read_ms != null"> · 热读取 {{ durationText(Number(read.read_ms)) }}</template></span>
+              </div>
+              <p class="read-source">{{ read.source }}</p>
+              <p v-if="read.key" class="read-meta">{{ read.key }}</p>
+              <p v-if="read.results" class="read-meta">关联结果 · {{ read.results }}</p>
+              <details v-if="read.sql" class="read-sql-fold"><summary>查看 SQL</summary><pre>{{ read.sql }}</pre></details>
+            </div>
           </div>
         </details>
       </div>
@@ -418,10 +423,10 @@ function onToggleFavorite() {
 }
 
 .model-summary {
-  margin: 0 4px 6px;
-  color: var(--ink-sub, #3d5250);
-  font-size: 11.5px;
-  line-height: 1.55;
+  margin: -2px 0 2px;
+  color: var(--ink-muted, #617575);
+  font-size: 11px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
@@ -622,7 +627,8 @@ function onToggleFavorite() {
 /* Stage 2B: Expanded Apple-polished step cards */
 .steps-expanded {
   display: grid;
-  gap: 6px;
+  gap: 8px;
+  padding-top: 2px;
   animation: steps-expand-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
@@ -993,8 +999,50 @@ function onToggleFavorite() {
   }
 }
 .source-detail { font-size: 12px; color: var(--ink-sub); overflow-wrap: anywhere; margin: 0; }
-.read-log { font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
-.read-log summary { cursor: pointer; }
-.read-log > div { margin: 6px 0; }
-.read-log pre { white-space: pre-wrap; }
+.read-log {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(25, 47, 50, 0.08);
+  background: rgba(255, 254, 250, 0.85);
+  font-size: 11.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.read-log-summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--ink-sub, #3d5250);
+  font-weight: 600;
+  user-select: none;
+}
+.read-log-summary::-webkit-details-marker,
+.read-sql-fold summary::-webkit-details-marker { display: none; }
+.read-chevron { transition: transform 0.15s ease; color: var(--ink-muted, #617575); }
+.read-log[open] > .read-log-summary .read-chevron { transform: rotate(180deg); }
+.read-log-list { margin-top: 8px; display: grid; gap: 7px; }
+.read-log-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(248, 250, 249, 0.9);
+  border: 1px solid rgba(25, 47, 50, 0.06);
+}
+.read-line-main { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; color: var(--ink, #192f32); }
+.read-source, .read-meta { margin: 2px 0 0; color: var(--ink-muted, #617575); font-size: 11px; }
+.read-sql-fold { margin-top: 4px; }
+.read-sql-fold summary { list-style: none; cursor: pointer; color: var(--teal, #087c78); font-size: 11px; }
+.read-log pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 5px 0 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #eef2f0;
+  font-size: 11px;
+  max-height: 220px;
+  overflow: auto;
+}
 </style>

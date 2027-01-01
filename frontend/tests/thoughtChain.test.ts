@@ -60,12 +60,14 @@ describe('Agent thought chain UI', () => {
       expect(bubbles[0].textContent).toContain('用户要核对9月1日负荷');
       expect(bubbles[0].getAttribute('data-thought-source')).toBe('model');
       expect(bubbles[1].getAttribute('data-thought-source')).toBe('reasoning');
-      expect(root.querySelector('.pill-rule')?.textContent).toBe('规则解析');
+      expect(root.querySelector('.thought-block.src-rule .thought-head')?.textContent).toContain('规则解析');
 
-      // t1 is nested inside m1 rather than duplicated at top level.
+      // Only m1 is a main-flow backbone card; unparented thoughts/routes fold into it.
       const topList = root.querySelector('.progress > .step-list')!;
-      expect(topList.querySelectorAll(':scope > .step-item')).toHaveLength(4);
-      expect(topList.querySelector('.sub-step-list')?.textContent).toContain('用户要核对9月1日负荷');
+      expect(topList.querySelectorAll(':scope > .step-item')).toHaveLength(1);
+      expect(root.querySelector('[data-step-id="m1"]')?.textContent).toContain('用户要核对9月1日负荷');
+      expect(root.querySelector('[data-step-id="m1"] .macro-title')?.textContent).toContain('理解问题与制定规划');
+      expect(root.querySelector('.step-item .step-item')).toBeNull();
 
       root.querySelector<HTMLButtonElement>('[data-filter="thought"]')!.click();
       await nextTick();
@@ -112,12 +114,18 @@ describe('Agent thought chain UI', () => {
       expect(hbase.textContent).toContain('冷启动 +1,200 ms');
       expect(hbase.textContent).toContain('冷连接');
       expect(hbase.querySelector('.score-bar')?.getAttribute('style')).toContain('15.9%');
-      expect(hbase.textContent).toContain('基础启动开销');
-      expect(hbase.textContent).toContain('冷连接附加开销');
 
       const mysql = root.querySelector('.candidate-card[data-engine="mysql"]')!;
       expect(mysql.classList.contains('chosen')).toBe(true);
       expect(mysql.textContent).toContain('本次选择');
+
+      // Side-by-side comparison table compares all three engines cleanly.
+      const table = root.querySelector('.route-compare-table')!;
+      expect(table.textContent).toContain('基础代价');
+      expect(table.textContent).toContain('冷启动开销');
+      expect(table.textContent).toContain('1,200 ms');
+      expect(table.querySelectorAll('th')).toHaveLength(4);
+      expect(root.querySelectorAll('.candidate-grid .candidate-card')).toHaveLength(3);
     } finally {
       app.unmount();
     }
@@ -180,6 +188,9 @@ describe('Agent thought chain UI', () => {
       await nextTick();
 
       expect(root.querySelector('.steps-expanded')).not.toBeNull();
+      // Two backbone cards (main planning + data tool); thoughts and route fold inside them.
+      expect(root.querySelectorAll('.macro-card')).toHaveLength(2);
+      expect(root.querySelector('.macro-card .route-strip')?.textContent).toContain('HBase');
       expect(root.querySelector('[data-testid="thought-bubble"]')?.textContent).toContain('这是模型给出的第一条思考摘要');
       expect(root.querySelector('[data-testid="route-score-cards"]')?.textContent).toContain('HBase');
       expect(root.querySelector('.arg-chips')?.textContent).toContain('charge_load_kw');
