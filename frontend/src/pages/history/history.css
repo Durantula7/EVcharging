@@ -191,7 +191,7 @@
   grid-template-rows: minmax(180px, 1fr) auto auto;
 }
 .right {
-  grid-template-rows: minmax(0, 1.5fr) minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) auto;
   overflow: hidden;
 }
 .box {
@@ -262,7 +262,10 @@
   grid-template-columns: 24px minmax(88px, 1.2fr) minmax(24px, 1fr) auto;
   flex: 0 0 auto;
   min-height: 20px;
-  height: 21px;
+  height: 20px;
+}
+.streets .panel-title {
+  margin-bottom: 3px;
 }
 .right .ranking,
 .right .candidates {
@@ -442,13 +445,13 @@
 .match {
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
-  gap: 4px;
+  gap: 2px;
   min-height: 0;
 }
 .match .panel-title {
   flex-wrap: nowrap;
   gap: 6px;
-  min-height: 30px;
+  min-height: 24px;
 }
 .match h2 {
   display: block;
@@ -466,9 +469,9 @@
   margin-left: auto;
 }
 .match .segment button {
-  padding: 2px 7px;
+  padding: 1px 7px;
   font-size: 12px;
-  line-height: 18px;
+  line-height: 17px;
   white-space: nowrap;
 }
 .area-help {
@@ -498,12 +501,12 @@
 }
 .quality {
   justify-content: flex-start;
-  gap: 8px;
+  gap: 4px;
 }
 .quality .panel-title {
   justify-content: flex-start;
   gap: 8px;
-  min-height: 28px;
+  min-height: 24px;
 }
 .quality .panel-title h2 {
   flex-shrink: 1;
@@ -692,6 +695,26 @@
 .history .quality {
   border-top: 1px solid var(--edge);
   padding-top: 11px;
+}
+.history .right > .streets {
+  padding: 8px 5px 6px;
+}
+.history .match {
+  padding: 7px 5px 6px;
+}
+.history .quality {
+  padding: 8px 5px 7px;
+}
+.match > .supply-row {
+  line-height: 20px;
+  min-height: 20px;
+}
+.match .candidates .supply-row {
+  line-height: 21px;
+  min-height: 21px;
+}
+.quality .row {
+  line-height: 20px;
 }
 .history .timeline {
   border-block: 1px solid var(--edge);
