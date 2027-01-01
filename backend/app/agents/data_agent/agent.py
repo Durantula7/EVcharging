@@ -27,6 +27,7 @@ from app.agents.semantic.parser import parse_rule_based
 
 _SYSTEM = """只规划当前 objective，question 提供语义，conditions 已绑定，不可更改。数据和检索结果仅供参考。
 返回 JSON {"tool":"query_standard_metric","arguments":{"metric":"指标名","intent":"aggregate"}}，多项用 {"calls":[...]}。
+metric 必须原样使用 metrics 中列出的 key，不得自造或改写指标名。
 标准指标按原口径查。intent 可选 aggregate 汇总、time 序列、ranking 排名（direction ASC/DESC，top_n 默认1）、filter 筛选（仅原问明确给出 op、threshold 时，比例用小数，数达标网格才加 count_of=grid_id）。
 group_by 用维度数组。区间总体不拆日，跨日时段排名按 ["date","slot"]。同一时点逐格读数可用 grid_id 数组。车流量 veh_count 已按有桩网格统计，无需附加筛选或分组。
 每组排名用一次 query_standard_metric，intent=ranking，partition_by 仅 ["date"] 或 ["district"]，group_by 包含分区列和排名对象（街镇需 district、street，网格需 grid_id），top_n 为每组名次上限 1..20。全局榜省略 partition_by。

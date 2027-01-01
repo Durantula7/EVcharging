@@ -141,6 +141,8 @@ def _normalize_metric_key(raw: Any) -> str | None:
     key = text.lower()
     if key in {"rated_power_kw", "total_rated_power_kw", "total_power_kw"}:
         return "capacity_kw"
+    if key in {"load_rate", "loadratio", "utilization_rate", "load_percentage"}:
+        return "load_ratio"
     if key in _UNIT_BY_METRIC:
         return key
     for entry in (*METRIC_REGISTRY.values(), *_HISTORY_METRICS.values()):

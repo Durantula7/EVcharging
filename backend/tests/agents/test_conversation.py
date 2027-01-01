@@ -295,6 +295,100 @@ async def test_resolved_transient_invalid_task_does_not_pollute_final_answer():
     assert len(r.data.outputs[0].title) <= 28
 
 
+EXACT_THRESHOLD_Q = "2026-09-07 全市负载率超过1%的网格有几个”；再试“不低于1%”或“≥1%"
+
+
+def _threshold_calls(metric: str, ops: tuple[str, ...] = (">", ">=")):
+    return {"calls": [
+        {"tool": "query_standard_metric", "arguments": {
+            "metric": metric, "intent": "filter", "op": op, "threshold": 0.01,
+            "count_of": "grid_id", "date": "2026-09-07"}}
+        for op in ops
+    ]}
+
+
+async def test_load_rate_alias_counts_threshold_grids_without_retry():
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            return _threshold_calls("load_rate")
+        assert purpose == "main"
+        obs = payload.get("observations") or []
+        if obs:
+            return dict(action="answer", answer="两个口径均已核验。",
+                        refs=[o["result_id"] for o in obs if o["status"] == "ok"])
+        return call("query_data", "2026-09-07 全市负载率超过1%和不低于1%的网格数",
+                    scope={"date": "2026-09-07"})
+
+    r = await agent(decide=decide).handle_turn(req(EXACT_THRESHOLD_Q))
+    d = r.data
+    assert d.status == "answered", (d.status, d.unmet, [(o.status, o.answer) for o in d.outputs])
+    assert d.unmet == []
+    assert len(d.outputs) == 2 and all(o.status == "ok" for o in d.outputs)
+    assert d.usage.reads == 2
+    assert all("不在业务目录" not in o.answer for o in d.outputs)
+
+
+async def test_pre_exec_validation_miss_is_hidden_once_all_goals_are_verified():
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            objective = str(payload.get("objective") or "")
+            bad = "load_rate_typo" in objective
+            metric = "load_rate_typo" if bad else "load_ratio"
+            op = ">=" if "不低于" in objective else ">"
+            return {"tool": "query_standard_metric", "arguments": {
+                "metric": metric, "intent": "filter", "op": op, "threshold": 0.01,
+                "count_of": "grid_id", "date": "2026-09-07"}}
+        assert purpose == "main"
+        obs = payload.get("observations") or []
+        if not obs:
+            return call("query_data", "2026-09-07 全市负载率（load_rate_typo）分布，统计超过1%和不低于1%的网格数",
+                        scope={"date": "2026-09-07"})
+        ok = [o for o in obs if o["status"] == "ok"]
+        if len(ok) < 2:
+            return {"action": "call", "calls": [
+                {"tool": "query_data", "arguments": {
+                    "objective": "2026-09-07 全市负载率超过1%的网格数", "scope": {"date": "2026-09-07"}}},
+                {"tool": "query_data", "arguments": {
+                    "objective": "2026-09-07 全市负载率不低于1%的网格数", "scope": {"date": "2026-09-07"}}},
+            ]}
+        return dict(action="answer", answer="两个口径均已核验。", refs=[o["result_id"] for o in ok])
+
+    r = await agent(decide=decide).handle_turn(req(EXACT_THRESHOLD_Q))
+    d = r.data
+    assert d.status == "answered", (d.status, d.unmet, [(o.status, o.title, o.answer) for o in d.outputs])
+    assert d.unmet == []
+    assert len(d.outputs) == 2 and all(o.status == "ok" for o in d.outputs)
+    assert "不在业务目录" not in d.answer
+    assert all("不在业务目录" not in o.answer for o in d.outputs)
+
+
+async def test_unresolved_pre_exec_validation_miss_still_marks_turn_partial():
+    async def decide(system, payload, purpose):
+        if purpose == "data_plan":
+            objective = str(payload.get("objective") or "")
+            bad = "load_rate_typo" in objective
+            metric = "load_rate_typo" if bad else "load_ratio"
+            return {"tool": "query_standard_metric", "arguments": {
+                "metric": metric, "intent": "filter", "op": ">", "threshold": 0.01,
+                "count_of": "grid_id", "date": "2026-09-07"}}
+        assert purpose == "main"
+        obs = payload.get("observations") or []
+        if not obs:
+            return call("query_data", "2026-09-07 全市负载率（load_rate_typo）分布，统计超过1%和不低于1%的网格数",
+                        scope={"date": "2026-09-07"})
+        ok = [o for o in obs if o["status"] == "ok"]
+        if not ok:
+            return call("query_data", "2026-09-07 全市负载率超过1%的网格数", scope={"date": "2026-09-07"})
+        return dict(action="answer", answer="超过1%的网格数已核验。", refs=[ok[0]["result_id"]])
+
+    r = await agent(decide=decide).handle_turn(req(EXACT_THRESHOLD_Q))
+    d = r.data
+    assert d.status == "partial"
+    assert any("查询指标不在业务目录中" in x for x in d.unmet)
+    assert any(o.status == "insufficient" and "不在业务目录" in o.answer for o in d.outputs)
+    assert sum(o.status == "ok" for o in d.outputs) == 1
+
+
 async def test_page_defaults_strips_dashboard_slot_and_clears_followup_context():
     seen = []
     async def decide(system, payload, purpose):

@@ -1250,7 +1250,19 @@ class Turn:
     def finish(self, stop=None):
         h = self.history
         # Preserve failed attempts on the timeline; only unresolved failures belong in final cards.
-        resolved = {rid for rid, (key, _) in self.transient_cards.items() if key in self.completed_queries}
+        stable_cards = [c for c in h.cards.values() if c["status"] in ("ok", "partial")]
+        goals_satisfied = bool(self.goals) and not audit(self.goals, stable_cards)[1]
+        resolved = set()
+        for rid, (key, _) in self.transient_cards.items():
+            card = h.cards.get(rid) or {}
+            # A pre-execution validation miss (no source read) is only a failed attempt once every
+            # explicitly requested output is proven by real cards; its retry is covered by goals.
+            pre_exec = (
+                (card.get("facts") or {}).get("error_code") in _TRANSIENT_PRE_EXEC_CODES
+                and not card.get("sources")
+            )
+            if key in self.completed_queries or (goals_satisfied and pre_exec):
+                resolved.add(rid)
         unresolved = {m for rid, (_, gaps) in self.transient_cards.items() if rid not in resolved for m in gaps}
         stale = {m for rid in resolved for m in self.transient_cards[rid][1]} - unresolved
         self.unmet = [x for x in self.unmet if x not in stale]
