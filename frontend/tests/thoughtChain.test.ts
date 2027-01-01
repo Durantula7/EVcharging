@@ -161,7 +161,9 @@ describe('Agent thought chain UI', () => {
         call_id: 'tool1', actor: 'data', kind: 'tool', title: '查询业务数据', status: 'ok', duration_ms: 80, elapsed_ms: 92,
         meta: { tool: 'query_data', arguments: { scope: { date: '2026-09-01' }, metric: 'charge_load_kw' } },
       },
+      { call_id: 'pl1', actor: 'data', kind: 'plan', title: '数据查询计划 · 1 项读取任务', status: 'ok', detail: '计划调用 1 个工具', meta: { parent_call_id: 'tool1', plans: ['query_standard_metric（全市 · 指标 charge_load_kw）'], expanded_count: 1 } },
       { call_id: 'r1', actor: 'data', kind: 'route', title: '选源评分 → HBase', status: 'ok', routes: [routeWithScores()], meta: { parent_call_id: 'tool1' } },
+      { call_id: 'ob1', actor: 'data', kind: 'observe', title: '物理读取 HBase · 1 行', status: 'ok', duration_ms: 29.5, meta: { parent_call_id: 'tool1', read_id: 'r1', source: 'cpw:street_15min', sql: 'SELECT 1' } },
     ];
     const result: ChatTurnData = {
       contract_version: 2, session_id: 's1', turn_id: 't-turn', status: 'answered',
@@ -188,11 +190,26 @@ describe('Agent thought chain UI', () => {
       await nextTick();
 
       expect(root.querySelector('.steps-expanded')).not.toBeNull();
-      // Two backbone cards (main planning + data tool); thoughts and route fold inside them.
       expect(root.querySelectorAll('.macro-card')).toHaveLength(2);
-      expect(root.querySelector('.macro-card .route-strip')?.textContent).toContain('HBase');
       expect(root.querySelector('[data-testid="thought-bubble"]')?.textContent).toContain('这是模型给出的第一条思考摘要');
-      expect(root.querySelector('[data-testid="route-score-cards"]')?.textContent).toContain('HBase');
+
+      // Plan, route scores and physical reads are core flow — never wrapped in a collapsed <details>.
+      const planEl = root.querySelector('[data-testid="plan-flow"]') as HTMLElement;
+      const routeFlow = root.querySelector('[data-testid="flow-route"]') as HTMLElement;
+      const observeEl = root.querySelector('[data-testid="observe-flow"]') as HTMLElement;
+      expect(planEl).not.toBeNull();
+      expect(planEl.closest('details')).toBeNull();
+      expect(planEl.textContent).toContain('query_standard_metric');
+      expect(routeFlow).not.toBeNull();
+      expect(routeFlow.closest('details')).toBeNull();
+      expect(routeFlow.querySelector('[data-testid="route-score-cards"]')?.textContent).toContain('HBase');
+      expect(observeEl).not.toBeNull();
+      expect(observeEl.closest('details')).toBeNull();
+      expect(observeEl.textContent).toContain('物理读取 HBase · 1 行');
+      expect(observeEl.textContent).toContain('cpw:street_15min');
+      // Only verbose SQL text and raw parameter JSON stay behind small inner folds.
+      const sqlFold = observeEl.querySelector('details') as HTMLDetailsElement;
+      expect(sqlFold?.open).toBe(false);
       expect(root.querySelector('.arg-chips')?.textContent).toContain('charge_load_kw');
     } finally {
       app.unmount();

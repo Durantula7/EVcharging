@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { ChatProgress, RouteDecision } from '@/api/models';
+import type { ChatProgress } from '@/api/models';
 import { engineNames } from '../evidence';
 import RouteScoreCards from './RouteScoreCards.vue';
 
@@ -28,15 +28,17 @@ function actorName(name: ChatProgress['actor']) {
   return actorMap[name] ?? name;
 }
 
+function kindOf(p: ChatProgress) {
+  return p.kind || 'stage';
+}
+
 const isStandaloneThought = computed(() => kind.value === 'thought');
 const isStandaloneRoute = computed(() => kind.value === 'route');
 
 const isMain = computed(() => props.item.actor === 'main');
 const isData = computed(() => !isMain.value && (kind.value === 'tool' || props.item.actor === 'data'));
-const isSystem = computed(() => props.item.actor === 'runtime');
 
 const phaseClass = computed(() => {
-  if (isStandaloneThought.value) return 'phase-thought';
   if (isMain.value) {
     const detail = String(props.item.detail || '');
     if (detail.startsWith('证据已足够') || detail.startsWith('判定当前范围') || detail.startsWith('关键条件')) return 'phase-answer';
@@ -74,53 +76,13 @@ const durationLabel = computed(() => {
   return '';
 });
 
-const thoughtItems = computed(() => props.children.filter(c => (c.kind || 'stage') === 'thought'));
-const routeItems = computed(() => props.children.filter((c) => (c.kind || 'stage') === 'route'));
-const sqlItems = computed(() =>
-  props.children.filter(c => (c.kind || 'stage') === 'sql' || ((c.kind || 'stage') === 'guard' && Boolean(c.meta?.sql))),
-);
-const otherItems = computed(() =>
-  props.children.filter(c => !thoughtItems.value.includes(c) && !routeItems.value.includes(c) && !sqlItems.value.includes(c)),
-);
-
-function uniqueRoutes(items: ChatProgress[]): RouteDecision[] {
-  const out: RouteDecision[] = [];
-  const seen = new Set<string>();
-  for (const item of items) {
-    for (const r of item.routes || []) {
-      const sig = JSON.stringify([
-        r.chosen, r.mode, r.reason,
-        (r.candidates || []).map(c => [c.engine, c.eligible, c.score_ms, c.reason_code]),
-      ]);
-      if (!seen.has(sig)) {
-        seen.add(sig);
-        out.push(r);
-      }
-    }
-  }
-  return out;
-}
-
-const routeDecisions = computed(() => uniqueRoutes(routeItems.value));
-
-const techCount = computed(() =>
-  routeDecisions.value.length + sqlItems.value.length + otherItems.value.length
-  + (meta.value.arguments && Object.keys(meta.value.arguments).length ? 1 : 0),
-);
-const hasTechDetails = computed(() => techCount.value > 0);
-
-const detailLabel = computed(() => {
-  const parts: string[] = [];
-  if (routeDecisions.value.length) parts.push('选源评分明细');
-  if (sqlItems.value.length) parts.push('SQL 与护栏');
-  if (otherItems.value.length) parts.push('执行明细');
-  return parts.length ? parts.join('、') : '调用参数与细节';
-});
-
 const chosenEngines = computed(() => {
   const names: string[] = [];
-  for (const r of routeDecisions.value) {
-    if (r.chosen && !names.includes(r.chosen)) names.push(r.chosen);
+  for (const child of props.children) {
+    if (kindOf(child) !== 'route') continue;
+    for (const r of child.routes || []) {
+      if (r.chosen && !names.includes(r.chosen)) names.push(r.chosen);
+    }
   }
   for (const o of meta.value.outcomes || []) {
     const e = o?.engine ? String(o.engine) : '';
@@ -128,13 +90,6 @@ const chosenEngines = computed(() => {
   }
   return names;
 });
-
-function routeStripText(c: { engine: string; score_ms?: number | null; eligible?: boolean } | undefined, engine: string) {
-  const name = engineNames[engine] ?? engine;
-  if (!c) return `${name} —`;
-  if (c.score_ms != null) return `${name} ${Math.round(Number(c.score_ms)).toLocaleString('en-US')}`;
-  return `${name} 不参与`;
-}
 
 function thoughtHeading(t: ChatProgress) {
   const clean = String(t.title || '')
@@ -152,7 +107,7 @@ function thoughtBody(t: ChatProgress) {
 
 const ARG_LABELS: Record<string, string> = {
   metric: '指标', intent: '意图', group_by: '分组', top_n: '数量', direction: '方向',
-  stats: '统计', method: '方式', objective: '目标', date: '日期',
+  stats: '统计', method: '方式', date: '日期',
   date_range: '日期区间', slot: '时段', slot_window: '时段区间', district: '行政区',
   street: '街镇', grid_id: '网格',
 };
@@ -178,11 +133,11 @@ const argItems = computed(() => {
       for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) {
         if (ARG_LABELS[sk]) push(sk, sv);
       }
-    } else if (ARG_LABELS[k] && k !== 'objective') {
+    } else if (ARG_LABELS[k]) {
       push(k, v);
     }
   }
-  return out.slice(0, 7);
+  return out.slice(0, 8);
 });
 
 const prettyArguments = computed(() => {
@@ -193,12 +148,32 @@ const prettyArguments = computed(() => {
 const showDetail = computed(() => {
   const d = String(props.item.detail || '').trim();
   if (!d || d === props.item.title) return false;
-  if (routeDecisions.value.length === 1 && d === routeDecisions.value[0].reason) return false;
   return true;
 });
 
-function sqlTables(item: ChatProgress) {
-  const tables = item.meta?.tables;
+function isSqlStep(p: ChatProgress) {
+  return kindOf(p) === 'sql' || (kindOf(p) === 'guard' && Boolean(p.meta?.sql));
+}
+
+function obsSymbol(p: ChatProgress) {
+  if (p.meta?.cached) return '↺';
+  if (p.status === 'failed') return '!';
+  return '✓';
+}
+
+function obsSubText(p: ChatProgress) {
+  if (p.meta?.cached) return `命中本轮 ${p.meta.read_id || ''} 的相同查询结果，未重复访问数据源`.replace(/\s+/g, ' ');
+  const parts: string[] = [];
+  if (p.meta?.source) parts.push(String(p.meta.source));
+  if (p.meta?.read_ms != null) parts.push(`热读取 ${Math.round(Number(p.meta.read_ms))} ms`);
+  if (p.meta?.connect_ms != null) parts.push(`建连 ${Math.round(Number(p.meta.connect_ms))} ms`);
+  if (p.meta?.error) parts.push(String(p.meta.error));
+  if (parts.length) return parts.join(' · ');
+  return p.detail || '';
+}
+
+function sqlTables(p: ChatProgress) {
+  const tables = p.meta?.tables;
   return Array.isArray(tables) && tables.length ? `（${tables.join('、')}）` : '';
 }
 </script>
@@ -247,7 +222,7 @@ function sqlTables(item: ChatProgress) {
         </div>
 
         <div class="macro-meta">
-          <span v-if="chosenEngines.length && !routeDecisions.length" class="chosen-source-badge">
+          <span v-if="chosenEngines.length" class="chosen-source-badge">
             {{ chosenEngines.map(e => engineNames[e] ?? e).join(' / ') }}
           </span>
           <span class="status-icon" :class="item.status" :title="item.status === 'ok' ? '完成' : item.status === 'running' ? '进行中' : item.status === 'failed' ? '失败' : '跳过'" aria-hidden="true">
@@ -275,97 +250,103 @@ function sqlTables(item: ChatProgress) {
         </template>
       </div>
 
-      <!-- Route score glance strip: always readable at a glance before expanding -->
-      <div v-for="(r, idx) in routeDecisions.slice(0, 2)" :key="'strip-' + idx" class="route-strip">
-        <span class="route-strip-label">选源评分</span>
-        <template v-for="engine in ['mysql', 'hive', 'hbase']" :key="engine">
-          <span class="route-strip-sep" aria-hidden="true" />
-          <span
-            class="route-strip-val"
-            :class="{ 'is-chosen': r.chosen === engine }"
-          >{{ routeStripText(r.candidates?.find(c => c.engine === engine), engine) }}<small v-if="r.candidates?.find(c => c.engine === engine)?.score_ms != null"> ms</small></span>
+      <!-- Chronological core flow: thoughts, plan, route scores, SQL guard, physical reads — never folded -->
+      <div v-if="children.length" class="flow-stream" data-testid="stage-flow-stream">
+        <template v-for="child in children" :key="child.call_id">
+          <!-- AI thought -->
+          <div
+            v-if="kindOf(child) === 'thought'"
+            class="thought-block"
+            :class="`src-${child.thought_source || 'model'}`"
+            data-testid="thought-bubble"
+            :data-thought-source="child.thought_source || 'model'"
+          >
+            <div class="thought-head">
+              <span class="thought-glyph" aria-hidden="true">✦</span>
+              <span>{{ thoughtHeading(child) }}</span>
+            </div>
+            <details v-if="child.thought_source === 'reasoning' && thoughtBody(child).length > 420" class="clean-fold">
+              <summary class="clean-summary">展开完整推理（{{ thoughtBody(child).length }} 字）</summary>
+              <p class="thought-text">{{ thoughtBody(child) }}</p>
+            </details>
+            <p v-else class="thought-text">{{ thoughtBody(child) }}</p>
+          </div>
+
+          <!-- Data query plan -->
+          <div v-else-if="kindOf(child) === 'plan'" class="flow-block plan-flow" data-testid="plan-flow">
+            <div class="plan-head">
+              <span class="plan-kicker">数据查询计划</span>
+              <span v-if="child.meta?.expanded_count != null" class="plan-count">{{ child.meta.expanded_count }} 项执行任务</span>
+            </div>
+            <p v-if="child.detail && !child.meta?.plans?.length" class="flow-sub">{{ child.detail }}</p>
+            <ul v-if="child.meta?.plans?.length" class="plan-calls">
+              <li v-for="(p, idx) in child.meta.plans" :key="idx">{{ p }}</li>
+            </ul>
+          </div>
+
+          <!-- Route candidate scores -->
+          <div v-else-if="kindOf(child) === 'route' && child.routes?.length" class="flow-route" data-testid="flow-route">
+            <RouteScoreCards v-for="(r, idx) in child.routes" :key="idx" :route="r" />
+          </div>
+
+          <!-- SQL generation & guard checks -->
+          <div v-else-if="isSqlStep(child)" class="sql-flow" :class="{ failed: child.status === 'failed' }" data-testid="sql-flow">
+            <div class="flow-line">
+              <strong class="flow-name">{{ child.title }}</strong>
+              <span v-if="child.duration_ms != null" class="flow-time">{{ fmtDur(child.duration_ms) }}</span>
+            </div>
+            <p v-if="child.detail && child.detail !== child.title" class="flow-sub">{{ child.detail }}</p>
+            <details v-if="child.meta?.sql" class="clean-fold sql-inline-fold">
+              <summary class="clean-summary">
+                <span>查看 SQL<template v-if="sqlTables(child)">{{ sqlTables(child) }}</template></span>
+                <svg class="fold-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </summary>
+              <pre class="sql-pre">{{ child.meta.sql }}</pre>
+            </details>
+          </div>
+
+          <!-- Physical read / cache reuse observation -->
+          <div
+            v-else-if="kindOf(child) === 'observe'"
+            class="observe-flow"
+            :class="{ cached: child.meta?.cached, failed: child.status === 'failed' }"
+            data-testid="observe-flow"
+          >
+            <div class="observe-main">
+              <span class="obs-icon" :class="{ cached: child.meta?.cached, failed: child.status === 'failed' }" aria-hidden="true">{{ obsSymbol(child) }}</span>
+              <strong class="obs-title">{{ child.title }}</strong>
+              <span v-if="child.duration_ms != null" class="flow-time">{{ fmtDur(child.duration_ms) }}</span>
+            </div>
+            <p class="flow-sub obs-sub">{{ obsSubText(child) }}</p>
+            <details v-if="child.meta?.sql" class="clean-fold sql-inline-fold">
+              <summary class="clean-summary">
+                <span>查看 SQL</span>
+                <svg class="fold-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </summary>
+              <pre class="sql-pre">{{ child.meta.sql }}</pre>
+            </details>
+          </div>
+
+          <!-- Lightweight runtime / guard notes -->
+          <div v-else class="note-flow" :class="{ failed: child.status === 'failed' }">
+            <span class="note-dash" aria-hidden="true">—</span>
+            <span>{{ child.title }}<template v-if="child.detail && child.detail !== child.title">：{{ child.detail }}</template></span>
+          </div>
         </template>
       </div>
 
-      <!-- AI thoughts stay directly visible inside the owning stage -->
-      <div class="thought-list">
-        <div
-          v-for="t in thoughtItems"
-          :key="t.call_id"
-          class="thought-block"
-          :class="`src-${t.thought_source || 'model'}`"
-          data-testid="thought-bubble"
-          :data-thought-source="t.thought_source || 'model'"
-        >
-          <div class="thought-head">
-            <span class="thought-glyph" aria-hidden="true">✦</span>
-            <span>{{ thoughtHeading(t) }}</span>
-          </div>
-          <details v-if="t.thought_source === 'reasoning' && thoughtBody(t).length > 420" class="clean-fold">
-            <summary class="clean-summary">展开完整推理（{{ thoughtBody(t).length }} 字）</summary>
-            <p class="thought-text">{{ thoughtBody(t) }}</p>
-          </details>
-          <p v-else class="thought-text">{{ thoughtBody(t) }}</p>
-        </div>
-      </div>
-
-      <!-- Secondary technical details: clean progressive disclosure -->
-      <details v-if="hasTechDetails" class="clean-fold stage-tech-fold">
-        <summary class="clean-summary tech-summary">
-          <span>查看{{ detailLabel }}</span>
-          <svg class="fold-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <details v-if="prettyArguments" class="clean-fold raw-args-fold">
+        <summary class="clean-summary">
+          <span>查看原始参数 JSON</span>
+          <svg class="fold-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </summary>
-
-        <div class="tech-body">
-          <section v-if="routeDecisions.length" class="tech-section">
-            <h5 class="tech-heading">选源评分对比</h5>
-            <div v-for="(r, idx) in routeDecisions" :key="'full-r-' + idx" class="tech-route-item">
-              <RouteScoreCards :route="r" />
-            </div>
-          </section>
-
-          <section v-if="sqlItems.length" class="tech-section">
-            <h5 class="tech-heading">SQL 与安全护栏</h5>
-            <div v-for="s in sqlItems" :key="s.call_id" class="tech-row">
-              <div class="tech-row-head">
-                <strong>{{ s.title }}</strong>
-                <span v-if="s.duration_ms != null" class="tech-time">{{ fmtDur(s.duration_ms) }}</span>
-              </div>
-              <p v-if="s.detail && s.detail !== s.title" class="tech-desc">{{ s.detail }}</p>
-              <details v-if="s.meta?.sql" class="clean-fold">
-                <summary class="clean-summary">查看 SQL{{ sqlTables(s) }}</summary>
-                <pre class="sql-pre">{{ s.meta.sql }}</pre>
-              </details>
-            </div>
-          </section>
-
-          <section v-if="otherItems.length" class="tech-section">
-            <h5 class="tech-heading">计划与读取明细</h5>
-            <div v-for="o in otherItems" :key="o.call_id" class="tech-row">
-              <div class="tech-row-head">
-                <strong>{{ o.title }}</strong>
-                <span v-if="o.duration_ms != null" class="tech-time">{{ fmtDur(o.duration_ms) }}</span>
-              </div>
-              <p v-if="o.detail && o.detail !== o.title" class="tech-desc">{{ o.detail }}</p>
-              <ul v-if="o.meta?.plans?.length" class="tech-list">
-                <li v-for="(p, idx) in o.meta.plans" :key="idx">{{ p }}</li>
-              </ul>
-              <details v-if="o.meta?.sql" class="clean-fold">
-                <summary class="clean-summary">查看 SQL{{ sqlTables(o) }}</summary>
-                <pre class="sql-pre">{{ o.meta.sql }}</pre>
-              </details>
-            </div>
-          </section>
-
-          <section v-if="prettyArguments" class="tech-section">
-            <details class="clean-fold">
-              <summary class="clean-summary">查看调用参数 JSON</summary>
-              <pre class="sql-pre">{{ prettyArguments }}</pre>
-            </details>
-          </section>
-        </div>
+        <pre class="sql-pre">{{ prettyArguments }}</pre>
       </details>
     </div>
   </li>
@@ -396,13 +377,8 @@ function sqlTables(item: ChatProgress) {
   border-radius: 2px;
 }
 
-.macro-card:last-child {
-  padding-bottom: 2px;
-}
-
-.macro-card:last-child:before {
-  display: none;
-}
+.macro-card:last-child { padding-bottom: 2px; }
+.macro-card:last-child:before { display: none; }
 
 .macro-rail-node {
   position: relative;
@@ -423,28 +399,10 @@ function sqlTables(item: ChatProgress) {
   font-variant-numeric: tabular-nums;
 }
 
-.macro-rail-node.phase-main {
-  background: rgba(8, 124, 120, 0.1);
-  color: var(--teal, #087c78);
-}
-
-.macro-rail-node.phase-answer {
-  background: rgba(22, 138, 98, 0.12);
-  color: #168a62;
-  border-color: rgba(22, 138, 98, 0.2);
-}
-
-.macro-rail-node.phase-data {
-  background: rgba(45, 96, 168, 0.09);
-  color: #2d60a8;
-  border-color: rgba(45, 96, 168, 0.16);
-}
-
-.macro-rail-node.phase-system {
-  background: rgba(25, 47, 50, 0.05);
-  color: var(--ink-muted, #617575);
-  border-color: rgba(25, 47, 50, 0.1);
-}
+.macro-rail-node.phase-main { background: rgba(8, 124, 120, 0.1); color: var(--teal, #087c78); }
+.macro-rail-node.phase-answer { background: rgba(22, 138, 98, 0.12); color: #168a62; border-color: rgba(22, 138, 98, 0.2); }
+.macro-rail-node.phase-data { background: rgba(45, 96, 168, 0.09); color: #2d60a8; border-color: rgba(45, 96, 168, 0.16); }
+.macro-rail-node.phase-system { background: rgba(25, 47, 50, 0.05); color: var(--ink-muted, #617575); border-color: rgba(25, 47, 50, 0.1); }
 
 .macro-body {
   flex: 1;
@@ -462,73 +420,24 @@ function sqlTables(item: ChatProgress) {
   box-shadow: 0 0 0 3px rgba(8, 124, 120, 0.07);
 }
 
-.macro-card.failed .macro-body {
-  border-color: rgba(162, 87, 30, 0.3);
-  background: #fffdf9;
-}
+.macro-card.failed .macro-body { border-color: rgba(162, 87, 30, 0.3); background: #fffdf9; }
 
-.macro-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
+.macro-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.macro-titles { min-width: 0; display: grid; gap: 3px; }
+.macro-actor-row { display: flex; align-items: center; gap: 8px; }
 
-.macro-titles {
-  min-width: 0;
-  display: grid;
-  gap: 3px;
-}
-
-.macro-actor-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.macro-actor {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-}
-
+.macro-actor { font-size: 11px; font-weight: 600; letter-spacing: 0.03em; }
 .macro-actor.phase-main { color: var(--teal, #087c78); }
 .macro-actor.phase-data { color: #2d60a8; }
 .macro-actor.phase-answer { color: #168a62; }
 .macro-actor.phase-system { color: var(--ink-muted, #617575); }
 
-.live-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10.5px;
-  color: var(--teal, #087c78);
-}
+.live-indicator { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--teal, #087c78); }
+.live-indicator i { width: 5px; height: 5px; border-radius: 50%; background: var(--teal, #087c78); box-shadow: 0 0 0 3px rgba(8, 124, 120, 0.15); }
 
-.live-indicator i {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--teal, #087c78);
-  box-shadow: 0 0 0 3px rgba(8, 124, 120, 0.15);
-}
+.macro-title { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.4; color: var(--ink, #192f32); letter-spacing: -0.01em; }
 
-.macro-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 650;
-  line-height: 1.4;
-  color: var(--ink, #192f32);
-  letter-spacing: -0.01em;
-}
-
-.macro-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  margin-top: 2px;
-}
+.macro-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-top: 2px; }
 
 .chosen-source-badge {
   font-size: 11px;
@@ -540,12 +449,7 @@ function sqlTables(item: ChatProgress) {
   font-variant-numeric: tabular-nums;
 }
 
-.status-icon {
-  display: inline-flex;
-  align-items: center;
-  color: var(--teal, #087c78);
-}
-
+.status-icon { display: inline-flex; align-items: center; color: var(--teal, #087c78); }
 .status-icon.failed { color: #a2571e; }
 .status-icon.skipped { color: var(--ink-muted, #617575); }
 
@@ -560,101 +464,21 @@ function sqlTables(item: ChatProgress) {
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.dash-icon {
-  color: var(--ink-muted, #617575);
-  font-size: 12px;
-}
+.dash-icon { color: var(--ink-muted, #617575); font-size: 12px; }
+.macro-duration { font-size: 11.5px; color: var(--ink-muted, #617575); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-.macro-duration {
-  font-size: 11.5px;
-  color: var(--ink-muted, #617575);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
+.macro-summary { margin: 8px 0 0; font-size: 12.5px; line-height: 1.55; color: var(--ink-sub, #3d5250); overflow-wrap: anywhere; }
 
-.macro-summary {
-  margin: 8px 0 0;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--ink-sub, #3d5250);
-  overflow-wrap: anywhere;
-}
+.arg-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; margin-top: 6px; font-size: 11.5px; line-height: 1.5; color: var(--ink, #192f32); }
+.arg-sep { color: rgba(25, 47, 50, 0.25); }
+.arg-kv em { font-style: normal; color: var(--ink-muted, #617575); margin-right: 5px; }
 
-/* Clean dot-separated parameter line (no chip boxes) */
-.arg-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 7px;
-  margin-top: 6px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ink, #192f32);
-}
-
-.arg-sep {
-  color: rgba(25, 47, 50, 0.25);
-}
-
-.arg-kv em {
-  font-style: normal;
-  color: var(--ink-muted, #617575);
-  margin-right: 5px;
-}
-
-/* Glanceable inline route score strip */
-.route-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-  margin-top: 9px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(244, 247, 246, 0.9);
-  font-size: 11.5px;
-  color: var(--ink-sub, #3d5250);
-  font-variant-numeric: tabular-nums;
-}
-
-.route-strip-label {
-  font-weight: 600;
-  color: var(--ink-muted, #617575);
-  font-size: 11px;
-  margin-right: 2px;
-}
-
-.route-strip-sep {
-  width: 1px;
-  height: 11px;
-  background: rgba(25, 47, 50, 0.12);
-}
-
-.route-strip-val {
-  font-weight: 500;
-  color: var(--ink, #192f32);
-}
-
-.route-strip-val small {
-  font-weight: 400;
-  color: var(--ink-muted, #617575);
-  font-size: 10.5px;
-}
-
-.route-strip-val.is-chosen {
-  color: var(--teal, #087c78);
-  font-weight: 700;
-}
-
-.route-strip-val.is-chosen small {
-  color: var(--teal, #087c78);
-}
-
-/* Thoughts: refined soft block, no double title */
-.thought-list {
+/* Chronological visible flow */
+.flow-stream {
+  margin-top: 10px;
   display: grid;
-  gap: 7px;
-  margin-top: 9px;
+  gap: 10px;
+  align-items: start;
 }
 
 .thought-block {
@@ -664,186 +488,120 @@ function sqlTables(item: ChatProgress) {
   border: 1px solid rgba(77, 99, 184, 0.09);
 }
 
-.thought-block.src-reasoning {
-  background: rgba(247, 243, 253, 0.95);
-  border-color: rgba(111, 66, 180, 0.12);
-}
+.thought-block.src-reasoning { background: rgba(247, 243, 253, 0.95); border-color: rgba(111, 66, 180, 0.12); }
+.thought-block.src-rule { background: rgba(251, 247, 236, 0.95); border-color: rgba(154, 123, 54, 0.14); }
 
-.thought-block.src-rule {
-  background: rgba(251, 247, 236, 0.95);
-  border-color: rgba(154, 123, 54, 0.14);
-}
-
-.thought-head {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #4558a8;
-  margin-bottom: 4px;
-}
-
+.thought-head { display: flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 600; color: #4558a8; margin-bottom: 4px; }
 .src-reasoning .thought-head { color: #6a42a8; }
 .src-rule .thought-head { color: #8a6926; }
+.thought-glyph { font-size: 11px; }
 
-.thought-glyph {
-  font-size: 11px;
+.thought-text { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--ink, #192f32); white-space: pre-wrap; overflow-wrap: anywhere; }
+.src-rule .thought-text { color: #4a4232; }
+
+/* Plan block: visible, left accent instead of boxy nesting */
+.plan-flow {
+  padding: 2px 0 2px 11px;
+  border-left: 2px solid rgba(45, 96, 168, 0.28);
 }
 
-.thought-text {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--ink, #192f32);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+.plan-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.plan-kicker { font-size: 12px; font-weight: 600; color: var(--ink, #192f32); }
+.plan-count { font-size: 10.5px; color: var(--ink-muted, #617575); }
+
+.plan-calls {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-sub, #3d5250);
 }
 
-.src-rule .thought-text {
-  color: #4a4232;
+.plan-calls li { position: relative; padding-left: 11px; overflow-wrap: anywhere; }
+.plan-calls li:before { content: '→'; position: absolute; left: 0; top: 0; color: rgba(45, 96, 168, 0.6); font-size: 10.5px; }
+
+.flow-route {
+  padding-top: 2px;
 }
 
-/* Clean progressive disclosure */
-.clean-fold {
-  margin-top: 8px;
+.sql-flow {
+  padding: 2px 0 2px 11px;
+  border-left: 2px solid rgba(25, 47, 50, 0.14);
 }
+.sql-flow.failed { border-left-color: rgba(162, 87, 30, 0.5); }
 
-.stage-tech-fold {
-  padding-top: 8px;
-  border-top: 1px solid rgba(25, 47, 50, 0.07);
+.flow-line, .observe-main { display: flex; align-items: center; gap: 8px; }
+.flow-name { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--ink, #192f32); }
+.flow-time { margin-left: auto; font-size: 11px; color: var(--ink-muted, #617575); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.flow-sub { margin: 3px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--ink-sub, #3d5250); overflow-wrap: anywhere; }
+
+.observe-flow {
+  padding: 2px 0 2px 11px;
+  border-left: 2px solid rgba(8, 124, 120, 0.3);
 }
+.observe-flow.cached { border-left-color: rgba(25, 47, 50, 0.14); }
+.observe-flow.failed { border-left-color: rgba(162, 87, 30, 0.5); }
+
+.obs-icon {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(8, 124, 120, 0.12);
+  color: var(--teal, #087c78);
+}
+.obs-icon.cached { background: rgba(25, 47, 50, 0.07); color: var(--ink-muted, #617575); }
+.obs-icon.failed { background: rgba(162, 87, 30, 0.14); color: #a2571e; }
+
+.obs-title { font-size: 12px; font-weight: 600; color: var(--ink, #192f32); }
+.observe-flow.cached .obs-title { font-weight: 500; color: var(--ink-sub, #3d5250); }
+.obs-sub { padding-left: 24px; margin-top: 2px; }
+
+.note-flow {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-muted, #617575);
+}
+.note-dash { color: rgba(25, 47, 50, 0.3); flex-shrink: 0; }
+.note-flow.failed { color: #a2571e; }
+
+.clean-fold { margin-top: 5px; }
+.sql-inline-fold { margin-top: 3px; }
 
 .clean-summary {
   list-style: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
   user-select: none;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--ink-muted, #617575);
   line-height: 1.4;
 }
 
-.clean-summary::-webkit-details-marker {
-  display: none;
-}
+.clean-summary::-webkit-details-marker { display: none; }
+.clean-summary:hover { color: var(--teal, #087c78); }
 
-.clean-summary:hover {
-  color: var(--teal, #087c78);
-}
+.fold-chevron { transition: transform 0.15s ease; }
+.clean-fold[open] > .clean-summary .fold-chevron { transform: rotate(180deg); }
 
-.tech-summary {
-  font-weight: 500;
-}
-
-.tech-count {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: rgba(25, 47, 50, 0.06);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.fold-chevron {
-  transition: transform 0.15s ease;
-}
-
-.clean-fold[open] > .clean-summary .fold-chevron {
-  transform: rotate(180deg);
-}
-
-.tech-body {
-  margin-top: 10px;
-  display: grid;
-  gap: 12px;
-  padding: 10px 11px;
-  border-radius: 10px;
-  background: rgba(248, 250, 249, 0.85);
-  border: 1px solid rgba(25, 47, 50, 0.06);
-}
-
-.tech-section {
-  display: grid;
-  gap: 7px;
-  min-width: 0;
-}
-
-.tech-heading {
-  margin: 0;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ink-sub, #3d5250);
-}
-
-.tech-route-item + .tech-route-item {
-  padding-top: 10px;
-  border-top: 1px dashed rgba(25, 47, 50, 0.1);
-}
-
-.tech-row {
-  padding: 7px 0;
-  border-bottom: 1px dashed rgba(25, 47, 50, 0.08);
-  display: grid;
-  gap: 3px;
-}
-
-.tech-row:last-child {
-  border-bottom: 0;
-  padding-bottom: 0;
-}
-
-.tech-row-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.tech-row-head strong {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink, #192f32);
-}
-
-.tech-time {
-  font-size: 11px;
-  color: var(--ink-muted, #617575);
-  font-variant-numeric: tabular-nums;
-}
-
-.tech-desc {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ink-sub, #3d5250);
-  overflow-wrap: anywhere;
-}
-
-.tech-list {
-  list-style: none;
-  margin: 3px 0 0;
-  padding: 0;
-  font-size: 11px;
-  line-height: 1.55;
-  color: var(--ink-sub, #3d5250);
-}
-
-.tech-list li {
-  position: relative;
-  padding-left: 11px;
-}
-
-.tech-list li:before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 7px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: rgba(25, 47, 50, 0.32);
+.raw-args-fold {
+  margin-top: 9px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(25, 47, 50, 0.06);
 }
 
 .sql-pre {
@@ -862,25 +620,9 @@ function sqlTables(item: ChatProgress) {
 }
 
 /* Standalone cards for filtered views */
-.standalone-item {
-  list-style: none;
-  margin: 0 0 8px;
-  padding: 0;
-  border: 0;
-}
-
-.standalone-item:before {
-  display: none;
-}
-
-.standalone-item.standalone {
-  margin-top: 0;
-}
-
-.thought-block.standalone {
-  padding: 11px 13px;
-  border-radius: 12px;
-}
+.standalone-item { list-style: none; margin: 0 0 8px; padding: 0; border: 0; }
+.standalone-item:before { display: none; }
+.thought-block.standalone { padding: 11px 13px; border-radius: 12px; }
 
 .kind-route.standalone-item {
   padding: 12px 13px;
@@ -889,16 +631,6 @@ function sqlTables(item: ChatProgress) {
   border: 1px solid rgba(25, 47, 50, 0.09);
 }
 
-.standalone-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 8px;
-}
-
-.standalone-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink, #192f32);
-}
+.standalone-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.standalone-label { font-size: 12px; font-weight: 600; color: var(--ink, #192f32); }
 </style>
