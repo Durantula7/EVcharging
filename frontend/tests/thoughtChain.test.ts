@@ -60,7 +60,7 @@ describe('Agent thought chain UI', () => {
       expect(bubbles[0].textContent).toContain('用户要核对9月1日负荷');
       expect(bubbles[0].getAttribute('data-thought-source')).toBe('model');
       expect(bubbles[1].getAttribute('data-thought-source')).toBe('reasoning');
-      expect(root.querySelector('.thought-block.src-rule .thought-head')?.textContent).toContain('规则解析');
+      expect(root.querySelector('.thought-block.tone-rule .flow-label')?.textContent).toContain('规则解析');
 
       // Only m1 is a main-flow backbone card; unparented thoughts/routes fold into it.
       const topList = root.querySelector('.progress > .step-list')!;
@@ -152,7 +152,7 @@ describe('Agent thought chain UI', () => {
 
   it('summarizes thought chain on collapsed capsule and expands to full trace', async () => {
     const progress: ChatProgress[] = [
-      { call_id: 'm1', actor: 'main', kind: 'stage', title: '核对问题和证据', status: 'ok', elapsed_ms: 12 },
+      { call_id: 'm1', actor: 'main', kind: 'stage', title: '核对问题和证据', status: 'ok', detail: '决定调用 业务数据查询（全市 · 2026-09-01）', elapsed_ms: 12, duration_ms: 12 },
       {
         call_id: 't1', actor: 'main', kind: 'thought', thought_source: 'model', title: 'AI 思考 · 任务规划',
         thought: '这是模型给出的第一条思考摘要，用于解释为何查询该指标。', status: 'ok', meta: { parent_call_id: 'm1' },
@@ -191,21 +191,35 @@ describe('Agent thought chain UI', () => {
 
       expect(root.querySelector('.steps-expanded')).not.toBeNull();
       expect(root.querySelectorAll('.macro-card')).toHaveLength(2);
-      expect(root.querySelector('[data-testid="thought-bubble"]')?.textContent).toContain('这是模型给出的第一条思考摘要');
+
+      // Causal order inside main card: AI thought card precedes the decision card.
+      const mainCard = root.querySelectorAll('.macro-card')[0];
+      const thoughtEl = mainCard.querySelector('[data-testid="thought-bubble"]') as HTMLElement;
+      const decisionEl = mainCard.querySelector('[data-testid="decision-flow"]') as HTMLElement;
+      expect(thoughtEl.textContent).toContain('这是模型给出的第一条思考摘要');
+      expect(decisionEl).not.toBeNull();
+      expect(decisionEl.textContent).toContain('决定调用');
+      expect(thoughtEl.compareDocumentPosition(decisionEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(mainCard.querySelector('.tone-thought')).not.toBeNull();
+      expect(mainCard.querySelector('.tone-decision')).not.toBeNull();
 
       // Plan, route scores and physical reads are core flow — never wrapped in a collapsed <details>.
       const planEl = root.querySelector('[data-testid="plan-flow"]') as HTMLElement;
       const routeFlow = root.querySelector('[data-testid="flow-route"]') as HTMLElement;
       const observeEl = root.querySelector('[data-testid="observe-flow"]') as HTMLElement;
       expect(planEl).not.toBeNull();
+      expect(planEl.classList.contains('tone-plan')).toBe(true);
       expect(planEl.closest('details')).toBeNull();
       expect(planEl.textContent).toContain('query_standard_metric');
       expect(routeFlow).not.toBeNull();
+      expect(routeFlow.classList.contains('tone-route')).toBe(true);
       expect(routeFlow.closest('details')).toBeNull();
       expect(routeFlow.querySelector('[data-testid="route-score-cards"]')?.textContent).toContain('HBase');
       expect(observeEl).not.toBeNull();
+      expect(observeEl.classList.contains('tone-observe')).toBe(true);
       expect(observeEl.closest('details')).toBeNull();
-      expect(observeEl.textContent).toContain('物理读取 HBase · 1 行');
+      expect(observeEl.textContent).toContain('物理读取');
+      expect(observeEl.textContent).toContain('HBase · 1 行');
       expect(observeEl.textContent).toContain('cpw:street_15min');
       // Only verbose SQL text and raw parameter JSON stay behind small inner folds.
       const sqlFold = observeEl.querySelector('details') as HTMLDetailsElement;
