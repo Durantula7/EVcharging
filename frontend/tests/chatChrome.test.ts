@@ -163,8 +163,9 @@ describe('顶部标题与 OpenCode 风格会话 chrome', () => {
       seedSession(store, 'sess-c', '浦东充电桩数量');
     });
     try {
-      // Only the active session starts as an open tab.
+      // Only the active session starts as an open tab, and history is hidden by default.
       expect(root.querySelectorAll('.session-tab')).toHaveLength(1);
+      expect(root.querySelector('.session-rail')).toBeNull();
 
       const railToggle = root.querySelector<HTMLButtonElement>('[data-testid="session-switcher"]')!;
       railToggle.click();

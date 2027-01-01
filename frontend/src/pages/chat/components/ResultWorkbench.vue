@@ -306,7 +306,7 @@ const showBaselineNoteDetail = computed(() => {
 
 const reconciliationRequested = computed(() => Boolean(
   activeResult.value?.reconciliation_requested
-  || /对账|交叉验证|核验两库/.test(props.visualTurn?.question || ''),
+  || /对\s*[账帐撞]|交叉验证|核验两库/.test(props.visualTurn?.question || ''),
 ));
 const missingReconciliation = computed(() => Boolean(
   activeResult.value && reconciliationRequested.value && !activeResult.value.reconciliation,

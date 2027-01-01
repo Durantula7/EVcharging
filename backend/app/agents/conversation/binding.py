@@ -24,9 +24,15 @@ _REGION = ("district", "street", "grid_id")
 _EVIDENCE_ONLY = re.compile(
     r"(?:仅|只)(?:根据|基于|用|看|引用)(?:刚才|上次|已有|现有|上述|这张卡|历史结果)|为什么不用\s*(?:hbase|mysql|hive)", re.I)
 _IF = re.compile(r"(?:如果|若|假如)([^，,。；;？?]{1,40}?)(?:[，,]|则|才|再)|(?:有差异|不一致)时")
-_RECONCILE_EXPLICIT = re.compile(r"对账|交叉验证|核验两库")
-_RECONCILE_CONSISTENCY = re.compile(r"核对|是否一致|核验|比对")
-_RECONCILE_CANCEL = re.compile(r"(?:不要|不用|无需|别|取消|不做|停止)\s*(?:对账|核对|交叉验证|核验两库)")
+_RECONCILE_EXPLICIT = re.compile(
+    r"对\s*[账帐撞]|交叉验证|核验两库|"
+    r"(?:双库|两库|双引擎|双数据源|两个?数据源|两个?数据库)(?:的)?(?:核验|核对|比对|对比|对照|验证|校验|检查)"
+)
+_RECONCILE_CONSISTENCY = re.compile(r"核对|是否一致|是否相同|一致性|核验|比对|对比|对照|验证|校验")
+_RECONCILE_CANCEL = re.compile(
+    r"(?:不要|不用|无需|无须|不需要|别|取消|不做|停止|先别)\s*(?:再|做|进行|跑|用)?\s*"
+    r"(?:双库|两库|双引擎)?\s*(?:对\s*[账帐撞]|核对|交叉验证|核验两库|比对|对比)"
+)
 
 
 @dataclass(frozen=True)
@@ -83,7 +89,7 @@ class TurnBounds:
         self.local_sources = {}
         named_pair = bool(
             (re.search("mysql", text, re.I) and re.search("hive", text, re.I))
-            or "双库" in text or "两库" in text or "双引擎" in text
+            or re.search(r"双库|两库|双引擎|双数据源|两个?数据源|两个?数据库", text)
         )
         # "对账 / 交叉验证 / 核验两库" are explicit reconciliation requests by
         # themselves. A looser "核对 / 是否一致" still needs a named source pair

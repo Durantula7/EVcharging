@@ -116,7 +116,7 @@ const reconNotice = computed(() => {
   const requested = Boolean(
     result.reconciliation_requested
     || props.turn.result.reconciliation_requested
-    || /对账|交叉验证|核验两库/.test(props.turn.question || ''),
+    || /对\s*[账帐撞]|交叉验证|核验两库/.test(props.turn.question || ''),
   );
   if (report) {
     const status = String(report.status || '');

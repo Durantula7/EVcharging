@@ -455,3 +455,35 @@ def test_bare_reconciliation_intent_needs_no_source_names_but_loose_verify_does(
     assert TurnBounds("用 MySQL 和 Hive 核对9月1日全市充电负荷", cache).pair is True
     assert TurnBounds("核对一下9月1日全市充电负荷", cache).pair is False
     assert TurnBounds("不要对账，只统计9月1日全市车流量", cache).pair is False
+    # Colloquial / variant spellings used by operators still mean dual-engine reconciliation.
+    assert TurnBounds("双库对撞2026-09-07 全市负载率超过1%的网格有几个", cache).pair is True
+    assert TurnBounds("对帐2026-09-07 全市负载率超过1%的网格有几个", cache).pair is True
+    assert TurnBounds("双库对比9月7日全市充电负荷", cache).pair is True
+    assert TurnBounds("不要双库对撞，只统计9月7日全市负载率", cache).pair is False
+
+
+@pytest.mark.anyio
+async def test_dual_engine_colloquial_reconciliation_runs_mysql_and_hive(ports, monkeypatch):
+    monkeypatch.setattr(ports, "mode", "real")
+    monkeypatch.setattr(ports, "select", _real_select(ports))
+    for question in (
+        "双库对撞2026-09-07 全市负载率超过1%的网格有几个",
+        "对帐2026-09-07 全市负载率超过1%的网格有几个",
+    ):
+        ports.calls.clear()
+        plan = {"tool": "query_standard_metric", "arguments": {
+            "metric": "load_ratio", "intent": "filter", "op": ">", "threshold": 0.01,
+            "count_of": "grid_id", "date": "2026-09-07",
+        }}
+        result = await ask(scripted(ports, proposal("query_data", question), plan=plan), question)
+        assert [c["port"] for c in ports.calls] == ["mysql", "hive"], result.answer
+        assert result.usage.reads == 2
+        assert result.reconciliation_requested is True
+        assert result.reconciliation is not None
+        assert result.reconciliation["status"] == "equal"
+        assert result.reconciliation["summary"]["items"] == 1
+        assert result.status == "answered", result.answer
+        # Both reads are visible as separate route/observe steps in the thought chain.
+        titles = [p.title for p in result.progress]
+        assert any("MySQL" in title for title in titles)
+        assert any("Hive" in title for title in titles)

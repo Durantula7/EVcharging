@@ -71,7 +71,7 @@ function loadStoredTabs(): { ids: string[]; drafts: string[] } {
 const draft = ref('');
 const drawerOpen = ref(false);
 const activePopover = ref<PopoverKind>(null);
-const railOpen = ref(typeof window !== 'undefined' ? window.innerWidth >= 1440 : true);
+const railOpen = ref(false);
 const historyQuery = ref('');
 const initialOpenTabs = loadStoredTabs();
 const openTabIds = ref<string[]>(initialOpenTabs.ids);
